@@ -1,0 +1,32 @@
+[package]
+name = "arrow-engine"
+description = "Arrow v5 single-owner Minecraft 26.3 server engine (tick, flow, CoW chunks, net, persist, SDK host, features)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+arrow-game.workspace = true
+arrow-protocol.workspace = true
+arrow-world.workspace = true
+arrow-sdk = { workspace = true, features = ["host"] }
+
+bitflags.workspace = true
+bytes.workspace = true
+crossbeam-channel.workspace = true
+flate2.workspace = true
+glam.workspace = true
+hex.workspace = true
+libloading.workspace = true
+parking_lot.workspace = true
+rayon.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+slotmap.workspace = true
+smallvec.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true

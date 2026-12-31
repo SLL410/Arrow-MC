@@ -1,0 +1,21 @@
+[package]
+name = "v5-contracts"
+description = "Arrow v5 independent T3 black-box TCP contracts, engine identity verification, and N1/N2 load tests"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+arrow-game.workspace = true
+arrow-protocol.workspace = true
+arrow-sdk.workspace = true
+arrow-world.workspace = true
+bytes.workspace = true
+glam.workspace = true
+hex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+uuid.workspace = true

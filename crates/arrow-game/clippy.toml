@@ -1,0 +1,30 @@
+# Arrow v5 strict lint rules for `arrow-game` (R2, R4, R7).
+# Zero locks, zero interior mutability, zero non-deterministic hash maps/sets,
+# zero thread-local RNG, zero filesystem/network/thread/wall-clock access.
+
+disallowed-types = [
+    { path = "std::sync::Mutex", reason = "R2: locks forbidden in arrow-game" },
+    { path = "std::sync::RwLock", reason = "R2: locks forbidden in arrow-game" },
+    { path = "parking_lot::Mutex", reason = "R2: locks forbidden in arrow-game" },
+    { path = "parking_lot::RwLock", reason = "R2: locks forbidden in arrow-game" },
+    { path = "std::cell::Cell", reason = "R2: interior mutability forbidden in arrow-game" },
+    { path = "std::cell::RefCell", reason = "R2: interior mutability forbidden in arrow-game" },
+    { path = "std::collections::HashMap", reason = "R7: use BTreeMap for deterministic ordering in arrow-game" },
+    { path = "std::collections::HashSet", reason = "R7: use BTreeSet for deterministic ordering in arrow-game" },
+    { path = "std::time::SystemTime", reason = "R4/R7: wall clock forbidden in pure arrow-game" },
+    { path = "std::time::Instant", reason = "R4/R7: monotonic clock forbidden in pure arrow-game" },
+    { path = "std::fs::File", reason = "R4: file I/O forbidden in pure arrow-game" },
+    { path = "std::net::TcpListener", reason = "R4: networking forbidden in pure arrow-game" },
+    { path = "std::net::TcpStream", reason = "R4: networking forbidden in pure arrow-game" },
+    { path = "std::net::UdpSocket", reason = "R4: networking forbidden in pure arrow-game" },
+    { path = "rand::rngs::ThreadRng", reason = "R7: thread-local RNG forbidden; use seeded deterministic RNG" },
+]
+
+disallowed-methods = [
+    { path = "std::thread::spawn", reason = "R4: thread spawning forbidden in pure arrow-game" },
+    { path = "std::fs::read", reason = "R4: file I/O forbidden in pure arrow-game" },
+    { path = "std::fs::read_to_string", reason = "R4: file I/O forbidden in pure arrow-game" },
+    { path = "std::fs::write", reason = "R4: file I/O forbidden in pure arrow-game" },
+    { path = "rand::thread_rng", reason = "R7: use seeded deterministic RNG" },
+    { path = "rand::rng", reason = "R7: use seeded deterministic RNG" },
+]

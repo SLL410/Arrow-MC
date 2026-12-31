@@ -1,0 +1,20 @@
+# Arrow v5 strict lint rules for `arrow-engine` (R2, R7).
+# Locks and interior mutability are denied everywhere except explicitly justified
+# thread/FFI boundary modules (`src/net/`, `src/persist/`, `src/sdk/`).
+
+disallowed-types = [
+    { path = "std::sync::Mutex", reason = "R2: locks forbidden in game state; thread boundary only with // R2 boundary:" },
+    { path = "std::sync::RwLock", reason = "R2: locks forbidden in game state; thread boundary only with // R2 boundary:" },
+    { path = "parking_lot::Mutex", reason = "R2: locks forbidden in game state; thread boundary only with // R2 boundary:" },
+    { path = "parking_lot::RwLock", reason = "R2: locks forbidden in game state; thread boundary only with // R2 boundary:" },
+    { path = "std::cell::Cell", reason = "R2: interior mutability forbidden in arrow-engine" },
+    { path = "std::cell::RefCell", reason = "R2: interior mutability forbidden in arrow-engine" },
+    { path = "std::collections::HashMap", reason = "R7: use BTreeMap for deterministic iteration order in arrow-engine" },
+    { path = "std::collections::HashSet", reason = "R7: use BTreeSet for deterministic iteration order in arrow-engine" },
+    { path = "rand::rngs::ThreadRng", reason = "R7: use seeded deterministic RNG" },
+]
+
+disallowed-methods = [
+    { path = "rand::thread_rng", reason = "R7: use seeded deterministic RNG" },
+    { path = "rand::rng", reason = "R7: use seeded deterministic RNG" },
+]

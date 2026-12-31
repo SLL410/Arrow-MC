@@ -1,0 +1,21 @@
+[package]
+name = "arrow-protocol"
+version = "0.1.0"
+edition = "2024"
+description = "Clean-room Minecraft Java Edition 26.3 (Protocol 777) wire protocol crate for Arrow"
+
+[dependencies]
+aes = "0.8"
+bitflags = "2"
+bytes = "1"
+cfb8 = "0.8"
+cipher = "0.4"
+flate2.workspace = true
+glam = "0.29"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+uuid = { version = "1", features = ["v3", "v4", "serde"] }
+
+[build-dependencies]
+serde_json = "1"

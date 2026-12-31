@@ -1,0 +1,14 @@
+[package]
+name = "arrow-server"
+description = "Arrow v5 Minecraft 26.3 server binary (thin entrypoint over arrow-engine)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+arrow-engine.workspace = true
+arrow-sdk.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber = { workspace = true, features = ["env-filter"] }

@@ -1,0 +1,18 @@
+[package]
+name = "arrow-sdk"
+description = "Plugin SDK for the Arrow server: safe Rust API, canonical ABI and the native C-ABI boundary"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[features]
+# Lets the host runtime mint `PlayerRef`s. Plugins must not enable it.
+host = []
+
+[dev-dependencies]
+serde_json.workspace = true
+
+[[example]]
+name = "probe_plugin"
+crate-type = ["cdylib"]

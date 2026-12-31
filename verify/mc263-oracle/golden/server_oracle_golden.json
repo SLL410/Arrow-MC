@@ -1,0 +1,1521 @@
+{
+  "chunks_r_0_0_mca": {
+    "0,0": {
+      "bedrock_by_y": {
+        "-60": 66,
+        "-61": 100,
+        "-62": 156,
+        "-63": 200,
+        "-64": 256
+      },
+      "biomes_4x4_y0": [
+        [
+          "minecraft:lush_caves",
+          "minecraft:lush_caves",
+          "minecraft:lush_caves",
+          "minecraft:lush_caves"
+        ],
+        [
+          "minecraft:lush_caves",
+          "minecraft:lush_caves",
+          "minecraft:lush_caves",
+          "minecraft:lush_caves"
+        ],
+        [
+          "minecraft:lush_caves",
+          "minecraft:lush_caves",
+          "minecraft:lush_caves",
+          "minecraft:lush_caves"
+        ],
+        [
+          "minecraft:lush_caves",
+          "minecraft:lush_caves",
+          "minecraft:lush_caves",
+          "minecraft:lush_caves"
+        ]
+      ],
+      "biomes_4x4_y64": [
+        [
+          "minecraft:ocean",
+          "minecraft:ocean",
+          "minecraft:ocean",
+          "minecraft:ocean"
+        ],
+        [
+          "minecraft:ocean",
+          "minecraft:ocean",
+          "minecraft:ocean",
+          "minecraft:ocean"
+        ],
+        [
+          "minecraft:ocean",
+          "minecraft:ocean",
+          "minecraft:ocean",
+          "minecraft:ocean"
+        ],
+        [
+          "minecraft:ocean",
+          "minecraft:ocean",
+          "minecraft:ocean",
+          "minecraft:ocean"
+        ]
+      ],
+      "canonical_biomes_sha256": "70ef026ab9b2061325b6f8accbf69b00d5a88ff95057bf62cae45878145adbb9",
+      "canonical_blocks_sha256": "ee4a810e841c0299e5557b1a0483f59b870a0b4af7cf8ac21c89e63e11229b43",
+      "chunk_x": 0,
+      "chunk_z": 0,
+      "data_version": 5023,
+      "height": 384,
+      "min_y": -64,
+      "nbt_palette_keys": [
+        "id",
+        "string",
+        "wrapped:string"
+      ],
+      "non_air_blocks": 31275,
+      "sample_columns": {
+        "0,0": {
+          "rle_strata": [
+            {
+              "block": "minecraft:bedrock",
+              "y_from": -64,
+              "y_to": -61
+            },
+            {
+              "block": "minecraft:deepslate",
+              "y_from": -60,
+              "y_to": -43
+            },
+            {
+              "block": "minecraft:tuff",
+              "y_from": -42,
+              "y_to": -37
+            },
+            {
+              "block": "minecraft:deepslate",
+              "y_from": -36,
+              "y_to": -27
+            },
+            {
+              "block": "minecraft:gravel",
+              "y_from": -26,
+              "y_to": -23
+            },
+            {
+              "block": "minecraft:deepslate",
+              "y_from": -22,
+              "y_to": -12
+            },
+            {
+              "block": "minecraft:moss_block",
+              "y_from": -11,
+              "y_to": -11
+            },
+            {
+              "block": "minecraft:short_grass",
+              "y_from": -10,
+              "y_to": -10
+            },
+            {
+              "block": "minecraft:air",
+              "y_from": -9,
+              "y_to": -6
+            },
+            {
+              "block": "minecraft:moss_block",
+              "y_from": -5,
+              "y_to": -4
+            },
+            {
+              "block": "minecraft:deepslate",
+              "y_from": -3,
+              "y_to": -3
+            },
+            {
+              "block": "minecraft:water",
+              "y_from": -2,
+              "y_to": 7
+            },
+            {
+              "block": "minecraft:stone",
+              "y_from": 8,
+              "y_to": 23
+            },
+            {
+              "block": "minecraft:clay",
+              "y_from": 24,
+              "y_to": 27
+            },
+            {
+              "block": "minecraft:stone",
+              "y_from": 28,
+              "y_to": 47
+            },
+            {
+              "block": "minecraft:gravel",
+              "y_from": 48,
+              "y_to": 48
+            },
+            {
+              "block": "minecraft:water",
+              "y_from": 49,
+              "y_to": 62
+            }
+          ],
+          "surface_biome": "minecraft:ocean",
+          "surface_block": "minecraft:water",
+          "surface_y": 62,
+          "world_x": 0,
+          "world_z": 0,
+          "y_neg64_block": "minecraft:bedrock"
+        },
+        "15,15": {
+          "rle_strata": null,
+          "surface_biome": "minecraft:ocean",
+          "surface_block": "minecraft:water",
+          "surface_y": 62,
+          "world_x": 15,
+          "world_z": 15,
+          "y_neg64_block": "minecraft:bedrock"
+        },
+        "7,7": {
+          "rle_strata": null,
+          "surface_biome": "minecraft:ocean",
+          "surface_block": "minecraft:water",
+          "surface_y": 62,
+          "world_x": 7,
+          "world_z": 7,
+          "y_neg64_block": "minecraft:bedrock"
+        },
+        "8,8": {
+          "rle_strata": [
+            {
+              "block": "minecraft:bedrock",
+              "y_from": -64,
+              "y_to": -63
+            },
+            {
+              "block": "minecraft:deepslate",
+              "y_from": -62,
+              "y_to": -62
+            },
+            {
+              "block": "minecraft:clay",
+              "y_from": -61,
+              "y_to": -61
+            },
+            {
+              "block": "minecraft:gravel",
+              "y_from": -60,
+              "y_to": -56
+            },
+            {
+              "block": "minecraft:deepslate",
+              "y_from": -55,
+              "y_to": -51
+            },
+            {
+              "block": "minecraft:tuff",
+              "y_from": -50,
+              "y_to": -48
+            },
+            {
+              "block": "minecraft:deepslate",
+              "y_from": -47,
+              "y_to": -30
+            },
+            {
+              "block": "minecraft:air",
+              "y_from": -29,
+              "y_to": -27
+            },
+            {
+              "block": "minecraft:deepslate",
+              "y_from": -26,
+              "y_to": -16
+            },
+            {
+              "block": "minecraft:air",
+              "y_from": -15,
+              "y_to": -14
+            },
+            {
+              "block": "minecraft:deepslate",
+              "y_from": -13,
+              "y_to": -12
+            },
+            {
+              "block": "minecraft:deepslate_iron_ore",
+              "y_from": -11,
+              "y_to": -10
+            },
+            {
+              "block": "minecraft:deepslate",
+              "y_from": -9,
+              "y_to": -2
+            },
+            {
+              "block": "minecraft:andesite",
+              "y_from": -1,
+              "y_to": 3
+            },
+            {
+              "block": "minecraft:stone",
+              "y_from": 4,
+              "y_to": 6
+            },
+            {
+              "block": "minecraft:dirt",
+              "y_from": 7,
+              "y_to": 8
+            },
+            {
+              "block": "minecraft:stone",
+              "y_from": 9,
+              "y_to": 13
+            },
+            {
+              "block": "minecraft:iron_ore",
+              "y_from": 14,
+              "y_to": 15
+            },
+            {
+              "block": "minecraft:diorite",
+              "y_from": 16,
+              "y_to": 16
+            },
+            {
+              "block": "minecraft:stone",
+              "y_from": 17,
+              "y_to": 25
+            },
+            {
+              "block": "minecraft:gravel",
+              "y_from": 26,
+              "y_to": 29
+            },
+            {
+              "block": "minecraft:clay",
+              "y_from": 30,
+              "y_to": 34
+            },
+            {
+              "block": "minecraft:stone",
+              "y_from": 35,
+              "y_to": 48
+            },
+            {
+              "block": "minecraft:gravel",
+              "y_from": 49,
+              "y_to": 49
+            },
+            {
+              "block": "minecraft:water",
+              "y_from": 50,
+              "y_to": 62
+            }
+          ],
+          "surface_biome": "minecraft:ocean",
+          "surface_block": "minecraft:water",
+          "surface_y": 62,
+          "world_x": 8,
+          "world_z": 8,
+          "y_neg64_block": "minecraft:bedrock"
+        }
+      },
+      "section_count": 24,
+      "status": "minecraft:full",
+      "surface_sha256": "6a6f100ae4bf8be605485dfa76a246a5188645f2142cfe5aa1946e043bf40eaa",
+      "surface_y_max": 62,
+      "surface_y_min": 62,
+      "top_blocks": {
+        "minecraft:air": 66795,
+        "minecraft:andesite": 405,
+        "minecraft:bedrock": 778,
+        "minecraft:cave_air": 234,
+        "minecraft:clay": 1160,
+        "minecraft:deepslate": 12204,
+        "minecraft:diorite": 742,
+        "minecraft:granite": 1351,
+        "minecraft:gravel": 807,
+        "minecraft:stone": 5549,
+        "minecraft:tuff": 1322,
+        "minecraft:water": 6012
+      },
+      "unique_biomes": [
+        "minecraft:lush_caves",
+        "minecraft:ocean"
+      ],
+      "unique_block_types": 47
+    },
+    "0,1": {
+      "bedrock_by_y": {
+        "-60": 53,
+        "-61": 105,
+        "-62": 150,
+        "-63": 196,
+        "-64": 256
+      },
+      "biomes_4x4_y0": [
+        [
+          "minecraft:lush_caves",
+          "minecraft:lush_caves",
+          "minecraft:lush_caves",
+          "minecraft:lush_caves"
+        ],
+        [
+          "minecraft:lush_caves",
+          "minecraft:lush_caves",
+          "minecraft:lush_caves",
+          "minecraft:lush_caves"
+        ],
+        [
+          "minecraft:lush_caves",
+          "minecraft:lush_caves",
+          "minecraft:lush_caves",
+          "minecraft:lush_caves"
+        ],
+        [
+          "minecraft:lush_caves",
+          "minecraft:lush_caves",
+          "minecraft:lush_caves",
+          "minecraft:lush_caves"
+        ]
+      ],
+      "biomes_4x4_y64": [
+        [
+          "minecraft:ocean",
+          "minecraft:ocean",
+          "minecraft:ocean",
+          "minecraft:ocean"
+        ],
+        [
+          "minecraft:ocean",
+          "minecraft:ocean",
+          "minecraft:ocean",
+          "minecraft:ocean"
+        ],
+        [
+          "minecraft:ocean",
+          "minecraft:ocean",
+          "minecraft:ocean",
+          "minecraft:ocean"
+        ],
+        [
+          "minecraft:ocean",
+          "minecraft:ocean",
+          "minecraft:ocean",
+          "minecraft:ocean"
+        ]
+      ],
+      "canonical_biomes_sha256": "70ef026ab9b2061325b6f8accbf69b00d5a88ff95057bf62cae45878145adbb9",
+      "canonical_blocks_sha256": "bfc6ce7ede2580dbbc68cf3608628cf6c5d76d2af36a0e19d818ae3483e8cff0",
+      "chunk_x": 0,
+      "chunk_z": 1,
+      "data_version": 5023,
+      "height": 384,
+      "min_y": -64,
+      "nbt_palette_keys": [
+        "id",
+        "string",
+        "wrapped:string"
+      ],
+      "non_air_blocks": 31680,
+      "sample_columns": {
+        "0,0": {
+          "rle_strata": [
+            {
+              "block": "minecraft:bedrock",
+              "y_from": -64,
+              "y_to": -63
+            },
+            {
+              "block": "minecraft:deepslate",
+              "y_from": -62,
+              "y_to": -50
+            },
+            {
+              "block": "minecraft:deepslate_redstone_ore",
+              "y_from": -49,
+              "y_to": -49
+            },
+            {
+              "block": "minecraft:deepslate",
+              "y_from": -48,
+              "y_to": -47
+            },
+            {
+              "block": "minecraft:air",
+              "y_from": -46,
+              "y_to": -45
+            },
+            {
+              "block": "minecraft:deepslate",
+              "y_from": -44,
+              "y_to": -34
+            },
+            {
+              "block": "minecraft:tuff",
+              "y_from": -33,
+              "y_to": -29
+            },
+            {
+              "block": "minecraft:deepslate",
+              "y_from": -28,
+              "y_to": -19
+            },
+            {
+              "block": "minecraft:air",
+              "y_from": -18,
+              "y_to": -16
+            },
+            {
+              "block": "minecraft:deepslate",
+              "y_from": -15,
+              "y_to": 5
+            },
+            {
+              "block": "minecraft:stone",
+              "y_from": 6,
+              "y_to": 14
+            },
+            {
+              "block": "minecraft:water",
+              "y_from": 15,
+              "y_to": 29
+            },
+            {
+              "block": "minecraft:stone",
+              "y_from": 30,
+              "y_to": 40
+            },
+            {
+              "block": "minecraft:granite",
+              "y_from": 41,
+              "y_to": 45
+            },
+            {
+              "block": "minecraft:diorite",
+              "y_from": 46,
+              "y_to": 46
+            },
+            {
+              "block": "minecraft:gravel",
+              "y_from": 47,
+              "y_to": 47
+            },
+            {
+              "block": "minecraft:water",
+              "y_from": 48,
+              "y_to": 62
+            }
+          ],
+          "surface_biome": "minecraft:ocean",
+          "surface_block": "minecraft:water",
+          "surface_y": 62,
+          "world_x": 0,
+          "world_z": 16,
+          "y_neg64_block": "minecraft:bedrock"
+        },
+        "15,15": {
+          "rle_strata": null,
+          "surface_biome": "minecraft:ocean",
+          "surface_block": "minecraft:water",
+          "surface_y": 62,
+          "world_x": 15,
+          "world_z": 31,
+          "y_neg64_block": "minecraft:bedrock"
+        },
+        "7,7": {
+          "rle_strata": null,
+          "surface_biome": "minecraft:ocean",
+          "surface_block": "minecraft:water",
+          "surface_y": 62,
+          "world_x": 7,
+          "world_z": 23,
+          "y_neg64_block": "minecraft:bedrock"
+        },
+        "8,8": {
+          "rle_strata": [
+            {
+              "block": "minecraft:bedrock",
+              "y_from": -64,
+              "y_to": -62
+            },
+            {
+              "block": "minecraft:clay",
+              "y_from": -61,
+              "y_to": -60
+            },
+            {
+              "block": "minecraft:deepslate",
+              "y_from": -59,
+              "y_to": -57
+            },
+            {
+              "block": "minecraft:deepslate_gold_ore",
+              "y_from": -56,
+              "y_to": -56
+            },
+            {
+              "block": "minecraft:deepslate",
+              "y_from": -55,
+              "y_to": -53
+            },
+            {
+              "block": "minecraft:moss_block",
+              "y_from": -52,
+              "y_to": -52
+            },
+            {
+              "block": "minecraft:short_grass",
+              "y_from": -51,
+              "y_to": -51
+            },
+            {
+              "block": "minecraft:air",
+              "y_from": -50,
+              "y_to": -48
+            },
+            {
+              "block": "minecraft:deepslate",
+              "y_from": -47,
+              "y_to": -42
+            },
+            {
+              "block": "minecraft:smooth_basalt",
+              "y_from": -41,
+              "y_to": -40
+            },
+            {
+              "block": "minecraft:deepslate",
+              "y_from": -39,
+              "y_to": -38
+            },
+            {
+              "block": "minecraft:tuff",
+              "y_from": -37,
+              "y_to": -28
+            },
+            {
+              "block": "minecraft:deepslate",
+              "y_from": -27,
+              "y_to": -20
+            },
+            {
+              "block": "minecraft:tuff",
+              "y_from": -19,
+              "y_to": -19
+            },
+            {
+              "block": "minecraft:deepslate",
+              "y_from": -18,
+              "y_to": -17
+            },
+            {
+              "block": "minecraft:clay",
+              "y_from": -16,
+              "y_to": -16
+            },
+            {
+              "block": "minecraft:deepslate_iron_ore",
+              "y_from": -15,
+              "y_to": -15
+            },
+            {
+              "block": "minecraft:clay",
+              "y_from": -14,
+              "y_to": -11
+            },
+            {
+              "block": "minecraft:deepslate",
+              "y_from": -10,
+              "y_to": 2
+            },
+            {
+              "block": "minecraft:water",
+              "y_from": 3,
+              "y_to": 6
+            },
+            {
+              "block": "minecraft:stone",
+              "y_from": 7,
+              "y_to": 7
+            },
+            {
+              "block": "minecraft:clay",
+              "y_from": 8,
+              "y_to": 9
+            },
+            {
+              "block": "minecraft:stone",
+              "y_from": 10,
+              "y_to": 17
+            },
+            {
+              "block": "minecraft:andesite",
+              "y_from": 18,
+              "y_to": 25
+            },
+            {
+              "block": "minecraft:stone",
+              "y_from": 26,
+              "y_to": 31
+            },
+            {
+              "block": "minecraft:water",
+              "y_from": 32,
+              "y_to": 62
+            }
+          ],
+          "surface_biome": "minecraft:ocean",
+          "surface_block": "minecraft:water",
+          "surface_y": 62,
+          "world_x": 8,
+          "world_z": 24,
+          "y_neg64_block": "minecraft:bedrock"
+        }
+      },
+      "section_count": 24,
+      "status": "minecraft:full",
+      "surface_sha256": "6a6f100ae4bf8be605485dfa76a246a5188645f2142cfe5aa1946e043bf40eaa",
+      "surface_y_max": 62,
+      "surface_y_min": 62,
+      "top_blocks": {
+        "minecraft:air": 66624,
+        "minecraft:andesite": 1111,
+        "minecraft:bedrock": 760,
+        "minecraft:calcite": 231,
+        "minecraft:clay": 1392,
+        "minecraft:deepslate": 11756,
+        "minecraft:granite": 353,
+        "minecraft:gravel": 329,
+        "minecraft:smooth_basalt": 240,
+        "minecraft:stone": 5052,
+        "minecraft:tuff": 1671,
+        "minecraft:water": 7513
+      },
+      "unique_biomes": [
+        "minecraft:lush_caves",
+        "minecraft:ocean"
+      ],
+      "unique_block_types": 40
+    },
+    "1,0": {
+      "bedrock_by_y": {
+        "-60": 58,
+        "-61": 109,
+        "-62": 158,
+        "-63": 213,
+        "-64": 256
+      },
+      "biomes_4x4_y0": [
+        [
+          "minecraft:lush_caves",
+          "minecraft:lush_caves",
+          "minecraft:lush_caves",
+          "minecraft:lush_caves"
+        ],
+        [
+          "minecraft:lush_caves",
+          "minecraft:lush_caves",
+          "minecraft:lush_caves",
+          "minecraft:lush_caves"
+        ],
+        [
+          "minecraft:lush_caves",
+          "minecraft:lush_caves",
+          "minecraft:lush_caves",
+          "minecraft:lush_caves"
+        ],
+        [
+          "minecraft:lush_caves",
+          "minecraft:lush_caves",
+          "minecraft:lush_caves",
+          "minecraft:lush_caves"
+        ]
+      ],
+      "biomes_4x4_y64": [
+        [
+          "minecraft:ocean",
+          "minecraft:ocean",
+          "minecraft:ocean",
+          "minecraft:ocean"
+        ],
+        [
+          "minecraft:ocean",
+          "minecraft:ocean",
+          "minecraft:ocean",
+          "minecraft:ocean"
+        ],
+        [
+          "minecraft:ocean",
+          "minecraft:ocean",
+          "minecraft:ocean",
+          "minecraft:ocean"
+        ],
+        [
+          "minecraft:ocean",
+          "minecraft:ocean",
+          "minecraft:ocean",
+          "minecraft:ocean"
+        ]
+      ],
+      "canonical_biomes_sha256": "70ef026ab9b2061325b6f8accbf69b00d5a88ff95057bf62cae45878145adbb9",
+      "canonical_blocks_sha256": "f1c34b2951208223336ac06f3a4195143757b3d7e9cf05409140c9c5e856fa2b",
+      "chunk_x": 1,
+      "chunk_z": 0,
+      "data_version": 5023,
+      "height": 384,
+      "min_y": -64,
+      "nbt_palette_keys": [
+        "id",
+        "string",
+        "wrapped:string"
+      ],
+      "non_air_blocks": 30867,
+      "sample_columns": {
+        "0,0": {
+          "rle_strata": [
+            {
+              "block": "minecraft:bedrock",
+              "y_from": -64,
+              "y_to": -61
+            },
+            {
+              "block": "minecraft:tuff",
+              "y_from": -60,
+              "y_to": -56
+            },
+            {
+              "block": "minecraft:deepslate",
+              "y_from": -55,
+              "y_to": -53
+            },
+            {
+              "block": "minecraft:tuff",
+              "y_from": -52,
+              "y_to": -43
+            },
+            {
+              "block": "minecraft:deepslate_iron_ore",
+              "y_from": -42,
+              "y_to": -41
+            },
+            {
+              "block": "minecraft:clay",
+              "y_from": -40,
+              "y_to": -39
+            },
+            {
+              "block": "minecraft:deepslate",
+              "y_from": -38,
+              "y_to": -29
+            },
+            {
+              "block": "minecraft:air",
+              "y_from": -28,
+              "y_to": -26
+            },
+            {
+              "block": "minecraft:deepslate",
+              "y_from": -25,
+              "y_to": -16
+            },
+            {
+              "block": "minecraft:clay",
+              "y_from": -15,
+              "y_to": -12
+            },
+            {
+              "block": "minecraft:deepslate",
+              "y_from": -11,
+              "y_to": -7
+            },
+            {
+              "block": "minecraft:tuff",
+              "y_from": -6,
+              "y_to": -3
+            },
+            {
+              "block": "minecraft:water",
+              "y_from": -2,
+              "y_to": 7
+            },
+            {
+              "block": "minecraft:netherrack",
+              "y_from": 8,
+              "y_to": 10
+            },
+            {
+              "block": "minecraft:magma_block",
+              "y_from": 11,
+              "y_to": 11
+            },
+            {
+              "block": "minecraft:netherrack",
+              "y_from": 12,
+              "y_to": 12
+            },
+            {
+              "block": "minecraft:water",
+              "y_from": 13,
+              "y_to": 23
+            },
+            {
+              "block": "minecraft:stone",
+              "y_from": 24,
+              "y_to": 29
+            },
+            {
+              "block": "minecraft:andesite",
+              "y_from": 30,
+              "y_to": 32
+            },
+            {
+              "block": "minecraft:stone",
+              "y_from": 33,
+              "y_to": 40
+            },
+            {
+              "block": "minecraft:diorite",
+              "y_from": 41,
+              "y_to": 45
+            },
+            {
+              "block": "minecraft:gravel",
+              "y_from": 46,
+              "y_to": 46
+            },
+            {
+              "block": "minecraft:water",
+              "y_from": 47,
+              "y_to": 62
+            }
+          ],
+          "surface_biome": "minecraft:ocean",
+          "surface_block": "minecraft:water",
+          "surface_y": 62,
+          "world_x": 16,
+          "world_z": 0,
+          "y_neg64_block": "minecraft:bedrock"
+        },
+        "15,15": {
+          "rle_strata": null,
+          "surface_biome": "minecraft:ocean",
+          "surface_block": "minecraft:water",
+          "surface_y": 62,
+          "world_x": 31,
+          "world_z": 15,
+          "y_neg64_block": "minecraft:bedrock"
+        },
+        "7,7": {
+          "rle_strata": null,
+          "surface_biome": "minecraft:ocean",
+          "surface_block": "minecraft:water",
+          "surface_y": 62,
+          "world_x": 23,
+          "world_z": 7,
+          "y_neg64_block": "minecraft:bedrock"
+        },
+        "8,8": {
+          "rle_strata": [
+            {
+              "block": "minecraft:bedrock",
+              "y_from": -64,
+              "y_to": -63
+            },
+            {
+              "block": "minecraft:deepslate",
+              "y_from": -62,
+              "y_to": -51
+            },
+            {
+              "block": "minecraft:moss_block",
+              "y_from": -50,
+              "y_to": -50
+            },
+            {
+              "block": "minecraft:azalea",
+              "y_from": -49,
+              "y_to": -49
+            },
+            {
+              "block": "minecraft:air",
+              "y_from": -48,
+              "y_to": -47
+            },
+            {
+              "block": "minecraft:deepslate",
+              "y_from": -46,
+              "y_to": -41
+            },
+            {
+              "block": "minecraft:gravel",
+              "y_from": -40,
+              "y_to": -37
+            },
+            {
+              "block": "minecraft:deepslate",
+              "y_from": -36,
+              "y_to": -33
+            },
+            {
+              "block": "minecraft:tuff",
+              "y_from": -32,
+              "y_to": -30
+            },
+            {
+              "block": "minecraft:air",
+              "y_from": -29,
+              "y_to": -21
+            },
+            {
+              "block": "minecraft:clay",
+              "y_from": -20,
+              "y_to": -18
+            },
+            {
+              "block": "minecraft:deepslate",
+              "y_from": -17,
+              "y_to": -11
+            },
+            {
+              "block": "minecraft:clay",
+              "y_from": -10,
+              "y_to": -8
+            },
+            {
+              "block": "minecraft:deepslate",
+              "y_from": -7,
+              "y_to": -2
+            },
+            {
+              "block": "minecraft:water",
+              "y_from": -1,
+              "y_to": 3
+            },
+            {
+              "block": "minecraft:deepslate",
+              "y_from": 4,
+              "y_to": 6
+            },
+            {
+              "block": "minecraft:stone",
+              "y_from": 7,
+              "y_to": 13
+            },
+            {
+              "block": "minecraft:clay",
+              "y_from": 14,
+              "y_to": 18
+            },
+            {
+              "block": "minecraft:granite",
+              "y_from": 19,
+              "y_to": 20
+            },
+            {
+              "block": "minecraft:stone",
+              "y_from": 21,
+              "y_to": 26
+            },
+            {
+              "block": "minecraft:iron_ore",
+              "y_from": 27,
+              "y_to": 28
+            },
+            {
+              "block": "minecraft:stone",
+              "y_from": 29,
+              "y_to": 36
+            },
+            {
+              "block": "minecraft:water",
+              "y_from": 37,
+              "y_to": 62
+            }
+          ],
+          "surface_biome": "minecraft:ocean",
+          "surface_block": "minecraft:water",
+          "surface_y": 62,
+          "world_x": 24,
+          "world_z": 8,
+          "y_neg64_block": "minecraft:bedrock"
+        }
+      },
+      "section_count": 24,
+      "status": "minecraft:full",
+      "surface_sha256": "6a6f100ae4bf8be605485dfa76a246a5188645f2142cfe5aa1946e043bf40eaa",
+      "surface_y_max": 62,
+      "surface_y_min": 62,
+      "top_blocks": {
+        "minecraft:air": 67255,
+        "minecraft:andesite": 891,
+        "minecraft:bedrock": 794,
+        "minecraft:clay": 1497,
+        "minecraft:deepslate": 11314,
+        "minecraft:granite": 570,
+        "minecraft:gravel": 418,
+        "minecraft:moss_block": 339,
+        "minecraft:netherrack": 306,
+        "minecraft:stone": 5777,
+        "minecraft:tuff": 1179,
+        "minecraft:water": 6457
+      },
+      "unique_biomes": [
+        "minecraft:lush_caves",
+        "minecraft:ocean"
+      ],
+      "unique_block_types": 54
+    }
+  },
+  "level_seed": 12345,
+  "minecraft_version": "26.3",
+  "overworld_region_relative_path": "world/dimensions/minecraft/overworld/region/r.0.0.mca",
+  "protocol_777": {
+    "configuration": {
+      "enabled_features": [
+        "minecraft:vanilla"
+      ],
+      "known_packs_offered": [
+        {
+          "id": "core",
+          "namespace": "minecraft",
+          "version": "26.3"
+        }
+      ],
+      "registries": {
+        "minecraft:banner_pattern": 43,
+        "minecraft:block_transformer": 3,
+        "minecraft:cat_sound_variant": 2,
+        "minecraft:cat_variant": 11,
+        "minecraft:chat_type": 7,
+        "minecraft:chicken_sound_variant": 2,
+        "minecraft:chicken_variant": 3,
+        "minecraft:cow_sound_variant": 2,
+        "minecraft:cow_variant": 3,
+        "minecraft:damage_type": 51,
+        "minecraft:decorated_pot_pattern": 23,
+        "minecraft:dialog": 3,
+        "minecraft:dimension_type": 4,
+        "minecraft:enchantment": 43,
+        "minecraft:frog_variant": 3,
+        "minecraft:instrument": 8,
+        "minecraft:jukebox_song": 22,
+        "minecraft:painting_variant": 51,
+        "minecraft:pig_sound_variant": 3,
+        "minecraft:pig_variant": 3,
+        "minecraft:sulfur_cube_archetype": 12,
+        "minecraft:test_environment": 1,
+        "minecraft:test_instance": 1,
+        "minecraft:timeline": 4,
+        "minecraft:trim_material": 11,
+        "minecraft:trim_pattern": 18,
+        "minecraft:wolf_sound_variant": 7,
+        "minecraft:wolf_variant": 9,
+        "minecraft:world_clock": 2,
+        "minecraft:worldgen/biome": 67,
+        "minecraft:worldgen/block_state_provider": 8,
+        "minecraft:zombie_nautilus_variant": 2
+      },
+      "registry_count": 32,
+      "s2c_frame_count": 37,
+      "s2c_packet_types": [
+        "minecraft:custom_payload",
+        "minecraft:finish_configuration",
+        "minecraft:registry_data",
+        "minecraft:select_known_packs",
+        "minecraft:update_enabled_features",
+        "minecraft:update_tags"
+      ]
+    },
+    "login": {
+      "compression_threshold": 256,
+      "probe_username": "OracleProbe",
+      "s2c_frames": [
+        {
+          "id": 3,
+          "len": 2,
+          "name": "minecraft:login_compression",
+          "threshold": 256
+        },
+        {
+          "id": 2,
+          "len": 45,
+          "name": "minecraft:login_finished",
+          "username": "OracleProbe",
+          "uuid": "41c3364c-3f09-3fa7-817d-648ed2cf9718"
+        }
+      ],
+      "server_assigned_uuid": "41c3364c-3f09-3fa7-817d-648ed2cf9718"
+    },
+    "play": {
+      "initial_player_position": {
+        "dx": 0.0,
+        "dy": 0.0,
+        "dz": 0.0,
+        "pitch": 0.0,
+        "relatives": 0,
+        "teleport_id": 1,
+        "x": 95.5,
+        "y": 144.0,
+        "yaw": 0.0,
+        "z": -32.5
+      },
+      "initial_s2c_sequence": [
+        {
+          "id": 50,
+          "len": 109,
+          "name": "minecraft:login"
+        },
+        {
+          "id": 10,
+          "len": 2,
+          "name": "minecraft:change_difficulty"
+        },
+        {
+          "id": 65,
+          "len": 9,
+          "name": "minecraft:player_abilities"
+        },
+        {
+          "id": 107,
+          "len": 1,
+          "name": "minecraft:set_held_slot"
+        },
+        {
+          "id": 136,
+          "len": 3761,
+          "name": "minecraft:update_recipes"
+        },
+        {
+          "id": 34,
+          "len": 5,
+          "name": "minecraft:entity_event"
+        },
+        {
+          "id": 16,
+          "len": 265,
+          "name": "minecraft:commands"
+        },
+        {
+          "id": 77,
+          "len": 8,
+          "name": "minecraft:recipe_book_settings"
+        },
+        {
+          "id": 75,
+          "len": 2,
+          "name": "minecraft:recipe_book_add"
+        },
+        {
+          "id": 73,
+          "len": 61,
+          "name": "minecraft:player_position"
+        },
+        {
+          "id": 88,
+          "len": 33,
+          "name": "minecraft:server_data"
+        },
+        {
+          "id": 71,
+          "len": 2,
+          "name": "minecraft:player_info_update"
+        },
+        {
+          "id": 71,
+          "len": 38,
+          "name": "minecraft:player_info_update"
+        },
+        {
+          "id": 44,
+          "len": 40,
+          "name": "minecraft:initialize_border"
+        },
+        {
+          "id": 115,
+          "len": 29,
+          "name": "minecraft:set_time"
+        },
+        {
+          "id": 99,
+          "len": 36,
+          "name": "minecraft:set_default_spawn_position"
+        },
+        {
+          "id": 39,
+          "len": 5,
+          "name": "minecraft:game_event"
+        },
+        {
+          "id": 130,
+          "len": 5,
+          "name": "minecraft:ticking_state"
+        },
+        {
+          "id": 131,
+          "len": 1,
+          "name": "minecraft:ticking_step"
+        },
+        {
+          "id": 96,
+          "len": 6,
+          "name": "minecraft:set_chunk_cache_center"
+        },
+        {
+          "id": 0,
+          "len": 0,
+          "name": "minecraft:bundle_delimiter"
+        },
+        {
+          "id": 1,
+          "len": 47,
+          "name": "minecraft:add_entity"
+        },
+        {
+          "id": 101,
+          "len": 11,
+          "name": "minecraft:set_entity_data"
+        },
+        {
+          "id": 0,
+          "len": 0,
+          "name": "minecraft:bundle_delimiter"
+        },
+        {
+          "id": 83,
+          "len": 1,
+          "name": "minecraft:post_effects"
+        }
+      ],
+      "login_packet": {
+        "dimension": "minecraft:overworld",
+        "dimension_type_id": 0,
+        "do_limited_crafting": false,
+        "enforces_secure_chat": false,
+        "game_mode": 0,
+        "hardcore": false,
+        "hashed_seed": 293737985876514017,
+        "is_debug": false,
+        "is_flat": false,
+        "levels": [
+          "minecraft:overworld",
+          "minecraft:the_end",
+          "minecraft:the_nether"
+        ],
+        "max_players": 20,
+        "online_mode": false,
+        "player_entity_id": 21,
+        "portal_cooldown": 0,
+        "previous_game_mode": 0,
+        "reduced_debug_info": false,
+        "sea_level": 63,
+        "show_death_screen": true,
+        "simulation_distance": 6,
+        "trailing_bytes": 0,
+        "view_distance": 6
+      },
+      "observed_packet_counts": {
+        "minecraft:add_entity": 1,
+        "minecraft:bundle_delimiter": 2,
+        "minecraft:change_difficulty": 1,
+        "minecraft:chunk_batch_start": 1,
+        "minecraft:commands": 1,
+        "minecraft:container_set_content": 1,
+        "minecraft:entity_event": 1,
+        "minecraft:game_event": 1,
+        "minecraft:initialize_border": 1,
+        "minecraft:level_chunk_with_light": 4,
+        "minecraft:login": 1,
+        "minecraft:player_abilities": 1,
+        "minecraft:player_info_update": 2,
+        "minecraft:player_position": 1,
+        "minecraft:post_effects": 1,
+        "minecraft:recipe_book_add": 2,
+        "minecraft:recipe_book_settings": 1,
+        "minecraft:server_data": 1,
+        "minecraft:set_chunk_cache_center": 1,
+        "minecraft:set_default_spawn_position": 1,
+        "minecraft:set_entity_data": 2,
+        "minecraft:set_experience": 1,
+        "minecraft:set_health": 1,
+        "minecraft:set_held_slot": 1,
+        "minecraft:set_time": 1,
+        "minecraft:ticking_state": 1,
+        "minecraft:ticking_step": 1,
+        "minecraft:update_advancements": 1,
+        "minecraft:update_recipes": 1
+      },
+      "observed_packet_types": [
+        "minecraft:add_entity",
+        "minecraft:bundle_delimiter",
+        "minecraft:change_difficulty",
+        "minecraft:chunk_batch_start",
+        "minecraft:commands",
+        "minecraft:container_set_content",
+        "minecraft:entity_event",
+        "minecraft:game_event",
+        "minecraft:initialize_border",
+        "minecraft:level_chunk_with_light",
+        "minecraft:login",
+        "minecraft:player_abilities",
+        "minecraft:player_info_update",
+        "minecraft:player_position",
+        "minecraft:post_effects",
+        "minecraft:recipe_book_add",
+        "minecraft:recipe_book_settings",
+        "minecraft:server_data",
+        "minecraft:set_chunk_cache_center",
+        "minecraft:set_default_spawn_position",
+        "minecraft:set_entity_data",
+        "minecraft:set_experience",
+        "minecraft:set_health",
+        "minecraft:set_held_slot",
+        "minecraft:set_time",
+        "minecraft:ticking_state",
+        "minecraft:ticking_step",
+        "minecraft:update_advancements",
+        "minecraft:update_recipes"
+      ],
+      "wire_chunk_samples": [
+        {
+          "block_entity_count": 2,
+          "chunk_x": 4,
+          "chunk_z": -3,
+          "heightmaps": [
+            {
+              "longs": 37,
+              "type": 5
+            },
+            {
+              "longs": 37,
+              "type": 4
+            },
+            {
+              "longs": 37,
+              "type": 1
+            }
+          ],
+          "non_empty_sections": 13,
+          "packet_bytes": 66563,
+          "section_data_bytes": 34884,
+          "section_decode_error": null,
+          "sections_decoded": 24,
+          "total_fluid_blocks": 2201,
+          "total_non_empty_blocks": 36738
+        },
+        {
+          "block_entity_count": 3,
+          "chunk_x": 5,
+          "chunk_z": -3,
+          "heightmaps": [
+            {
+              "longs": 37,
+              "type": 5
+            },
+            {
+              "longs": 37,
+              "type": 4
+            },
+            {
+              "longs": 37,
+              "type": 1
+            }
+          ],
+          "non_empty_sections": 14,
+          "packet_bytes": 57571,
+          "section_data_bytes": 34085,
+          "section_decode_error": null,
+          "sections_decoded": 24,
+          "total_fluid_blocks": 393,
+          "total_non_empty_blocks": 48922
+        },
+        {
+          "block_entity_count": 0,
+          "chunk_x": 5,
+          "chunk_z": -2,
+          "heightmaps": [
+            {
+              "longs": 37,
+              "type": 5
+            },
+            {
+              "longs": 37,
+              "type": 4
+            },
+            {
+              "longs": 37,
+              "type": 1
+            }
+          ],
+          "non_empty_sections": 13,
+          "packet_bytes": 63816,
+          "section_data_bytes": 34196,
+          "section_decode_error": null,
+          "sections_decoded": 24,
+          "total_fluid_blocks": 867,
+          "total_non_empty_blocks": 40245
+        },
+        {
+          "block_entity_count": 4,
+          "chunk_x": 6,
+          "chunk_z": -3,
+          "heightmaps": [
+            {
+              "longs": 37,
+              "type": 5
+            },
+            {
+              "longs": 37,
+              "type": 4
+            },
+            {
+              "longs": 37,
+              "type": 1
+            }
+          ],
+          "non_empty_sections": 14,
+          "packet_bytes": 55618,
+          "section_data_bytes": 36227,
+          "section_decode_error": null,
+          "sections_decoded": 24,
+          "total_fluid_blocks": 266,
+          "total_non_empty_blocks": 50671
+        }
+      ]
+    },
+    "status": {
+      "description": "Arrow MC 26.3 Official Oracle",
+      "enforces_secure_chat": null,
+      "ping_pong_verified": true,
+      "players_max": 20,
+      "version": {
+        "name": "26.3",
+        "protocol": 777
+      }
+    }
+  },
+  "protocol_version": 777,
+  "rcon_probes": {
+    "data_get_chest": "200, 100, 200 has the following block data: {components: {}, x: 200, y: 100, Items: [], z: 200, id: \"minecraft:chest\"}",
+    "forceload_target_chunks": "Marked 4 chunks in minecraft:overworld from [0, 0] to [1, 1] to be force loaded",
+    "gamerule_advance_time": "Game rule advance_time is currently set to true",
+    "gamerule_keep_inventory": "Game rule keep_inventory is currently set to false",
+    "gamerule_mob_griefing": "Game rule mob_griefing is currently set to true",
+    "gamerule_random_tick_speed": "Game rule random_tick_speed is currently set to 3",
+    "gametime_advanced_by": 46,
+    "gametime_after_raw": "The game time is 69 tick(s)",
+    "gametime_before_raw": "The game time is 23 tick(s)",
+    "locate_biome_plains_from_origin": "The nearest minecraft:plains is at [-288, 64, 320] (430 blocks away)",
+    "locate_end_city_in_overworld_negative": "Could not find a structure of type \"minecraft:end_city\" nearby",
+    "locate_structure_village_plains_from_origin": "The nearest minecraft:village_plains is at [160, ~, 880] (894 blocks away)",
+    "save_all_flush": "Saving the game (this may take a moment!)Saved the game",
+    "seed": "Seed: [12345]",
+    "setblock_chest": "Changed the block at 200, 100, 200",
+    "setblock_stairs": "Changed the block at 200, 101, 200"
+  },
+  "schema_version": 1,
+  "world_version": 5023
+}

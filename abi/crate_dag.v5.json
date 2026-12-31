@@ -1,0 +1,32 @@
+{
+  "schema": "arrow-v5-crate-dag",
+  "forbidden_crates": [
+    "arrow-runtime",
+    "arrow-port"
+  ],
+  "allowed_internal_deps": {
+    "arrow-protocol": [],
+    "arrow-sdk": [],
+    "arrow-world": ["arrow-protocol"],
+    "arrow-game": ["arrow-world"],
+    "arrow-engine": ["arrow-game", "arrow-protocol", "arrow-world", "arrow-sdk"],
+    "arrow-server": ["arrow-engine", "arrow-sdk"],
+    "v5-contracts": ["arrow-protocol", "arrow-world", "arrow-sdk", "arrow-game"]
+  },
+  "arrow_game_forbidden_external_deps": [
+    "tokio",
+    "rayon",
+    "parking_lot",
+    "crossbeam-channel",
+    "libloading",
+    "rand",
+    "rand_chacha",
+    "ureq",
+    "native-tls"
+  ],
+  "r2_boundary_allow_dirs": [
+    "crates/arrow-engine/src/net/",
+    "crates/arrow-engine/src/persist/",
+    "crates/arrow-engine/src/sdk/"
+  ]
+}

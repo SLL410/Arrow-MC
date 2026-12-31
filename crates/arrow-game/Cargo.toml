@@ -1,0 +1,19 @@
+[package]
+name = "arrow-game"
+description = "Pure, deterministic Minecraft 26.3 game rules, typestate transactions, and vertical-slice domain planners (Arrow v5)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+# ONLY internal dependency allowed by Arrow v5 §2 / R4:
+arrow-world.workspace = true
+
+# Pure deterministic value/math/serialization dependencies only (zero I/O, net, threads, locks, time):
+bitflags.workspace = true
+glam.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+uuid.workspace = true

@@ -1,0 +1,12 @@
+/target
+**/*.rs.bk
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
+generated/
+world/
+playerdata/
+.plans/
+*.log
+*.tmp

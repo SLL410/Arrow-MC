@@ -106,6 +106,7 @@ struct InFlight {
     // At most one newer request, without retaining any additional snapshots.
     newer: Option<BackgroundRevision>,
     snapshot_sections: Vec<(ChunkPos, Box<[Weak<ChunkSection>]>)>,
+    stale_sections: usize,
 }
 
 pub type LightSections<'a> = (&'a [Vec<u8>], &'a [Vec<u8>]);
@@ -129,6 +130,15 @@ impl WorldIncarnationAllocator {
     }
 }
 
+/// Owned read image for the wire encoder. Block states retain the
+/// authoritative section/index order; no lighting or biome is synthesized.
+#[derive(Debug)]
+pub struct ChunkWireSnapshot {
+    pub sections: Vec<[u32; SECTION_VOLUME]>,
+    pub biome_registry_id: i32,
+    pub has_unsupported_block_entities: bool,
+}
+
 /// Each world owns its chunks, spatial index and background budget.
 /// Chunk revisions are allocated from the world revision so a reload never
 /// reuses a revision from an earlier chunk at the same coordinates.
@@ -141,6 +151,9 @@ pub struct WorldState {
     metrics: ChunkMetrics,
     revision: WorldRev,
     jobs: BTreeMap<(ChunkPos, BackgroundKind), InFlight>,
+    // Each dispatch watches only its actual loaded snapshot subset.
+    jobs_watching_chunk: BTreeMap<ChunkPos, BTreeSet<(ChunkPos, BackgroundKind)>>,
+    coalesced_refreshes: usize,
     max_bg_jobs: usize,
     next_ticket: u64,
     world_incarnation: Option<NonZeroU64>,
@@ -156,6 +169,8 @@ impl WorldState {
             metrics: ChunkMetrics::default(),
             revision: WorldRev(0),
             jobs: BTreeMap::new(),
+            jobs_watching_chunk: BTreeMap::new(),
+            coalesced_refreshes: 0,
             max_bg_jobs,
             next_ticket: 0,
             world_incarnation: None,
@@ -210,9 +225,11 @@ impl WorldState {
             return Err(WorldError::AlreadyLoaded);
         }
         if self.revision.0 == u64::MAX { return Err(WorldError::RevisionExhausted); }
+        Self::validate_chunk_position(pos)?;
         chunk.revision = self.advance_revision();
         chunk.light_stamp = None;
         self.chunks.insert(pos, chunk);
+        self.refresh_chunk_watchers(pos);
         self.refresh_pending();
         Ok(())
     }
@@ -307,6 +324,7 @@ impl WorldState {
         for (pos, mut chunk) in pending {
             chunk.revision = self.advance_revision();
             self.chunks.insert(pos, chunk);
+            self.refresh_chunk_watchers(pos);
         }
         self.refresh_pending();
         Ok(count)
@@ -355,6 +373,9 @@ impl WorldState {
         }
         if let Some(revision) = revision { chunk.revision = revision; }
         self.dirty_overlay.insert(record.chunk, record.blocks.clone());
+        if changed {
+            self.refresh_chunk_watchers(record.chunk);
+        }
         self.refresh_pending();
         Ok(())
     }
@@ -364,17 +385,43 @@ impl WorldState {
         self.advance_revision();
         // The returned chunk may be moved into a save; its old generation
         // can never be accepted as light for a replacement.
+        self.refresh_chunk_watchers(pos);
         self.refresh_pending();
         Some(chunk)
     }
 
     pub fn chunk(&self, pos: ChunkPos) -> Option<&Chunk> { self.chunks.get(&pos) }
 
+    /// Deterministic catalog of the currently loaded authoritative chunks.
+    pub fn loaded_chunk_positions(&self) -> Vec<ChunkPos> {
+        self.chunks.keys().copied().collect()
+    }
+
+    /// Capture the current blocks for the real wire encoder. Unloaded
+    /// chunks or absent/unrepresentable biome IDs are not wire snapshots.
+    /// The encoder must reject the unsupported-block-entity flag rather
+    /// than dropping data. No stale pre-encoded base frame is used.
+    pub fn chunk_wire_snapshot(&self, pos: ChunkPos) -> Option<ChunkWireSnapshot> {
+        let chunk = self.chunk(pos)?;
+        let biome_registry_id = i32::try_from(chunk.uniform_biome_registry_id()?).ok()?;
+        let sections = chunk.sections.iter()
+            .map(|section| section.blocks().map(|state| state.0))
+            .collect();
+        Some(ChunkWireSnapshot {
+            sections,
+            biome_registry_id,
+            has_unsupported_block_entities: !chunk.block_entities().is_empty(),
+        })
+    }
+
     /// One buffer per validated tick/batch. Uncommitted staging does not
     /// mutate game state. This method is for the transaction owner.
     pub fn stage_tick(&mut self) -> ChunkTickStager<'_> { ChunkTickStager::new(self) }
 
+    /// A loaded center has a full 3x3 stamp even at the finite world edge.
+    /// Revision zero denotes an absent neighbor, never a loaded chunk.
     pub fn light_stamp(&self, center: ChunkPos) -> Option<LightRevisionStamp> {
+        self.chunks.get(&center)?;
         let mut stamp = [(center, ChunkRev(0)); 9];
         let mut index = 0;
         for dz in -1..=1 {
@@ -383,7 +430,7 @@ impl WorldState {
                     x: center.x.checked_add(dx)?,
                     z: center.z.checked_add(dz)?,
                 };
-                stamp[index] = (pos, self.chunks.get(&pos)?.revision());
+                stamp[index] = (pos, self.chunks.get(&pos).map_or(ChunkRev(0), Chunk::revision));
                 index += 1;
             }
         }
@@ -410,20 +457,32 @@ impl WorldState {
     }
 
     fn refresh_pending(&mut self) {
-        self.metrics.pending_bg_jobs = self.jobs.len()
-            + self.jobs.values().filter(|job| job.newer.is_some()).count();
-        // The gauge counts obsolete references in registered in-flight
-        // snapshots, not sections merely shared by two loaded chunks.
-        self.metrics.stale_arc_snapshots = self.jobs.values()
-            .flat_map(|job| &job.snapshot_sections)
-            .map(|(pos, old)| {
-                let current = self.chunks.get(pos);
+        self.metrics.pending_bg_jobs = self.jobs.len() + self.coalesced_refreshes;
+    }
+
+    /// A section replacement can affect only jobs that captured this chunk:
+    /// at most nine lighting centers plus its own encode/save jobs. Recount
+    /// each such job's bounded snapshot to preserve the exact stale gauge,
+    /// without scanning unrelated in-flight jobs.
+    fn refresh_chunk_watchers(&mut self, pos: ChunkPos) {
+        let Some(watchers) = self.jobs_watching_chunk.get(&pos) else {
+            return;
+        };
+        let chunks = &self.chunks;
+        for key in watchers {
+            let job = self.jobs.get_mut(key).expect("registered snapshot watcher");
+            let stale_sections = job.snapshot_sections.iter().map(|(pos, old)| {
+                let current = chunks.get(pos);
                 old.iter().enumerate().filter(|(index, section)| {
                     section.strong_count() != 0 && current
                         .and_then(|chunk| chunk.sections.get(*index))
                         .is_none_or(|current| !std::ptr::eq(Arc::as_ptr(current), section.as_ptr()))
                 }).count()
-            }).sum();
+            }).sum::<usize>();
+            self.metrics.stale_arc_snapshots -= job.stale_sections;
+            self.metrics.stale_arc_snapshots += stale_sections;
+            job.stale_sections = stale_sections;
+        }
     }
 
     /// Exactly one active snapshot per (chunk, kind); subsequent requests
@@ -436,7 +495,13 @@ impl WorldState {
         };
         let key = (pos, kind);
         if let Some(job) = self.jobs.get_mut(&key) {
+            let had_newer = job.newer.is_some();
             job.newer = (job.ticket.revision != revision).then_some(revision);
+            match (had_newer, job.newer.is_some()) {
+                (false, true) => self.coalesced_refreshes += 1,
+                (true, false) => self.coalesced_refreshes -= 1,
+                _ => {}
+            }
             self.refresh_pending();
             return BackgroundRequest::Coalesced;
         }
@@ -446,14 +511,21 @@ impl WorldState {
         let snapshots: Vec<(ChunkPos, ChunkSnapshot)> = match revision {
             BackgroundRevision::Chunk(_) => vec![(pos, self.chunks[&pos].snapshot())],
             BackgroundRevision::Lighting(stamp) => stamp.0.into_iter()
-                .map(|(chunk_pos, _)| (chunk_pos, self.chunks[&chunk_pos].snapshot())).collect(),
+                .filter_map(|(chunk_pos, _)| self.chunks.get(&chunk_pos)
+                    .map(|chunk| (chunk_pos, chunk.snapshot()))).collect(),
         };
         self.next_ticket = self.next_ticket.checked_add(1).expect("background ticket exhausted");
         let ticket = Arc::new(BackgroundTicket { serial: self.next_ticket, chunk: pos, kind, revision });
-        let snapshot_sections = snapshots.iter().map(|(pos, snapshot)| {
-            (*pos, snapshot.sections.iter().map(Arc::downgrade).collect())
-        }).collect();
-        self.jobs.insert(key, InFlight { ticket: Arc::clone(&ticket), newer: None, snapshot_sections });
+        let snapshot_sections: Vec<(ChunkPos, Box<[Weak<ChunkSection>]>)> =
+            snapshots.iter().map(|(pos, snapshot)| {
+                (*pos, snapshot.sections.iter().map(Arc::downgrade).collect())
+            }).collect();
+        for (chunk_pos, _) in &snapshot_sections {
+            self.jobs_watching_chunk.entry(*chunk_pos).or_default().insert(key);
+        }
+        self.jobs.insert(key, InFlight {
+            ticket: Arc::clone(&ticket), newer: None, snapshot_sections, stale_sections: 0,
+        });
         self.refresh_pending();
         BackgroundRequest::Started(Box::new(BackgroundJob { ticket, snapshots }))
     }
@@ -469,6 +541,18 @@ impl WorldState {
         }
         drop(job); // release snapshot references before freeing capacity
         let active = self.jobs.remove(&key).expect("matched active ticket");
+        if active.newer.is_some() {
+            self.coalesced_refreshes -= 1;
+        }
+        self.metrics.stale_arc_snapshots -= active.stale_sections;
+        for (pos, _) in &active.snapshot_sections {
+            let watchers = self.jobs_watching_chunk.get_mut(pos).expect("registered snapshot watcher");
+            let removed = watchers.remove(&key);
+            debug_assert!(removed);
+            if watchers.is_empty() {
+                self.jobs_watching_chunk.remove(pos);
+            }
+        }
         self.refresh_pending();
         Ok(active)
     }

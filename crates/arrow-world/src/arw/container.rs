@@ -1000,7 +1000,7 @@ mod tests {
         let mut a=arena();a.chunks[0].block_sections[0]=ChunkBlockSectionInput::Uniform(999);
         assert!(build_archive(&a,&NoneCompressor).is_err());
         let mut a=arena();a.chunks[0].cx=a.chunks[1].cx;assert!(build_archive(&a,&NoneCompressor).is_err());
-        let mut a=arena();let c=&mut a.chunks[0];c.cx=-1;c.block_entities[0].x=-16;
+        let mut a=arena();let c=&mut a.chunks[0];c.cx = -1; c.block_entities[0].x = -16;
         assert!(build_archive(&a,&NoneCompressor).is_err());
     }
     #[test] fn scene_only_archive_empty_terrain(){

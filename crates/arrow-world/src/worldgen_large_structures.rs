@@ -4782,12 +4782,11 @@ mod tests {
     fn resolve_generated_dir() -> PathBuf {
         if let Ok(raw_reports) = std::env::var("ARROW_REPORTS_DIR") {
             let reports_path = PathBuf::from(raw_reports);
-            if let Some(parent) = reports_path.parent() {
-                if parent.join("server.jar").is_file()
-                    && parent.join("reports/blocks.json").is_file()
-                {
-                    return parent.to_path_buf();
-                }
+            if let Some(parent) = reports_path.parent()
+                && parent.join("server.jar").is_file()
+                && parent.join("reports/blocks.json").is_file()
+            {
+                return parent.to_path_buf();
             }
         }
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -4800,37 +4799,36 @@ mod tests {
             return direct;
         }
         let dot_git = root.join(".git");
-        if dot_git.is_file() {
-            if let Ok(text) = std::fs::read_to_string(&dot_git) {
-                if let Some(raw) = text.trim().strip_prefix("gitdir:") {
-                    let raw_path = PathBuf::from(raw.trim());
-                    let gitdir = if raw_path.is_absolute() {
-                        raw_path
-                    } else {
-                        root.join(raw_path)
-                    };
-                    if let Some(main_root) = gitdir
-                        .parent()
-                        .and_then(Path::parent)
-                        .and_then(Path::parent)
+        if dot_git.is_file()
+            && let Ok(text) = std::fs::read_to_string(&dot_git)
+            && let Some(raw) = text.trim().strip_prefix("gitdir:")
+        {
+            let raw_path = PathBuf::from(raw.trim());
+            let gitdir = if raw_path.is_absolute() {
+                raw_path
+            } else {
+                root.join(raw_path)
+            };
+            if let Some(main_root) = gitdir
+                .parent()
+                .and_then(Path::parent)
+                .and_then(Path::parent)
+            {
+                let cand = main_root.join("generated");
+                if cand.join("server.jar").is_file()
+                    && cand.join("reports/blocks.json").is_file()
+                {
+                    return cand;
+                }
+            }
+            if let Ok(common_raw) = std::fs::read_to_string(gitdir.join("commondir")) {
+                let common_path = gitdir.join(common_raw.trim());
+                if let Some(main_root) = common_path.parent() {
+                    let cand = main_root.join("generated");
+                    if cand.join("server.jar").is_file()
+                        && cand.join("reports/blocks.json").is_file()
                     {
-                        let cand = main_root.join("generated");
-                        if cand.join("server.jar").is_file()
-                            && cand.join("reports/blocks.json").is_file()
-                        {
-                            return cand;
-                        }
-                    }
-                    if let Ok(common_raw) = std::fs::read_to_string(gitdir.join("commondir")) {
-                        let common_path = gitdir.join(common_raw.trim());
-                        if let Some(main_root) = common_path.parent() {
-                            let cand = main_root.join("generated");
-                            if cand.join("server.jar").is_file()
-                                && cand.join("reports/blocks.json").is_file()
-                            {
-                                return cand;
-                            }
-                        }
+                        return cand;
                     }
                 }
             }
@@ -4842,10 +4840,12 @@ mod tests {
     }
 
     fn pinned_assets() -> &'static WorldgenAssets {
-        assert!(
-            arrow_protocol::generated::REPORTS_REGISTRIES_LOADED,
-            "pinned MC 26.3 reports registries must be compiled into arrow-protocol"
-        );
+        const {
+            assert!(
+                arrow_protocol::generated::REPORTS_REGISTRIES_LOADED,
+                "pinned MC 26.3 reports registries must be compiled into arrow-protocol"
+            );
+        };
         static ASSETS: OnceLock<WorldgenAssets> = OnceLock::new();
         ASSETS.get_or_init(|| {
             let gen_dir = resolve_generated_dir();
@@ -4858,7 +4858,7 @@ mod tests {
         default_state(&assets.transforms, name).expect("official MC 26.3 block must exist")
     }
 
-    fn block_name_of<'a>(assets: &'a WorldgenAssets, state_id: u32) -> &'a str {
+    fn block_name_of(assets: &WorldgenAssets, state_id: u32) -> &str {
         assets
             .transforms
             .describe(state_id)

@@ -233,9 +233,9 @@ fn entity_restore_drops_advances_allocator_past_persisted_ids() {
         schema_version: PERSIST_SCHEMA_VERSION,
         save_gen: SaveGen(14),
         drops: vec![
-            PersistedDrop { entity: high, pos, velocity, item: item.clone(), age_ticks: 230, pickup_delay_ticks: 32767 },
+            PersistedDrop { entity: high, pos, velocity, item: item.clone(), age_ticks: 230, pickup_delay_ticks: 32767, pickup_owner: None, infinite_age: false },
             PersistedDrop { entity: low, pos: Vec3d::new(-3.0, 68.0, 1.0), velocity: Vec3d::new(0.0, 0.1, 0.0),
-                item: ItemStack::new(ItemId(10), 2), age_ticks: 3, pickup_delay_ticks: 7 },
+                item: ItemStack::new(ItemId(10), 2), age_ticks: 3, pickup_delay_ticks: 7, pickup_owner: None, infinite_age: false },
         ],
     };
     let mut entities = EntityStore::new(EntityId(1));

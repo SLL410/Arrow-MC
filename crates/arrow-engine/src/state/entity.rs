@@ -8,6 +8,7 @@ use arrow_game::change::CommitMint;
 use arrow_game::drops::DropEntitySnapshot;
 use arrow_game::item::ItemStack;
 use arrow_game::types::{EntityGen, EntityId, EntityKey, PlayerId, SaveGen, Vec3d};
+use uuid::Uuid;
 use crate::persist::{DropSaveRecord, PERSIST_SCHEMA_VERSION};
 
 use super::shared::{SpatialChange, StoreError};
@@ -85,11 +86,25 @@ impl EntityStore {
         Ok(id)
     }
 
-    /// Prepare the complete persisted drop set before player admissions or any
-    /// allocator use. No live owner or index is changed until actual install.
+    /// Legacy ownerless startup restore. Affinity and infinite age must use
+    /// the explicit owner-aware path rather than silently losing either field.
     pub fn restore_drops_from_record(
         &mut self,
         record: &DropSaveRecord,
+    ) -> Result<PreparedDropRestore<'_>, StoreError> {
+        if record.drops.iter().any(|drop| drop.pickup_owner.is_some() || drop.infinite_age) {
+            return Err(StoreError::InvalidPersistRecord);
+        }
+        self.restore_drops_from_record_with_owner_ids(record, &BTreeMap::new())
+    }
+
+    /// Prepare the complete persisted drop set before player admissions or any
+    /// allocator use. The lifecycle owner has reserved stable logical player
+    /// IDs for persisted owner UUIDs. No live owner or index changes until install.
+    pub fn restore_drops_from_record_with_owner_ids(
+        &mut self,
+        record: &DropSaveRecord,
+        owner_ids: &BTreeMap<Uuid, PlayerId>,
     ) -> Result<PreparedDropRestore<'_>, StoreError> {
         if !self.startup_restore_open || !self.slots.is_empty() || !self.live_ids.is_empty()
             || !self.free.is_empty()
@@ -109,13 +124,25 @@ impl EntityStore {
         let mut next_id = self.next_id;
         for drop in &record.drops {
             let key = drop.entity;
-            // The frozen schema's unsigned counters cannot encode the live
-            // signed infinite-age sentinel. Narrow ordinary values only.
-            let age_ticks = i32::try_from(drop.age_ticks).map_err(|_| StoreError::InvalidPersistRecord)?;
+            let age_ticks = if drop.infinite_age {
+                if drop.age_ticks != 0 {
+                    return Err(StoreError::InvalidPersistRecord);
+                }
+                -32768
+            } else {
+                if drop.age_ticks > 6000 {
+                    return Err(StoreError::InvalidPersistRecord);
+                }
+                i32::try_from(drop.age_ticks).map_err(|_| StoreError::InvalidPersistRecord)?
+            };
+            let pickup_owner = match drop.pickup_owner {
+                Some(uuid) => Some(*owner_ids.get(&uuid).ok_or(StoreError::InvalidPersistRecord)?),
+                None => None,
+            };
             let pickup_delay_ticks = u16::try_from(drop.pickup_delay_ticks).map_err(|_| StoreError::InvalidPersistRecord)?;
             if key.id.0 == 0 || key.id.0 >= WIRE_END_EXCLUSIVE || !drop.pos.is_finite()
                 || !drop.velocity.is_finite() || drop.item.count == 0
-                || !(0..=6000).contains(&age_ticks) || !valid_delay(pickup_delay_ticks)
+                || !valid_delay(pickup_delay_ticks)
                 || !live_ids.insert(key.id)
             {
                 return Err(StoreError::InvalidPersistRecord);
@@ -126,9 +153,7 @@ impl EntityStore {
                 record: Some(DropEntityRecord {
                     key, pos: drop.pos, velocity: drop.velocity, stack: drop.item.clone(),
                     age_ticks, pickup_delay_ticks,
-                    // Schema v1 has no persisted affinity. Restore only its
-                    // explicitly supported ownerless representation.
-                    pickup_owner: None,
+                    pickup_owner,
                 }),
             });
         }

@@ -90,9 +90,9 @@ fn pickup_delay_blocks_both_spawn_kinds_until_zero() {
             player: PlayerId(1), conn_gen: ConnGen(1), drop, max_stack: 64,
         }, &inventory).is_err());
         drop.pickup_delay = 0;
-        assert!(plan_drop_pickup(DropPickupInput {
+        assert!(matches!(plan_drop_pickup(DropPickupInput {
             player: PlayerId(1), conn_gen: ConnGen(1), drop, max_stack: 64,
-        }, &inventory).is_ok());
+        }, &inventory), Ok(Some(_))));
     }
 }
 
@@ -132,7 +132,7 @@ fn partial_pickup_preserves_inventory_and_drop_counts() {
         age: u16::try_from(live.age_ticks).unwrap(),
     };
     let inventory = runner.players.get(player_id).unwrap().inventory.as_box();
-    let plan = plan_drop_pickup(DropPickupInput { player: player_id, conn_gen, drop: &input, max_stack: 64 }, inventory).unwrap();
+    let plan = plan_drop_pickup(DropPickupInput { player: player_id, conn_gen, drop: &input, max_stack: 64 }, inventory).unwrap().expect("pickup planned");
     assert!(matches!(runner.run(plan, PreEventDecision::Continue), CommitOutcome::Applied(_)));
     let inv = &runner.players.get(player_id).unwrap().inventory;
     let picked_slot = inv.slot(SlotIndex(0)).unwrap();
@@ -192,10 +192,10 @@ fn concurrent_drop_pickups_reject_stale_plan_and_conserve_items() {
     let before_b = runner.players.get(player_b).unwrap().inventory.revision();
     let plan_a = plan_drop_pickup(DropPickupInput {
         player: player_a, conn_gen: conn_a, drop: &snapshot, max_stack: 64,
-    }, runner.players.get(player_a).unwrap().inventory.as_box()).unwrap();
+    }, runner.players.get(player_a).unwrap().inventory.as_box()).unwrap().expect("pickup planned");
     let plan_b = plan_drop_pickup(DropPickupInput {
         player: player_b, conn_gen: conn_b, drop: &snapshot, max_stack: 64,
-    }, runner.players.get(player_b).unwrap().inventory.as_box()).unwrap();
+    }, runner.players.get(player_b).unwrap().inventory.as_box()).unwrap().expect("pickup planned");
     assert!(matches!(runner.run(plan_a, PreEventDecision::Continue), CommitOutcome::Applied(_)));
     assert_eq!(runner.entities.drop(snapshot.entity).unwrap().item.count, 8);
     assert!(matches!(runner.run(plan_b, PreEventDecision::Continue),
@@ -207,7 +207,7 @@ fn concurrent_drop_pickups_reject_stale_plan_and_conserve_items() {
     let current = read_drop(&runner);
     let retry = plan_drop_pickup(DropPickupInput {
         player: player_b, conn_gen: conn_b, drop: &current, max_stack: 64,
-    }, runner.players.get(player_b).unwrap().inventory.as_box()).unwrap();
+    }, runner.players.get(player_b).unwrap().inventory.as_box()).unwrap().expect("pickup planned");
     assert!(matches!(runner.run(retry, PreEventDecision::Continue), CommitOutcome::Applied(_)));
     assert!(runner.entities.drop(snapshot.entity).is_none());
     let a_count = runner.players.get(player_a).unwrap().inventory.slot(SlotIndex(0)).unwrap().count;

@@ -87,6 +87,9 @@ struct ProtocolId { protocol_id: u32 }
 #[derive(Deserialize)]
 struct RegistryReport { entries: BTreeMap<String, ProtocolId> }
 
+#[derive(Deserialize)]
+struct OverworldNoiseSettings { sea_level: i32 }
+
 struct Registry {
     by_name: BTreeMap<String, u32>,
     names: Vec<String>,
@@ -159,6 +162,7 @@ pub struct OfficialData {
     loot: LootTables,
     packets: PacketReport,
     transforms: Transforms,
+    overworld_sea_level: i32,
 }
 
 impl OfficialData {
@@ -183,6 +187,9 @@ impl OfficialData {
         let inner_bytes = outer.read("META-INF/versions/26.3/server-26.3.jar", 96 * 1024 * 1024)?;
         validate_hash("nested 26.3 server.jar", &inner_bytes, INNER_SHA)?;
         let jar = Jar::parse(&inner_bytes)?;
+        let overworld_settings = "data/minecraft/worldgen/noise_settings/overworld.json";
+        let OverworldNoiseSettings { sea_level: overworld_sea_level } =
+            parse_json(overworld_settings, &jar.read(overworld_settings, 1024 * 1024)?)?;
 
         let registry_bytes = read_verified(&reports.join("registries.json"), REGISTRIES_SHA)?;
         let mut registries: BTreeMap<String, RegistryReport> = parse_json("registries.json", &registry_bytes)?;
@@ -208,7 +215,7 @@ impl OfficialData {
         let items = Items::load(reports, item_registry, blocks.registry(), &tags)?;
         let transforms = Transforms::load(&jar, &blocks, &tags)?;
         let packets = load_packets(&read_verified(&reports.join("packets.json"), PACKETS_SHA)?)?;
-        Ok(Self { blocks, items, effects, entities, tags, item_tags, configuration, loot, packets, transforms })
+        Ok(Self { blocks, items, effects, entities, tags, item_tags, configuration, loot, packets, transforms, overworld_sea_level })
     }
 
     pub fn block_by_name(&self, name: &str) -> Option<BlockId> { self.blocks.id(name) }
@@ -292,6 +299,9 @@ impl OfficialData {
         self.biome_id(name).and_then(|id| i32::try_from(id).ok())
     }
     pub fn biome_registry_size(&self) -> usize { self.configuration.registry_size("minecraft:worldgen/biome") }
+
+    /// Official overworld noise-settings sea level, loaded from the pinned JAR.
+    pub fn overworld_sea_level(&self) -> i32 { self.overworld_sea_level }
     pub fn dimension_type_by_name(&self, name: &str) -> Option<i32> {
         self.configuration.entry_id("minecraft:dimension_type", name).and_then(|id| i32::try_from(id).ok())
     }

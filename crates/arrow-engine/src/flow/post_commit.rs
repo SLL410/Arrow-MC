@@ -1,7 +1,7 @@
 use super::FlowReadView;
 use crate::state::player::PlayerStore;
 use arrow_game::change::{CommitReceipt, PostEventSpec, Precondition, PreparedTx, PublishHint, Reject, RejectCode, ResyncHint, StateOp};
-use arrow_game::types::{BlockPos, ChunkPos, ConnGen, Footprint, PlayerId};
+use arrow_game::types::{BlockPos, ChunkPos, ConnGen, EntityKey, Footprint, PlayerId};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 /// Post-event attempts are terminal. An adapter may report a definite
@@ -34,6 +34,9 @@ pub struct PostEventReport {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NeighborDelivery {
     Accepted,
+    /// N2 has no applicable neighbor rule: consume the source without
+    /// reporting it as an invoked or accepted rule.
+    DiscardedNoRule,
     NotInvoked,
     Indeterminate,
 }
@@ -64,6 +67,7 @@ pub trait PostCommitSink {
 #[derive(Debug, Default)]
 pub struct DispatchReport {
     pub accepted_neighbors: usize,
+    pub discarded_neighbors: usize,
     pub uncertain_neighbors: Vec<BlockPos>,
     pub accepted_dirty_chunks: usize,
     pub accepted_dirty_players: usize,
@@ -78,6 +82,15 @@ pub struct IsolatedCommit {
     pub operations: Vec<StateOp>,
     pub preconditions: Vec<Precondition>,
     pub reserved_neighbors: usize,
+}
+
+/// Actual owner dirty scope from the just-installed prepared transaction.
+/// Declared receipt work may include a drop's spatial chunk or a no-op block;
+/// only genuinely changed terrain is a chunk-overlay save key.
+#[derive(Debug, Default)]
+pub(super) struct OwnerDirtyScope {
+    pub(super) chunks: BTreeSet<ChunkPos>,
+    pub(super) players: BTreeSet<PlayerId>,
 }
 
 /// Persistent, single tick-owner recovery queues. Neighbor admission is
@@ -132,6 +145,13 @@ impl PostCommitDispatcher {
         self.packet_hints.len()
     }
 
+    /// Dirty work still eligible for persistence. Isolated keys remain
+    /// pending for reconciliation and do not block a nonisolated drain.
+    pub fn pending_nonisolated_dirty(&self) -> usize {
+        self.dirty_chunks.iter().filter(|&&chunk| !self.is_chunk_isolated(chunk)).count()
+            + self.dirty_players.iter().filter(|&&player| !self.is_player_isolated(player)).count()
+    }
+
     pub fn uncertain_neighbors(&self) -> u64 {
         self.uncertain_neighbors
     }
@@ -148,10 +168,44 @@ impl PostCommitDispatcher {
         self.isolated_plans.get(&ticket)
     }
 
+    // A lost grant/receipt without its footprint is an engine invariant
+    // fault, distinct from an ordinary recorded Indeterminate transaction.
+    fn unknown_isolation(&self) -> bool {
+        self.isolated_transactions.len() != self.isolated_plans.len()
+    }
+
+    pub fn is_footprint_isolated(&self, footprint: &Footprint) -> bool {
+        self.unknown_isolation() || self.isolated_plans.values().any(|plan| {
+            let other = &plan.footprint;
+            !other.chunks().is_disjoint(footprint.chunks())
+                || !other.blocks().is_disjoint(footprint.blocks())
+                || !other.players().is_disjoint(footprint.players())
+                || !other.entities().is_disjoint(footprint.entities())
+        })
+    }
+
+    pub fn is_player_isolated(&self, player: PlayerId) -> bool {
+        self.unknown_isolation() || self.isolated_plans.values().any(|plan| plan.footprint.contains_player(player))
+    }
+
+    pub fn is_chunk_isolated(&self, chunk: ChunkPos) -> bool {
+        self.unknown_isolation() || self.isolated_plans.values().any(|plan| plan.footprint.contains_chunk(chunk))
+    }
+
+    pub fn is_entity_isolated(&self, entity: EntityKey) -> bool {
+        // The footprint owns the entity ID slot; an uncertain generation
+        // change must not allow reuse of that same slot.
+        self.unknown_isolation() || self.isolated_plans.values().any(|plan| plan.footprint.contains_entity(entity.id))
+    }
+
+    pub fn has_isolated_entities(&self) -> bool {
+        self.unknown_isolation() || self.isolated_plans.values().any(|plan| !plan.footprint.entities().is_empty())
+    }
+
     /// Reserve actual queue capacity before applying any operation. The grant
     /// ledger lives in CommitExecutor while this owner holds queue capacity.
     pub(super) fn reserve_neighbors(&mut self, count: usize) -> Result<u64, Reject> {
-        if !self.isolated_transactions.is_empty() || self.reservation_faults != 0 {
+        if self.unknown_isolation() || self.reservation_faults != 0 {
             return Err(Reject::new(
                 RejectCode::ReservationFailed,
                 "commit dispatcher contains an unresolved transaction",
@@ -198,10 +252,12 @@ impl PostCommitDispatcher {
         self.isolated_transactions.insert(ticket);
     }
 
-    pub(super) fn isolate_transaction(&mut self, ticket: u64, tx: &PreparedTx) {
+    pub(super) fn isolate_transaction(&mut self, ticket: u64, tx: &PreparedTx, actual: &Footprint) {
         self.isolate(ticket);
+        let mut footprint = tx.footprint().clone();
+        footprint.merge(actual);
         self.isolated_plans.insert(ticket, IsolatedCommit {
-            footprint: tx.footprint().clone(),
+            footprint,
             operations: tx.operations().to_vec(),
             preconditions: tx.preconditions().to_vec(),
             reserved_neighbors: tx.reservations().request().neighbor_slots,
@@ -266,8 +322,13 @@ impl PostCommitDispatcher {
         reserved_neighbors: usize,
         hooks: &mut H,
         view: FlowReadView<'_>,
+        dirty_scope: Option<&OwnerDirtyScope>,
     ) -> PostEventReport {
-        let work = receipt.into_post_commit();
+        let mut work = receipt.into_post_commit();
+        if let Some(scope) = dirty_scope {
+            work.dirty_chunks.retain(|chunk| scope.chunks.contains(chunk));
+            work.dirty_players.retain(|player| scope.players.contains(player));
+        }
         if work.neighbor_updates.len() != reserved_neighbors {
             // An internal invariant fault is explicit. Retain every committed
             // neighbor; new reservations see the real queue pressure and fail
@@ -307,6 +368,11 @@ impl PostCommitDispatcher {
                     debug_assert_eq!(consumed, pos);
                     report.accepted_neighbors += 1;
                 }
+                NeighborDelivery::DiscardedNoRule => {
+                    let consumed = self.neighbors.pop_front().expect("front was observed");
+                    debug_assert_eq!(consumed, pos);
+                    report.discarded_neighbors += 1;
+                }
                 NeighborDelivery::NotInvoked => break,
                 NeighborDelivery::Indeterminate => {
                     let consumed = self.neighbors.pop_front().expect("front was observed");
@@ -316,7 +382,12 @@ impl PostCommitDispatcher {
                 }
             }
         }
+        let unknown = self.unknown_isolation();
+        let isolated = &self.isolated_plans;
         self.dirty_chunks.retain(|chunk| {
+            if unknown || isolated.values().any(|plan| plan.footprint.contains_chunk(*chunk)) {
+                return true;
+            }
             if sink.mark_chunk_dirty(*chunk) {
                 report.accepted_dirty_chunks += 1;
                 false
@@ -325,6 +396,9 @@ impl PostCommitDispatcher {
             }
         });
         self.dirty_players.retain(|player| {
+            if unknown || isolated.values().any(|plan| plan.footprint.contains_player(*player)) {
+                return true;
+            }
             if sink.mark_player_dirty(*player) {
                 report.accepted_dirty_players += 1;
                 false

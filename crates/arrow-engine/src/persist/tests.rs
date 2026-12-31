@@ -131,6 +131,8 @@ fn block_deltas_and_ground_drops_roundtrip_across_restart() {
             item: stack(),
             age_ticks: 49,
             pickup_delay_ticks: 5,
+            pickup_owner: None,
+            infinite_age: false,
         }],
     };
 

@@ -533,7 +533,7 @@ mod tests{
     fn root(s:&DisplayScene)->&DisplaySceneEntity{s.roots().next().unwrap()}
     fn round(s:&DisplayScene)->DisplayScene{let b=s.encode().unwrap();let d=DisplayScene::decode(&b).unwrap();assert_eq!(d.encode().unwrap(),b);d}
     #[test]fn exact_ieee_bits(){
-        let mut e=block(DVec3::new(4_194_304.0625,-0.0,-0.0));e.yaw=-0.0;e.pitch=f32::from_bits(1);
+        let mut e=block(DVec3::new(4194304.0625,-0.0,-0.0));e.yaw = -0.0;e.pitch=f32::from_bits(1);
         e.translation=Vec3::new(f32::from_bits(0x80000000),0.0625,-0.125);
         e.scale=Vec3::new(f32::from_bits(1),0.5,-0.0);e.left_rotation=Quat::from_xyzw(0.1,-0.0,0.3,0.7);
         e.right_rotation=Quat::from_xyzw(-0.2,0.7,f32::from_bits(3),0.9);
@@ -580,7 +580,7 @@ mod tests{
     #[test]fn template_bit_identity(){
         let mut a=block(DVec3::ZERO);a.scale.x=f32::from_bits(0x7fc00001);
         let mut b=a.clone();b.pos.x=1.0;let mut c=a.clone();c.scale.x=f32::from_bits(0x7fc00002);
-        let mut d=block(DVec3::ZERO);d.translation.x=-0.0;let e=block(DVec3::ZERO);
+        let mut d=block(DVec3::ZERO);d.translation.x = -0.0;let e=block(DVec3::ZERO);
         let s=DisplayScene::from_entities(vec![a,b,c,d,e]);assert_eq!(s.template_count_preview(),4);round(&s);
     }
     #[test]fn macro_partition_recursive(){

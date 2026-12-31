@@ -1,0 +1,569 @@
+//! Startup preparation before any connection can be admitted.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use arrow_game::types::{BlockPos, BlockStateId, ChunkPos, EntityId, EntityKey, ItemId, ItemRead, SaveGen};
+use arrow_protocol::EncodedPacket;
+use arrow_sdk::HostCommandBatch;
+use arrow_world::v5_chunk_wire::{encode_world_chunk_with_lighting, V5ChunkSnapshot};
+use thiserror::Error;
+use rayon::{ThreadPool, ThreadPoolBuilder};
+
+use crate::config::{ConfigError, EngineConfig};
+use crate::config_packets::build_configuration_packets;
+use crate::features::command::CommandMetadata;
+use crate::features::mining::MiningTables;
+use crate::net::{ConfigurationPackets, InboxConfig, ListenerConfig};
+use crate::official::{OfficialData, OfficialError};
+use crate::persist::{PersistError, PersistHandle, SubmitError, WorldStorageKey};
+use crate::sdk::{SdkHost, SdkHostError, SdkSnapshot};
+use crate::state::entity::EntityStore;
+use crate::state::player::PlayerStore;
+use crate::state::shared::{SharedStore, StoreError};
+use crate::state::world::{BackgroundJob, BackgroundKind, BackgroundRequest, BackgroundCompletion, LightResult, LightRevisionStamp, WorldError, WorldIncarnationAllocator, WorldState};
+
+use super::{EngineState, PRIMARY_WORLD, WorldRegistry};
+use super::connections::{inbox_config, listener_config, AdmissionIds, AdmissionError};
+use super::persistence::load_startup_drops;
+use super::delivery::extract_inner_light;
+use tokio::sync::oneshot;
+
+#[derive(Debug, Error)]
+pub(super) enum StartupError {
+    #[error(transparent)]
+    Config(#[from] ConfigError),
+    #[error(transparent)]
+    Official(#[from] OfficialError),
+    #[error("configuration packets: {0}")]
+    ConfigurationPackets(String),
+    #[error("feature startup data: {0}")]
+    FeatureData(String),
+    #[error(transparent)]
+    Sdk(#[from] SdkHostError),
+    #[error("authoritative initial chunk wire encoding: {0}")]
+    ChunkWire(String),
+    #[error("listener binding failed: {0}")]
+    Listener(std::io::Error),
+    #[error("startup failed: {cause}; cleanup failed: {cleanup}")]
+    AbortCleanup { cause: String, cleanup: String },
+    #[error(transparent)]
+    Persist(#[from] PersistError),
+    #[error(transparent)]
+    Submit(#[from] SubmitError),
+    #[error("world startup failed: {0:?}")]
+    World(WorldError),
+    #[error("official configuration has no minecraft:plains biome")]
+    MissingPlains,
+    #[error("world startup has no allocated durable incarnation")]
+    UnregisteredWorld,
+    #[error(transparent)]
+    Admission(#[from] AdmissionError),
+    #[error("persisted chunk {chunk:?} has unknown official state {state:?}")]
+    UnknownPersistedState { chunk: ChunkPos, state: BlockStateId },
+    #[error("persisted chunk {0:?} cannot advance its exhausted save generation")]
+    ChunkSaveGenExhausted(ChunkPos),
+    #[error("persisted drop {entity:?} has unknown official item {item:?}")]
+    UnknownPersistedItem { entity: EntityKey, item: ItemId },
+    #[error("persisted drop {0:?} has no loaded world chunk")]
+    UnloadedPersistedDrop(EntityKey),
+    #[error("entity startup failed: {0:?}")]
+    Store(StoreError),
+    #[error("ground-item startup restore exceeded the configured persistence wait deadline")]
+    RestoreTimeout,
+    #[error("unexpected persistence event during ground-item restore")]
+    UnexpectedRestoreEvent,
+}
+
+/// Restored startup state, still private to the engine until actual listener
+/// and tick owner initialization succeeds.
+pub(super) struct RestoredStartupWorld {
+    pub(super) state: EngineState,
+    pub(super) registry: WorldRegistry,
+    pub(super) storage_key: WorldStorageKey,
+    pub(super) chunk_save_generations: BTreeMap<ChunkPos, SaveGen>,
+    pub(super) drop_save_generation: Option<SaveGen>,
+    pub(super) admission_ids: AdmissionIds,
+}
+
+pub(super) async fn prepare_startup_world(
+    config: &EngineConfig,
+    official: &OfficialData,
+    persist: &mut PersistHandle,
+) -> Result<RestoredStartupWorld, StartupError> {
+    // Both startup-only requests go to the sole persistence worker before any
+    // ordinary command. No filesystem operations happen in engine assembly.
+    let first = persist.load_and_bump_world_incarnation()?;
+    let mut allocator = WorldIncarnationAllocator::new(first);
+    let mut world = allocator
+        .create_world(config.runtime.bg_cap)
+        .map_err(StartupError::World)?;
+    let registry = WorldRegistry::register_primary(&world)?;
+    let plains = official
+        .biome_id("minecraft:plains")
+        .ok_or(StartupError::MissingPlains)?;
+    world
+        .ensure_courtyard_chunks(official, plains)
+        .map_err(StartupError::World)?;
+
+    let mut chunk_save_generations = BTreeMap::new();
+    for record in persist.list_chunk_deltas()? {
+        if record.save_gen.0 == u64::MAX {
+            return Err(StartupError::ChunkSaveGenExhausted(record.chunk));
+        }
+        if let Some(&state) = record
+            .blocks
+            .values()
+            .find(|&&state| official.block_id(state).is_none())
+        {
+            return Err(StartupError::UnknownPersistedState {
+                chunk: record.chunk,
+                state,
+            });
+        }
+        world
+            .apply_chunk_delta(&record)
+            .map_err(StartupError::World)?;
+        chunk_save_generations.insert(record.chunk, record.save_gen);
+    }
+    world.finish_startup_restore();
+
+    let storage_key = WorldStorageKey::new(PRIMARY_WORLD)?;
+    let mut entities = EntityStore::new(EntityId(1));
+    let mut admission_ids = AdmissionIds::new();
+    // Use the configured bounded persistence wait budget during startup as
+    // well as shutdown. No admission occurs while waiting for the record.
+    let record = load_startup_drops(
+        persist,
+        &storage_key,
+        Duration::from_millis(config.runtime.stop_timeout_ms),
+    )
+    .await?;
+    let drop_save_generation = if let Some(record) = record {
+        // Validate world placement and official registry values at this
+        // owner boundary, then consume the entity owner's atomic index stage.
+        for drop in &record.drops {
+            if official.item_name(drop.item.item).is_none() {
+                return Err(StartupError::UnknownPersistedItem {
+                    entity: drop.entity,
+                    item: drop.item.item,
+                });
+            }
+            let x = drop.pos.x.floor();
+            let z = drop.pos.z.floor();
+            if !drop.pos.is_finite()
+                || !(f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(&x)
+                || !(f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(&z)
+                || world.chunk(BlockPos::new(x as i32, 0, z as i32).chunk_pos()).is_none()
+            {
+                return Err(StartupError::UnloadedPersistedDrop(drop.entity));
+            }
+        }
+        // Reserve real logical IDs, including owners not admitted this run.
+        // This stable map outlives connection generations.
+        for uuid in record.drops.iter().filter_map(|drop| drop.pickup_owner) {
+            admission_ids.reserve(uuid)?;
+        }
+        let prepared = entities
+            .restore_drops_from_record_with_owner_ids(&record, admission_ids.owner_ids())
+            .map_err(StartupError::Store)?;
+        let generation = prepared.save_gen();
+        prepared
+            .install(world.spatial_mut())
+            .map_err(StartupError::Store)?;
+        Some(generation)
+    } else {
+        None
+    };
+    Ok(RestoredStartupWorld {
+        state: EngineState {
+            world,
+            players: PlayerStore::new(),
+            entities,
+            shared: SharedStore::new(),
+        },
+        registry,
+        storage_key,
+        chunk_save_generations,
+        drop_save_generation,
+        admission_ids,
+    })
+}
+
+
+fn official_biomes(official: &OfficialData) -> Result<BTreeMap<String,i32>, StartupError> {
+        let mut registries = official.config_registries().iter().filter(|registry| {
+            registry.registry_id.as_str() == "minecraft:worldgen/biome"
+        });
+        let registry = registries.next().ok_or_else(|| {
+            StartupError::ChunkWire("official biome registry missing".into())
+        })?;
+        if registries.next().is_some() || registry.entries.len() != official.biome_registry_size() {
+            return Err(StartupError::ChunkWire("ambiguous or incomplete official biome registry".into()));
+        }
+        let mut biome_registry = BTreeMap::new();
+        for (index, entry) in registry.entries.iter().enumerate() {
+            let id = i32::try_from(index).map_err(|_| StartupError::ChunkWire("biome ID outside i32".into()))?;
+            let name = entry.id.as_str();
+            if official.biome_by_name(name) != Some(id) || biome_registry.insert(name.to_owned(), id).is_some() {
+                return Err(StartupError::ChunkWire(format!("official biome order mismatch: {name}")));
+            }
+        }
+
+        Ok(biome_registry)
+}
+
+/// Immutable framed packet associated with the exact nine-position revision
+/// stamp, including explicit absent-neighbor markers from the world owner.
+struct CachedChunkFrame {
+    stamp: LightRevisionStamp,
+    frame: EncodedPacket,
+}
+
+/// Sole cache for one negotiated compression profile. A changed target or
+/// neighbor invalidates only that target's stamp; unrelated frames survive.
+pub(super) struct InitialChunkFrames {
+    compression: Option<usize>,
+    frames: BTreeMap<ChunkPos, CachedChunkFrame>,
+}
+
+impl InitialChunkFrames {
+    fn build(
+        official: &OfficialData,
+        world: &mut WorldState,
+        compression: Option<usize>,
+        queue: &WorldWireQueue,
+    ) -> Result<Self, StartupError> {
+        let biome_registry = official_biomes(official)?;
+        let catalog = world.loaded_chunk_positions();
+        if catalog.is_empty() {
+            return Err(StartupError::ChunkWire("authoritative loaded chunk catalog is empty".into()));
+        }
+        let mut cache = Self { compression, frames: BTreeMap::new() };
+        // Only actual available tickets are queued before binding. Unqueued
+        // loaded targets have no cache entry and are retried by the ordinary
+        // tick request path. A large catalog is not a boot failure.
+        let mut jobs = Vec::new();
+        for pos in catalog {
+            match world.request_background(pos, BackgroundKind::Lighting) {
+                BackgroundRequest::Started(job) => jobs.push(*job),
+                BackgroundRequest::AtCapacity => break,
+                BackgroundRequest::Coalesced => {},
+                BackgroundRequest::Unavailable => {
+                    for job in jobs {
+                        world.abort_background(job).map_err(|_| StartupError::ChunkWire("misrouted cancelled startup lighting job".into()))?;
+                    }
+                    return Err(StartupError::ChunkWire(format!("loaded startup target has no lighting stamp: {pos:?}")));
+                }
+            }
+        }
+        // The same single bounded pool serves boot and subsequent ticks;
+        // nested Rayon work inside the real baker stays within that pool.
+        let results = queue.pool.install(move || bake_jobs(jobs, &biome_registry, compression));
+        let mut completion = WorldWireCompletion::default();
+        let mut failure = None;
+        for (job, result) in results {
+            if let Err(error) = adopt_bake(world, &mut cache, job, result, &mut completion)
+                && failure.is_none() { failure = Some(error); }
+        }
+        if let Some(error) = failure { return Err(error); }
+        Ok(cache)
+    }
+
+
+    pub(super) fn frame_if_current(
+        &self, world: &WorldState, pos: ChunkPos, compression: Option<usize>,
+    ) -> Option<&EncodedPacket> {
+        if self.compression != compression { return None; }
+        let cached = self.frames.get(&pos)?;
+        (world.light_stamp(pos) == Some(cached.stamp)).then_some(&cached.frame)
+    }
+
+    pub(super) fn current_positions<'a>(
+        &'a self, world: &'a WorldState, compression: Option<usize>,
+    ) -> impl Iterator<Item = ChunkPos> + 'a {
+        self.frames.keys().copied().filter(move |&pos|
+            self.frame_if_current(world, pos, compression).is_some())
+    }
+}
+
+/// All resources which must be prepared before binding a listener. This
+/// value is not a ready server: pending startup SDK commands still belong
+/// to the real command/flow owner before live admission is enabled.
+pub(super) struct PreparedRuntime {
+    pub(super) config: EngineConfig,
+    pub(super) official: Arc<OfficialData>,
+    pub(super) mining_tables: MiningTables,
+    pub(super) command_metadata: CommandMetadata,
+    pub(super) restored: RestoredStartupWorld,
+    pub(super) initial_chunks: InitialChunkFrames,
+    pub(super) world_bakes: WorldWireQueue,
+    pub(super) persist: PersistHandle,
+    pub(super) sdk: SdkHost,
+    pub(super) startup_sdk_batches: Vec<HostCommandBatch>,
+    pub(super) configuration_packets: ConfigurationPackets,
+    pub(super) listener_config: ListenerConfig,
+    pub(super) inbox_config: InboxConfig,
+}
+
+pub(super) async fn prepare_runtime(config: EngineConfig) -> Result<PreparedRuntime, StartupError> {
+    config.validate()?;
+    let official = Arc::new(OfficialData::load(&config.generated_dir)?);
+    let configuration_packets =
+        build_configuration_packets(&official).map_err(StartupError::ConfigurationPackets)?;
+    // Immutable feature tables compile once from the same verified owner.
+    // No independent registry or disk reads in a tick or command.
+    let mining_tables = MiningTables::compile(&official)
+        .map_err(|error| StartupError::FeatureData(error.to_string()))?;
+    let command_metadata = CommandMetadata::from_official(&official)
+        .map_err(|error| StartupError::FeatureData(format!("{error:?}")))?;
+    let listener_config = listener_config(&config);
+    let inbox_config = inbox_config(&config);
+    let world_bakes = WorldWireQueue::new()?;
+    let mut persist = PersistHandle::start(&config.world_path, config.runtime.persist_cap)?;
+    let deadline = Duration::from_millis(config.runtime.stop_timeout_ms);
+    let mut restored = match prepare_startup_world(&config, &official, &mut persist).await {
+        Ok(restored) => restored,
+        Err(error) => return Err(abort_prepared_start(error, None, &mut persist, deadline)),
+    };
+
+    // Startup-only full authoritative bake. W10's actual reusable adapter
+    // computes cross-chunk light and heightmaps; no precomputed base frame
+    // is retained after the persisted overlays have been applied.
+    let initial_chunks = match InitialChunkFrames::build(
+        &official,
+        &mut restored.state.world,
+        config.network.compression_threshold,
+        &world_bakes,
+    ) {
+        Ok(frames) => frames,
+        Err(error) => return Err(abort_prepared_start(error, None, &mut persist, deadline)),
+    };
+
+    // Actual empty player store at startup. Only explicit operator-approved
+    // manifest entries are loaded by their real SDK owner.
+    let mut sdk = SdkHost::new(config.network.max_connections);
+    let snapshot = SdkSnapshot::empty();
+    let mut startup_sdk_batches = Vec::new();
+    for spec in &config.trusted_plugins {
+        let batch = match sdk.load_approved_native(spec, &snapshot) {
+            Ok(batch) => batch,
+            Err(error) => {
+                return Err(abort_prepared_start(error.into(), Some(sdk), &mut persist, deadline));
+            }
+        };
+        // Do not pretend the callback's commands ran or discard overflow
+        // evidence. The real command owner must resolve these first.
+        startup_sdk_batches.push(batch);
+    }
+    Ok(PreparedRuntime {
+        config,
+        official,
+        mining_tables,
+        command_metadata,
+        restored,
+        initial_chunks,
+        world_bakes,
+        persist,
+        sdk,
+        startup_sdk_batches,
+        configuration_packets,
+        listener_config,
+        inbox_config,
+    })
+}
+
+pub(super) fn abort_prepared_start(
+    cause: StartupError,
+    sdk: Option<SdkHost>,
+    persist: &mut PersistHandle,
+    deadline: Duration,
+) -> StartupError {
+    let mut cleanup = Vec::new();
+    if let Some(sdk) = sdk {
+        for result in sdk.shutdown() {
+            if let Err(error) = result.state {
+                cleanup.push(format!("plugin {} export: {error}", result.plugin_id));
+            }
+            if let Err(error) = result.disable {
+                cleanup.push(format!("plugin {} disable: {error}", result.plugin_id));
+            }
+        }
+    }
+    if let Err(error) = persist.shutdown_and_drain(deadline) {
+        cleanup.push(format!("persistence drain: {error}"));
+    }
+    if cleanup.is_empty() {
+        cause
+    } else {
+        StartupError::AbortCleanup {
+            cause: cause.to_string(),
+            cleanup: cleanup.join("; "),
+        }
+    }
+}
+
+
+type BakeResult = Result<(CachedChunkFrame, LightResult), StartupError>;
+
+struct BakeCompletion {
+    results: Vec<(BackgroundJob, BakeResult)>,
+}
+
+/// Only actual accepted lighting jobs are counted. The updated list is exactly
+/// the individually accepted cache entries, never the catalog or queued count.
+#[derive(Default)]
+pub(super) struct WorldWireCompletion {
+    pub(super) updated: Vec<ChunkPos>,
+    pub(super) completed_lighting: u64,
+}
+
+/// One bounded batch in the common background pool. Each target owns its
+/// actual Lighting ticket and immutable COW neighborhood snapshots.
+pub(super) struct WorldWireQueue {
+    pool: ThreadPool,
+    pending: Option<oneshot::Receiver<BakeCompletion>>,
+}
+
+impl WorldWireQueue {
+    fn new() -> Result<Self, StartupError> {
+        let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(4);
+        let pool = ThreadPoolBuilder::new().num_threads(threads).build()
+            .map_err(|error| StartupError::ChunkWire(format!("bounded chunk worker pool: {error}")))?;
+        Ok(Self { pool, pending: None })
+    }
+
+    pub(super) fn pending(&self) -> bool { self.pending.is_some() }
+
+    pub(super) fn request(
+        &mut self, official: &OfficialData, world: &mut WorldState,
+        cache: &InitialChunkFrames, compression: Option<usize>,
+    ) -> Result<(), StartupError> {
+        if self.pending.is_some() { return Ok(()); }
+        if cache.compression != compression {
+            return Err(StartupError::ChunkWire("chunk cache compression profile changed".into()));
+        }
+        // Only compare cheap revision stamps, not section/block data. A
+        // change invalidates exactly the changed chunk and its 3x3 viewers.
+        let dirty = world.loaded_chunk_positions().into_iter()
+            .filter(|&pos| cache.frame_if_current(world, pos, compression).is_none())
+            .collect::<Vec<_>>();
+        if dirty.is_empty() { return Ok(()); }
+        let biome_registry = official_biomes(official)?;
+        let mut jobs = Vec::new();
+        for pos in dirty {
+            match world.request_background(pos, BackgroundKind::Lighting) {
+                BackgroundRequest::Started(job) => jobs.push(*job),
+                BackgroundRequest::AtCapacity => break, // retry next tick
+                BackgroundRequest::Coalesced => {} // existing owner, retry next tick
+                BackgroundRequest::Unavailable => {
+                    for job in jobs {
+                        world.abort_background(job).map_err(|_| StartupError::ChunkWire("misrouted cancelled lighting job".into()))?;
+                    }
+                    return Err(StartupError::ChunkWire(format!("loaded target has no lighting stamp: {pos:?}")));
+                }
+            }
+        }
+        if jobs.is_empty() { return Ok(()); }
+        let (send, receive) = oneshot::channel();
+        self.pool.spawn(move || {
+            let results = bake_jobs(jobs, &biome_registry, compression);
+            let _ = send.send(BakeCompletion { results });
+        });
+        self.pending = Some(receive);
+        Ok(())
+    }
+
+    pub(super) fn poll(
+        &mut self, world: &mut WorldState, cache: &mut InitialChunkFrames,
+    ) -> Result<WorldWireCompletion, StartupError> {
+        let mut completion = WorldWireCompletion::default();
+        let Some(receiver) = self.pending.as_mut() else { return Ok(completion); };
+        let complete = match receiver.try_recv() {
+            Ok(complete) => complete,
+            Err(oneshot::error::TryRecvError::Empty) => return Ok(completion),
+            Err(oneshot::error::TryRecvError::Closed) => {
+                return Err(StartupError::ChunkWire("lighting worker lost owned background tickets".into()));
+            }
+        };
+        self.pending = None;
+        // Consume every ticket even if one encode fails. Never discard a
+        // valid unrelated completion because another target became stale.
+        let mut failure = None;
+        for (job, result) in complete.results {
+            if let Err(error) = adopt_bake(world, cache, job, result, &mut completion)
+                && failure.is_none() { failure = Some(error); }
+        }
+        if let Some(error) = failure { return Err(error); }
+        cache.frames.retain(|&pos, _| world.chunk(pos).is_some());
+        Ok(completion)
+    }
+}
+
+fn bake_jobs(
+    jobs: Vec<BackgroundJob>, biome_registry: &BTreeMap<String,i32>, compression: Option<usize>,
+) -> Vec<(BackgroundJob, BakeResult)> {
+    jobs.into_iter().map(|job| {
+        let result = bake_job(&job, biome_registry, compression);
+        (job, result)
+    }).collect()
+}
+
+fn adopt_bake(
+    world: &mut WorldState, cache: &mut InitialChunkFrames, job: BackgroundJob,
+    result: BakeResult, completion: &mut WorldWireCompletion,
+) -> Result<(), StartupError> {
+    let pos = job.ticket().chunk();
+    let (frame, light) = match result {
+        Ok(result) => result,
+        Err(error) => {
+            world.abort_background(job).map_err(|_| StartupError::ChunkWire("misrouted failed lighting job".into()))?;
+            return Err(error);
+        }
+    };
+    match world.finish_lighting(job, light)
+        .map_err(|_| StartupError::ChunkWire("misrouted lighting completion".into()))? {
+        BackgroundCompletion::LightAccepted { .. } => {
+            completion.completed_lighting = completion.completed_lighting.checked_add(1)
+                .ok_or_else(|| StartupError::ChunkWire("accepted lighting count overflow".into()))?;
+            if world.light_stamp(pos) == Some(frame.stamp) {
+                cache.frames.insert(pos, frame);
+                completion.updated.push(pos);
+            }
+        }
+        BackgroundCompletion::LightDiscarded { .. } => {} // request latest stamp next tick
+        other => return Err(StartupError::ChunkWire(format!("invalid lighting completion: {other:?}"))),
+    }
+    Ok(())
+}
+
+fn bake_job(
+    job: &BackgroundJob, biome_registry: &BTreeMap<String,i32>, compression: Option<usize>,
+) -> BakeResult {
+    let target = job.ticket().chunk();
+    let stamp = job.ticket().light_stamp().ok_or_else(||
+        StartupError::ChunkWire("lighting ticket has no 3x3 stamp".into()))?;
+    let mut input = BTreeMap::new();
+    for (pos, snapshot) in job.snapshots() {
+        let biome = snapshot.uniform_biome_registry_id()
+            .and_then(|value| i32::try_from(value).ok())
+            .ok_or_else(|| StartupError::ChunkWire("actual encoded chunk biome missing".into()))?;
+        let mut sections = Vec::with_capacity(snapshot.section_count());
+        for index in 0..snapshot.section_count() {
+            let section = snapshot.section(index).ok_or_else(|| StartupError::ChunkWire("actual snapshot section missing".into()))?;
+            sections.push(section.blocks().map(|state| state.0));
+        }
+        if input.insert((pos.x, pos.z), V5ChunkSnapshot {
+            sections, biome_registry_id: biome, has_unsupported_block_entities: !snapshot.block_entities().is_empty(),
+        }).is_some() { return Err(StartupError::ChunkWire("duplicate lighting snapshot".into())); }
+    }
+    // R369: real cross-border bake on actual loaded neighborhood, encode
+    // only the dirty target, not all supplied neighbors.
+    let frame = EncodedPacket(encode_world_chunk_with_lighting(
+        &input, (target.x, target.z), biome_registry, compression,
+    ).map_err(StartupError::ChunkWire)?);
+    let light = extract_inner_light(&frame, target, compression)
+        .map_err(|error| StartupError::ChunkWire(error.to_string()))?;
+    Ok((CachedChunkFrame { stamp, frame }, light))
+}

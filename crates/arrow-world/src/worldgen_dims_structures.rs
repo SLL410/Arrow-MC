@@ -2892,37 +2892,36 @@ mod tests {
             return direct;
         }
         let dot_git = root.join(".git");
-        if dot_git.is_file() {
-            if let Ok(text) = std::fs::read_to_string(&dot_git) {
-                if let Some(raw) = text.trim().strip_prefix("gitdir:") {
-                    let raw_path = PathBuf::from(raw.trim());
-                    let gitdir = if raw_path.is_absolute() {
-                        raw_path
-                    } else {
-                        root.join(raw_path)
-                    };
-                    if let Some(main_root) = gitdir
-                        .parent()
-                        .and_then(Path::parent)
-                        .and_then(Path::parent)
+        if dot_git.is_file()
+            && let Ok(text) = std::fs::read_to_string(&dot_git)
+            && let Some(raw) = text.trim().strip_prefix("gitdir:")
+        {
+            let raw_path = PathBuf::from(raw.trim());
+            let gitdir = if raw_path.is_absolute() {
+                raw_path
+            } else {
+                root.join(raw_path)
+            };
+            if let Some(main_root) = gitdir
+                .parent()
+                .and_then(Path::parent)
+                .and_then(Path::parent)
+            {
+                let cand = main_root.join("generated");
+                if cand.join("server.jar").is_file()
+                    && cand.join("reports/blocks.json").is_file()
+                {
+                    return cand;
+                }
+            }
+            if let Ok(common_raw) = std::fs::read_to_string(gitdir.join("commondir")) {
+                let common_path = gitdir.join(common_raw.trim());
+                if let Some(main_root) = common_path.parent() {
+                    let cand = main_root.join("generated");
+                    if cand.join("server.jar").is_file()
+                        && cand.join("reports/blocks.json").is_file()
                     {
-                        let cand = main_root.join("generated");
-                        if cand.join("server.jar").is_file()
-                            && cand.join("reports/blocks.json").is_file()
-                        {
-                            return cand;
-                        }
-                    }
-                    if let Ok(common_raw) = std::fs::read_to_string(gitdir.join("commondir")) {
-                        let common_path = gitdir.join(common_raw.trim());
-                        if let Some(main_root) = common_path.parent() {
-                            let cand = main_root.join("generated");
-                            if cand.join("server.jar").is_file()
-                                && cand.join("reports/blocks.json").is_file()
-                            {
-                                return cand;
-                            }
-                        }
+                        return cand;
                     }
                 }
             }
@@ -2958,7 +2957,7 @@ mod tests {
         })
     }
 
-    fn block_name<'a>(assets: &'a WorldgenAssets, state: u32) -> &'a str {
+    fn block_name(assets: &WorldgenAssets, state: u32) -> &str {
         assets
             .transforms
             .describe(state)
@@ -3761,11 +3760,13 @@ mod tests {
         assert_eq!(found, Some([0, 68, 1]));
 
         // 3. InitialMobSpawner against real MC 26.3 biome creature tables.
-        assert!(
-            arrow_protocol::generated::REPORTS_REGISTRIES_LOADED,
-            "InitialMobSpawner::creature_table requires official MC 26.3 entity_type registry \
-             (run in main repo with generated/reports/ or set ARROW_REPORTS_DIR=<main-repo>/generated/reports)"
-        );
+        const {
+            assert!(
+                arrow_protocol::generated::REPORTS_REGISTRIES_LOADED,
+                "InitialMobSpawner::creature_table requires official MC 26.3 entity_type registry \
+                 (run in main repo with generated/reports/ or set ARROW_REPORTS_DIR=<main-repo>/generated/reports)"
+            );
+        };
         let plains_table = InitialMobSpawner::creature_table(assets, "minecraft:plains")
             .expect("plains creature table");
         assert!(plains_table.probability > 0.0 && plains_table.probability < 1.0);
@@ -4370,9 +4371,7 @@ mod tests {
             .plan(
                 assets,
                 ChunkClip::new(0, 0, -64, 320).unwrap(),
-                Some(65),
-                true,
-                true,
+                SwampHutProgress { previous_ground: Some(65), witch_attempted: true, cat_attempted: true },
                 |_, _, _| Ok(65),
                 |_| Ok(StructureSupportBlock { state: dirt, liquid: false }),
             )
@@ -4405,15 +4404,13 @@ mod tests {
                 |_| Ok(true),
             )
             .expect("end city start")
-            {
-                if city
+                && city
                     .pieces
                     .iter()
                     .any(|p| p.piece.template == "minecraft:end_city/ship")
-                {
-                    city_with_ship = Some(city);
-                    break;
-                }
+            {
+                city_with_ship = Some(city);
+                break;
             }
         }
         let city = city_with_ship.expect("must find End City generating minecraft:end_city/ship");

@@ -4755,27 +4755,26 @@ mod tests {
             return direct;
         }
         let dot_git = root.join(".git");
-        if dot_git.is_file() {
-            if let Ok(text) = std::fs::read_to_string(&dot_git) {
-                if let Some(raw) = text.trim().strip_prefix("gitdir:") {
-                    let raw_path = PathBuf::from(raw.trim());
-                    let gitdir = if raw_path.is_absolute() {
-                        raw_path
-                    } else {
-                        root.join(raw_path)
-                    };
-                    if let Some(main_root) = gitdir
-                        .parent()
-                        .and_then(Path::parent)
-                        .and_then(Path::parent)
-                    {
-                        let cand = main_root.join("generated");
-                        if cand.join("server.jar").is_file()
-                            && cand.join("reports/blocks.json").is_file()
-                        {
-                            return cand;
-                        }
-                    }
+        if dot_git.is_file()
+            && let Ok(text) = std::fs::read_to_string(&dot_git)
+            && let Some(raw) = text.trim().strip_prefix("gitdir:")
+        {
+            let raw_path = PathBuf::from(raw.trim());
+            let gitdir = if raw_path.is_absolute() {
+                raw_path
+            } else {
+                root.join(raw_path)
+            };
+            if let Some(main_root) = gitdir
+                .parent()
+                .and_then(Path::parent)
+                .and_then(Path::parent)
+            {
+                let cand = main_root.join("generated");
+                if cand.join("server.jar").is_file()
+                    && cand.join("reports/blocks.json").is_file()
+                {
+                    return cand;
                 }
             }
         }

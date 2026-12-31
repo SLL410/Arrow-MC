@@ -1,14 +1,16 @@
 use super::{FlowReadView, PostCommitDispatcher, PostEventHook, PostEventReport, PreparedWorldSpatialCommit, WorldSpatialStage};
+use super::post_commit::OwnerDirtyScope;
 use crate::state::entity::EntityStore;
 use crate::state::player::PlayerStore;
 use crate::state::shared::SharedStore;
 use crate::state::world::WorldState;
 use arrow_game::change::{
     ActualCommitWork, BackendOutcome, CommitMint, CommitReceipt, Precondition, PreconditionVerifier, Reject, RejectCode, ReservationRequest,
-    PreparedTx, Reservations, ResyncHint, StateOp, TransactionBackend,
+    PreparedTx, PublishHint, Reservations, ResyncHint, StateOp, TransactionBackend,
 };
 use arrow_game::item::InventoryRead;
-use arrow_game::types::{BlockPos, BlockRead, ChunkPos, Vec3d};
+use arrow_game::types::{BlockPos, BlockRead, ChunkPos, EntityKey, Vec3d};
+use std::collections::BTreeMap;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -23,6 +25,7 @@ struct Grant {
     ticket: u64,
     request: ReservationRequest,
     state: GrantState,
+    dirty_scope: OwnerDirtyScope,
 }
 
 /// The engine's native transaction gateway. It borrows the sole live owners
@@ -34,7 +37,7 @@ pub struct CommitExecutor<'a> {
     shared: &'a mut SharedStore,
     dispatcher: &'a mut PostCommitDispatcher,
     active: Option<Grant>,
-    applied_neighbors: Option<(u64, usize)>,
+    applied_neighbors: Option<(u64, usize, OwnerDirtyScope)>,
 }
 
 impl<'a> CommitExecutor<'a> {
@@ -75,15 +78,16 @@ impl<'a> CommitExecutor<'a> {
     ) -> PostEventReport {
         // Only the just-committed real grant can supply these pre-reserved
         // slots. A mismatch is explicitly recorded by the dispatcher.
-        let reserved = match self.applied_neighbors.take() {
-            Some((_, count)) => count,
+        let applied = self.applied_neighbors.take();
+        let (reserved, scope) = match applied.as_ref() {
+            Some((_, count, dirty)) => (*count, Some(dirty)),
             None => {
                 self.dispatcher.record_reservation_fault();
-                0
+                (0, None)
             }
         };
         let view = FlowReadView { world: self.world, players: self.players, entities: self.entities, shared: self.shared };
-        self.dispatcher.accept_receipt(receipt, reserved, hooks, view)
+        self.dispatcher.accept_receipt(receipt, reserved, hooks, view, scope)
     }
 
 
@@ -98,12 +102,12 @@ impl Drop for CommitExecutor<'_> {
                     self.dispatcher.isolate(grant.ticket);
                     self.dispatcher.record_reservation_fault();
                 }
-                GrantState::Indeterminate => {}
+                GrantState::Indeterminate => self.dispatcher.release_neighbors(grant.request.neighbor_slots),
             }
         }
-        if let Some((ticket, _)) = self.applied_neighbors {
+        if let Some((ticket, _, _)) = self.applied_neighbors.as_ref() {
             // A real receipt is still outstanding; keep its capacity isolated.
-            self.dispatcher.isolate(ticket);
+            self.dispatcher.isolate(*ticket);
             self.dispatcher.record_reservation_fault();
         }
     }
@@ -171,6 +175,18 @@ fn owner_chunk(pos: Vec3d) -> Result<ChunkPos, Reject> {
     Ok(BlockPos { x: x as i32, y: 0, z: z as i32 }.chunk_pos())
 }
 
+// Spatial owner evidence is not a chunk-overlay write. Structural drops
+// still publish their actual entity hint; timer-only ticks publish none.
+fn record_drop_change(actual: &mut ActualCommitWork, entity: EntityKey, chunk: ChunkPos) {
+    actual.footprint.record_entity(entity.id);
+    actual.footprint.record_chunk(chunk);
+    actual.packet_hints.push(PublishHint::Entity(entity));
+}
+
+fn isolated_reject() -> Reject {
+    Reject::new(RejectCode::ReservationFailed, "transaction footprint overlaps an isolated commit", None)
+}
+
 impl TransactionBackend for CommitExecutor<'_> {
     fn reserve(&mut self, request: ReservationRequest) -> Result<Reservations, Reject> {
         if self.active.is_some() || self.applied_neighbors.is_some() {
@@ -186,7 +202,7 @@ impl TransactionBackend for CommitExecutor<'_> {
         // The single tick owner is exclusively borrowed from here through
         // prepared application; no other allocator can spend these entity IDs.
         let ticket = self.dispatcher.reserve_neighbors(request.neighbor_slots)?;
-        self.active = Some(Grant { ticket, request, state: GrantState::Reserved });
+        self.active = Some(Grant { ticket, request, state: GrantState::Reserved, dirty_scope: OwnerDirtyScope::default() });
         Ok(Reservations::new(request, ticket))
     }
 
@@ -205,9 +221,11 @@ impl TransactionBackend for CommitExecutor<'_> {
             GrantState::Applied => {
                 // Ownership passes to the sealed receipt for immediate
                 // transfer into the dispatcher. Never free it prematurely.
-                self.applied_neighbors = Some((grant.ticket, grant.request.neighbor_slots));
+                self.applied_neighbors = Some((grant.ticket, grant.request.neighbor_slots, grant.dirty_scope));
             }
-            GrantState::Indeterminate => {} // Isolated grant remains held for reconciliation.
+            // No sealed receipt or neighbor work was issued for this
+            // quarantined transaction. Retain its footprint, not queue capacity.
+            GrantState::Indeterminate => self.dispatcher.release_neighbors(grant.request.neighbor_slots),
         }
     }
 
@@ -220,6 +238,18 @@ impl TransactionBackend for CommitExecutor<'_> {
             return BackendOutcome::Rejected(backend_reject("stale or mismatched reservation"));
         }
 
+        // ReservationRequest carries only counts. Check the declared
+        // footprint here, then the actual owner additions before installation.
+        if self.dispatcher.is_footprint_isolated(tx.footprint()) {
+            return BackendOutcome::Rejected(isolated_reject());
+        }
+        let mut block_preimages = BTreeMap::new();
+        for op in tx.operations() {
+            if let StateOp::SetBlock { pos, .. } = op {
+                block_preimages.entry(*pos).or_insert_with(|| self.world.block_state(*pos));
+            }
+        }
+
         // Every fallible operation below is against an owner's private touched
         // staging buffer. Dropping any candidate before installation leaves
         // all live owner values unchanged.
@@ -227,6 +257,7 @@ impl TransactionBackend for CommitExecutor<'_> {
         let mut players = self.players.stage();
         let mut entities = self.entities.stage();
         let mut actual = ActualCommitWork::default();
+        let mut dirty_scope = OwnerDirtyScope::default();
 
         let stage_result = (|| -> Result<_, Reject> {
             for op in tx.operations() {
@@ -239,18 +270,18 @@ impl TransactionBackend for CommitExecutor<'_> {
                         let delay = u16::try_from(*pickup_delay_ticks).map_err(backend_reject)?;
                         let key = entities.spawn_drop(*position, *velocity, item.clone(), delay, *pickup_owner)
                             .map_err(backend_reject)?;
-                        actual.record_entity_change(key, chunk);
+                        record_drop_change(&mut actual, key, chunk);
                     }
                     StateOp::DespawnEntity { entity } => {
                         let removed = entities.despawn(*entity).map_err(backend_reject)?;
-                        actual.record_entity_change(*entity, owner_chunk(removed.pos)?);
+                        record_drop_change(&mut actual, *entity, owner_chunk(removed.pos)?);
                     }
                     StateOp::SetDropStack { entity, item, pickup_delay_ticks, age_ticks } => {
                         let record = entities.get(*entity).ok_or_else(|| backend_reject("missing drop"))?;
                         let chunk = owner_chunk(record.pos)?;
                         if entities.set_drop_stack(*entity, item.clone(), *pickup_delay_ticks, *age_ticks)
                             .map_err(backend_reject)? {
-                            actual.record_entity_change(*entity, chunk);
+                            record_drop_change(&mut actual, *entity, chunk);
                         }
                     }
                     StateOp::TickDropTimers { entity, age_ticks, pickup_delay_ticks } => {
@@ -258,19 +289,23 @@ impl TransactionBackend for CommitExecutor<'_> {
                         let chunk = owner_chunk(record.pos)?;
                         if entities.tick_drop_timers(*entity, *age_ticks, *pickup_delay_ticks)
                             .map_err(backend_reject)? {
-                            // Timer-only changes are durable, not visual entity updates.
+                            // Routine timer updates are checkpointed at the
+                            // periodic drop save, not dirty terrain or visuals.
                             actual.footprint.record_entity(entity.id);
                             actual.footprint.record_chunk(chunk);
-                            actual.dirty_chunks.insert(chunk);
                         }
                     }
-                    StateOp::SetPlayerSlot { .. } | StateOp::DamagePlayerHeldTool { .. }
-                    | StateOp::SelectPlayerHotbar { .. } | StateOp::SetPlayerCursor { .. }
-                    | StateOp::GivePlayerItem { .. } | StateOp::ClearPlayerInventory { .. }
-                    | StateOp::SetPlayerPosition { .. } | StateOp::SetPlayerGameMode { .. }
-                    | StateOp::SetPlayerFlight { .. } | StateOp::ApplyMobEffect { .. }
-                    | StateOp::RemoveMobEffect { .. } | StateOp::BeginMining { .. }
-                    | StateOp::UpdateMiningProgress { .. } | StateOp::ClearMining { .. } => {
+                    StateOp::SetPlayerSlot { player, .. } | StateOp::DamagePlayerHeldTool { player, .. }
+                    | StateOp::SelectPlayerHotbar { player, .. } | StateOp::SetPlayerCursor { player, .. }
+                    | StateOp::GivePlayerItem { player, .. } | StateOp::ClearPlayerInventory { player, .. }
+                    | StateOp::SetPlayerPosition { player, .. } | StateOp::SetPlayerGameMode { player, .. }
+                    | StateOp::SetPlayerFlight { player, .. } | StateOp::ApplyMobEffect { player, .. }
+                    | StateOp::RemoveMobEffect { player, .. } => {
+                        if players.apply(op, tx.cause()).map_err(backend_reject)? {
+                            dirty_scope.players.insert(*player);
+                        }
+                    }
+                    StateOp::BeginMining { .. } | StateOp::UpdateMiningProgress { .. } | StateOp::ClearMining { .. } => {
                         players.apply(op, tx.cause()).map_err(backend_reject)?;
                     }
                 }
@@ -284,7 +319,14 @@ impl TransactionBackend for CommitExecutor<'_> {
             Ok(prepared) => prepared,
             Err(reject) => return BackendOutcome::Rejected(reject),
         };
-        let owners_changed = players.has_changes() || entities.has_changes();
+        if self.dispatcher.is_footprint_isolated(&actual.footprint) {
+            return BackendOutcome::Rejected(isolated_reject());
+        }
+        let players_changed = players.has_changes();
+        let owners_changed = players_changed || entities.has_changes();
+        if !players_changed {
+            dirty_scope.players.clear();
+        }
         // All normal errors have already been resolved. Only the move-only
         // prepared owner stages and actual mint may install the changes.
         // An unexpected owner panic during installation is NOT retryable.
@@ -298,11 +340,21 @@ impl TransactionBackend for CommitExecutor<'_> {
             Ok(change) => change,
             Err(_) => {
                 grant.state = GrantState::Indeterminate;
-                self.dispatcher.isolate_transaction(grant.ticket, tx);
+                self.dispatcher.isolate_transaction(grant.ticket, tx, &actual.footprint);
                 return BackendOutcome::Indeterminate(grant.ticket);
             }
         };
         if owners_changed || world_change.blocks_changed != 0 || world_change.block_entities_changed != 0 {
+            // Check only actually touched block preimages against the
+            // committed owner. Declared spawn/unchanged-block chunk work
+            // must not become a terrain-overlay dirty save.
+            for (pos, before) in block_preimages {
+                if self.world.block_state(pos) != before {
+                    dirty_scope.chunks.insert(pos.chunk_pos());
+                }
+            }
+            actual.dirty_chunks.extend(dirty_scope.chunks.iter().copied());
+            grant.dirty_scope = dirty_scope;
             grant.state = GrantState::Applied;
             BackendOutcome::Applied(actual)
         } else {

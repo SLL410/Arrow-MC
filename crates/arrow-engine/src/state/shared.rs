@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use arrow_game::change::CommitMint;
 use arrow_game::item::InventoryError;
-use arrow_game::types::PlayerId;
+use arrow_game::types::{ConnGen, PlayerId};
 use thiserror::Error;
 
 use super::world::SpatialError;
@@ -106,6 +106,36 @@ impl SharedStore {
 
     pub fn score(&self, objective: &str, player: PlayerId) -> Option<i32> {
         self.scores.get(objective)?.get(&player).copied()
+    }
+
+    /// Lifecycle-only grant after the connection owner has authorized the
+    /// admitted identity and read its actual active generation.
+    pub fn grant_operator_on_admission(
+        &mut self,
+        player: PlayerId,
+        conn_gen: ConnGen,
+        active_conn_gen: ConnGen,
+    ) -> Result<(), StoreError> {
+        if conn_gen != active_conn_gen {
+            return Err(StoreError::StaleConnection);
+        }
+        self.operators.insert(player);
+        Ok(())
+    }
+
+    /// Lifecycle-only removal for the active generation, including admission
+    /// rollback. A stale disconnect must not clear a newer session's role.
+    pub fn clear_operator_on_disconnect(
+        &mut self,
+        player: PlayerId,
+        conn_gen: ConnGen,
+        active_conn_gen: ConnGen,
+    ) -> Result<(), StoreError> {
+        if conn_gen != active_conn_gen {
+            return Err(StoreError::StaleConnection);
+        }
+        self.operators.remove(&player);
+        Ok(())
     }
 
     pub fn set_operator(&mut self, id: PlayerId, operator: bool, _mint: &CommitMint) -> bool {

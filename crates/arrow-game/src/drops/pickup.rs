@@ -19,10 +19,12 @@ pub struct DropPickupInput<'a> {
 /// Plan a single atomic pickup, possibly with a nonempty remainder. The shared
 /// inventory give planner provides exact slot mutations, so pickup cannot invent
 /// inventory capacity or independently reproduce the slot insertion algorithm.
+/// A valid pickup with zero capacity is unchanged (`Ok(None)`): no transaction,
+/// mutation or inventory resync. Invalid snapshots and inconsistent plans reject.
 pub fn plan_drop_pickup(
     input: DropPickupInput<'_>,
     inventory: &InventoryBox,
-) -> Result<PlannedTx, Reject> {
+) -> Result<Option<PlannedTx>, Reject> {
     let drop = input.drop;
     let resync = ResyncHint::PlayerInventory(input.player);
     if drop.pickup_delay != 0 || drop.age >= 6000 {
@@ -46,6 +48,9 @@ pub fn plan_drop_pickup(
             Reject::new(RejectCode::RuleViolation, format!("cannot plan pickup: {error:?}"), Some(resync.clone()))
         })?;
     let remaining = remainder.as_ref().map_or(0, |stack| stack.count);
+    if slot_changes.is_empty() && remainder.as_ref() == Some(&drop.stack) {
+        return Ok(None);
+    }
     if slot_changes.is_empty() || remaining >= drop.stack.count {
         return Err(Reject::new(
             RejectCode::RuleViolation,
@@ -81,5 +86,5 @@ pub fn plan_drop_pickup(
         })?,
         None => tx.push(StateOp::DespawnEntity { entity: drop.entity })?,
     };
-    Ok(tx.build())
+    Ok(Some(tx.build()))
 }

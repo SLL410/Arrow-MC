@@ -106,10 +106,14 @@ pub struct PersistedDrop {
     pub pos: Vec3d,
     pub velocity: Vec3d,
     pub item: ItemStack,
-    // The storage contract retains wider counters losslessly. The N2 drop
-    // restore owner must validate expiry/unsupported delays before checked narrowing.
+    // Finite age is 0..=6000; infinite age has exactly one persisted
+    // representation (infinite_age=true, age_ticks=0).
     pub age_ticks: u32,
     pub pickup_delay_ticks: u32,
+    #[serde(default)]
+    pub pickup_owner: Option<Uuid>,
+    #[serde(default)]
+    pub infinite_age: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -124,8 +128,15 @@ impl DropSaveRecord {
         validate_version(self.schema_version)?;
         let mut ids = BTreeSet::new();
         for drop in &self.drops {
-            if !drop.pos.is_finite() || !drop.velocity.is_finite() || drop.item.count == 0 {
+            if !drop.pos.is_finite() || !drop.velocity.is_finite()
+                || drop.item.count == 0 || drop.pickup_delay_ticks > 32767
+            {
                 return Err(invalid("invalid ground-item snapshot"));
+            }
+            if (drop.infinite_age && drop.age_ticks != 0)
+                || (!drop.infinite_age && drop.age_ticks > 6000)
+            {
+                return Err(invalid("invalid ground-item age"));
             }
             // Two generations of the same live entity ID cannot coexist.
             if !ids.insert(drop.entity.id) {

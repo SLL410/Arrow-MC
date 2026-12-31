@@ -3,9 +3,9 @@ use super::phase::TeleportIds;
 use super::{ConnId, ConnPhase, InboundPacket, InboxMetrics};
 use arrow_game::types::{ConnGen, PlayerId};
 use arrow_protocol::packets::config::ClientInformation;
-use arrow_protocol::packets::play::SystemChat;
+use arrow_protocol::packets::play::{PlayKeepAliveC2S, PlayKeepAliveS2C, SystemChat};
 use arrow_protocol::packets::status::StatusPayload;
-use arrow_protocol::{ClientboundPacket, EncodedPacket, PacketFramer, ProtocolResult};
+use arrow_protocol::{ClientboundPacket, EncodedPacket, PacketFramer, PacketReader, ProtocolResult, ServerboundPacket};
 use bytes::BytesMut;
 use crossbeam_channel::{Receiver, Sender, TryRecvError, TrySendError, bounded, unbounded};
 use std::io;
@@ -20,6 +20,7 @@ use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream, ToSocketAddrs};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 use tokio::task::JoinSet;
+use tokio::time::Instant;
 use uuid::Uuid;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -30,6 +31,7 @@ pub enum DisconnectReason {
     PacketFlood,
     OwnerClosed,
     NegotiationTimeout,
+    Timeout(String),
     ServerShutdown,
     Transport(String),
     Protocol(String),
@@ -81,7 +83,7 @@ impl ListenerConfig {
 }
 
 #[derive(Default)]
-struct BoundaryCounters {
+pub(super) struct BoundaryCounters {
     tick: AtomicU64,
     refused_connections: AtomicU64,
     packet_floods: AtomicU64,
@@ -245,6 +247,9 @@ impl ConnectionIo {
     pub fn delivery_counter(&self) -> &ConnDeliveryCounter {
         &self.delivery
     }
+    pub fn delivery_counter_handle(&self) -> Arc<ConnDeliveryCounter> {
+        Arc::clone(&self.delivery)
+    }
 
     /// Drain only when the scheduler has room. A full socket input channel
     /// explicitly disconnects the flooder; accepted earlier packets remain here.
@@ -306,10 +311,90 @@ impl SocketQueues {
         self.delivery.begin_play(conn, player, generation)
     }
 
+    pub(super) async fn play(
+        &mut self,
+        reader: &mut (impl tokio::io::AsyncRead + Unpin),
+        writer: &mut (impl tokio::io::AsyncWrite + Unpin),
+        codec: &mut PacketCodec,
+        counters: &BoundaryCounters,
+        compression: Option<usize>,
+        timing: KeepAliveConfig,
+    ) -> DisconnectReason {
+        let packets = self.packets.clone();
+        // R2 boundary: one bounded transport-only control lane; neither
+        // heartbeats nor timers consume a tick-owned ingress/egress slot.
+        let (requests, mut keepalives) = mpsc::channel(1);
+        tokio::select! {
+            reason = read_play(reader, codec, &packets, counters, &requests, timing) => reason,
+            reason = self.write_play_with_keepalive(writer, compression, &mut keepalives, timing.write_timeout) => reason,
+        }
+    }
+
+    #[cfg(test)]
     pub(super) async fn write_play(
         &mut self, writer: &mut (impl tokio::io::AsyncWrite + Unpin), compression: Option<usize>,
     ) -> DisconnectReason {
-        write_play(writer, &mut self.order, &self.critical, &self.visual, &self.delivery, compression).await
+        let (_requests, mut keepalives) = mpsc::channel(1);
+        self.write_play_with_keepalive(writer, compression, &mut keepalives, KeepAliveConfig::default().write_timeout).await
+    }
+
+    async fn write_play_with_keepalive(
+        &mut self,
+        writer: &mut (impl tokio::io::AsyncWrite + Unpin),
+        compression: Option<usize>,
+        keepalives: &mut mpsc::Receiver<i64>,
+        write_timeout: Duration,
+    ) -> DisconnectReason {
+        let mut framer = PacketFramer::new();
+        framer.set_compression_threshold(compression);
+        loop {
+            let (frame, packet_id) = tokio::select! {
+                // A congested gameplay queue must not starve transport control.
+                // Normal critical/visual frames retain their original FIFO order.
+                biased;
+                id = keepalives.recv() => {
+                    let Some(id) = id else { return DisconnectReason::OwnerClosed };
+                    let frame = match framer.encode_to_encoded(&PlayKeepAliveS2C { id }) {
+                        Ok(frame) => frame,
+                        Err(error) => return DisconnectReason::Protocol(error.to_string()),
+                    };
+                    (frame, PlayKeepAliveS2C::PACKET_ID)
+                }
+                class = self.order.recv() => {
+                    let Some(class) = class else { return DisconnectReason::OwnerClosed };
+                    let frame = match class {
+                        FrameClass::Critical => self.critical.try_recv(),
+                        FrameClass::Visual => self.visual.try_recv(),
+                    };
+                    let frame = match frame {
+                        Ok(frame) => frame,
+                        Err(error) => return DisconnectReason::Transport(format!("outbound ordering invariant: {error}")),
+                    };
+                    // W5 passes encoded bytes, not packet IDs. Decode the real
+                    // wire frame for the flushed delivery counter.
+                    let mut wire = BytesMut::from(frame.as_bytes());
+                    let packet_id = match framer.try_decode_frame(&mut wire) {
+                        Ok(Some(packet)) if wire.is_empty() => packet.id,
+                        Ok(_) => return DisconnectReason::Protocol("expected exactly one outbound frame".into()),
+                        Err(error) => return DisconnectReason::Protocol(error.to_string()),
+                    };
+                    (frame, packet_id)
+                }
+            };
+            // R2 boundary: bound the entire write_all + flush. A timeout can
+            // leave a partial frame, so terminate this socket, never replay it.
+            match tokio::time::timeout(write_timeout, async {
+                write_frame(writer, &frame).await?;
+                writer.flush().await.map_err(transport_error)
+            }).await {
+                Ok(Ok(())) => {}
+                Ok(Err(reason)) => return reason,
+                Err(_) => return DisconnectReason::Timeout("write timeout".into()),
+            }
+            if let Err(reason) = self.delivery.record_flushed(packet_id) {
+                return reason;
+            }
+        }
     }
 }
 
@@ -476,10 +561,27 @@ async fn session(
         return DisconnectReason::Protocol("socket Play identity already bound".into());
     }
     let (mut reader, mut writer) = socket.split();
-    let packets = queues.packets.clone();
-    tokio::select! {
-        reason = read_play(&mut reader, &mut codec, &packets, counters) => reason,
-        reason = queues.write_play(&mut writer, config.compression_threshold) => reason,
+    queues.play(
+        &mut reader, &mut writer, &mut codec, counters,
+        config.compression_threshold, KeepAliveConfig::default(),
+    ).await
+}
+
+/// Transport-only defaults; all deadlines are private to this socket boundary.
+#[derive(Clone, Copy)]
+pub(super) struct KeepAliveConfig {
+    pub(super) interval: Duration,
+    pub(super) response_timeout: Duration,
+    pub(super) write_timeout: Duration,
+}
+
+impl Default for KeepAliveConfig {
+    fn default() -> Self {
+        Self {
+            interval: Duration::from_secs(15),
+            response_timeout: Duration::from_secs(30),
+            write_timeout: Duration::from_secs(10),
+        }
     }
 }
 
@@ -488,12 +590,54 @@ async fn read_play(
     codec: &mut PacketCodec,
     packets: &Sender<InboundPacket>,
     counters: &BoundaryCounters,
+    requests: &mpsc::Sender<i64>,
+    timing: KeepAliveConfig,
 ) -> DisconnectReason {
+    // R2 boundary: one pending challenge per live socket. The response
+    // deadline starts when dispatching to the bounded writer lane, not when
+    // a stalled transport eventually becomes writable.
+    let mut pending: Option<i64> = None;
+    let mut last_id = 0_i64;
+    let mut deadline = Instant::now() + timing.interval;
     loop {
-        let packet = match codec.read_raw(reader).await {
-            Ok(packet) => packet,
-            Err(reason) => return reason,
+        let packet = tokio::select! {
+            // The clock is checked even during sustained inbound activity or
+            // a partial frame. PacketCodec retains bytes across cancelled reads.
+            biased;
+            _ = tokio::time::sleep_until(deadline) => {
+                if pending.is_some() {
+                    return DisconnectReason::Timeout("keepalive timeout".into());
+                }
+                let Some(id) = last_id.checked_add(1) else {
+                    return DisconnectReason::Protocol("keepalive id exhausted".into());
+                };
+                last_id = id;
+                if requests.try_send(id).is_err() {
+                    return DisconnectReason::Transport("keepalive writer unavailable".into());
+                }
+                pending = Some(id);
+                deadline = Instant::now() + timing.response_timeout;
+                continue;
+            }
+            result = codec.read_raw(reader) => match result {
+                Ok(packet) => packet,
+                Err(reason) => return reason,
+            }
         };
+        if packet.id == PlayKeepAliveC2S::PACKET_ID {
+            let mut body = PacketReader::new(&packet.payload);
+            let response = match PlayKeepAliveC2S::decode(&mut body) {
+                Ok(response) if body.is_empty() => response,
+                Ok(_) => return DisconnectReason::Protocol("trailing keepalive data".into()),
+                Err(error) => return DisconnectReason::Protocol(error.to_string()),
+            };
+            if pending != Some(response.id) {
+                return DisconnectReason::Protocol("mismatched keepalive id".into());
+            }
+            pending = None;
+            deadline = Instant::now() + timing.interval;
+            continue;
+        }
         let packet = InboundPacket { arrival_tick: counters.tick.load(Ordering::Relaxed), packet };
         match packets.try_send(packet) {
             Ok(()) => {}
@@ -506,46 +650,4 @@ async fn read_play(
             Err(TrySendError::Disconnected(_)) => return DisconnectReason::OwnerClosed,
         }
     }
-}
-
-async fn write_play(
-    writer: &mut (impl tokio::io::AsyncWrite + Unpin),
-    order: &mut mpsc::UnboundedReceiver<FrameClass>,
-    critical: &Receiver<EncodedPacket>,
-    visual: &Receiver<EncodedPacket>,
-    delivery: &ConnDeliveryCounter,
-    compression: Option<usize>,
-) -> DisconnectReason {
-    let mut framer = PacketFramer::new();
-    framer.set_compression_threshold(compression);
-    while let Some(class) = order.recv().await {
-        // Notification is sent only after frame enqueue, so no blocking receive.
-        let frame = match class {
-            FrameClass::Critical => critical.try_recv(),
-            FrameClass::Visual => visual.try_recv(),
-        };
-        let frame = match frame {
-            Ok(frame) => frame,
-            Err(error) => return DisconnectReason::Transport(format!("outbound ordering invariant: {error}")),
-        };
-        // W5 shares pre-encoded wire frames and does not carry packet IDs.
-        // Use the existing negotiated framer to classify the exact bytes on
-        // this socket task, not on the tick thread or via a guessed tag.
-        let mut wire = BytesMut::from(frame.as_bytes());
-        let packet_id = match framer.try_decode_frame(&mut wire) {
-            Ok(Some(packet)) if wire.is_empty() => packet.id,
-            Ok(_) => return DisconnectReason::Protocol("expected exactly one outbound frame".into()),
-            Err(error) => return DisconnectReason::Protocol(error.to_string()),
-        };
-        if let Err(reason) = write_frame(writer, &frame).await {
-            return reason;
-        }
-        if let Err(error) = writer.flush().await {
-            return transport_error(error);
-        }
-        if let Err(reason) = delivery.record_flushed(packet_id) {
-            return reason;
-        }
-    }
-    DisconnectReason::OwnerClosed
 }

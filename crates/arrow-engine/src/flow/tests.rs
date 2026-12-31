@@ -253,3 +253,81 @@ fn flow_post_commit_isolates_four_recovery_buckets() {
     assert_eq!(fx.dispatcher.pending_packet_hints(), 1);
     assert_eq!(fx.dispatcher.stale_player_hints(), 1);
 }
+
+#[test]
+fn indeterminate_isolation_blocks_only_overlapping_footprint() {
+    let mut fx = Fixture::new();
+    let other_player = PlayerId(2);
+    let other_pos = BlockPos { x: 33, y: 64, z: 1 };
+    fx.world.insert_chunk(other_pos.chunk_pos(), Chunk::filled(BlockStateId::AIR))
+        .expect("disjoint real chunk");
+    let wire_id = fx.entities.alloc_entity_id().expect("other player's wire ID");
+    let record = PlayerRecord::new(
+        Uuid::from_u128(2), "SecondFlowTester".into(), wire_id,
+        point(33.5, 64.0, 1.5), Rotation { yaw: 0.0, pitch: 0.0 }, CONN,
+    ).expect("valid second player");
+    fx.players.admit(other_player, record, fx.world.spatial_mut()).expect("real second admission");
+    let mut hooks = RecordingHooks::new(PreEventDecision::Continue, PostEventDelivery::Invoked);
+
+    // Actual structural and timer-only drop changes are not terrain writes.
+    let mut spawn = PlannedTxBuilder::new(MutationCause::Tick);
+    spawn.push(StateOp::SpawnItemDrop {
+        position: point(1.5, 64.0, 1.5), velocity: point(0.0, 0.0, 0.0),
+        item: ItemStack::new(ItemId(2), 1), pickup_delay_ticks: 10, pickup_owner: None,
+    }).unwrap();
+    assert!(matches!(FlowRunner::run(&mut fx.executor(), Ok(spawn.build()), &mut hooks), FlowOutcome::Applied(_)));
+    let key = fx.entities.iter().next().expect("real drop").key;
+    assert_eq!(fx.dispatcher.pending_dirty_chunks(), 0);
+    let mut sink = RecordingSink { ready: true, ..RecordingSink::default() };
+    fx.dispatcher.dispatch(&mut sink, 16);
+    let mut timer = PlannedTxBuilder::new(MutationCause::Tick);
+    timer.push(StateOp::TickDropTimers { entity: key, age_ticks: 1, pickup_delay_ticks: 9 }).unwrap();
+    assert!(matches!(FlowRunner::run(&mut fx.executor(), Ok(timer.build()), &mut hooks), FlowOutcome::Applied(_)));
+    assert_eq!(fx.entities.get(key).unwrap().age_ticks, 1);
+    assert_eq!(fx.dispatcher.pending_dirty_chunks(), 0);
+    assert_eq!(fx.dispatcher.pending_packet_hints(), 0);
+
+    // Seed the quarantine using the exact production isolation record
+    // procedure and a genuine prepared transaction/allocated grant. We
+    // deliberately do not manufacture a receipt or induce an owner panic.
+    let mut uncertain = block_and_item(BlockStateId::AIR);
+    uncertain.push(StateOp::DespawnEntity { entity: key }).unwrap();
+    let prepared = {
+        let mut executor = fx.executor();
+        uncertain.build().approve(PreEventDecision::Continue).unwrap()
+            .validate(&executor).unwrap().prepare_with(&mut executor).unwrap()
+    };
+    let ticket = prepared.reservations().ticket();
+    fx.dispatcher.isolate_transaction(ticket, &prepared, &arrow_game::types::Footprint::new());
+    assert!(fx.dispatcher.is_footprint_isolated(prepared.footprint()));
+    assert!(fx.dispatcher.is_player_isolated(PLAYER));
+    assert!(fx.dispatcher.is_chunk_isolated(POS.chunk_pos()));
+    assert!(fx.dispatcher.is_entity_isolated(key));
+    assert!(fx.dispatcher.has_isolated_entities());
+    assert!(!fx.dispatcher.is_player_isolated(other_player));
+    assert!(!fx.dispatcher.is_chunk_isolated(other_pos.chunk_pos()));
+
+    let mut overlap = PlannedTxBuilder::new(MutationCause::PlayerAction);
+    overlap.push(StateOp::SetBlock { pos: POS, state: STONE }).unwrap();
+    overlap.push(StateOp::SetPlayerSlot { player: PLAYER, slot: SlotIndex(0), item: Some(ItemStack::new(ItemId(1), 3)) }).unwrap();
+    overlap.push(StateOp::DespawnEntity { entity: key }).unwrap();
+    let FlowOutcome::Rejected(reject) = FlowRunner::run(&mut fx.executor(), Ok(overlap.build()), &mut hooks)
+        else { panic!("isolated owner write was allowed"); };
+    assert_eq!(reject.code, RejectCode::ReservationFailed);
+    assert_eq!(fx.world.block_state(POS), Some(BlockStateId::AIR));
+    assert!(fx.players.get(PLAYER).unwrap().inventory().slot(SlotIndex(0)).is_none());
+    assert!(fx.entities.is_alive(key));
+
+    let mut disjoint = PlannedTxBuilder::new(MutationCause::PlayerAction);
+    disjoint.push(StateOp::SetBlock { pos: other_pos, state: STONE }).unwrap();
+    let item = ItemStack::new(ItemId(1), 2);
+    disjoint.push(StateOp::SetPlayerSlot { player: other_player, slot: SlotIndex(0), item: Some(item.clone()) }).unwrap();
+    let FlowOutcome::Applied(applied) = FlowRunner::run(&mut fx.executor(), Ok(disjoint.build()), &mut hooks)
+        else { panic!("disjoint owners were globally frozen"); };
+    assert!(!fx.dispatcher.is_footprint_isolated(applied.footprint()));
+    assert_eq!(fx.world.block_state(other_pos), Some(STONE));
+    assert_eq!(fx.players.get(other_player).unwrap().inventory().slot(SlotIndex(0)), Some(&item));
+    assert_eq!(fx.dispatcher.pending_dirty_chunks(), 1);
+    assert_eq!(fx.dispatcher.pending_dirty_players(), 1);
+    assert!(fx.dispatcher.isolated_transactions().contains(&ticket));
+}

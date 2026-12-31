@@ -26,6 +26,8 @@ pub mod mutable;
 pub mod optimizable;
 pub mod prebake;
 pub mod types;
+pub mod v5_chunk_wire;
+pub use v5_chunk_wire::encode_world_chunk_with_lighting;
 pub mod worldgen;
 pub mod worldgen_dims_structures;
 pub mod worldgen_large_structures;

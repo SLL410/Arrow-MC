@@ -256,3 +256,155 @@ async fn net_v3_conn_delivery_counter_tracks_flushed_outbound() {
         assert_eq!(endpoint.delivery_counter().flushed_system_chat_count(player, generation), Some(2));
     }
 }
+
+fn play_test_channels() -> (ConnectionIo, super::listener::SocketQueues) {
+    use arrow_game::types::{ConnGen, PlayerId};
+
+    let config = ListenerConfig {
+        max_connections: 1, packet_capacity: 2, critical_capacity: 2, visual_capacity: 1,
+        negotiation_timeout: Duration::from_secs(1), compression_threshold: None, offline_login: true,
+    };
+    let permit = Arc::new(Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap());
+    let (endpoint, socket) = connection_channels(&config, permit);
+    assert!(socket.begin_play(ConnId(1), PlayerId(7), ConnGen(3)));
+    (endpoint, socket)
+}
+
+#[tokio::test]
+async fn play_keepalive_valid_response_keeps_connection_alive() {
+    use super::codec::PacketCodec;
+    use super::listener::{BoundaryCounters, KeepAliveConfig};
+    use arrow_protocol::packets::play::{PlayKeepAliveC2S, PlayKeepAliveS2C};
+    use arrow_protocol::{ClientboundPacket, PacketFramer};
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::{TcpListener, TcpStream};
+
+    let (endpoint, mut socket) = play_test_channels();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+    let (mut server, _) = listener.accept().await.unwrap();
+    let timing = KeepAliveConfig {
+        interval: Duration::from_millis(2),
+        response_timeout: Duration::from_millis(250),
+        write_timeout: Duration::from_millis(100),
+    };
+    let task = tokio::spawn(async move {
+        let (mut reader, mut writer) = server.split();
+        socket.play(&mut reader, &mut writer, &mut PacketCodec::new(), &BoundaryCounters::default(), None, timing).await
+    });
+
+    let framer = PacketFramer::new();
+    let mut codec = PacketCodec::new();
+    let first = tokio::time::timeout(Duration::from_secs(2), codec.read_raw(&mut client)).await.unwrap().unwrap();
+    assert_eq!(first.id, PlayKeepAliveS2C::PACKET_ID);
+    let mut reader = PacketReader::new(&first.payload);
+    let id = reader.read_i64().unwrap();
+    assert!(reader.is_empty());
+    let mut body = BytesMut::new();
+    PlayKeepAliveC2S { id }.encode(&mut body).unwrap();
+    let mut wire = BytesMut::new();
+    framer.encode_raw(PlayKeepAliveC2S::PACKET_ID, &body, &mut wire).unwrap();
+    client.write_all(&wire).await.unwrap();
+
+    // A valid reply leaves ordinary Play input live and is not tick ingress.
+    let ordinary = movement(0, 4.25);
+    wire.clear();
+    framer.encode_raw(ordinary.packet.id, &ordinary.packet.payload, &mut wire).unwrap();
+    client.write_all(&wire).await.unwrap();
+    let second = tokio::time::timeout(Duration::from_secs(2), codec.read_raw(&mut client)).await.unwrap().unwrap();
+    assert_eq!(second.id, PlayKeepAliveS2C::PACKET_ID);
+    let mut reader = PacketReader::new(&second.payload);
+    let second_id = reader.read_i64().unwrap();
+    assert!(reader.is_empty());
+    assert_ne!(second_id, id);
+    let received = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            match endpoint.try_recv_packet() {
+                Ok(packet) => break packet,
+                Err(crossbeam_channel::TryRecvError::Empty) => tokio::task::yield_now().await,
+                Err(error) => panic!("Play ingress closed: {error}"),
+            }
+        }
+    }).await.unwrap();
+    assert_eq!(received, ordinary);
+    assert!(endpoint.try_recv_packet().is_err());
+
+    // Replaying the previous (valid then) ID cannot acknowledge this challenge.
+    wire.clear();
+    framer.encode_raw(PlayKeepAliveC2S::PACKET_ID, &body, &mut wire).unwrap();
+    client.write_all(&wire).await.unwrap();
+    let reason = tokio::time::timeout(Duration::from_secs(2), task).await.unwrap().unwrap();
+    assert_eq!(reason, DisconnectReason::Protocol("mismatched keepalive id".into()));
+}
+
+#[tokio::test]
+async fn play_keepalive_timeout_disconnects_explicitly() {
+    use super::codec::PacketCodec;
+    use super::listener::{BoundaryCounters, KeepAliveConfig};
+    use arrow_protocol::packets::play::PlayKeepAliveS2C;
+    use arrow_protocol::{ClientboundPacket, PacketFramer};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+
+    let (endpoint, mut socket) = play_test_channels();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+    let (mut server, _) = listener.accept().await.unwrap();
+    let timing = KeepAliveConfig {
+        interval: Duration::from_millis(2),
+        response_timeout: Duration::from_millis(100),
+        write_timeout: Duration::from_millis(50),
+    };
+    let task = tokio::spawn(async move {
+        let (mut reader, mut writer) = server.split();
+        socket.play(&mut reader, &mut writer, &mut PacketCodec::new(), &BoundaryCounters::default(), None, timing).await
+    });
+
+    // The challenge is really sent, but ordinary movement is not an ACK.
+    let raw = tokio::time::timeout(Duration::from_secs(2), PacketCodec::new().read_raw(&mut client)).await.unwrap().unwrap();
+    assert_eq!(raw.id, PlayKeepAliveS2C::PACKET_ID);
+    let mut reader = PacketReader::new(&raw.payload);
+    reader.read_i64().unwrap();
+    assert!(reader.is_empty());
+    let ordinary = movement(0, 6.0);
+    let mut frame = BytesMut::new();
+    PacketFramer::new().encode_raw(ordinary.packet.id, &ordinary.packet.payload, &mut frame).unwrap();
+    client.write_all(&frame).await.unwrap();
+    let reason = tokio::time::timeout(Duration::from_secs(2), task).await.unwrap().unwrap();
+    assert_eq!(reason, DisconnectReason::Timeout("keepalive timeout".into()));
+    assert_eq!(endpoint.try_recv_packet().unwrap(), ordinary);
+    assert!(endpoint.try_recv_packet().is_err());
+    let mut byte = [0];
+    assert_eq!(tokio::time::timeout(Duration::from_secs(2), client.read(&mut byte)).await.unwrap().unwrap(), 0);
+}
+
+#[tokio::test]
+async fn play_write_timeout_disconnects_stalled_peer() {
+    use super::codec::PacketCodec;
+    use super::listener::{BoundaryCounters, KeepAliveConfig};
+    use arrow_game::types::ConnGen;
+    use arrow_protocol::NbtTag;
+    use arrow_protocol::packets::play::SystemChat;
+    use tokio::io::AsyncReadExt;
+
+    let (mut endpoint, mut socket) = play_test_channels();
+    // A real bounded async transport makes backpressure deterministic;
+    // the peer remains open and deliberately never polls reads during write.
+    let (server, mut client) = tokio::io::duplex(8);
+    let frame = endpoint.encode_play(&SystemChat { content: NbtTag::String("stalled peer".into()), overlay: false }).unwrap();
+    assert!(frame.len() > 8);
+    endpoint.try_send_critical(frame.clone(), &mut InboxMetrics::default()).unwrap();
+    let timing = KeepAliveConfig { write_timeout: Duration::from_millis(25), ..KeepAliveConfig::default() };
+    let (mut reader, mut writer) = tokio::io::split(server);
+    let reason = tokio::time::timeout(Duration::from_secs(2), socket.play(
+        &mut reader, &mut writer, &mut PacketCodec::new(), &BoundaryCounters::default(), None, timing,
+    )).await.unwrap();
+    assert_eq!(reason, DisconnectReason::Timeout("write timeout".into()));
+    assert_eq!(endpoint.delivery_counter_handle().flushed_packet_count(ConnId(1), ConnGen(3)), Some(0));
+    drop(reader);
+    drop(writer);
+    let mut partial = Vec::new();
+    tokio::time::timeout(Duration::from_secs(2), client.read_to_end(&mut partial)).await.unwrap().unwrap();
+    assert!(!partial.is_empty() && partial.len() < frame.len());
+    assert_eq!(partial, frame.as_bytes()[..partial.len()]);
+}

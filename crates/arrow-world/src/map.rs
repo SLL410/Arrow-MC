@@ -815,7 +815,7 @@ pub fn build_demo_courtyard_with_biome(
         &[("type", "top")],
     );
 
-    // 4. North Shaded Alcove (x in -4..=4, z in -11..=-7): roofed skylight occlusion + lanterns/chains/campfire.
+    // 4. North Shaded Alcove (x in -4..=4, z in -11..=-7): roofed skylight occlusion + hanging/standing lanterns and chains.
     for x in -4..=4 {
         for z in -11..=-7 {
             set_world(&mut chunks, x, 69, z, "minecraft:stone_bricks", &[]);
@@ -833,7 +833,7 @@ pub fn build_demo_courtyard_with_biome(
             set_world(&mut chunks, x, y, -11, "minecraft:stone_bricks", &[]);
         }
     }
-    // Hanging lantern on iron chain from the alcove ceiling + standing soul lantern + lit campfire.
+    // Hanging lantern on iron chain from the alcove ceiling + standing soul lantern + standing lantern.
     set_world(
         &mut chunks,
         -2,
@@ -863,8 +863,8 @@ pub fn build_demo_courtyard_with_biome(
         0,
         65,
         -9,
-        "minecraft:campfire",
-        &[("lit", "true"), ("facing", "south")],
+        "minecraft:lantern",
+        &[("hanging", "false")],
     );
 
     // 5. West Collision Showcase: Mud (14/16), Snow layers (1..=8), Wall, Fence, Door.

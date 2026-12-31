@@ -218,6 +218,7 @@ impl PreparedWorldAndSpatial<'_> {
         }
         for (pos, rev) in self.revisions {
             self.world.chunks.get_mut(&pos).expect("prepared loaded chunk").revision = rev;
+            self.world.refresh_chunk_watchers(pos);
         }
         self.world.revision = self.world_revision;
         self.spatial.install(&mut self.world.spatial);

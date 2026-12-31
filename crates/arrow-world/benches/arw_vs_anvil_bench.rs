@@ -152,7 +152,7 @@ pub struct RawInventory{pub fence:StorageFence,pub source_generation:u128,pub co
 fn raw_equal(mut a:RawInventory,mut b:RawInventory,af:StorageFence,bf:StorageFence)->BenchResult<bool>{
     if !a.complete||!b.complete||a.fence!=af||b.fence!=bf||a.source_generation!=af.generation||
         b.source_generation!=af.generation{return Err(E::Stale);}
-    fn sort(v:&mut Vec<RawMember>)->BenchResult<()>{if v.is_empty()||v.len()>512{return Err(E::Budget);}
+    fn sort(v:&mut [RawMember])->BenchResult<()>{if v.is_empty()||v.len()>512{return Err(E::Budget);}
         let mut n=0u64;for m in v.iter(){if m.key.is_empty()||m.key.len()>512{return Err(E::Invalid);}
             n=n.checked_add(m.bytes.len() as u64).ok_or(E::Budget)?;}if n>MAX_RAW_COMPARE{return Err(E::Budget);}
         v.sort_by(|a,b|a.key.cmp(&b.key));if v.windows(2).any(|w|w[0].key==w[1].key){return Err(E::Parity);}Ok(())}
@@ -222,7 +222,7 @@ fn timed_load<H:NativeBench>(h:&mut H,a:&Artifact<H::Handle>,c:&Chunk,mode:Cache
 struct Stats{n:usize,p50:f64,p95:f64,p99:f64,physical_bytes:Option<u64>}
 fn stats(v:&[Sample])->Option<Stats>{
     if v.is_empty(){return None;}let mut t:Vec<_>=v.iter().map(|s|s.ns).collect();t.sort_unstable();
-    let p=|n:usize|t[((n*t.len()+99)/100).max(1)-1] as f64/1000.;
+    let p=|n:usize|t[(n*t.len()).div_ceil(100).max(1)-1] as f64/1000.;
     let physical_bytes=v.iter().try_fold(0u64,|a,x|a.checked_add(x.physical?));
     Some(Stats{n:v.len(),p50:p(50),p95:p(95),p99:p(99),physical_bytes})
 }
@@ -308,8 +308,8 @@ fn sha256(input:&[u8])->[u8;32]{
         0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,
         0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2];
     let mut h=[0x6a09e667u32,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19];
-    fn block(h:&mut[u32;8],x:&[u8],k:&[u32;64]){
-        let mut w=[0u32;64];for i in 0..16{let j=i*4;w[i]=u32::from_be_bytes([x[j],x[j+1],x[j+2],x[j+3]]);}
+    fn block(h:&mut[u32;8],x:&[u8;64],k:&[u32;64]){
+        let mut w=[0u32;64];for(word,bytes)in w[..16].iter_mut().zip(x.as_chunks::<4>().0){*word=u32::from_be_bytes(*bytes);}
         for i in 16..64{let a=w[i-15];let b=w[i-2];
             let s0=a.rotate_right(7)^a.rotate_right(18)^(a>>3);let s1=b.rotate_right(17)^b.rotate_right(19)^(b>>10);
             w[i]=w[i-16].wrapping_add(s0).wrapping_add(w[i-7]).wrapping_add(s1);}
@@ -320,10 +320,10 @@ fn sha256(input:&[u8])->[u8;32]{
             z=g;g=f;f=e;e=d.wrapping_add(t1);d=c;c=b;b=a;a=t1.wrapping_add(t2);}
         for(i,x)in [a,b,c,d,e,f,g,z].into_iter().enumerate(){h[i]=h[i].wrapping_add(x);}
     }
-    let mut blocks=input.chunks_exact(64);for x in &mut blocks{block(&mut h,x,&K);}
-    let r=blocks.remainder();let mut tail=[0u8;128];tail[..r.len()].copy_from_slice(r);tail[r.len()]=0x80;
+    let(blocks,r)=input.as_chunks::<64>();for x in blocks{block(&mut h,x,&K);}
+    let mut tail=[0u8;128];tail[..r.len()].copy_from_slice(r);tail[r.len()]=0x80;
     let end=if r.len()<56{64}else{128};tail[end-8..end].copy_from_slice(&(input.len() as u64).wrapping_mul(8).to_be_bytes());
-    for x in tail[..end].chunks_exact(64){block(&mut h,x,&K);}
+    for x in tail[..end].as_chunks::<64>().0{block(&mut h,x,&K);}
     let mut out=[0;32];for(i,x)in h.into_iter().enumerate(){out[i*4..i*4+4].copy_from_slice(&x.to_be_bytes());}out
 }
 

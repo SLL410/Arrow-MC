@@ -42,7 +42,7 @@ impl PreconditionVerifier for BlockBackend {
             | Precondition::EntityAlive { .. } | Precondition::DropStackIs { .. }
             | Precondition::MiningSessionIs { .. } | Precondition::PlayerAbilitiesAre { .. }
             | Precondition::PlayerCursorIs { .. } | Precondition::ContainerRevIs { .. }
-            | Precondition::ContainerSlotIs { .. } => false,
+            | Precondition::ContainerSlotIs { .. } | Precondition::BlockEntityFieldIs { .. } => false,
         }
     }
 }
@@ -87,7 +87,8 @@ impl TransactionBackend for BlockBackend {
                 | StateOp::ClearMining { .. } | StateOp::SelectPlayerHotbar { .. }
                 | StateOp::SetPlayerCursor { .. } | StateOp::TickDropTimers { .. }
                 | StateOp::SetContainerSlot { .. } | StateOp::SetBlockEntityField { .. }
-                | StateOp::PlaceBlockEntity { .. } | StateOp::SetDropMotion { .. } => {
+                | StateOp::PlaceBlockEntity { .. } | StateOp::UpdateBlockEntityState { .. }
+                | StateOp::RemoveBlockEntity { .. } | StateOp::SetDropMotion { .. } => {
                     return BackendOutcome::Rejected(Reject::new(RejectCode::BackendRejected, "not a block transaction", None));
                 }
             }

@@ -33,6 +33,7 @@ impl ConnectionLifecycle {
             mining_acks: BTreeMap::new(),
             block_corrections: BTreeMap::new(),
             chunk_views: BTreeMap::new(),
+            initial_play_cache: None,
             load_by_uuid: BTreeMap::new(),
             closing: VecDeque::new(),
             closing_scheduled: BTreeMap::new(),

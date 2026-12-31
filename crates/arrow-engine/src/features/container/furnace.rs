@@ -1,18 +1,24 @@
-//! Immutable rules fed by the official startup asset owner. On bc2f42b
-//! OfficialData does not yet expose smelting recipes or resolved cooking
-//! time/speed providers. No runtime asset extraction or guessed recipe exists.
+//! Pure furnace planning against startup-verified official data.
+//! Retain the manually supplied table adapter for compatibility, but the
+//! official entrypoints use the authoritative immutable resolver directly.
 use super::{
     BoundContainer, ContainerFeatureError, ContainerProposal, OfficialData, StoredContainer,
-    WorldState, bind_storage, block_at, capture, effective_max_stack, player_view,
+    OfficialDataFurnaceRules, WorldState, bind_storage, block_at, capture,
+    effective_max_stack, player_view, stored_container_from_world,
+};
+use crate::{
+    features::inventory::menu::within_reach,
+    state::player::PlayerStore,
 };
 use arrow_game::{
+    change::{MutationCause, PlannedTx, PlannedTxBuilder, Precondition, Reject, RejectCode, ResyncHint, StateOp},
     container::{
-        ContainerItemRead, ContainerPlanError, ContainerTransferPlan, FURNACE_CAPACITY, FurnaceClickSlot,
+        ContainerItemRead, ContainerPlanError, ContainerTarget, ContainerTransferPlan, FURNACE_CAPACITY, FURNACE_INPUT, FURNACE_OUTPUT, FurnaceClickSlot,
         FurnaceFuel, FurnaceRecipe, FurnaceRuleResolver, FurnaceTickPlan, FurnaceTickState,
         plan_furnace_slot_click, plan_furnace_tick,
     },
-    item::{InventoryBox, ItemComponents, ItemStack},
-    types::{BlockPos, ItemId},
+    item::{InventoryBox, InventoryRead, ItemComponents, ItemStack, SlotIndex},
+    types::{BlockEntityGen, BlockPos, ConnGen, GameMode, ItemId, PlayerId},
 };
 use std::collections::BTreeMap;
 
@@ -199,7 +205,7 @@ pub(super) fn furnace_at<'a>(
     lookup: &impl Fn(&'a WorldState, BlockPos) -> Option<StoredContainer<'a>>,
 ) -> Result<BoundContainer<'a>, ContainerFeatureError> {
     let (state, name) = block_at(world, official, pos)?;
-    // The current table is specifically ordinary smelting, not blasting/smoking.
+    // These rules are specifically ordinary smelting, not blasting/smoking.
     if name != "minecraft:furnace" { return Err(ContainerFeatureError::UnsupportedContainer(pos)); }
     bind_storage(world, official, lookup, pos, state, FURNACE_CAPACITY)
 }
@@ -216,7 +222,16 @@ pub fn plan_furnace_click<'a>(
     lookup: &impl Fn(&'a WorldState, BlockPos) -> Option<StoredContainer<'a>>,
     player: &InventoryBox, click: FurnaceClick, rules: &OfficialFurnaceRules<'_, '_>,
 ) -> Result<ContainerProposal<ContainerTransferPlan>, ContainerFeatureError> {
-    let furnace = furnace_at(world, rules.official(), pos, lookup)?;
+    plan_click(world, pos, lookup, player, click, rules.official(), rules)
+}
+
+fn plan_click<'a>(
+    world: &'a WorldState, pos: BlockPos,
+    lookup: &impl Fn(&'a WorldState, BlockPos) -> Option<StoredContainer<'a>>,
+    player: &InventoryBox, click: FurnaceClick, official: &OfficialData,
+    rules: &impl FurnaceRuleResolver,
+) -> Result<ContainerProposal<ContainerTransferPlan>, ContainerFeatureError> {
+    let furnace = furnace_at(world, official, pos, lookup)?;
     let plan = plan_furnace_slot_click(furnace.view(), player_view(player), click.source, click.destination, click.count, rules)?;
     let (block_fences, slot_preimages) = capture(&plan, &[&furnace], Some(player))?;
     Ok(ContainerProposal { plan, block_fences, slot_preimages })
@@ -227,8 +242,136 @@ pub fn plan_furnace_update<'a>(
     lookup: &impl Fn(&'a WorldState, BlockPos) -> Option<StoredContainer<'a>>,
     timers: FurnaceTickState, rules: &OfficialFurnaceRules<'_, '_>,
 ) -> Result<ContainerProposal<FurnaceTickPlan>, ContainerFeatureError> {
-    let furnace = furnace_at(world, rules.official(), pos, lookup)?;
+    plan_update(world, pos, lookup, timers, rules.official(), rules)
+}
+
+fn plan_update<'a>(
+    world: &'a WorldState, pos: BlockPos,
+    lookup: &impl Fn(&'a WorldState, BlockPos) -> Option<StoredContainer<'a>>,
+    timers: FurnaceTickState, official: &OfficialData, rules: &impl FurnaceRuleResolver,
+) -> Result<ContainerProposal<FurnaceTickPlan>, ContainerFeatureError> {
+    let furnace = furnace_at(world, official, pos, lookup)?;
     let plan = plan_furnace_tick(furnace.view(), timers, rules)?;
     let (block_fences, slot_preimages) = capture(&plan.transfer, &[&furnace], None)?;
     Ok(ContainerProposal { plan, block_fences, slot_preimages })
+}
+
+/// The synchronous menu owner must first authorize the exact active
+/// window/state and retain the furnace BE generation from menu admission.
+/// This token carries that expected identity, not evidence of authorization.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FurnaceClickActor {
+    pub player: PlayerId,
+    pub generation: ConnGen,
+    pub block_entity_generation: BlockEntityGen,
+}
+
+/// Plan an authorized explicit slot transfer in one ChangeTx. Read both
+/// inventories and official rules directly from their owners. The caller
+/// must validate its menu preimage and execute synchronously through the
+/// genuine flow owner; only a sealed applied receipt permits publication.
+/// No cursor or menu admission is implied. Until the timer/recipe-use/XP
+/// owners are wired, reject transfers that need those atomic side effects.
+pub fn plan_furnace_click_official(
+    world: &WorldState, official: &OfficialData, players: &PlayerStore,
+    pos: BlockPos, actor: FurnaceClickActor, click: FurnaceClick,
+) -> Result<PlannedTx, Reject> {
+    let player = actor.player;
+    let resync = ResyncHint::Batch(vec![ResyncHint::PlayerInventory(player), ResyncHint::Block(pos)]);
+    let reject = |code, message| Reject::new(code, message, Some(resync.clone()));
+    let record = players.get(player).filter(|record| record.conn_gen() == actor.generation)
+        .ok_or_else(|| reject(RejectCode::StalePrecondition, "stale furnace click actor"))?;
+    if record.mode() == GameMode::Spectator || !within_reach(record.position(), pos, None) {
+        return Err(reject(RejectCode::PermissionDenied, "furnace click actor not permitted"));
+    }
+    // furnace_at admits only minecraft:furnace. The verified startup
+    // fast_cooking predicate matches exclusively blast_furnace and smoker.
+    let rules = OfficialDataFurnaceRules::new(official, false);
+    let inventory = record.inventory();
+    let proposal = plan_click(world, pos, &stored_container_from_world, inventory, click, official, &rules)
+        .map_err(|error| Reject::new(RejectCode::InvalidInput, error.to_string(), Some(resync.clone())))?;
+    let [fence] = proposal.block_fences.as_slice() else {
+        return Err(reject(RejectCode::InternalInvariant, "furnace proposal has invalid owner fences"));
+    };
+    if fence.generation != actor.block_entity_generation {
+        return Err(reject(RejectCode::StalePrecondition, "stale furnace block entity"));
+    }
+    for write in &proposal.plan.writes {
+        if write.container_id != ContainerTarget::Container(pos) { continue; }
+        match write.slot_index {
+            FURNACE_INPUT => {
+                // Pinned 26.3 setItem: slot 0 identity/emptiness changes
+                // reset cookingTimer and recompute cookingTotalTime. The
+                // existing field operation has no exact timer CAS.
+                let before = proposal.slot_preimages.iter()
+                    .find(|preimage| preimage.target == write.container_id && preimage.index == FURNACE_INPUT)
+                    .ok_or_else(|| reject(RejectCode::InternalInvariant, "missing furnace input preimage"))?;
+                if !before.stack.as_ref().zip(write.new_stack.as_ref())
+                    .is_some_and(|(old, new)| old.can_stack_with(new))
+                {
+                    return Err(reject(RejectCode::RuleViolation, "furnace input change requires atomic timer reset"));
+                }
+            }
+            FURNACE_OUTPUT => {
+                // Player output extraction must award recipe-use/XP before
+                // clearing RecipesUsed. The current ChangeTx lacks this owner.
+                return Err(reject(RejectCode::RuleViolation, "furnace output extraction requires recipe-use and XP owner"));
+            }
+            _ => {}
+        }
+    }
+    let mut tx = PlannedTxBuilder::new(MutationCause::PlayerAction);
+    tx.resync(resync.clone())
+        .require(Precondition::ConnGenIs { player, expected: actor.generation })
+        .require(Precondition::InventoryRevIs { player, expected: inventory.revision() })
+        .require(Precondition::BlockStateIs { pos, expected: fence.state })
+        .require(Precondition::BlockEntityGenIs { pos, expected: fence.generation })
+        .require(Precondition::ContainerRevIs { pos, expected: fence.container_rev });
+    // InventoryRevIs fences all actual player slots captured by this plan;
+    // ContainerSlotIs additionally checks each touched furnace slot exactly.
+    for preimage in proposal.slot_preimages {
+        match preimage.target {
+            ContainerTarget::Container(target) if target == pos => {
+                tx.require(Precondition::ContainerSlotIs { pos, slot: preimage.index, expected: preimage.stack });
+            }
+            ContainerTarget::PlayerMain => {
+                let slot = u8::try_from(preimage.index).ok().filter(|&index| index < 36).map(SlotIndex)
+                    .ok_or_else(|| reject(RejectCode::InternalInvariant, "invalid furnace player-slot preimage"))?;
+                if inventory.slot(slot) != preimage.stack.as_ref() {
+                    return Err(reject(RejectCode::InternalInvariant, "mismatched furnace player-slot preimage"));
+                }
+            }
+            _ => return Err(reject(RejectCode::InternalInvariant, "invalid furnace slot owner")),
+        }
+    }
+    for write in proposal.plan.writes {
+        let op = match write.container_id {
+            ContainerTarget::Container(target) if target == pos => StateOp::SetContainerSlot {
+                pos, slot: write.slot_index, item: write.new_stack,
+            },
+            ContainerTarget::PlayerMain => {
+                let slot = u8::try_from(write.slot_index).ok().filter(|&index| index < 36).map(SlotIndex)
+                    .ok_or_else(|| reject(RejectCode::InternalInvariant, "invalid furnace player slot"))?;
+                StateOp::SetPlayerSlot { player, slot, item: write.new_stack }
+            }
+            _ => return Err(reject(RejectCode::InternalInvariant, "invalid furnace write owner")),
+        };
+        tx.push(op)?;
+    }
+    Ok(tx.build())
+}
+
+/// Resolve an ordinary-speed furnace tick against actual world storage and
+/// the authoritative recipes/fuels, preserving the supplied owner's timing
+/// preimage. This is a pure proposal, NOT permission to write its timers:
+/// the current ChangeTx needs exact timer metadata fencing and a same-BE
+/// LIT state transition before the tick can be committed safely.
+pub fn plan_furnace_tick_official(
+    world: &WorldState, pos: BlockPos, official: &OfficialData,
+    timers: FurnaceTickState,
+) -> Result<ContainerProposal<FurnaceTickPlan>, ContainerFeatureError> {
+    // furnace_at admits only minecraft:furnace. The verified startup
+    // fast_cooking predicate matches exclusively blast_furnace and smoker.
+    let rules = OfficialDataFurnaceRules::new(official, false);
+    plan_update(world, pos, &stored_container_from_world, timers, official, &rules)
 }

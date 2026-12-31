@@ -14,11 +14,6 @@ use arrow_world::{
 use sha2::{Digest, Sha256};
 use crate::official::OfficialData;
 
-// Same pinned blocks.json lineage that OfficialData::load verifies. The
-// region-local palette may grow; the ARWWAL02 manifest binds this global ID
-// schema, not a hash of the mutable archive names or dictionary header.
-const BLOCKS_SHA: &str = "7a0de8aaf7b04d00c40b8ffdc4cfe75184cff2e821d336a020573201867105a4";
-
 #[derive(Clone)]
 enum Codec {
     Ordinary(Arc<dyn StreamCompressor>),
@@ -110,13 +105,15 @@ impl ArwV2RegionStore {
         Self::with_codec(official, schema, Codec::Dictionary(compressor))
     }
     fn with_codec(official: Arc<OfficialData>, schema: WalSchemaBinding, codec: Codec) -> WalResult<Self> {
-        if schema.data_version != DATA_VERSION_26_3 as u32 || hex::encode(schema.palette_hash) != BLOCKS_SHA {
+        // Bind to the exact blocks.json bytes verified by OfficialData::load,
+        // not the mutable archive-local palette or dictionary header.
+        if schema.data_version != DATA_VERSION_26_3 as u32 || schema.palette_hash != official.blocks_report_sha256() {
             return Err(invalid("ARWWAL02 official schema lineage mismatch"));
         }
         Ok(Self { official, schema, codec })
     }
     pub fn schema_binding(&self) -> WalSchemaBinding { self.schema }
-    fn state_name(&self, id: u32) -> WalResult<String> {
+    pub(crate) fn state_name(&self, id: u32) -> WalResult<String> {
         let state = BlockStateId(id);
         let block = self.official.block_id(state).ok_or(invalid("unregistered block state"))?;
         let mut name = self.official.block_name(block).ok_or(invalid("unregistered block"))?.to_owned();

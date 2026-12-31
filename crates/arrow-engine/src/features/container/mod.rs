@@ -10,8 +10,9 @@ mod hopper;
 pub use bridge::{OfficialDataFurnaceRules, official_menu_type_id, stored_container_from_world};
 pub use chest::{ChestSelection, discover_chest};
 pub use furnace::{
-    FurnaceClick, FurnaceRecipeTable, NamedCompletion, NamedFuel, NamedRecipe, NamedStack,
-    OfficialFurnaceRules, plan_furnace_click, plan_furnace_update,
+    FurnaceClick, FurnaceClickActor, FurnaceRecipeTable, NamedCompletion, NamedFuel, NamedRecipe, NamedStack,
+    OfficialFurnaceRules, plan_furnace_click, plan_furnace_click_official, plan_furnace_update,
+    plan_furnace_tick_official,
 };
 pub use hopper::{HopperFacing, HopperOrientation, read_hopper_orientation, plan_hopper_pull, plan_hopper_push};
 

@@ -22,7 +22,7 @@ use super::{WireError, ChunkView, chunk_of, critical, DeliveryObservations};
 use super::outbound::enqueue_actual_frames;
 use super::super::{EngineState, PRIMARY_WORLD};
 use super::super::startup::InitialChunkFrames;
-use super::super::ingress::{ConnectionLifecycle, LifecyclePhase};
+use super::super::ingress::{ConnectionLifecycle, InitialPlayCache, LifecyclePhase};
 
 pub(in crate::engine) fn game_mode_id(mode: GameMode) -> u8 {
     match mode {
@@ -86,15 +86,44 @@ struct InitialFrameContext<'a> {
     compression: Option<usize>,
     teleport_id: i32,
     content: &'a ContainerSetContent,
-    hashed_seed: &'a mut Option<i64>,
+    cache: &'a mut Option<InitialPlayCache>,
 }
 
-/// Shared immutable configuration and a local, lazily computed seed hash
-/// for this one login delivery batch. No process-global or cross-tick state.
-struct InitialPlayBatch<'a> {
-    config: &'a EngineConfig,
-    official: &'a OfficialData,
-    hashed_seed: Option<i64>,
+/// Lazily replace the sole owner-local entry only when the actual immutable
+/// seed, wire view radius, or negotiated compression profile changes.
+fn cached_initial_frames<'a>(
+    cache: &'a mut Option<InitialPlayCache>,
+    config: &EngineConfig,
+    compression: Option<usize>,
+) -> Result<&'a InitialPlayCache, WireError> {
+    if cache.as_ref().is_none_or(|entry| {
+        entry.world_seed != config.world_seed
+            || entry.view_distance != config.view_distance
+            || entry.compression != compression
+    }) {
+        let digest = Sha256::digest(config.world_seed.to_le_bytes());
+        let hashed_seed = i64::from_le_bytes(digest[..8].try_into()
+            .map_err(|_| WireError::Unavailable("seed digest width"))?);
+        let mut framer = PacketFramer::new();
+        framer.set_compression_threshold(compression);
+        let radius = framer.encode_to_encoded(
+            &arrow_protocol::packets::play_s2c_world_blocks::SetChunkCacheRadius {
+                radius: i32::from(config.view_distance),
+            },
+        )?;
+        let game_event = framer.encode_to_encoded(&GameEvent::start_waiting_for_chunks())?;
+        let chunk_batch_start = framer.encode_to_encoded(&ChunkBatchStart)?;
+        *cache = Some(InitialPlayCache {
+            world_seed: config.world_seed,
+            view_distance: config.view_distance,
+            compression,
+            hashed_seed,
+            radius,
+            game_event,
+            chunk_batch_start,
+        });
+    }
+    cache.as_ref().ok_or(WireError::Unavailable("initial Play cache"))
 }
 
 fn initial_frames(
@@ -105,20 +134,12 @@ fn initial_frames(
     current: &PlayerRecord,
     context: InitialFrameContext<'_>,
 ) -> Result<(Vec<OutboundFrame>, BTreeSet<ChunkPos>), WireError> {
-    let InitialFrameContext { compression, teleport_id, content, hashed_seed } = context;
+    let InitialFrameContext { compression, teleport_id, content, cache } = context;
     let dimension = Identifier::parse(PRIMARY_WORLD)?;
     let dimension_type = official.dimension_type_by_name(PRIMARY_WORLD)
         .ok_or(WireError::Unavailable("official overworld dimension type"))?;
-    let hashed_seed = match *hashed_seed {
-        Some(seed) => seed,
-        None => {
-            let digest = Sha256::digest(config.world_seed.to_le_bytes());
-            let seed = i64::from_le_bytes(digest[..8].try_into()
-                .map_err(|_| WireError::Unavailable("seed digest width"))?);
-            *hashed_seed = Some(seed);
-            seed
-        }
-    };
+    let cached = cached_initial_frames(cache, config, compression)?;
+    let hashed_seed = cached.hashed_seed;
     let view = i32::from(config.view_distance);
     let login = PlayLogin {
         entity_id: i32::try_from(current.entity_id().0)
@@ -150,12 +171,12 @@ fn initial_frames(
     let mut frames = Vec::new();
     critical(&framer, &mut frames, &login)?;
     critical(&framer, &mut frames, &SetChunkCacheCenter { chunk_x: center.x, chunk_z: center.z })?;
-    critical(&framer, &mut frames, &arrow_protocol::packets::play_s2c_world_blocks::SetChunkCacheRadius { radius: view })?;
+    frames.push(OutboundFrame::Critical(cached.radius.clone()));
     critical(&framer, &mut frames, &abilities(current))?;
     critical(&framer, &mut frames, content)?;
     critical(&framer, &mut frames, &SetHeldSlot { slot: i32::from(current.inventory().held_slot().0) })?;
-    critical(&framer, &mut frames, &GameEvent::start_waiting_for_chunks())?;
-    critical(&framer, &mut frames, &ChunkBatchStart)?;
+    frames.push(OutboundFrame::Critical(cached.game_event.clone()));
+    frames.push(OutboundFrame::Critical(cached.chunk_batch_start.clone()));
     let mut size = 0_i32;
     let mut visible = BTreeSet::new();
     // Send only the immediate feet-centered 3x3 before the teleport.
@@ -198,9 +219,8 @@ impl ConnectionLifecycle {
             matches!(entry.phase, LifecyclePhase::ConfigComplete { initial_teleport: None, .. }).then_some(conn)
         }).collect::<Vec<_>>();
         let mut delivery = InitialPlayDelivery::default();
-        let mut batch = InitialPlayBatch { config, official, hashed_seed: None };
         for conn in ids {
-            match self.send_one_initial_play(conn, &mut batch, state, chunks, metrics) {
+            match self.send_one_initial_play(conn, config, official, state, chunks, metrics) {
                 Ok(Some(report)) => delivery.reports.push(report),
                 Ok(None) => {}
                 Err(error) => delivery.faults.push((conn, error)),
@@ -212,13 +232,12 @@ impl ConnectionLifecycle {
     fn send_one_initial_play(
         &mut self,
         conn: ConnId,
-        batch: &mut InitialPlayBatch<'_>,
+        config: &EngineConfig,
+        official: &OfficialData,
         state: &EngineState,
         chunks: &InitialChunkFrames,
         metrics: &mut InboxMetrics,
     ) -> Result<Option<DeliveryObservations>, WireError> {
-        let config = batch.config;
-        let official = batch.official;
         let entry = self.entries.get_mut(&conn).ok_or(WireError::Unavailable("initial connection"))?;
         let LifecyclePhase::ConfigComplete { session, initial_teleport, information } = &mut entry.phase else {
             return Err(WireError::Unavailable("initial connection phase"));
@@ -244,7 +263,8 @@ impl ConnectionLifecycle {
         let io = self.endpoints.get_mut(&conn).ok_or(WireError::Unavailable("initial socket"))?;
         let teleport = io.next_teleport_id().ok_or(WireError::Unavailable("teleport ID exhausted"))?;
         let (frames, visible) = initial_frames(config, official, state, chunks, player, InitialFrameContext {
-            compression: entry.compression, teleport_id: teleport, content: &content, hashed_seed: &mut batch.hashed_seed,
+            compression: entry.compression, teleport_id: teleport, content: &content,
+            cache: &mut self.initial_play_cache,
         })?;
         let recipient = Recipient {
             player: session.player, conn_gen: session.generation,

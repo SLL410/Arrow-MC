@@ -18,6 +18,7 @@ pub enum MutationCause {
 pub enum Precondition {
     BlockStateIs { pos: BlockPos, expected: BlockStateId },
     BlockEntityGenIs { pos: BlockPos, expected: BlockEntityGen },
+    BlockEntityFieldIs { pos: BlockPos, key: String, expected: Option<TypedNbtValue> },
     ContainerRevIs { pos: BlockPos, expected: u64 },
     ContainerSlotIs { pos: BlockPos, slot: usize, expected: Option<ItemStack> },
     InventoryRevIs { player: PlayerId, expected: InventoryRev },
@@ -34,6 +35,7 @@ impl Precondition {
     pub(super) fn record(&self, footprint: &mut Footprint) {
         match self {
             Self::BlockStateIs { pos, .. } | Self::BlockEntityGenIs { pos, .. }
+            | Self::BlockEntityFieldIs { pos, .. }
             | Self::ContainerRevIs { pos, .. } | Self::ContainerSlotIs { pos, .. } => footprint.record_block(*pos),
             Self::InventoryRevIs { player, .. } | Self::ToolEpochIs { player, .. }
             | Self::ConnGenIs { player, .. } | Self::MiningSessionIs { player, .. }
@@ -52,6 +54,10 @@ pub enum StateOp {
         pos: BlockPos, state: BlockStateId, kind: String,
         container_capacity: Option<usize>, nbt: TypedNbtCompound,
     },
+    /// Change a registered BE block state without replacing its owner.
+    UpdateBlockEntityState { pos: BlockPos, state: BlockStateId },
+    /// Remove the owner and replace its block in the same staged commit.
+    RemoveBlockEntity { pos: BlockPos, new_state: BlockStateId },
     SetPlayerSlot { player: PlayerId, slot: SlotIndex, item: Option<ItemStack> },
     SelectPlayerHotbar { player: PlayerId, slot: u8 },
     SetPlayerCursor { player: PlayerId, item: Option<ItemStack> },
@@ -88,7 +94,8 @@ impl StateOp {
     pub fn fits_footprint(&self, footprint: &Footprint) -> bool {
         match self {
             Self::SetBlock { pos, .. } | Self::SetContainerSlot { pos, .. }
-            | Self::SetBlockEntityField { pos, .. } | Self::PlaceBlockEntity { pos, .. } => {
+            | Self::SetBlockEntityField { pos, .. } | Self::PlaceBlockEntity { pos, .. }
+            | Self::UpdateBlockEntityState { pos, .. } | Self::RemoveBlockEntity { pos, .. } => {
                 footprint.contains_block(*pos) && footprint.contains_chunk(pos.chunk_pos())
             }
             Self::SetPlayerSlot { player, .. } | Self::DamagePlayerHeldTool { player, .. }
@@ -116,7 +123,8 @@ impl StateOp {
     }
     pub(super) fn record(&self, footprint: &mut Footprint, work: &mut PostCommitWork, neighbor_sources: &mut BTreeSet<BlockPos>) -> Result<(), Reject> {
         match self {
-            Self::SetBlock { pos, .. } => {
+            Self::SetBlock { pos, .. } | Self::UpdateBlockEntityState { pos, .. }
+            | Self::RemoveBlockEntity { pos, .. } => {
                 footprint.record_block(*pos);
                 work.dirty_chunks.insert(pos.chunk_pos());
                 // One queue job per changed source; the executor expands its neighbors.

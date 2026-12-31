@@ -10,7 +10,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use arrow_game::types::{ConnGen, PlayerId};
-use arrow_protocol::packets::config::ClientInformation;
+use arrow_protocol::{EncodedPacket, packets::config::ClientInformation};
 use tokio::sync::oneshot;
 use uuid::Uuid;
 
@@ -57,6 +57,18 @@ pub(super) struct ConnectionEntry {
     pub(super) phase: LifecyclePhase,
 }
 
+/// One immutable initial-Play encoding profile for the lifetime of this
+/// connection owner. Every cached byte depends only on this key.
+pub(super) struct InitialPlayCache {
+    pub(super) world_seed: i64,
+    pub(super) view_distance: u8,
+    pub(super) compression: Option<usize>,
+    pub(super) hashed_seed: i64,
+    pub(super) radius: EncodedPacket,
+    pub(super) game_event: EncodedPacket,
+    pub(super) chunk_batch_start: EncodedPacket,
+}
+
 /// Sole owner of actual connection endpoints, active identity mapping, and
 /// pending disk-load correlation. No gameplay/player fields are duplicated.
 /// ConfigComplete is deliberately not Ready: actual initial wire publication
@@ -71,6 +83,7 @@ pub(super) struct ConnectionLifecycle {
     pub(super) mining_acks: BTreeMap<ConnId, (Recipient, i32)>,
     pub(super) block_corrections: BTreeMap<(PlayerId, ConnGen, arrow_game::types::BlockPos), arrow_game::types::BlockStateId>,
     pub(super) chunk_views: BTreeMap<(PlayerId, ConnGen), super::delivery::ChunkView>,
+    pub(super) initial_play_cache: Option<InitialPlayCache>,
     load_by_uuid: BTreeMap<Uuid, ConnId>,
     closing: VecDeque<AdmittedSession>,
     closing_scheduled: BTreeMap<(PlayerId, ConnGen), u64>,

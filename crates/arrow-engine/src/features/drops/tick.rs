@@ -11,7 +11,7 @@ use arrow_game::item::InventoryRead;
 use arrow_world::collision::WorldAabb;
 use glam::DVec3;
 use crate::features::inventory::{ItemWireError, effective_max_stack, game_to_wire_stack};
-use crate::flow::{CommitExecutor, FlowOutcome, FlowReadView, FlowRunner, PostEventHook, PreEventHook};
+use crate::flow::{CommitExecutor, FlowApplied, FlowOutcome, FlowReadView, FlowRunner, PostEventHook, PreEventHook};
 use crate::official::OfficialData;
 use crate::publish::{
     PublishError, PublishReport, PublishSink, Recipient, RecipientRead, SpatialPublishStats,
@@ -320,6 +320,7 @@ pub enum DropTickInterruption {
     Plan(Reject),
     Spatial(SpatialError),
     InvalidCommittedPickup,
+    InvalidCommittedTimer,
 }
 
 #[must_use = "account for isolated drops, interruptions, rejected pickups and publication results"]
@@ -332,10 +333,13 @@ pub struct DropTickReport {
     pub merges: usize,
     pub pickups: usize,
     pub items_picked_up: u64,
-    /// Distinct drop keys whose actual item conversion failed in this tick.
+    /// Distinct drop keys isolated by conversion or a local timer rejection.
     pub skipped_invalid_drops: u64,
     /// First conversion failure per key. The other drops remain eligible.
     pub invalid_drop_errors: BTreeMap<EntityKey, ItemWireError>,
+    /// First actual local timer rejection per key. Never includes an
+    /// uncertain or already-applied transaction.
+    pub isolated_drop_rejections: BTreeMap<EntityKey, Reject>,
     pub rejected_pickups: Vec<Reject>,
     pub pickup_publications: Vec<Result<PublishReport, PublishError>>,
     /// Actual recipient-specific framing failures discovered before enqueue.
@@ -352,35 +356,106 @@ impl DropTickReport {
         self.expired > 0 || self.merges > 0 || self.pickups > 0
     }
 
+    fn is_isolated(&self, key: EntityKey) -> bool {
+        self.invalid_drop_errors.contains_key(&key) || self.isolated_drop_rejections.contains_key(&key)
+    }
+
     fn isolate_invalid_drop(&mut self, key: EntityKey, error: ItemWireError) {
+        let first = !self.is_isolated(key);
         if let std::collections::btree_map::Entry::Vacant(entry) =
             self.invalid_drop_errors.entry(key)
         {
             entry.insert(error);
-            self.skipped_invalid_drops += 1;
+            if first { self.skipped_invalid_drops += 1; }
+        }
+    }
+
+    fn isolate_rejected_drop(&mut self, key: EntityKey, reject: Reject) {
+        let first = !self.is_isolated(key);
+        if let std::collections::btree_map::Entry::Vacant(entry) = self.isolated_drop_rejections.entry(key) {
+            tracing::warn!(?key, ?reject, "isolated rejected drop timer");
+            entry.insert(reject);
+            if first { self.skipped_invalid_drops += 1; }
         }
     }
 }
 
-fn plan_timer_transaction(drop: &DropEntityRecord) -> Result<Option<(PlannedTx, bool)>, Reject> {
-    let step = advance_drop_timers(drop.age_ticks, drop.pickup_delay_ticks);
-    let (operation, expires) = match step {
-        DropTimerStep::InvalidTimer => {
-            return Err(Reject::new(RejectCode::InvalidInput, "invalid live drop timer", None));
-        }
-        DropTimerStep::Expire => (StateOp::DespawnEntity { entity: drop.key }, true),
-        DropTimerStep::Keep { age_ticks, pickup_delay_ticks } => {
-            if age_ticks == drop.age_ticks && pickup_delay_ticks == drop.pickup_delay_ticks {
-                return Ok(None);
-            }
-            (StateOp::TickDropTimers { entity: drop.key, age_ticks, pickup_delay_ticks }, false)
-        }
-    };
+// Bound each atomic timer transaction and its fault footprint. All keys
+// remain in the original deterministic drop-owner order.
+const TIMER_BATCH_KEYS: usize = 64;
+
+#[derive(Clone, Copy)]
+struct TimerPostimage {
+    key: EntityKey,
+    timers: Option<(i32, u16)>, // None is a real expiry/despawn.
+}
+
+struct TimerBatch {
+    plan: PlannedTx,
+    expected: Vec<TimerPostimage>,
+}
+
+fn plan_timer_batch(
+    executor: &CommitExecutor<'_>, keys: &[EntityKey], report: &mut DropTickReport,
+) -> Result<Option<TimerBatch>, DropTickInterruption> {
     let mut tx = PlannedTxBuilder::new(MutationCause::Tick);
-    tx.require(Precondition::EntityAlive { entity: drop.key });
-    tx.require(Precondition::DropStackIs { entity: drop.key, expected: drop.stack.clone() });
-    tx.push(operation)?;
-    Ok(Some((tx.build(), expires)))
+    let mut expected = Vec::with_capacity(keys.len());
+    for key in keys {
+        if report.is_isolated(*key) { continue; }
+        let Some(drop) = executor.entities().get(*key) else { continue };
+        let (operation, timers) = match advance_drop_timers(drop.age_ticks, drop.pickup_delay_ticks) {
+            DropTimerStep::InvalidTimer => {
+                report.isolate_rejected_drop(*key, Reject::new(RejectCode::InvalidInput, "invalid live drop timer", None));
+                continue;
+            }
+            DropTimerStep::Expire => (StateOp::DespawnEntity { entity: *key }, None),
+            DropTimerStep::Keep { age_ticks, pickup_delay_ticks } => {
+                if age_ticks == drop.age_ticks && pickup_delay_ticks == drop.pickup_delay_ticks { continue; }
+                (StateOp::TickDropTimers { entity: *key, age_ticks, pickup_delay_ticks }, Some((age_ticks, pickup_delay_ticks)))
+            }
+        };
+        tx.push(operation).map_err(DropTickInterruption::Plan)?;
+        // No event or other owner can interleave with the fresh timer plan
+        // and commit. EntityAlive fences the exact generation. Retain the
+        // structural expiry stack CAS, not an unnecessary clone for timer-only
+        // evolution (the backend still owns its atomic staged-record copy).
+        tx.require(Precondition::EntityAlive { entity: *key });
+        if timers.is_none() {
+            tx.require(Precondition::DropStackIs { entity: *key, expected: drop.stack.clone() });
+        }
+        expected.push(TimerPostimage { key: *key, timers });
+    }
+    Ok((!expected.is_empty()).then(|| TimerBatch { plan: tx.build(), expected }))
+}
+
+/// A rejected transaction has no installed postimage. Only explicitly local
+/// typed rejections qualify for per-drop re-planning/isolation; untyped
+/// backend/reservation/invariant faults still take the original fatal path.
+fn local_timer_rejection(reject: &Reject) -> bool {
+    matches!(reject.code, RejectCode::InvalidInput | RejectCode::StalePrecondition | RejectCode::IsolatedFootprint)
+}
+
+fn account_timer_postimages(
+    executor: &CommitExecutor<'_>, applied: FlowApplied, expected: &[TimerPostimage], report: &mut DropTickReport,
+) -> Result<(), DropTickInterruption> {
+    let mut valid = applied.cause() == MutationCause::Tick && applied.footprint().entities().len() == expected.len();
+    for postimage in expected {
+        let key = postimage.key;
+        let observed = match postimage.timers {
+            Some((age, delay)) => executor.entities().get(key).is_some_and(|drop|
+                drop.age_ticks == age && drop.pickup_delay_ticks == delay),
+            None => !executor.entities().is_alive(key),
+        };
+        // An Applied receipt consumes real owner work, not a per-op receipt.
+        // Verify the exact postimages before counting each changed drop.
+        if observed && applied.footprint().contains_entity(key.id) {
+            if postimage.timers.is_none() { report.expired += 1; } else { report.timer_updates += 1; }
+        } else {
+            tracing::error!(?key, "applied drop timer postimage mismatch");
+            valid = false;
+        }
+    }
+    if valid { Ok(()) } else { Err(DropTickInterruption::InvalidCommittedTimer) }
 }
 
 fn apply_drop_timers<H: PreEventHook + PostEventHook>(
@@ -389,13 +464,31 @@ fn apply_drop_timers<H: PreEventHook + PostEventHook>(
     hooks: &mut H,
     report: &mut DropTickReport,
 ) -> Result<(), DropTickInterruption> {
-    for key in keys {
-        let Some(drop) = executor.entities().get(*key) else { continue };
-        let Some((plan, expires)) = plan_timer_transaction(drop).map_err(DropTickInterruption::Plan)?
-        else { continue };
+    for keys in keys.chunks(TIMER_BATCH_KEYS) {
+        let Some(TimerBatch { plan, expected }) = plan_timer_batch(executor, keys, report)? else { continue };
         match FlowRunner::run(executor, Ok(plan), hooks) {
-            FlowOutcome::Applied(_) if expires => report.expired += 1,
-            FlowOutcome::Applied(_) => report.timer_updates += 1,
+            FlowOutcome::Applied(applied) => account_timer_postimages(executor, applied, &expected, report)?,
+            FlowOutcome::Rejected(reject) if local_timer_rejection(&reject) => {
+                if let [only] = expected.as_slice() {
+                    report.isolate_rejected_drop(only.key, reject);
+                    continue;
+                }
+                // Only a known non-applied rejection reaches this branch.
+                // Reread each original candidate from the live owner; never
+                // replay a previously Applied/Indeterminate transaction.
+                tracing::debug!(members = expected.len(), ?reject, "drop timer batch rejected; isolate individual plans");
+                for candidate in expected {
+                    let Some(TimerBatch { plan, expected }) =
+                        plan_timer_batch(executor, std::slice::from_ref(&candidate.key), report)? else { continue };
+                    match FlowRunner::run(executor, Ok(plan), hooks) {
+                        FlowOutcome::Applied(applied) => account_timer_postimages(executor, applied, &expected, report)?,
+                        FlowOutcome::Rejected(reject) if local_timer_rejection(&reject) => {
+                            report.isolate_rejected_drop(candidate.key, reject);
+                        }
+                        outcome => return Err(DropTickInterruption::Flow(Box::new(outcome))),
+                    }
+                }
+            }
             outcome => return Err(DropTickInterruption::Flow(Box::new(outcome))),
         }
     }
@@ -410,13 +503,13 @@ fn merge_live_drops<H: PreEventHook + PostEventHook>(
     report: &mut DropTickReport,
 ) -> Result<(), DropTickInterruption> {
     for key in keys {
-        if report.invalid_drop_errors.contains_key(key) { continue; }
+        if report.is_isolated(*key) { continue; }
         let Some(drop) = executor.entities().get(*key) else { continue };
         let Some(snapshot) = drop.snapshot() else { continue }; // infinite age never merges
         let candidates = merge_candidates(executor.world().spatial(), &snapshot)
             .map_err(DropTickInterruption::Spatial)?;
         for other in candidates {
-            if report.invalid_drop_errors.contains_key(&other) { continue; }
+            if report.is_isolated(other) { continue; }
             // Every pair is reread from the unique owner after earlier
             // same-tick merges; no plan or postimage survives another commit.
             let Some(first) = executor.entities().get(*key) else { break };
@@ -527,7 +620,7 @@ fn contact_live_players<H: PreEventHook + PostEventHook>(
         let candidates = pickup_candidates(executor.world().spatial(), record.world_aabb())
             .map_err(DropTickInterruption::Spatial)?;
         for key in candidates {
-            if report.invalid_drop_errors.contains_key(&key) { continue; }
+            if report.is_isolated(key) { continue; }
             let Some(record) = executor.players().get(player) else { break };
             let Some(drop) = executor.entities().get(key) else { continue };
             // Do not even ask the item/inventory planner about a forbidden

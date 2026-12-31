@@ -578,7 +578,8 @@ impl PlayerStage<'_> {
             StateOp::SetBlock { .. } | StateOp::SpawnItemDrop { .. } | StateOp::DespawnEntity { .. }
             | StateOp::SetDropStack { .. } | StateOp::TickDropTimers { .. }
             | StateOp::SetContainerSlot { .. } | StateOp::SetBlockEntityField { .. }
-            | StateOp::PlaceBlockEntity { .. } | StateOp::SetDropMotion { .. } => Err(StoreError::WrongOperation),
+            | StateOp::PlaceBlockEntity { .. } | StateOp::UpdateBlockEntityState { .. }
+            | StateOp::RemoveBlockEntity { .. } | StateOp::SetDropMotion { .. } => Err(StoreError::WrongOperation),
         }
     }
 

@@ -5,6 +5,7 @@
 pub mod auto_compact;
 pub mod cli_bench;
 pub mod container;
+pub(crate) mod crc;
 pub mod display_scene;
 pub mod migrate;
 pub mod runtime_bridge;

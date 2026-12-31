@@ -1,0 +1,342 @@
+//! Authoritative loaded chunks, startup restoration and world lifecycle.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::num::NonZeroU64;
+use std::sync::Arc;
+
+use arrow_game::types::{BlockPos, BlockRead, BlockStateId, ChunkPos, ChunkRev, ItemRead, LocalPos, WorldRev};
+
+use super::{
+    BackgroundKind, Chunk, ChunkMetrics, ChunkSection, ChunkTickStager, SpatialCellGrid,
+    WorldError, SECTION_COUNT, SECTION_VOLUME,
+    background::InFlight,
+};
+
+/// Single startup/lifecycle owner supplies a fresh nonzero starting
+/// incarnation for its session. No process-global mutable state is used.
+#[derive(Debug)]
+pub struct WorldIncarnationAllocator {
+    next: Option<NonZeroU64>,
+}
+
+impl WorldIncarnationAllocator {
+    pub fn new(first: NonZeroU64) -> Self {
+        Self { next: Some(first) }
+    }
+
+    pub fn create_world(&mut self, max_bg_jobs: usize) -> Result<WorldState, WorldError> {
+        let incarnation = self.next.ok_or(WorldError::IncarnationExhausted)?;
+        self.next = incarnation.get().checked_add(1).and_then(NonZeroU64::new);
+        Ok(WorldState::new_with_incarnation(max_bg_jobs, incarnation))
+    }
+}
+
+/// Owned read image for the wire encoder. Block states retain the
+/// authoritative section/index order; no lighting or biome is synthesized.
+#[derive(Debug)]
+pub struct ChunkWireSnapshot {
+    pub sections: Vec<[u32; SECTION_VOLUME]>,
+    pub biome_registry_id: i32,
+    pub has_unsupported_block_entities: bool,
+}
+
+/// Each world owns its chunks, spatial index and background budget.
+/// Chunk revisions are allocated from the world revision so a reload never
+/// reuses a revision from an earlier chunk at the same coordinates.
+#[derive(Debug)]
+pub struct WorldState {
+    pub(super) chunks: BTreeMap<ChunkPos, Chunk>,
+    // Latest committed values at changed positions, retained across saves.
+    pub(super) dirty_overlay: BTreeMap<ChunkPos, BTreeMap<LocalPos, BlockStateId>>,
+    pub(super) spatial: SpatialCellGrid,
+    pub(super) metrics: ChunkMetrics,
+    pub(super) revision: WorldRev,
+    pub(super) jobs: BTreeMap<(ChunkPos, BackgroundKind), InFlight>,
+    // Each dispatch watches only its actual loaded snapshot subset.
+    pub(super) jobs_watching_chunk: BTreeMap<ChunkPos, BTreeSet<(ChunkPos, BackgroundKind)>>,
+    pub(super) coalesced_refreshes: usize,
+    pub(super) max_bg_jobs: usize,
+    pub(super) next_ticket: u64,
+    world_incarnation: Option<NonZeroU64>,
+    restore_open: bool,
+    shared_air_section: Arc<ChunkSection>,
+}
+
+impl WorldState {
+    pub fn new(max_bg_jobs: usize) -> Self {
+        Self {
+            chunks: BTreeMap::new(),
+            dirty_overlay: BTreeMap::new(),
+            spatial: SpatialCellGrid::new(),
+            metrics: ChunkMetrics::default(),
+            revision: WorldRev(0),
+            jobs: BTreeMap::new(),
+            jobs_watching_chunk: BTreeMap::new(),
+            coalesced_refreshes: 0,
+            max_bg_jobs,
+            next_ticket: 0,
+            world_incarnation: None,
+            restore_open: true,
+            shared_air_section: Arc::new(ChunkSection::filled(BlockStateId::AIR)),
+        }
+    }
+
+    /// Registered live world. The startup allocator, not a fixture/default
+    /// constant, supplies the unique incarnation for SDK handles.
+    pub fn new_with_incarnation(max_bg_jobs: usize, incarnation: NonZeroU64) -> Self {
+        let mut world = Self::new(max_bg_jobs);
+        world.world_incarnation = Some(incarnation);
+        world
+    }
+
+    pub fn world_incarnation(&self) -> Option<NonZeroU64> { self.world_incarnation }
+
+    /// Close the startup restore gate permanently before live processing.
+    pub fn finish_startup_restore(&mut self) { self.restore_open = false; }
+
+    pub fn revision(&self) -> WorldRev { self.revision }
+    pub fn metrics(&self) -> &ChunkMetrics { &self.metrics }
+    pub fn spatial(&self) -> &SpatialCellGrid { &self.spatial }
+
+    pub fn shared_air_section(&self) -> &Arc<ChunkSection> {
+        &self.shared_air_section
+    }
+
+    fn compact_section(&self, blocks: Box<[BlockStateId; SECTION_VOLUME]>) -> Arc<ChunkSection> {
+        let section = ChunkSection::from_blocks(blocks);
+        if section.is_uniform() == Some(BlockStateId::AIR) {
+            Arc::clone(&self.shared_air_section)
+        } else {
+            Arc::new(section)
+        }
+    }
+
+    /// Cumulative committed overlay for the persistence owner. Repeated
+    /// saves must retain earlier edits as well as the latest edits, including
+    /// a later change back to a base value. No full-chunk scan is performed.
+    /// The persistence scheduler owns save generations and acknowledgement.
+    pub fn dirty_chunk_deltas(&self) -> Vec<(ChunkPos, BTreeMap<LocalPos, BlockStateId>)> {
+        self.dirty_overlay.iter().filter(|(_, blocks)| !blocks.is_empty())
+            .map(|(&pos, blocks)| (pos, blocks.clone())).collect()
+    }
+
+
+    /// Derived-index write access for the state owner after a committed
+    /// entity/player lifecycle transition, not an authoritative state map.
+    pub fn spatial_mut(&mut self) -> &mut SpatialCellGrid { &mut self.spatial }
+
+    pub fn begin_tick(&mut self) {
+        self.finish_startup_restore();
+        self.metrics.begin_tick();
+        self.refresh_pending();
+    }
+
+    fn advance_revision(&mut self) -> ChunkRev {
+        self.revision = self.revision.next();
+        ChunkRev(self.revision.0)
+    }
+
+    pub fn insert_chunk(&mut self, pos: ChunkPos, mut chunk: Chunk) -> Result<(), WorldError> {
+        if self.chunks.contains_key(&pos) {
+            return Err(WorldError::AlreadyLoaded);
+        }
+        if self.revision.0 == u64::MAX { return Err(WorldError::RevisionExhausted); }
+        Self::validate_chunk_position(pos)?;
+        chunk.revision = self.advance_revision();
+        chunk.light_stamp = None;
+        self.chunks.insert(pos, chunk);
+        self.refresh_chunk_watchers(pos);
+        self.refresh_pending();
+        Ok(())
+    }
+
+    /// Deterministic flat block column from an explicit caller-resolved
+    /// official recipe. Each (positive thickness, state) begins at MIN_Y;
+    /// remaining height is decoded air. No biome ID is invented.
+    pub fn seed_flat_chunk(
+        &mut self,
+        pos: ChunkPos,
+        layers: &[(i32, BlockStateId)],
+    ) -> Result<(), WorldError> {
+        if !self.restore_open { return Err(WorldError::StartupRestoreClosed); }
+        if self.chunks.contains_key(&pos) { return Err(WorldError::AlreadyLoaded); }
+        Self::validate_chunk_position(pos)?;
+        use arrow_world::types::{CHUNK_WIDTH, MAX_Y_EXCLUSIVE, MIN_Y};
+        if layers.is_empty() { return Err(WorldError::InvalidFlatLayers); }
+        let mut upper = MIN_Y;
+        for &(height, _) in layers {
+            if height <= 0 { return Err(WorldError::InvalidFlatLayers); }
+            upper = upper.checked_add(height).ok_or(WorldError::InvalidFlatLayers)?;
+            if upper > MAX_Y_EXCLUSIVE { return Err(WorldError::InvalidFlatLayers); }
+        }
+        let mut decoded = arrow_world::anvil::DecodedChunk::empty(pos.x, pos.z);
+        let mut bottom = MIN_Y;
+        for &(height, state) in layers {
+            let top = bottom + height;
+            for y in bottom..top {
+                for z in 0..CHUNK_WIDTH {
+                    for x in 0..CHUNK_WIDTH {
+                        decoded.set_block(x, y, z, state.0);
+                    }
+                }
+            }
+            bottom = top;
+        }
+        let sections = decoded.sections.iter().map(|section| {
+            let mut blocks = Box::new([BlockStateId::AIR; SECTION_VOLUME]);
+            for (index, block) in blocks.iter_mut().enumerate() {
+                *block = BlockStateId(section.get_block_by_index(index));
+            }
+            self.compact_section(blocks)
+        }).collect();
+        self.insert_chunk(pos, Chunk::new(sections, BTreeMap::new())?)
+    }
+
+    /// Import the real reusable courtyard block grid at startup. The caller
+    /// supplies the validated official plains protocol registry ID. Generated
+    /// frames/collision copies are not retained as competing state owners.
+    pub fn ensure_courtyard_chunks(
+        &mut self,
+        official: &crate::official::OfficialData,
+        biome_registry_id: u32,
+    ) -> Result<usize, WorldError> {
+        if !self.restore_open { return Err(WorldError::StartupRestoreClosed); }
+        let wire_biome = i32::try_from(biome_registry_id).map_err(|_| WorldError::InvalidBiomeRegistryId)?;
+        let loaded = arrow_world::map::build_demo_courtyard_with_biome("minecraft:plains", wire_biome, None);
+        let base = loaded.collision.chunks();
+        let mut positions: Vec<_> = base.keys().copied().collect();
+        positions.sort_unstable();
+        let mut pending = Vec::new();
+        let mut validated = BTreeSet::new();
+        // Validate and allocate every needed chunk before installing any.
+        for (x, z) in positions {
+            let pos = ChunkPos { x, z };
+            if self.chunks.contains_key(&pos) { continue; }
+            Self::validate_chunk_position(pos)?;
+            if !loaded.chunk_block_entities(x,z).is_empty() {
+                // No lossy NBT/type conversion in this base world seeder.
+                return Err(WorldError::UnsupportedBaseBlockEntity);
+            }
+            let data = &base[&(x,z)];
+            let mut sections = Vec::with_capacity(SECTION_COUNT);
+            for section in &data.sections {
+                let mut blocks = Box::new([BlockStateId::AIR; SECTION_VOLUME]);
+                for (index, block) in blocks.iter_mut().enumerate() {
+                    let state = BlockStateId(section.get(index));
+                    if validated.insert(state) && official.block_id(state).is_none() {
+                        return Err(WorldError::UnknownOfficialBlockState(state));
+                    }
+                    *block = state;
+                }
+                sections.push(self.compact_section(blocks));
+            }
+            let mut chunk = Chunk::new(sections.into_boxed_slice(), BTreeMap::new())?;
+            chunk.uniform_biome_registry_id = Some(biome_registry_id);
+            pending.push((pos, chunk));
+        }
+        let count = pending.len();
+        let increments = u64::try_from(count).map_err(|_| WorldError::RevisionExhausted)?;
+        self.revision.0.checked_add(increments).ok_or(WorldError::RevisionExhausted)?;
+        for (pos, mut chunk) in pending {
+            chunk.revision = self.advance_revision();
+            self.chunks.insert(pos, chunk);
+            self.refresh_chunk_watchers(pos);
+        }
+        self.refresh_pending();
+        Ok(count)
+    }
+
+    fn validate_chunk_position(pos: ChunkPos) -> Result<(), WorldError> {
+        if pos.x.checked_mul(16).is_none() || pos.z.checked_mul(16).is_none() {
+            return Err(WorldError::InvalidChunkPosition);
+        }
+        Ok(())
+    }
+
+    /// Apply a real loaded persistent overlay once, during startup only.
+    /// The startup persistence/official owner validates the storage key and
+    /// state IDs and seeds the independently owned SaveGen from the record.
+    /// This method validates the schema, coordinate and all touched state
+    /// preimages before installing any section, preserving cumulative values.
+    pub fn apply_chunk_delta(&mut self, record: &crate::persist::ChunkDeltaRecord) -> Result<(), WorldError> {
+        if !self.restore_open { return Err(WorldError::StartupRestoreClosed); }
+        if record.schema_version != crate::persist::PERSIST_SCHEMA_VERSION {
+            return Err(WorldError::InvalidPersistenceSchema);
+        }
+        Self::validate_chunk_position(record.chunk)?;
+        if self.dirty_overlay.contains_key(&record.chunk) {
+            return Err(WorldError::DuplicateChunkRestore);
+        }
+        let chunk = self.chunks.get(&record.chunk).ok_or(WorldError::UnloadedChunk)?;
+        let mut replacements = BTreeMap::new();
+        for (&local, &state) in &record.blocks {
+            let section = local.section_index().ok_or(WorldError::InvalidBlockPosition)?;
+            let index = local.section_block_index().ok_or(WorldError::InvalidBlockPosition)?;
+            if chunk.sections[section].get(index) == state { continue; }
+            if chunk.block_entities.contains_key(&local) {
+                return Err(WorldError::MissingBlockEntityDisposition);
+            }
+            let value = replacements.entry(section)
+                .or_insert_with(|| chunk.sections[section].as_ref().clone());
+            value.set(index,state);
+        }
+        let changed = !replacements.is_empty();
+        if changed && self.revision.0 == u64::MAX { return Err(WorldError::RevisionExhausted); }
+        let revision = changed.then(|| self.advance_revision());
+        let chunk = self.chunks.get_mut(&record.chunk).expect("prevalidated restore chunk");
+        for (section,value) in replacements {
+            chunk.sections[section] = Arc::new(value);
+        }
+        if let Some(revision) = revision { chunk.revision = revision; }
+        self.dirty_overlay.insert(record.chunk, record.blocks.clone());
+        if changed {
+            self.refresh_chunk_watchers(record.chunk);
+        }
+        self.refresh_pending();
+        Ok(())
+    }
+
+    pub fn remove_chunk(&mut self, pos: ChunkPos) -> Option<Chunk> {
+        let chunk = self.chunks.remove(&pos)?;
+        self.advance_revision();
+        // The returned chunk may be moved into a save; its old generation
+        // can never be accepted as light for a replacement.
+        self.refresh_chunk_watchers(pos);
+        self.refresh_pending();
+        Some(chunk)
+    }
+
+    pub fn chunk(&self, pos: ChunkPos) -> Option<&Chunk> { self.chunks.get(&pos) }
+
+    /// Deterministic catalog of the currently loaded authoritative chunks.
+    pub fn loaded_chunk_positions(&self) -> Vec<ChunkPos> {
+        self.chunks.keys().copied().collect()
+    }
+
+    /// Capture the current blocks for the real wire encoder. Unloaded
+    /// chunks or absent/unrepresentable biome IDs are not wire snapshots.
+    /// The encoder must reject the unsupported-block-entity flag rather
+    /// than dropping data. No stale pre-encoded base frame is used.
+    pub fn chunk_wire_snapshot(&self, pos: ChunkPos) -> Option<ChunkWireSnapshot> {
+        let chunk = self.chunk(pos)?;
+        let biome_registry_id = i32::try_from(chunk.uniform_biome_registry_id()?).ok()?;
+        let sections = chunk.sections.iter()
+            .map(|section| section.to_dense_u32())
+            .collect();
+        Some(ChunkWireSnapshot {
+            sections,
+            biome_registry_id,
+            has_unsupported_block_entities: !chunk.block_entities().is_empty(),
+        })
+    }
+
+    /// One buffer per validated tick/batch. Uncommitted staging does not
+    /// mutate game state. This method is for the transaction owner.
+    pub fn stage_tick(&mut self) -> ChunkTickStager<'_> { ChunkTickStager::new(self) }
+}
+
+impl BlockRead for WorldState {
+    fn block_state(&self, pos: BlockPos) -> Option<BlockStateId> {
+        self.chunk(pos.chunk_pos())?.block_state(pos.local_pos()?)
+    }
+}

@@ -62,7 +62,7 @@ impl<'a> ChunkTickStager<'a> {
         };
         let original = &chunk.sections[section];
         let key = (chunk_pos, section);
-        let original_state = original.blocks()[index];
+        let original_state = original.get(index);
 
         if let Some(staged) = self.sections.get_mut(&key) {
             staged.value.set(index, state);
@@ -153,7 +153,7 @@ impl<'a> ChunkTickStager<'a> {
             let updates = overlay.entry(chunk_pos).or_default();
             for local in &staged.changed {
                 let index = local.section_block_index().ok_or(WorldError::InvalidBlockPosition)?;
-                updates.insert(*local, staged.value.blocks()[index]);
+                updates.insert(*local, staged.value.get(index));
             }
             change.blocks_changed += staged.changed.len();
             touched.insert(chunk_pos);

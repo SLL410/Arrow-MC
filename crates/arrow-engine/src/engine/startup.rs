@@ -599,7 +599,7 @@ fn bake_job(
         let mut sections = Vec::with_capacity(snapshot.section_count());
         for index in 0..snapshot.section_count() {
             let section = snapshot.section(index).ok_or_else(|| BakeFailure::Invariant(StartupError::ChunkWire("actual snapshot section missing".into())))?;
-            sections.push(section.blocks().map(|state| state.0));
+            sections.push(section.to_dense_u32());
         }
         if input.insert((pos.x, pos.z), V5ChunkSnapshot {
             sections, biome_registry_id: biome, has_unsupported_block_entities: !snapshot.block_entities().is_empty(),

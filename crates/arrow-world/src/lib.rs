@@ -23,6 +23,7 @@ pub mod heightmap;
 pub mod light;
 pub mod map;
 pub mod mutable;
+pub mod nbt;
 pub mod optimizable;
 pub mod prebake;
 pub mod types;

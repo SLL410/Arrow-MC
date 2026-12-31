@@ -345,7 +345,7 @@ fn n1_cow_chunk_stager_1000_edits_at_most_one_clone_per_section() {
             let local = pos.local_pos().expect("valid position");
             assert_eq!(world.block_state(pos), Some(stone));
             assert_eq!(previous_chunk.section(local.section_index().unwrap()).unwrap()
-                .blocks()[local.section_block_index().unwrap()], BlockStateId::AIR);
+                .get(local.section_block_index().unwrap()), BlockStateId::AIR);
         }
         assert_eq!(world.block_state(section_pos(edit_count)), Some(BlockStateId::AIR));
         assert_eq!(world.finish_background(*previous).expect("consume original encode job"),

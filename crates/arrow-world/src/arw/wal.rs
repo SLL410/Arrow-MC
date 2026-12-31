@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-//! ARWWAL01. All integer fields LE. Header is 20 bytes, not 16.
+//! ARWWAL01/ARWWAL02. All integer fields LE. V1 header is 20 bytes; V2 binds schema in 56 bytes.
 //! Single process-exclusive region lease (std File::try_lock, Rust >=1.89).
 //! Directory must be private to cooperating owners; no hostile concurrent
 //! filesystem mutation. Local storage must honor durable file+directory sync.
@@ -23,7 +23,9 @@ use std::{
 use serde::{Deserialize,Serialize};
 use sha2::{Digest,Sha256};
 use thiserror::Error;
+use super::crc::crc32;
 pub const WAL_HEADER_LEN:usize=20;
+const WAL_HEADER_V2_LEN:usize=56;
 pub const MAX_PAYLOAD:usize=16*1024*1024;
 const REC_HEAD:usize=13;
 const REC_OVERHEAD:usize=17;
@@ -40,6 +42,11 @@ const MAX_PALETTE:usize=65_536;
 const MAX_BATCH:usize=16*16*384;
 const MAX_STATE_BYTES:usize=4096;
 pub type Hash=[u8;32];
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WalSchemaBinding {
+    pub data_version: u32,
+    pub palette_hash: Hash,
+}
 #[derive(Debug,Error)]
 pub enum WalError{
     #[error("IO: {0}")]Io(#[from]io::Error),
@@ -52,6 +59,8 @@ pub enum WalError{
     #[error("commit outcome uncertain; writer poisoned, reopen: {0}")]Uncertain(String),
     #[error("writer poisoned; reopen")]Poisoned,
     #[error("durable directory barrier unavailable: {0}")]DurabilityUnavailable(&'static str),
+    #[error("WAL schema/palette upgrade requires replaying and compacting existing WAL first")]
+    SchemaUpgradeRequiresCompaction,
 }
 pub type WalResult<T>=std::result::Result<T,WalError>;
 type Result<T>=WalResult<T>;
@@ -59,7 +68,6 @@ fn sha(b:&[u8])->Hash{Sha256::digest(b).into()}
 fn invalid<T>(s:&'static str)->Result<T>{Err(WalError::Invalid(s))}
 fn corrupt<T>(s:&'static str)->Result<T>{Err(WalError::Corrupt(s))}
 fn limit(n:usize,m:usize,s:&'static str)->Result<()>{if n>m{Err(WalError::Limit(s))}else{Ok(())}}
-fn crc32(b:&[u8])->u32{let mut crc=!0u32;for &v in b{crc^=u32::from(v);for _ in 0..8{crc=(crc>>1)^(0xedb88320&0u32.wrapping_sub(crc&1));}}!crc}
 
 #[derive(Debug,Clone,Copy,PartialEq,Eq,PartialOrd,Ord,Hash,Serialize,Deserialize)]
 pub struct RegionCoord{pub rx:i32,pub rz:i32}
@@ -78,6 +86,8 @@ pub enum WalOp{
     UpsertDisplay{id:[u8;16],entity_bytes:Vec<u8>},
     RemoveDisplay{id:[u8;16]},
     Checkpoint{compacted_through_seq:u64},
+    SetBlockId{cx:i32,cz:i32,lx:u8,y:i16,lz:u8,state_id:u32},
+    SetBlockIdBatch{cx:i32,cz:i32,palette:Vec<u32>,edits:Vec<(u8,i16,u8,u16)>},
 }
 fn chunk(c:RegionCoord,cx:i32,cz:i32)->Result<()>{if RegionCoord::from_chunk(cx,cz)!=c{return invalid("chunk outside region");}Ok(())}
 fn local(lx:u8,y:i16,lz:u8)->Result<()>{if lx>=16||lz>=16||!(-64..=319).contains(&y){return invalid("block coordinates");}Ok(())}
@@ -85,12 +95,19 @@ fn be_pos(cx:i32,cz:i32,x:i32,y:i32,z:i32)->Result<()>{if x.div_euclid(16)!=cx||
 fn text(s:&str,cap:usize)->Result<()>{limit(s.len(),cap,"string")?;if s.is_empty()||s.chars().any(char::is_control){return invalid("invalid identifier/state text");}Ok(())}
 fn nonempty(b:&[u8])->Result<()>{limit(b.len(),MAX_PAYLOAD,"blob")?;if b.is_empty(){return invalid("empty opaque blob");}Ok(())}
 impl WalOp{
-    pub fn tag(&self)->u8{match self{Self::SetBlock{..}=>1,Self::SetBlockBatch{..}=>2,Self::ReplaceChunkRaw{..}=>3,Self::DeleteChunk{..}=>4,Self::SetBlockEntity{..}=>5,Self::RemoveBlockEntity{..}=>6,Self::UpsertDisplay{..}=>7,Self::RemoveDisplay{..}=>8,Self::Checkpoint{..}=>9}}
+    fn requires_schema(&self)->bool{matches!(self,Self::SetBlockId{..}|Self::SetBlockIdBatch{..})}
+    pub fn tag(&self)->u8{match self{Self::SetBlock{..}=>1,Self::SetBlockBatch{..}=>2,Self::ReplaceChunkRaw{..}=>3,Self::DeleteChunk{..}=>4,Self::SetBlockEntity{..}=>5,Self::RemoveBlockEntity{..}=>6,Self::UpsertDisplay{..}=>7,Self::RemoveDisplay{..}=>8,Self::Checkpoint{..}=>9,Self::SetBlockId{..}=>10,Self::SetBlockIdBatch{..}=>11}}
     pub fn validate(&self,c:RegionCoord)->Result<()>{match self{
         Self::SetBlock{cx,cz,lx,y,lz,block_state}=>{chunk(c,*cx,*cz)?;local(*lx,*y,*lz)?;text(block_state,MAX_STATE_BYTES)},
         Self::SetBlockBatch{cx,cz,palette,edits}=>{chunk(c,*cx,*cz)?;limit(palette.len(),MAX_PALETTE,"palette")?;limit(edits.len(),MAX_BATCH,"batch")?;
             if palette.is_empty()||edits.is_empty(){return invalid("empty batch");}
             for s in palette{text(s,MAX_STATE_BYTES)?;}for &(x,y,z,i)in edits{local(x,y,z)?;if usize::from(i)>=palette.len(){return invalid("palette index");}}Ok(())},
+        Self::SetBlockId{cx,cz,lx,y,lz,..}=>{chunk(c,*cx,*cz)?;local(*lx,*y,*lz)},
+        Self::SetBlockIdBatch{cx,cz,palette,edits}=>{
+            chunk(c,*cx,*cz)?;limit(palette.len(),MAX_PALETTE,"palette")?;limit(edits.len(),MAX_BATCH,"batch")?;
+            if palette.is_empty()||edits.is_empty(){return invalid("empty batch");}
+            for &(x,y,z,i) in edits{local(x,y,z)?;if usize::from(i)>=palette.len(){return invalid("palette index");}}Ok(())
+        },
         Self::ReplaceChunkRaw{cx,cz,chunk_blob}=>{chunk(c,*cx,*cz)?;nonempty(chunk_blob)},
         Self::DeleteChunk{cx,cz}=>chunk(c,*cx,*cz),
         Self::SetBlockEntity{cx,cz,x,y,z,id,nbt_bytes}=>{chunk(c,*cx,*cz)?;be_pos(*cx,*cz,*x,*y,*z)?;text(id,256)?;nonempty(nbt_bytes)},
@@ -106,6 +123,13 @@ fn payload(op:&WalOp)->Result<Vec<u8>>{
     let mut v=Vec::new();let o=&mut v;match op{
         WalOp::SetBlock{cx,cz,lx,y,lz,block_state}=>{num!(o,*cx,*cz,*lx,*y,*lz);blob(o,block_state.as_bytes())?;},
         WalOp::SetBlockBatch{cx,cz,palette,edits}=>{num!(o,*cx,*cz,palette.len() as u32);for s in palette{blob(o,s.as_bytes())?;}num!(o,edits.len() as u32);for &(x,y,z,i)in edits{num!(o,x,y,z,i);}},
+        WalOp::SetBlockId{cx,cz,lx,y,lz,state_id}=>{num!(o,*cx,*cz,*lx,*y,*lz,*state_id);},
+        WalOp::SetBlockIdBatch{cx,cz,palette,edits}=>{
+            let n=u32::try_from(palette.len()).map_err(|_|WalError::Limit("palette"))?;
+            num!(o,*cx,*cz,n);for id in palette{num!(o,*id);}
+            let n=u32::try_from(edits.len()).map_err(|_|WalError::Limit("batch"))?;
+            num!(o,n);for &(x,y,z,i) in edits{num!(o,x,y,z,i);}
+        },
         WalOp::ReplaceChunkRaw{cx,cz,chunk_blob}=>{num!(o,*cx,*cz);blob(o,chunk_blob)?;},
         WalOp::DeleteChunk{cx,cz}=>{num!(o,*cx,*cz);},
         WalOp::SetBlockEntity{cx,cz,x,y,z,id,nbt_bytes}=>{num!(o,*cx,*cz,*x,*y,*z);blob(o,id.as_bytes())?;blob(o,nbt_bytes)?;},
@@ -142,10 +166,49 @@ fn parse_payload(tag:u8,b:&[u8],c:RegionCoord)->Result<WalOp>{
         6=>WalOp::RemoveBlockEntity{cx:r.i32()?,cz:r.i32()?,x:r.i32()?,y:r.i32()?,z:r.i32()?},
         7=>WalOp::UpsertDisplay{id:r.fixed()?,entity_bytes:r.bytes(MAX_PAYLOAD)?},
         8=>WalOp::RemoveDisplay{id:r.fixed()?},9=>WalOp::Checkpoint{compacted_through_seq:r.u64()?},
+        10=>WalOp::SetBlockId{cx:r.i32()?,cz:r.i32()?,lx:r.u8()?,y:r.i16()?,lz:r.u8()?,state_id:r.u32()?},
+        11=>{
+            let cx=r.i32()?;let cz=r.i32()?;let n=r.count(MAX_PALETTE)?;
+            if n==0{return corrupt("empty palette");}
+            if n>r.left.len()/4{return corrupt("palette length exceeds frame");}
+            let mut palette=Vec::with_capacity(n);for _ in 0..n{palette.push(r.u32()?);}
+            let n=r.count(MAX_BATCH)?;
+            if n==0{return corrupt("empty batch");}
+            if n>r.left.len()/6{return corrupt("edit length exceeds frame");}
+            let mut edits=Vec::with_capacity(n);
+            for _ in 0..n{edits.push((r.u8()?,r.i16()?,r.u8()?,r.u16()?));}
+            WalOp::SetBlockIdBatch{cx,cz,palette,edits}
+        },
         _=>return corrupt("unknown WAL tag"),
     };if !r.left.is_empty(){return corrupt("trailing op bytes");}op.validate(c)?;Ok(op)
 }
 fn header(c:RegionCoord)->Vec<u8>{let mut v=b"ARWWAL01".to_vec();v.extend(1u16.to_le_bytes());v.extend(0u16.to_le_bytes());v.extend(c.rx.to_le_bytes());v.extend(c.rz.to_le_bytes());v}
+fn wal_header_len(schema:Option<WalSchemaBinding>)->usize{
+    if schema.is_some(){WAL_HEADER_V2_LEN}else{WAL_HEADER_LEN}
+}
+fn bound_header(c:RegionCoord,schema:Option<WalSchemaBinding>)->Vec<u8>{
+    match schema {
+        None=>header(c),
+        Some(schema)=>{
+            let mut v=Vec::with_capacity(WAL_HEADER_V2_LEN);
+            v.extend(b"ARWWAL02");v.extend(2u16.to_le_bytes());v.extend(0u16.to_le_bytes());
+            v.extend(c.rx.to_le_bytes());v.extend(c.rz.to_le_bytes());
+            v.extend(schema.data_version.to_le_bytes());v.extend(schema.palette_hash);
+            v
+        }
+    }
+}
+fn read_wal_schema(wal:&mut File,c:RegionCoord)->Result<Option<WalSchemaBinding>>{
+    let prefix=read_exact_at(wal,0,WAL_HEADER_LEN)?;
+    if prefix==header(c){return Ok(None);}
+    let mut r=Reader{left:&prefix};
+    if r.take(8)?!=b"ARWWAL02"||r.u16()?!=2||r.u16()?!=0||r.i32()?!=c.rx||r.i32()?!=c.rz{
+        return corrupt("WAL header magic/version/flags/region");
+    }
+    let suffix=read_exact_at(wal,WAL_HEADER_LEN as u64,WAL_HEADER_V2_LEN-WAL_HEADER_LEN)?;
+    let mut r=Reader{left:&suffix};
+    Ok(Some(WalSchemaBinding{data_version:r.u32()?,palette_hash:r.fixed()?}))
+}
 fn ack_header(c:RegionCoord,g:u64)->Vec<u8>{let mut v=b"ARWACK01".to_vec();v.extend(g.to_le_bytes());v.extend(c.rx.to_le_bytes());v.extend(c.rz.to_le_bytes());v}
 #[derive(Debug,Clone,PartialEq,Eq)]pub struct WalRecord{pub seq:u64,pub op:WalOp}
 fn encode_record(c:RegionCoord,rec:&WalRecord)->Result<Vec<u8>>{
@@ -162,11 +225,15 @@ fn receipt(seq:u64,end:u64,b:&[u8])->Vec<u8>{let mut v=Vec::with_capacity(ACK_LE
 fn read_exact_at(f:&mut File,off:u64,n:usize)->Result<Vec<u8>>{f.seek(SeekFrom::Start(off))?;let mut b=vec![0;n];f.read_exact(&mut b)?;Ok(b)}
 
 pub type LocalBlockEdits=BTreeMap<(u8,i16,u8),String>;
+pub type LocalBlockIdEdits=BTreeMap<(u8,i16,u8),u32>;
 pub type BlockEntityEdit=Option<(String,Vec<u8>)>;
 
 #[derive(Debug,Clone,Default,PartialEq,Eq)]
 pub struct RegionWalOverlay{
     pub block_edits:BTreeMap<(i32,i32),LocalBlockEdits>,
+    /// Latest integer block edits; never reinterpret an ID as a text state.
+    /// Ordered records remain the authoritative replay journal.
+    pub block_id_edits:BTreeMap<(i32,i32),LocalBlockIdEdits>,
     pub replaced_chunks:BTreeMap<(i32,i32),Vec<u8>>,pub deleted_chunks:BTreeSet<(i32,i32)>,
     pub block_entity_edits:BTreeMap<(i32,i32,i32),BlockEntityEdit>,
     pub display_edits:BTreeMap<[u8;16],Option<Vec<u8>>>,
@@ -179,6 +246,7 @@ pub struct RegionWalOverlay{
     /// effects; encode explicit display moves/removals and validate ownership.
     pub ordered_records:Vec<WalRecord>,
     expanded_cost:u64,
+    schema:Option<WalSchemaBinding>,
 }
 // Serialized byte caps alone miss palette expansion (one 4KiB state
 // repeated 98k times). Charge ordered payload + collapsed view allocations
@@ -191,6 +259,8 @@ fn op_cost(op:&WalOp)->u64{
             let mut n=256u64;for s in palette{n=n.saturating_add(64+add(s.len()));}
             for &(_,_,_,id)in edits{let size=palette.get(usize::from(id)).map_or(u64::MAX,|s|add(s.len()));n=n.saturating_add(160).saturating_add(size);}n
         }
+        WalOp::SetBlockId{..}=>256,
+        WalOp::SetBlockIdBatch{palette,edits,..}=>256u64.saturating_add(4*add(palette.len())).saturating_add(164*add(edits.len())),
         WalOp::ReplaceChunkRaw{chunk_blob,..}=>256+2*add(chunk_blob.len()),
         WalOp::SetBlockEntity{id,nbt_bytes,..}=>256+2*(add(id.len())+add(nbt_bytes.len())),
         WalOp::UpsertDisplay{entity_bytes,..}=>256+2*add(entity_bytes.len()),_=>256,
@@ -198,17 +268,34 @@ fn op_cost(op:&WalOp)->u64{
 }
 impl RegionWalOverlay{
     pub fn expanded_cost(&self)->u64{self.expanded_cost}
-    fn at(through:u64)->Self{Self{last_seq:through,compacted_through_seq:through,..Default::default()}}
+    fn at(through:u64,schema:Option<WalSchemaBinding>)->Self{Self{last_seq:through,compacted_through_seq:through,schema,..Default::default()}}
     fn precheck(&self,op:&WalOp)->Result<()>{
-        let edited=match op{WalOp::SetBlock{cx,cz,..}|WalOp::SetBlockBatch{cx,cz,..}|WalOp::SetBlockEntity{cx,cz,..}|WalOp::RemoveBlockEntity{cx,cz,..}=>Some((*cx,*cz)),_=>None};
+        let edited=match op{WalOp::SetBlock{cx,cz,..}|WalOp::SetBlockBatch{cx,cz,..}|WalOp::SetBlockId{cx,cz,..}|WalOp::SetBlockIdBatch{cx,cz,..}|WalOp::SetBlockEntity{cx,cz,..}|WalOp::RemoveBlockEntity{cx,cz,..}=>Some((*cx,*cz)),_=>None};
         if edited.is_some_and(|k|self.deleted_chunks.contains(&k)){return invalid("edit deleted chunk without replacement");}
         if matches!(op,WalOp::Checkpoint{..}){return invalid("checkpoint reserved for compactor");}
         if self.expanded_cost.saturating_add(op_cost(op))>MAX_OVERLAY_EXPANDED{return Err(WalError::Limit("overlay expansion; compact/backpressure"));}Ok(())
     }
-    fn clear_chunk_views(&mut self,cx:i32,cz:i32){self.block_edits.remove(&(cx,cz));self.block_entity_edits.retain(|&(x,_,z),_|x.div_euclid(16)!=cx||z.div_euclid(16)!=cz);}
+    fn clear_chunk_views(&mut self,cx:i32,cz:i32){
+        self.block_edits.remove(&(cx,cz));self.block_id_edits.remove(&(cx,cz));
+        self.block_entity_edits.retain(|&(x,_,z),_|x.div_euclid(16)!=cx||z.div_euclid(16)!=cz);
+    }
+    fn apply_block_text(&mut self,chunk:(i32,i32),pos:(u8,i16,u8),state:&str){
+        if let Some(ids)=self.block_id_edits.get_mut(&chunk){ids.remove(&pos);}
+        self.block_edits.entry(chunk).or_default().insert(pos,state.to_owned());
+    }
+    fn apply_block_id(&mut self,chunk:(i32,i32),pos:(u8,i16,u8),state_id:u32){
+        if let Some(states)=self.block_edits.get_mut(&chunk){states.remove(&pos);}
+        self.block_id_edits.entry(chunk).or_default().insert(pos,state_id);
+    }
     fn apply(&mut self,r:WalRecord){match &r.op{
-        WalOp::SetBlock{cx,cz,lx,y,lz,block_state}=>{self.block_edits.entry((*cx,*cz)).or_default().insert((*lx,*y,*lz),block_state.clone());},
-        WalOp::SetBlockBatch{cx,cz,palette,edits}=>{let m=self.block_edits.entry((*cx,*cz)).or_default();for &(x,y,z,i)in edits{m.insert((x,y,z),palette[usize::from(i)].clone());}},
+        WalOp::SetBlock{cx,cz,lx,y,lz,block_state}=>self.apply_block_text((*cx,*cz),(*lx,*y,*lz),block_state),
+        WalOp::SetBlockBatch{cx,cz,palette,edits}=>{
+            for &(x,y,z,i) in edits{self.apply_block_text((*cx,*cz),(x,y,z),&palette[usize::from(i)]);}
+        },
+        WalOp::SetBlockId{cx,cz,lx,y,lz,state_id}=>self.apply_block_id((*cx,*cz),(*lx,*y,*lz),*state_id),
+        WalOp::SetBlockIdBatch{cx,cz,palette,edits}=>{
+            for &(x,y,z,i) in edits{self.apply_block_id((*cx,*cz),(x,y,z),palette[usize::from(i)]);}
+        },
         WalOp::ReplaceChunkRaw{cx,cz,chunk_blob}=>{self.clear_chunk_views(*cx,*cz);self.deleted_chunks.remove(&(*cx,*cz));self.replaced_chunks.insert((*cx,*cz),chunk_blob.clone());},
         WalOp::DeleteChunk{cx,cz}=>{self.clear_chunk_views(*cx,*cz);self.replaced_chunks.remove(&(*cx,*cz));self.deleted_chunks.insert((*cx,*cz));},
         WalOp::SetBlockEntity{x,y,z,id,nbt_bytes,..}=>{self.block_entity_edits.insert((*x,*y,*z),Some((id.clone(),nbt_bytes.clone())));},
@@ -233,6 +320,11 @@ pub struct CompactionResult{pub generation:u64,pub compacted_through_seq:u64,pub
 /// hashing supplied bytes alone cannot establish semantic equivalence.
 /// No side effects or external network access in validation.
 pub trait WalValidation:Send+Sync{
+    /// The schema binding is supplied by the owner. The default proves
+    /// membership in the current generated registry, not the hash's lineage.
+    fn validate_block_state_id(&self,_schema:WalSchemaBinding,state_id:u32)->WalResult<()>{
+        if crate::block_props::try_block_meta(state_id).is_some(){Ok(())}else{invalid("unregistered block state id")}
+    }
     fn validate_base_bytes(&self,coord:RegionCoord,bytes:&[u8])->Result<()>;
     fn validate_base_file(&self,coord:RegionCoord,path:&Path)->Result<()>;
     fn validate_op(&self,coord:RegionCoord,base:&Path,overlay:&RegionWalOverlay,op:&WalOp)->Result<()>;
@@ -363,6 +455,18 @@ impl ArchiveWalValidator{
                 let i=roots.iter().position(|e|e.uuid==Some(*id)).ok_or(WalError::Invalid("missing display root"))?;
                 roots.remove(i);validate_display_roots(region,&roots)?;a.display_scene_bytes=encode_scene_roots(roots)?;
             },
+            WalOp::SetBlockId{cx,cz,lx,y,lz,state_id}=>{
+                let state=canonical_state_id(*state_id)?;
+                set_archive_block(find_chunk(a,*cx,*cz)?,*lx,*y,*lz,&state)?;
+            },
+            WalOp::SetBlockIdBatch{cx,cz,palette,edits}=>{
+                let palette=palette.iter().map(|&id|canonical_state_id(id)).collect::<Result<Vec<_>>>()?;
+                let c=find_chunk(a,*cx,*cz)?;let mut cells=BTreeSet::new();
+                for &(lx,y,lz,i) in edits{
+                    if !cells.insert((lx,y,lz)){return invalid("duplicate batch cell");}
+                    set_archive_block(c,lx,y,lz,palette.get(usize::from(i)).ok_or(WalError::Invalid("batch palette"))?)?;
+                }
+            },
             WalOp::Checkpoint{..}=>return invalid("checkpoint is not an archive mutation"),
         }
         // No stale light/wire cache may survive any mutation; a native baker
@@ -465,6 +569,22 @@ pub(crate) fn exact_state(s:&str)->Result<u32>{
         return invalid("incomplete or mismatched canonical block properties");
     }
     u32::try_from(id).map_err(|_|WalError::Invalid("block state id"))
+}
+fn canonical_state_id(id:u32)->Result<String>{
+    let signed=i32::try_from(id).map_err(|_|WalError::Invalid("block state id"))?;
+    let (name,properties)=arrow_protocol::generated::block_state_info(signed)
+        .ok_or(WalError::Invalid("unregistered block state id"))?;
+    let mut state=name.to_owned();
+    if !properties.is_empty(){
+        state.push('[');
+        for (i,(k,v)) in properties.iter().enumerate(){
+            if i!=0{state.push(',');}
+            state.push_str(k);state.push('=');state.push_str(v);
+        }
+        state.push(']');
+    }
+    if exact_state(&state)?!=id{return invalid("generated block state identity");}
+    Ok(state)
 }
 fn find_chunk(a:&mut super::container::ArwArchiveInput,cx:i32,cz:i32)->Result<&mut super::container::ArwChunkInput>{
     a.chunks.iter_mut().find(|c|c.cx==cx&&c.cz==cz).ok_or(WalError::Invalid("edit absent chunk"))
@@ -573,6 +693,10 @@ impl DirectorySync for StdDirectorySync{
 struct Manifest{
     magic:String,version:u16,coord:RegionCoord,generation:u64,attempt:u64,through:u64,published_seq:u64,
     base_len:u64,base_sha:Hash,wal_seed_len:u64,wal_seed_sha:Hash,ack_seed_len:u64,ack_seed_sha:Hash,parent_sha:Hash,
+    // Omitted for legacy manifests so their exact checksum serialization
+    // and parent hashes remain valid.
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    schema:Option<WalSchemaBinding>,
 }
 #[derive(Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -607,13 +731,23 @@ fn latest(dir:&Path,c:RegionCoord)->Result<Option<(Manifest,Hash)>>{
     for (i,g) in gs.into_iter().enumerate(){if g!=i as u64{return corrupt("manifest lineage gap");}
         let(m,h)=read_manifest(&manifest_path(dir,c,g))?;
         if m.magic!="ARWGEN01"||m.version!=1||m.coord!=c||m.generation!=g||m.published_seq<m.through||
-            m.base_len==0||m.base_len>MAX_BASE_BYTES||m.wal_seed_len<WAL_HEADER_LEN as u64||m.wal_seed_len>MAX_WAL_BYTES||
+            m.base_len==0||m.base_len>MAX_BASE_BYTES||m.wal_seed_len<wal_header_len(m.schema) as u64||m.wal_seed_len>MAX_WAL_BYTES||
             m.ack_seed_len<ACK_HEADER as u64||m.ack_seed_len>ACK_HEADER as u64+MAX_RECORDS as u64*ACK_LEN as u64||
             !(m.ack_seed_len-ACK_HEADER as u64).is_multiple_of(ACK_LEN as u64){return corrupt("manifest shape");}
         match &prev{
             None if m.through!=0||m.published_seq!=0||m.attempt!=0||m.parent_sha!=[0;32]||
-                m.wal_seed_len!=WAL_HEADER_LEN as u64||m.ack_seed_len!=ACK_HEADER as u64=>return corrupt("invalid bootstrap"),
-            Some((p,ph))if m.parent_sha!=*ph||m.through<=p.through||m.through<p.published_seq=>return corrupt("manifest lineage"),
+                m.wal_seed_len!=wal_header_len(m.schema) as u64||m.ack_seed_len!=ACK_HEADER as u64=>return corrupt("invalid bootstrap"),
+            Some((_,ph)) if m.parent_sha!=*ph=>return corrupt("manifest lineage"),
+            Some((p,_)) if m.schema!=p.schema=>{
+                // A schema-only generation is legal only at the identical
+                // fully compacted logical cut, with no carried live records.
+                let checkpoint=usize::from(m.through>0);
+                if m.schema.is_none()||m.through!=p.through||m.published_seq!=m.through||p.published_seq!=p.through
+                    ||m.wal_seed_len!=(wal_header_len(m.schema)+checkpoint*(REC_OVERHEAD+8)) as u64
+                    ||m.ack_seed_len!=(ACK_HEADER+checkpoint*ACK_LEN) as u64
+                    ||m.base_len!=p.base_len||m.base_sha!=p.base_sha{return corrupt("schema upgrade lineage");}
+            },
+            Some((p,_))if m.through<=p.through||m.through<p.published_seq=>return corrupt("manifest lineage"),
             _=>{}
         }prev=Some((m,h));
     }Ok(prev)
@@ -625,7 +759,7 @@ fn hash_prefix(p:&Path,n:u64)->Result<Hash>{
 fn verify_base(p:&Path,m:&Manifest)->Result<()>{if regular(p)?!=m.base_len||hash_prefix(p,m.base_len)?!=m.base_sha{return corrupt("base digest/length");}Ok(())}
 fn write_new(p:&Path,b:&[u8])->Result<File>{let mut f=OpenOptions::new().read(true).write(true).create_new(true).open(p)?;f.write_all(b)?;f.sync_all()?;Ok(f)}
 struct GenerationIdentity{coord:RegionCoord,generation:u64,attempt:u64}
-fn make_manifest(dir:&Path,p:&Paths,identity:GenerationIdentity,through:u64,last:u64,parent:Hash)->Result<Manifest>{
+fn make_manifest(dir:&Path,p:&Paths,identity:GenerationIdentity,through:u64,last:u64,parent:Hash,schema:Option<WalSchemaBinding>)->Result<Manifest>{
     let GenerationIdentity{coord:c,generation:g,attempt:a}=identity;
     let base_len=regular(&p.base)?;let wal_seed_len=regular(&p.wal)?;let ack_seed_len=regular(&p.ack)?;
     let expected=generation_paths(dir,c,g,a);
@@ -633,13 +767,13 @@ fn make_manifest(dir:&Path,p:&Paths,identity:GenerationIdentity,through:u64,last
         return Err(WalError::Conflict("generation artifacts outside exact region namespace"));
     }
     if through>last{return Err(WalError::Conflict("published sequence before compacted cut"));}
-    if base_len==0||base_len>MAX_BASE_BYTES||wal_seed_len<WAL_HEADER_LEN as u64||wal_seed_len>MAX_WAL_BYTES
+    if base_len==0||base_len>MAX_BASE_BYTES||wal_seed_len<wal_header_len(schema) as u64||wal_seed_len>MAX_WAL_BYTES
         ||ack_seed_len<ACK_HEADER as u64||ack_seed_len>ACK_HEADER as u64+MAX_RECORDS as u64*ACK_LEN as u64
         ||!(ack_seed_len-ACK_HEADER as u64).is_multiple_of(ACK_LEN as u64){
         return Err(WalError::Limit("generation bytes or incomplete acknowledgement frame"));
     }
     Ok(Manifest{magic:"ARWGEN01".into(),version:1,coord:c,generation:g,attempt:a,through,published_seq:last,base_len,base_sha:hash_prefix(&p.base,base_len)?,
-        wal_seed_len,wal_seed_sha:hash_prefix(&p.wal,wal_seed_len)?,ack_seed_len,ack_seed_sha:hash_prefix(&p.ack,ack_seed_len)?,parent_sha:parent})
+        wal_seed_len,wal_seed_sha:hash_prefix(&p.wal,wal_seed_len)?,ack_seed_len,ack_seed_sha:hash_prefix(&p.ack,ack_seed_len)?,parent_sha:parent,schema})
 }
 fn publish(dir:&Path,m:&Manifest,d:&dyn DirectorySync)->Result<Hash>{
     let final_path=manifest_path(dir,m.coord,m.generation);let temp=dir.join(format!("{}.arw.g{:020}.{:016x}.manifest.tmp",stem(m.coord),m.generation,m.attempt));
@@ -664,7 +798,16 @@ fn choose_attempt(dir:&Path,c:RegionCoord,g:u64)->Result<u64>{
     }Err(WalError::Conflict("orphan generation path capacity"))
 }
 fn validate_transition(v:&dyn WalValidation,c:RegionCoord,base:&Path,o:&RegionWalOverlay,op:&WalOp)->Result<()>{
-    op.validate(c)?;o.precheck(op)?;v.validate_op(c,base,o,op)
+    op.validate(c)?;o.precheck(op)?;
+    match op{
+        WalOp::SetBlockId{state_id,..}=>v.validate_block_state_id(o.schema.ok_or(WalError::Invalid("integer WAL operation requires schema binding"))?,*state_id)?,
+        WalOp::SetBlockIdBatch{palette,..}=>{
+            let schema=o.schema.ok_or(WalError::Invalid("integer WAL operation requires schema binding"))?;
+            for &id in palette{v.validate_block_state_id(schema,id)?;}
+        },
+        _=>{}
+    }
+    v.validate_op(c,base,o,op)
 }
 fn read_receipt(b:&[u8])->Result<(u64,u64,Hash)>{
     if b.len()!=ACK_LEN{return corrupt("receipt size");}let mut r=Reader{left:b};let s=r.u64()?;let end=r.u64()?;let hash=r.fixed()?;let crc=r.u32()?;
@@ -672,47 +815,64 @@ fn read_receipt(b:&[u8])->Result<(u64,u64,Hash)>{
 }
 /// Validates a suffix that is provably NOT acknowledged. The single writer
 /// stops at first IO error, so any additional record bytes are corruption.
-fn uncommitted_tail(f:&mut File,c:RegionCoord,start:u64,len:u64,next:u64)->Result<bool>{
+fn uncommitted_tail(f:&mut File,c:RegionCoord,start:u64,len:u64,next:u64,schema:Option<WalSchemaBinding>)->Result<bool>{
     if len==0{return Ok(false);}
     if len>MAX_PAYLOAD as u64+REC_OVERHEAD as u64{return corrupt("multiple/unbounded uncommitted records");}
     if len<REC_HEAD as u64{return Ok(true);}
     let h=read_exact_at(f,start,REC_HEAD)?;let mut r=Reader{left:&h};let seq=r.u64()?;let tag=r.u8()?;let n=r.count(MAX_PAYLOAD)?;
-    if seq!=next||!(1..=8).contains(&tag){return corrupt("uncommitted record identity");}
+    if seq!=next||!((1..=8).contains(&tag)||schema.is_some()&&matches!(tag,10|11)){return corrupt("uncommitted record identity");}
     let total=(REC_OVERHEAD+n) as u64;if len>total{return corrupt("corruption before physical end");}
     if len<total{return Ok(true);}
     let b=read_exact_at(f,start,total as usize)?;let expected=u32::from_le_bytes(b[b.len()-4..].try_into().map_err(|_|WalError::Corrupt("tail CRC bytes"))?);
     if crc32(&b[..b.len()-4])!=expected{return Ok(true);}decode_record(c,&b)?;Ok(false)
 }
-fn recover(c:RegionCoord,m:&Manifest,p:&Paths,v:&dyn WalValidation)->Result<(File,File,RegionWalOverlay,WalReplayReport,u64,u64)>{
-    verify_base(&p.base,m)?;v.validate_base_file(c,&p.base)?;
+fn recover(c:RegionCoord,m:&Manifest,p:&Paths,v:&dyn WalValidation,requested_schema:Option<WalSchemaBinding>)->Result<(File,File,RegionWalOverlay,WalReplayReport,u64,u64)>{
+    let mismatch=m.schema!=requested_schema;
+    if mismatch&&requested_schema.is_none(){return invalid("WAL v2 requires explicit schema binding");}
+    verify_base(&p.base,m)?;
+    if !mismatch{v.validate_base_file(c,&p.base)?;}
     let wal_len=regular(&p.wal)?;let ack_len=regular(&p.ack)?;
     if wal_len>MAX_WAL_BYTES||ack_len>ACK_HEADER as u64+MAX_RECORDS as u64*ACK_LEN as u64{return Err(WalError::Limit("WAL/receipt size"));}
     if hash_prefix(&p.wal,m.wal_seed_len)?!=m.wal_seed_sha||hash_prefix(&p.ack,m.ack_seed_len)?!=m.ack_seed_sha{return corrupt("generation seed digest");}
     let mut wal=OpenOptions::new().read(true).write(true).open(&p.wal)?;let mut ack=OpenOptions::new().read(true).write(true).open(&p.ack)?;
-    if read_exact_at(&mut wal,0,WAL_HEADER_LEN)?!=header(c)||read_exact_at(&mut ack,0,ACK_HEADER)?!=ack_header(c,m.generation){return corrupt("header magic/version/region/generation");}
+    if read_wal_schema(&mut wal,c)?!=m.schema||read_exact_at(&mut ack,0,ACK_HEADER)?!=ack_header(c,m.generation){return corrupt("header magic/version/region/generation/schema");}
     let count=((ack_len-ACK_HEADER as u64)/ACK_LEN as u64) as usize;let ack_end=ACK_HEADER as u64+count as u64*ACK_LEN as u64;
-    let mut off=WAL_HEADER_LEN as u64;let mut o=RegionWalOverlay::at(m.through);let mut seq=if m.through==0{1}else{m.through};
+    let mut off=wal_header_len(m.schema) as u64;let mut o=RegionWalOverlay::at(m.through,m.schema);
+    let mut seq=if m.through==0{1}else{m.through};let mut last=m.through;
     if m.through!=0&&count==0{return corrupt("missing checkpoint receipt");}
     for idx in 0..count{
         let a=read_exact_at(&mut ack,ACK_HEADER as u64+idx as u64*ACK_LEN as u64,ACK_LEN)?;let(s,end,hash)=read_receipt(&a)?;
         let n=end.checked_sub(off).ok_or(WalError::Corrupt("receipt offset"))?;
         if s!=seq||end>wal_len||n<REC_OVERHEAD as u64||n>MAX_PAYLOAD as u64+REC_OVERHEAD as u64{return corrupt("acknowledged record bounds/sequence");}
         let b=read_exact_at(&mut wal,off,n as usize)?;if sha(&b)!=hash{return corrupt("acknowledged record digest");}
-        let rec=decode_record(c,&b).map_err(|_|WalError::Corrupt("invalid acknowledged record"))?;if rec.seq!=s{return corrupt("receipt sequence mismatch");}
+        let rec=decode_record(c,&b).map_err(|_|WalError::Corrupt("invalid acknowledged record"))?;
+        if rec.op.requires_schema()&&m.schema.is_none(){return corrupt("integer WAL operation without schema binding");}
+        if rec.seq!=s{return corrupt("receipt sequence mismatch");}
         if idx==0&&m.through>0{if rec.op!=(WalOp::Checkpoint{compacted_through_seq:m.through}){return corrupt("checkpoint/base mismatch");}}
-        else{validate_transition(v,c,&p.base,&o,&rec.op)?;o.apply(rec);}
+        else{
+            if mismatch&&matches!(&rec.op,WalOp::Checkpoint{..}){return corrupt("unexpected checkpoint");}
+            last=rec.seq;
+            // On a schema mismatch inspect the actual committed framing
+            // only. Never interpret old IDs through a new validator.
+            if !mismatch{validate_transition(v,c,&p.base,&o,&rec.op)?;o.apply(rec);}
+        }
         off=end;if idx+1<count{seq=seq.checked_add(1).ok_or(WalError::Corrupt("sequence overflow"))?;}
     }
-    if o.last_seq<m.published_seq||off<m.wal_seed_len||ack_end<m.ack_seed_len{return corrupt("missing published prefix");}
+    if last<m.published_seq||off<m.wal_seed_len||ack_end<m.ack_seed_len{return corrupt("missing published prefix");}
+    if mismatch&&last!=m.through{return Err(WalError::SchemaUpgradeRequiresCompaction);}
+    if mismatch{v.validate_base_file(c,&p.base)?;}
     let tail=wal_len-off;let ack_tail=ack_len-ack_end;
     if ack_tail>0&&tail==0{return corrupt("receipt suffix without WAL record");}
-    let torn=if tail>0{let next=o.last_seq.checked_add(1).ok_or(WalError::Corrupt("sequence overflow"))?;uncommitted_tail(&mut wal,c,off,tail,next)?}else{false};
-    // Only AFTER validating the complete durable prefix and single suffix:
-    // trim partial unack receipt first, then WAL. Crash between trims safe.
-    if ack_tail>0{ack.set_len(ack_end)?;ack.sync_all()?;}
-    if tail>0{wal.set_len(off)?;wal.sync_all()?;}
-    let report=WalReplayReport{valid_records:count,last_seq:o.last_seq,compacted_through_seq:m.through,
-        truncated_tail_bytes:tail as usize,corrupt_tail_detected:torn||ack_tail>0};
+    let torn=if tail>0{let next=last.checked_add(1).ok_or(WalError::Corrupt("sequence overflow"))?;uncommitted_tail(&mut wal,c,off,tail,next,m.schema)?}else{false};
+    // Empty schema upgrades preserve the old generation byte-for-byte,
+    // including any provably uncommitted tail. Same-schema recovery retains
+    // the original truncation protocol.
+    if !mismatch{
+        if ack_tail>0{ack.set_len(ack_end)?;ack.sync_all()?;}
+        if tail>0{wal.set_len(off)?;wal.sync_all()?;}
+    }
+    let report=WalReplayReport{valid_records:count,last_seq:last,compacted_through_seq:m.through,
+        truncated_tail_bytes:if mismatch{0}else{tail as usize},corrupt_tail_detected:torn||ack_tail>0};
     Ok((wal,ack,o,report,off,ack_end))
 }
 
@@ -750,23 +910,76 @@ impl RegionWalWriter{
     /// Explicit fresh bootstrap only. Existing legacy ARW/WAL without manifest
     /// needs a separate validated offline import; never infer through_seq=0.
     pub fn create(dir:&Path,c:RegionCoord,base_bytes:&[u8],validator:Arc<dyn WalValidation>,durability:Arc<dyn DirectorySync>)->Result<(Self,WalReplayReport)>{
+        Self::create_bound(dir,c,base_bytes,None,validator,durability)
+    }
+    pub fn create_v2(dir:&Path,c:RegionCoord,base_bytes:&[u8],schema:WalSchemaBinding,validator:Arc<dyn WalValidation>,durability:Arc<dyn DirectorySync>)->WalResult<(Self,WalReplayReport)>{
+        Self::create_bound(dir,c,base_bytes,Some(schema),validator,durability)
+    }
+    fn create_bound(dir:&Path,c:RegionCoord,base_bytes:&[u8],schema:Option<WalSchemaBinding>,validator:Arc<dyn WalValidation>,durability:Arc<dyn DirectorySync>)->Result<(Self,WalReplayReport)>{
         let dir=dir.canonicalize()?;let lease=lock_region(&dir,c,durability.as_ref())?;
         if latest(&dir,c)?.is_some(){return Err(WalError::Conflict("region already initialized"));}
         if base_bytes.is_empty()||base_bytes.len() as u64>MAX_BASE_BYTES{return Err(WalError::Limit("base bytes"));}
         validator.validate_base_bytes(c,base_bytes)?;let p=generation_paths(&dir,c,0,0);
         if existing(&p.base)?||existing(&p.wal)?||existing(&p.ack)?{return Err(WalError::MissingManifest);}
-        drop(write_new(&p.base,base_bytes)?);let wal=write_new(&p.wal,&header(c))?;let ack=write_new(&p.ack,&ack_header(c,0))?;
-        validator.validate_base_file(c,&p.base)?;let m=make_manifest(&dir,&p,GenerationIdentity{coord:c,generation:0,attempt:0},0,0,[0;32])?;let manifest_sha=publish(&dir,&m,durability.as_ref())?;
+        drop(write_new(&p.base,base_bytes)?);let wal=write_new(&p.wal,&bound_header(c,schema))?;let ack=write_new(&p.ack,&ack_header(c,0))?;
+        validator.validate_base_file(c,&p.base)?;let m=make_manifest(&dir,&p,GenerationIdentity{coord:c,generation:0,attempt:0},0,0,[0;32],schema)?;let manifest_sha=publish(&dir,&m,durability.as_ref())?;
         let report=WalReplayReport{valid_records:0,last_seq:0,compacted_through_seq:0,truncated_tail_bytes:0,corrupt_tail_detected:false};
-        Ok((Self{dir,coord:c,paths:p,m,manifest_sha,_lease:lease,wal,ack,wal_end:WAL_HEADER_LEN as u64,ack_end:ACK_HEADER as u64,
-            overlay:RegionWalOverlay::default(),poisoned:false,validator,durability,plan:Mutex::new(None)},report))
+        Ok((Self{dir,coord:c,paths:p,m,manifest_sha,_lease:lease,wal,ack,wal_end:wal_header_len(schema) as u64,ack_end:ACK_HEADER as u64,
+            overlay:RegionWalOverlay::at(0,schema),poisoned:false,validator,durability,plan:Mutex::new(None)},report))
     }
     pub fn open(dir:&Path,c:RegionCoord,validator:Arc<dyn WalValidation>,durability:Arc<dyn DirectorySync>)->Result<(Self,WalReplayReport)>{
+        Self::open_bound(dir,c,None,validator,durability)
+    }
+    pub fn open_v2(dir:&Path,c:RegionCoord,schema:WalSchemaBinding,validator:Arc<dyn WalValidation>,durability:Arc<dyn DirectorySync>)->WalResult<(Self,WalReplayReport)>{
+        Self::open_bound(dir,c,Some(schema),validator,durability)
+    }
+    fn open_bound(dir:&Path,c:RegionCoord,schema:Option<WalSchemaBinding>,validator:Arc<dyn WalValidation>,durability:Arc<dyn DirectorySync>)->Result<(Self,WalReplayReport)>{
         let dir=dir.canonicalize()?;let lease=lock_region(&dir,c,durability.as_ref())?;
         let(m,manifest_sha)=latest(&dir,c)?.ok_or(WalError::MissingManifest)?;let p=generation_paths(&dir,c,m.generation,m.attempt);
-        let(wal,ack,overlay,report,wal_end,ack_end)=recover(c,&m,&p,validator.as_ref())?;
-        Ok((Self{dir,coord:c,paths:p,m,manifest_sha,_lease:lease,wal,ack,wal_end,ack_end,overlay,poisoned:false,validator,durability,plan:Mutex::new(None)},report))
+        let(wal,ack,overlay,mut report,wal_end,ack_end)=recover(c,&m,&p,validator.as_ref(),schema)?;
+        let mut writer=Self{dir,coord:c,paths:p,m,manifest_sha,_lease:lease,wal,ack,wal_end,ack_end,overlay,poisoned:false,validator,durability,plan:Mutex::new(None)};
+        if writer.m.schema!=schema{
+            let schema=schema.ok_or(WalError::Invalid("WAL v2 requires explicit schema binding"))?;
+            writer.upgrade_empty(schema)?;
+            report.valid_records=usize::from(writer.m.through>0);
+        }
+        Ok((writer,report))
     }
+    /// Recover proved that the durable prefix contains only the compacted
+    /// cut, with no live edits. Publish a new immutable generation under
+    /// the same process lease; the original base, WAL, and ACK stay intact.
+    fn upgrade_empty(&mut self,schema:WalSchemaBinding)->Result<()>{
+        let through=self.m.through;
+        if self.last_seq()!=through||self.overlay.pending_edit_count!=0||self.m.published_seq!=through{
+            return Err(WalError::SchemaUpgradeRequiresCompaction);
+        }
+        let g=self.generation().checked_add(1).ok_or(WalError::Limit("generation"))?;
+        if g>=MAX_GENERATIONS{return Err(WalError::Limit("generation retention"));}
+        let a=choose_attempt(&self.dir,self.coord,g)?;let p=generation_paths(&self.dir,self.coord,g,a);
+        verify_base(&self.paths.base,&self.m)?;
+        let mut base=OpenOptions::new().write(true).create_new(true).open(&p.base)?;
+        let mut old=File::open(&self.paths.base)?.take(self.m.base_len+1);
+        if io::copy(&mut old,&mut base)?!=self.m.base_len{return corrupt("schema upgrade base length");}
+        base.sync_all()?;drop(base);verify_base(&p.base,&self.m)?;self.validator.validate_base_file(self.coord,&p.base)?;
+        let schema=Some(schema);
+        let mut wal=write_new(&p.wal,&bound_header(self.coord,schema))?;
+        let mut ack=write_new(&p.ack,&ack_header(self.coord,g))?;
+        let mut off=wal_header_len(schema) as u64;let mut aoff=ACK_HEADER as u64;
+        if through>0{
+            let checkpoint=WalRecord{seq:through,op:WalOp::Checkpoint{compacted_through_seq:through}};
+            let bytes=encode_record(self.coord,&checkpoint)?;
+            off+=bytes.len() as u64;aoff+=ACK_LEN as u64;
+            wal.write_all(&bytes)?;ack.write_all(&receipt(through,off,&bytes))?;
+        }
+        wal.sync_all()?;ack.sync_all()?;
+        let m=make_manifest(&self.dir,&p,GenerationIdentity{coord:self.coord,generation:g,attempt:a},through,through,self.manifest_sha,schema)?;
+        let manifest_sha=publish(&self.dir,&m,self.durability.as_ref())?;
+        self.paths=p;self.m=m;self.manifest_sha=manifest_sha;
+        self.wal=wal;self.ack=ack;self.wal_end=off;self.ack_end=aoff;
+        self.overlay=RegionWalOverlay::at(through,schema);
+        Ok(())
+    }
+    pub fn schema_binding(&self)->Option<WalSchemaBinding>{self.m.schema}
     pub fn overlay(&self)->&RegionWalOverlay{&self.overlay}
     pub fn active_base_path(&self)->&Path{&self.paths.base}
     pub fn active_wal_path(&self)->&Path{&self.paths.wal}
@@ -780,7 +993,8 @@ impl RegionWalWriter{
     /// is atomic individually; multi-record game transactions need their
     /// own native transaction/intent contract, not implied by this API.
     pub fn append(&mut self,op:WalOp)->Result<u64>{
-        self.healthy()?;validate_transition(self.validator.as_ref(),self.coord,&self.paths.base,&self.overlay,&op)?;
+        self.healthy()?;
+        validate_transition(self.validator.as_ref(),self.coord,&self.paths.base,&self.overlay,&op)?;
         let seq=self.last_seq().checked_add(1).ok_or(WalError::Limit("sequence"))?;let rec=WalRecord{seq,op};let b=encode_record(self.coord,&rec)?;
         let end=self.wal_end.checked_add(b.len() as u64).ok_or(WalError::Limit("WAL offset"))?;
         let ack_end=self.ack_end.checked_add(ACK_LEN as u64).ok_or(WalError::Limit("receipt offset"))?;
@@ -826,7 +1040,7 @@ impl RegionWalWriter{
             return corrupt("flush generation seed digest");
         }
         let mut digest=Sha256::new();
-        digest.update(b"ARW-REGION-FLUSH-v1\0");
+        digest.update(if self.m.schema.is_some(){b"ARW-REGION-FLUSH-v2\0"}else{b"ARW-REGION-FLUSH-v1\0"});
         digest.update(self.coord.rx.to_le_bytes());digest.update(self.coord.rz.to_le_bytes());
         digest.update(self.m.generation.to_le_bytes());digest.update(seq.to_le_bytes());digest.update(self.m.through.to_le_bytes());
         digest.update(manifest_sha);digest.update(self.m.base_len.to_le_bytes());
@@ -840,9 +1054,9 @@ impl RegionWalWriter{
         let base_sha:Hash=base_hash.finalize().into();
         if base_sha!=self.m.base_sha||base.metadata()?.len()!=self.m.base_len{return corrupt("flush immutable base digest");}
         digest.update(self.wal_end.to_le_bytes());digest.update(self.ack_end.to_le_bytes());
-        let wal_header=read_exact_at(&mut self.wal,0,WAL_HEADER_LEN)?;
+        let wal_header=read_exact_at(&mut self.wal,0,wal_header_len(self.m.schema))?;
         let ack_header_bytes=read_exact_at(&mut self.ack,0,ACK_HEADER)?;
-        if wal_header!=header(self.coord)||ack_header_bytes!=ack_header(self.coord,self.m.generation){
+        if wal_header!=bound_header(self.coord,self.m.schema)||ack_header_bytes!=ack_header(self.coord,self.m.generation){
             return corrupt("flush header identity");
         }
         digest.update(&wal_header);digest.update(&ack_header_bytes);
@@ -850,7 +1064,7 @@ impl RegionWalWriter{
         let count=self.overlay.ordered_records.len().checked_add(checkpoint).ok_or(WalError::Limit("flush frame count"))?;
         let expected_ack=ACK_HEADER as u64+(count as u64).checked_mul(ACK_LEN as u64).ok_or(WalError::Limit("flush ACK bytes"))?;
         if expected_ack!=self.ack_end||count>MAX_RECORDS{return corrupt("flush ACK count");}
-        let mut off=WAL_HEADER_LEN as u64;let mut last=self.m.through;
+        let mut off=wal_header_len(self.m.schema) as u64;let mut last=self.m.through;
         for i in 0..count{
             let a=read_exact_at(&mut self.ack,ACK_HEADER as u64+i as u64*ACK_LEN as u64,ACK_LEN)?;
             let(s,end,record_sha)=read_receipt(&a)?;
@@ -861,6 +1075,7 @@ impl RegionWalWriter{
             let record_bytes=read_exact_at(&mut self.wal,off,n as usize)?;
             if sha(&record_bytes)!=record_sha{return corrupt("flush acknowledged record SHA");}
             let decoded=decode_record(self.coord,&record_bytes)?;
+            if decoded.op.requires_schema()&&self.m.schema.is_none(){return corrupt("integer WAL operation without schema binding");}
             if decoded.seq!=s{return corrupt("flush ACK sequence");}
             if checkpoint==1&&i==0{
                 if decoded.seq!=self.m.through||decoded.op!=(WalOp::Checkpoint{compacted_through_seq:self.m.through}){
@@ -906,11 +1121,11 @@ impl RegionWalWriter{
         let g=self.generation().checked_add(1).ok_or(WalError::Limit("generation"))?;if g>=MAX_GENERATIONS{return Err(WalError::Limit("generation retention"));}
         let a=choose_attempt(&self.dir,self.coord,g)?;let p=generation_paths(&self.dir,self.coord,g,a);
         drop(write_new(&p.base,new_arw_bytes)?);self.validator.validate_base_file(self.coord,&p.base)?;
-        let mut wal=write_new(&p.wal,&header(self.coord))?;let mut ack=write_new(&p.ack,&ack_header(self.coord,g))?;
+        let mut wal=write_new(&p.wal,&bound_header(self.coord,self.m.schema))?;let mut ack=write_new(&p.ack,&ack_header(self.coord,g))?;
         // Rotated leading checkpoint reuses covered logical S as marker;
         // following live records strictly increase from S+1, no live seq reuse.
         let first=WalRecord{seq:snapshot_through_seq,op:WalOp::Checkpoint{compacted_through_seq:snapshot_through_seq}};
-        let mut off=WAL_HEADER_LEN as u64;let mut aoff=ACK_HEADER as u64;let mut next=RegionWalOverlay::at(snapshot_through_seq);
+        let mut off=wal_header_len(self.m.schema) as u64;let mut aoff=ACK_HEADER as u64;let mut next=RegionWalOverlay::at(snapshot_through_seq,self.m.schema);
         // All appends are fenced by &mut self and process lease. Prior plan
         // could be built concurrently while S+1... accumulated. Copy exact
         // ordered tail, never use lossy collapsed maps as journal.
@@ -925,7 +1140,7 @@ impl RegionWalWriter{
         }
         if next.last_seq!=self.last_seq(){return corrupt("lost compaction tail");}
         wal.sync_all()?;ack.sync_all()?;
-        let m=make_manifest(&self.dir,&p,GenerationIdentity{coord:self.coord,generation:g,attempt:a},snapshot_through_seq,next.last_seq,self.manifest_sha)?;
+        let m=make_manifest(&self.dir,&p,GenerationIdentity{coord:self.coord,generation:g,attempt:a},snapshot_through_seq,next.last_seq,self.manifest_sha,self.m.schema)?;
         let h=match publish(&self.dir,&m,self.durability.as_ref()){Ok(h)=>h,Err(e)=>{self.poisoned=true;return Err(e);}};
         // Publication durable. Old base/WAL/ACK/manifests remain untouched.
         // No fallible IO after commit point; replace in-memory active handles.
@@ -934,6 +1149,10 @@ impl RegionWalWriter{
         Ok(CompactionResult{generation:g,compacted_through_seq:snapshot_through_seq,last_seq:self.last_seq(),retained_records:self.overlay.pending_edit_count,
             active_base_path:self.paths.base.clone(),active_wal_path:self.paths.wal.clone()})
     }
+}
+
+pub fn open_region_v2(dir:&Path,c:RegionCoord,schema:WalSchemaBinding,validator:Arc<dyn WalValidation>,durability:Arc<dyn DirectorySync>)->WalResult<(RegionWalWriter,WalReplayReport)>{
+    RegionWalWriter::open_v2(dir,c,schema,validator,durability)
 }
 
 #[cfg(test)]mod tests{

@@ -530,6 +530,7 @@ impl WalRuntimeAuthority for EpochWalAuthority{
         match op{
             WalOp::SetBlock{block_state,..}=>{exact_state(block_state).map_err(walerr)?;},
             WalOp::SetBlockBatch{palette,..}=>{for s in palette{exact_state(s).map_err(walerr)?;}}
+            WalOp::SetBlockId{..}|WalOp::SetBlockIdBatch{..}=>return Err(walerr(WalError::Invalid("integer WAL operation requires schema binding"))),
             WalOp::Checkpoint{..}=>return Err(walerr(WalError::Invalid("checkpoint reserved for compactor"))),
             WalOp::ReplaceChunkRaw{..}|WalOp::DeleteChunk{..}|WalOp::SetBlockEntity{..}
                 |WalOp::RemoveBlockEntity{..}|WalOp::UpsertDisplay{..}|WalOp::RemoveDisplay{..}=>{}
@@ -642,7 +643,7 @@ impl RegionCompactionTicket{
 }
 #[derive(Debug,Clone,Copy)]
 pub struct CompactionAck{pub region:RegionCoord,pub generation:u64,pub durable_seq:u64}
-fn edit_weight(op:&WalOp)->usize{match op{WalOp::SetBlockBatch{edits,..}=>edits.len(),WalOp::Checkpoint{..}=>0,_=>1}}
+fn edit_weight(op:&WalOp)->usize{match op{WalOp::SetBlockBatch{edits,..}|WalOp::SetBlockIdBatch{edits,..}=>edits.len(),WalOp::Checkpoint{..}=>0,_=>1}}
 fn walerr(e:impl std::fmt::Debug)->RuntimeBridgeError{RuntimeBridgeError::Wal(format!("{e:?}"))}
 fn local_edit_valid(lx:u8,y:i16,lz:u8)->R<()>{
     check(lx<16&&lz<16,"local block coordinate")?;
@@ -695,6 +696,7 @@ fn op_charge(region:RegionCoord,op:&WalOp)->R<usize>{
         WalOp::UpsertDisplay{entity_bytes,..}=>(add_size(20,entity_bytes.len())?,
             add_size(256,mul_size(2,entity_bytes.capacity())?)?),
         WalOp::RemoveDisplay{..}=>(16,256),
+        WalOp::SetBlockId{..}|WalOp::SetBlockIdBatch{..}=>return Err(walerr(WalError::Invalid("integer WAL operation requires schema binding"))),
         WalOp::Checkpoint{..}=>return Err(walerr(WalError::Invalid("checkpoint reserved for compactor"))),
     };
     check(wire<=MAX_PAYLOAD,"WAL payload limit")?;add_size(mem,add_size(wire,17)?)

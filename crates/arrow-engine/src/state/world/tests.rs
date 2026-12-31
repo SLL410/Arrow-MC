@@ -202,7 +202,7 @@ fn thousand_same_section_edits_clone_at_most_once() {
     let snapshot = &old.snapshots()[0].1;
     for i in 0..1000 {
         assert_eq!(world.block_state(section_pos(i)), Some(BlockStateId(23)));
-        assert_eq!(snapshot.section(0).expect("old section").blocks()[i], BlockStateId::AIR);
+        assert_eq!(snapshot.section(0).expect("old section").get(i), BlockStateId::AIR);
     }
     assert_eq!(world.block_state(section_pos(1000)), Some(BlockStateId::AIR));
     assert_eq!(world.finish_background(*old).expect("own encode job"),

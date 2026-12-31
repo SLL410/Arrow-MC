@@ -135,19 +135,9 @@ impl StreamCompressor for ZlibCompressor {
         Ok(v)
     }
 }
-const fn crc_table()->[u32;256] {
-    let mut t=[0;256]; let mut i=0;
-    while i<256 {let mut x=i as u32;let mut k=0;
-        while k<8 {x=if x&1!=0 {(x>>1)^0xedb88320} else {x>>1};k+=1;}
-        t[i]=x;i+=1;
-    } t
-}
-const CRC_TABLE:[u32;256]=crc_table();
-fn crc_more(mut c:u32,data:&[u8])->u32 {
-    for &b in data {c=(c>>8)^CRC_TABLE[((c^u32::from(b))&255) as usize];} c
-}
-pub fn crc32_ieee(data:&[u8])->u32 {!crc_more(!0,data)}
-fn header_crc(bytes:&[u8],end:usize)->u32 {!crc_more(crc_more(!0,&bytes[..60]),&bytes[64..end])}
+use super::crc::{crc32, crc32_update};
+pub fn crc32_ieee(data:&[u8])->u32 {crc32(data)}
+fn header_crc(bytes:&[u8],end:usize)->u32 {!crc32_update(crc32_update(!0,&bytes[..60]),&bytes[64..end])}
 
 #[derive(Debug,Clone,PartialEq,Eq)]
 pub struct StreamEntry {

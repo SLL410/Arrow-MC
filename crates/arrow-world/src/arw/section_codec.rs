@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
-//! ARWWLD01 section payloads, independent of outer compression/dictionary.
-//! World-global IDs are opaque u32 values. Outer global dictionary validation is
-//! caller responsibility. No implicit air normalization or lossy conversion.
+//! ARW section payloads, independent of outer compression/dictionary.
+//! World-global IDs are opaque u32 values; checked decode validates the caller
+//! provided dictionary bound. No implicit air normalization or lossy conversion.
 use crate::types::{SECTION_VOLUME, BIOME_SECTION_VOLUME, section_block_index};
 use thiserror::Error;
 
@@ -10,6 +10,8 @@ const MAX_BIOME_BYTES: usize = 1024;
 const SIDE: usize = 16;
 const LAYER: usize = 256;
 const MAX_SPARSE: usize = 256;
+const SPARSE_EARLY_EXIT: usize = 64;
+const MAX_DIRECT_PALETTE: usize = 256;
 type Result<T> = std::result::Result<T, SectionCodecError>;
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -35,14 +37,21 @@ pub enum SectionCodecError {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SectionMode {
     Uniform=0, YLayerUniform=1, SparseDiff=2, YSliceXorBitpacked=3,
-    Morton3DRle=4, ColumnHeightExtrusion=5,
+    Morton3DRle=4, ColumnHeightExtrusion=5, DirectBitpacked=6,
 }
 impl SectionMode {
     fn parse(tag:u8)->Result<Self>{match tag{
         0=>Ok(Self::Uniform),1=>Ok(Self::YLayerUniform),2=>Ok(Self::SparseDiff),
         3=>Ok(Self::YSliceXorBitpacked),4=>Ok(Self::Morton3DRle),5=>Ok(Self::ColumnHeightExtrusion),
+        6=>Ok(Self::DirectBitpacked),
         _=>Err(SectionCodecError::UnknownSectionMode(tag))
     }}
+}
+/// Uniform sections do not need a materialized 4096-element block array.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DecodedSectionCompact {
+    Uniform(u32),
+    Dense(Box<[u32; SECTION_VOLUME]>),
 }
 fn take<'a>(src:&mut &'a [u8],n:usize)->Result<&'a [u8]>{
     if src.len()<n{return Err(SectionCodecError::Truncated);}
@@ -158,14 +167,19 @@ fn header(tag:u8,ids:&[u32])->Vec<u8>{
     let mut out=vec![tag];write_var_u32(&mut out,ids.len() as u32);
     for &id in ids{write_var_u32(&mut out,id);}out
 }
-fn read_palette(src:&mut &[u8],max:usize)->Result<Vec<u32>>{
+fn read_global_id(src:&mut &[u8],max_global_id_exclusive:Option<u32>)->Result<u32>{
+    let id=read_var_u32(src)?;
+    if max_global_id_exclusive.is_some_and(|max|id>=max){return Err(SectionCodecError::Palette);}
+    Ok(id)
+}
+fn read_palette(src:&mut &[u8],max:usize,max_global_id_exclusive:Option<u32>)->Result<Vec<u32>>{
     let n=bounded_count(src,max)?;
     if n==0{return Err(SectionCodecError::Palette);}
     // At least one byte per entry; avoid allocating for a truncated input.
     if src.len()<n{return Err(SectionCodecError::Truncated);}
     let mut p=Vec::with_capacity(n);
     for _ in 0..n{
-        let v=read_var_u32(src)?;
+        let v=read_global_id(src,max_global_id_exclusive)?;
         if p.last().is_some_and(|&last|last>=v){return Err(SectionCodecError::Palette);}
         p.push(v);
     }Ok(p)
@@ -195,7 +209,7 @@ fn layer_uniform(blocks:&[u32;SECTION_VOLUME])->Option<Vec<u8>>{
         write_var_u32(&mut out,id);
     }Some(out)
 }
-fn sparse(blocks:&[u32;SECTION_VOLUME],p:&Palette<SECTION_VOLUME>)->Option<Vec<u8>>{
+fn sparse(blocks:&[u32;SECTION_VOLUME],p:&Palette<SECTION_VOLUME>)->Option<(usize,Vec<u8>)>{
     let mut counts=vec![0usize;p.ids.len()];
     for &i in &p.local{counts[i as usize]+=1;}
     let mut best=0;
@@ -209,7 +223,15 @@ fn sparse(blocks:&[u32;SECTION_VOLUME],p:&Palette<SECTION_VOLUME>)->Option<Vec<u
         if v!=dominant{
             write_var_u32(&mut out,(i-next) as u32);write_var_u32(&mut out,v);next=i+1;
         }
-    }Some(out)
+    }Some((n,out))
+}
+fn direct_bitpacked(p:&Palette<SECTION_VOLUME>)->Result<Vec<u8>>{
+    if !(2..=MAX_DIRECT_PALETTE).contains(&p.ids.len()){
+        return Err(SectionCodecError::NotApplicable(SectionMode::DirectBitpacked));
+    }
+    let mut out=header(SectionMode::DirectBitpacked as u8,&p.ids);
+    pack_into(&mut out,p.local.iter().copied(),width_for(p.ids.len()))?;
+    Ok(out)
 }
 fn slice_xor(p:&Palette<SECTION_VOLUME>)->Result<Vec<u8>>{
     let mut out=header(SectionMode::YSliceXorBitpacked as u8,&p.ids);let b=width_for(p.ids.len());
@@ -285,10 +307,11 @@ pub fn encode_section_with_mode(blocks:&[u32;SECTION_VOLUME],mode:SectionMode)->
     match mode{
         SectionMode::Uniform=>uniform(blocks).ok_or_else(unavailable),
         SectionMode::YLayerUniform=>layer_uniform(blocks).ok_or_else(unavailable),
-        SectionMode::SparseDiff=>sparse(blocks,&palette(blocks)).ok_or_else(unavailable),
+        SectionMode::SparseDiff=>sparse(blocks,&palette(blocks)).map(|(_,bytes)|bytes).ok_or_else(unavailable),
         SectionMode::YSliceXorBitpacked=>slice_xor(&palette(blocks)),
         SectionMode::Morton3DRle=>Ok(rle(mode as u8,&palette(blocks),morton_linear)),
         SectionMode::ColumnHeightExtrusion=>columns(&palette(blocks)),
+        SectionMode::DirectBitpacked=>direct_bitpacked(&palette(blocks)),
     }
 }
 fn prefer(best:&mut Vec<u8>,candidate:Vec<u8>){
@@ -298,15 +321,24 @@ fn prefer(best:&mut Vec<u8>,candidate:Vec<u8>){
     }
 }
 pub fn encode_section_best(blocks:&[u32;SECTION_VOLUME])->Vec<u8>{
+    // Common uniform and layered sections never build/sort a local palette.
+    if let Some(v)=uniform(blocks){return v;}
+    if let Some(v)=layer_uniform(blocks){return v;}
     let p=palette(blocks);
+    let sparse_candidate=match sparse(blocks,&p){
+        Some((n,mut best)) if n<=SPARSE_EARLY_EXIT=>{
+            if let Ok(v)=direct_bitpacked(&p){prefer(&mut best,v);}
+            return best;
+        }
+        candidate=>candidate,
+    };
     // RLE is a total encoding for every fixed-size section (even all distinct),
     // avoiding unwrap/expect or an invalid empty fallback in this infallible API.
     let mut best=rle(SectionMode::Morton3DRle as u8,&p,morton_linear);
-    if let Some(v)=uniform(blocks){prefer(&mut best,v);}
-    if let Some(v)=layer_uniform(blocks){prefer(&mut best,v);}
-    if let Some(v)=sparse(blocks,&p){prefer(&mut best,v);}
+    if let Some((_,v))=sparse_candidate{prefer(&mut best,v);}
     if let Ok(v)=slice_xor(&p){prefer(&mut best,v);}
     if let Ok(v)=columns(&p){prefer(&mut best,v);}
+    if let Ok(v)=direct_bitpacked(&p){prefer(&mut best,v);}
     best
 }
 /// Cheap validated tag query, not a validation of the rest of the payload.
@@ -316,20 +348,20 @@ pub fn inspect_section_mode(bytes:&[u8])->Result<SectionMode>{
     SectionMode::parse(*bytes.first().ok_or(SectionCodecError::Truncated)?)
 }
 
-fn read_sparse(src:&mut &[u8])->Result<[u32;SECTION_VOLUME]>{
-    let dom=read_var_u32(src)?;let n=bounded_count(src,MAX_SPARSE)?;
+fn read_sparse(src:&mut &[u8],max_global_id_exclusive:Option<u32>)->Result<[u32;SECTION_VOLUME]>{
+    let dom=read_global_id(src,max_global_id_exclusive)?;let n=bounded_count(src,MAX_SPARSE)?;
     let mut out=[dom;SECTION_VOLUME];let mut next=0usize;
     for _ in 0..n{
         let delta=read_var_usize(src)?;
         let pos=next.checked_add(delta).ok_or(SectionCodecError::Sparse)?;
         if pos>=SECTION_VOLUME{return Err(SectionCodecError::Sparse);}
-        let id=read_var_u32(src)?;
+        let id=read_global_id(src,max_global_id_exclusive)?;
         if id==dom{return Err(SectionCodecError::Sparse);}
         out[pos]=id;next=pos+1;
     }Ok(out)
 }
-fn read_slice(src:&mut &[u8])->Result<[u32;SECTION_VOLUME]>{
-    let ids=read_palette(src,SECTION_VOLUME)?;let b=width_for(ids.len());
+fn read_slice(src:&mut &[u8],max_global_id_exclusive:Option<u32>)->Result<[u32;SECTION_VOLUME]>{
+    let ids=read_palette(src,SECTION_VOLUME,max_global_id_exclusive)?;let b=width_for(ids.len());
     let mut local=[0u32;SECTION_VOLUME];
     unpack_into(src,&mut local[..LAYER],b)?;
     for &v in &local[..LAYER]{check_index(v,ids.len())?;}
@@ -348,8 +380,8 @@ fn read_slice(src:&mut &[u8])->Result<[u32;SECTION_VOLUME]>{
         }
     }materialize(&ids,local)
 }
-fn read_rle<const N:usize>(src:&mut &[u8],index:fn(usize)->usize)->Result<[u32;N]>{
-    let ids=read_palette(src,N)?;
+fn read_rle<const N:usize>(src:&mut &[u8],index:fn(usize)->usize,max_global_id_exclusive:Option<u32>)->Result<[u32;N]>{
+    let ids=read_palette(src,N,max_global_id_exclusive)?;
     let n=bounded_count(src,N)?;if n==0{return Err(SectionCodecError::Run);}
     let mut local=[0u32;N];let mut pos=0usize;let mut last=None;
     for _ in 0..n{
@@ -365,8 +397,8 @@ fn read_rle<const N:usize>(src:&mut &[u8],index:fn(usize)->usize)->Result<[u32;N
     if pos!=N{return Err(SectionCodecError::Run);}
     materialize(&ids,local)
 }
-fn read_columns(src:&mut &[u8])->Result<[u32;SECTION_VOLUME]>{
-    let ids=read_palette(src,SECTION_VOLUME)?;let width=width_for(ids.len());
+fn read_columns(src:&mut &[u8],max_global_id_exclusive:Option<u32>)->Result<[u32;SECTION_VOLUME]>{
+    let ids=read_palette(src,SECTION_VOLUME,max_global_id_exclusive)?;let width=width_for(ids.len());
     let size=packed_len(LAYER,5+3*width as usize)?;
     let mut br=BitReader::new(take(src,size)?);let mut local=[0u32;SECTION_VOLUME];
     for z in 0..SIDE{for x in 0..SIDE{
@@ -376,20 +408,60 @@ fn read_columns(src:&mut &[u8])->Result<[u32;SECTION_VOLUME]>{
     }}
     br.finish()?;materialize(&ids,local)
 }
-pub fn decode_section(bytes:&[u8])->Result<[u32;SECTION_VOLUME]>{
-    let mode=inspect_section_mode(bytes)?;let mut src=&bytes[1..];
+fn read_direct(src:&mut &[u8],max_global_id_exclusive:Option<u32>)->Result<[u32;SECTION_VOLUME]>{
+    let ids=read_palette(src,MAX_DIRECT_PALETTE,max_global_id_exclusive)?;
+    if ids.len()<2{return Err(SectionCodecError::Palette);}
+    let width=width_for(ids.len());
+    let size=packed_len(SECTION_VOLUME,width as usize)?;
+    let mut reader=BitReader::new(take(src,size)?);
+    let mut used=vec![false;ids.len()];
+    let mut out=[0;SECTION_VOLUME];
+    for value in &mut out{
+        let index=check_index(reader.read(width)?,ids.len())?;
+        used[index]=true;
+        *value=ids[index];
+    }
+    reader.finish()?;
+    if used.contains(&false){return Err(SectionCodecError::Palette);}
+    Ok(out)
+}
+fn decode_section_array(mode:SectionMode,mut src:&[u8],max_global_id_exclusive:Option<u32>)->Result<[u32;SECTION_VOLUME]>{
     let out=match mode{
-        SectionMode::Uniform=>[read_var_u32(&mut src)?;SECTION_VOLUME],
+        SectionMode::Uniform=>[read_global_id(&mut src,max_global_id_exclusive)?;SECTION_VOLUME],
         SectionMode::YLayerUniform=>{
             let mut out=[0;SECTION_VOLUME];
-            for layer in out.as_chunks_mut::<LAYER>().0{layer.fill(read_var_u32(&mut src)?);}out
+            for layer in out.as_chunks_mut::<LAYER>().0{layer.fill(read_global_id(&mut src,max_global_id_exclusive)?);}out
         }
-        SectionMode::SparseDiff=>read_sparse(&mut src)?,
-        SectionMode::YSliceXorBitpacked=>read_slice(&mut src)?,
-        SectionMode::Morton3DRle=>read_rle::<SECTION_VOLUME>(&mut src,morton_linear)?,
-        SectionMode::ColumnHeightExtrusion=>read_columns(&mut src)?,
+        SectionMode::SparseDiff=>read_sparse(&mut src,max_global_id_exclusive)?,
+        SectionMode::YSliceXorBitpacked=>read_slice(&mut src,max_global_id_exclusive)?,
+        SectionMode::Morton3DRle=>read_rle::<SECTION_VOLUME>(&mut src,morton_linear,max_global_id_exclusive)?,
+        SectionMode::ColumnHeightExtrusion=>read_columns(&mut src,max_global_id_exclusive)?,
+        SectionMode::DirectBitpacked=>read_direct(&mut src,max_global_id_exclusive)?,
     };
     end(src)?;Ok(out)
+}
+pub fn decode_section(bytes:&[u8])->Result<[u32;SECTION_VOLUME]>{
+    let mode=inspect_section_mode(bytes)?;
+    decode_section_array(mode,&bytes[1..],None)
+}
+fn decode_compact(bytes:&[u8],max_global_id_exclusive:Option<u32>)->Result<DecodedSectionCompact>{
+    let mode=inspect_section_mode(bytes)?;
+    let mut src=&bytes[1..];
+    if mode==SectionMode::Uniform{
+        let id=read_global_id(&mut src,max_global_id_exclusive)?;
+        end(src)?;
+        return Ok(DecodedSectionCompact::Uniform(id));
+    }
+    Ok(DecodedSectionCompact::Dense(Box::new(decode_section_array(mode,src,max_global_id_exclusive)?)))
+}
+/// Strict section decode, retaining the constant-size representation of tag 0.
+pub fn decode_section_compact(bytes:&[u8])->Result<DecodedSectionCompact>{
+    decode_compact(bytes,None)
+}
+/// Validates IDs while parsing the uniform, layer, sparse or local palette
+/// payload, without an extra scan of the materialized section.
+pub fn decode_section_checked(bytes:&[u8],max_global_id_exclusive:u32)->Result<DecodedSectionCompact>{
+    decode_compact(bytes,Some(max_global_id_exclusive))
 }
 
 // Biome modes use the same palette and bit order; RLE traverses the original
@@ -409,11 +481,11 @@ pub fn decode_biomes(bytes:&[u8])->Result<[u32;BIOME_SECTION_VOLUME]>{
     let out=match tag{
         0=>[read_var_u32(&mut src)?;BIOME_SECTION_VOLUME],
         1=>{
-            let ids=read_palette(&mut src,BIOME_SECTION_VOLUME)?;
+            let ids=read_palette(&mut src,BIOME_SECTION_VOLUME,None)?;
             let mut local=[0u32;BIOME_SECTION_VOLUME];
             unpack_into(&mut src,&mut local,width_for(ids.len()))?;materialize(&ids,local)?
         }
-        2=>read_rle::<BIOME_SECTION_VOLUME>(&mut src,linear)?,
+        2=>read_rle::<BIOME_SECTION_VOLUME>(&mut src,linear,None)?,
         _=>return Err(SectionCodecError::UnknownBiomeMode(tag)),
     };
     end(src)?;Ok(out)
@@ -486,7 +558,7 @@ mod tests{
     #[test]fn maximum_palette_width(){let s=std::array::from_fn(|i|u32::MAX-i as u32);roundtrip(&s,SectionMode::YSliceXorBitpacked);let b=encode_section_best(&s);assert_eq!(decode_section(&b).unwrap(),s);
         let bm=std::array::from_fn(|i|u32::MAX-i as u32);let b=encode_biomes_best(&bm);assert_eq!(decode_biomes(&b).unwrap(),bm);}
     #[test]fn malformed_tags_truncation_trailing(){
-        assert_eq!(decode_section(&[]),Err(SectionCodecError::Truncated));assert_eq!(decode_section(&[6]),Err(SectionCodecError::UnknownSectionMode(6)));
+        assert_eq!(decode_section(&[]),Err(SectionCodecError::Truncated));assert_eq!(decode_section(&[7]),Err(SectionCodecError::UnknownSectionMode(7)));
         assert_eq!(decode_section(&[0,0x80]),Err(SectionCodecError::Truncated));assert_eq!(decode_section(&[0,0,0]),Err(SectionCodecError::Trailing));
         assert_eq!(decode_biomes(&[3]),Err(SectionCodecError::UnknownBiomeMode(3)));assert_eq!(decode_biomes(&[0,0,1]),Err(SectionCodecError::Trailing));
         for (mode,s) in [(SectionMode::YLayerUniform,floor()),(SectionMode::SparseDiff,lamps()),(SectionMode::YSliceXorBitpacked,walls()),(SectionMode::Morton3DRle,rooms()),(SectionMode::ColumnHeightExtrusion,hills())]{

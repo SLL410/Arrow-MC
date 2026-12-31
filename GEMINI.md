@@ -1,7 +1,7 @@
 # Arrow-MC (Architecture v5) — Strict Engineering & Swarm Rules
 
-Canonical specification: `docs/ARROW_ARCHITECTURE_V5.ko.md` (개정 4).
-**Zero violations of `docs/ARROW_ARCHITECTURE_V5.ko.md` (R1–R20) are permitted.**
+Canonical specification: `docs/ARROW_ARCHITECTURE_V5.ko.md` (개정 5).
+**Zero violations of `docs/ARROW_ARCHITECTURE_V5.ko.md` (R1–R20, §9.1.1 5-Tier Fault Isolation, §9.1.2 Connection Liveness, §9.1.3 Coalesced Periodic Persistence) are permitted.**
 
 ## 1. Crate Architecture & Dependency Law
 - Workspace crates: `arrow-protocol`, `arrow-world`, `arrow-sdk`, `arrow-game`, `arrow-engine`, `arrow-server`, `verify/v5-contracts`.

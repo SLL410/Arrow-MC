@@ -23,9 +23,10 @@ import sys
 STRIP_COMMENTS_RE = re.compile(r"//[^\n]*|/\*[\s\S]*?\*/")
 FORBIDDEN_MACROS_RE = re.compile(r"\b(?:todo|unimplemented)!\s*\(")
 ALLOW_WARNINGS_RE = re.compile(r"#!?\[allow\([^\]]*\bwarnings\b")
+ALLOW_DEAD_CODE_RE = re.compile(r"#!?\[allow\([^\]]*\bdead_code\b")
 ALLOW_DISALLOWED_RE = re.compile(r"#!?\[allow\([^\]]*clippy::disallowed_(?:types|methods)")
 R2_TYPES_RE = re.compile(
-    r"\b(?:Mutex|RwLock|RefCell|Cell|AtomicBool|AtomicU8|AtomicU16|AtomicU32|AtomicU64|AtomicUsize|AtomicI32|AtomicI64|AtomicIsize|AtomicPtr)\b"
+    r"\b(?:Mutex|RwLock|RefCell|Cell|OnceLock|AtomicBool|AtomicU8|AtomicU16|AtomicU32|AtomicU64|AtomicUsize|AtomicI32|AtomicI64|AtomicIsize|AtomicPtr)\b"
 )
 R7_TYPES_RE = re.compile(r"\b(?:HashMap|HashSet|ThreadRng|thread_rng)\b")
 R4_IO_RE = re.compile(
@@ -75,10 +76,59 @@ def strip_comments_and_strings(src: str) -> str:
     return "".join(out)
 
 
-def split_prod_and_test(src: str) -> str:
-    """Return non-test portion (everything before top-level #[cfg(test)] mod tests) for stricter checks."""
-    idx = src.find("#[cfg(test)]")
-    return src if idx < 0 else src[:idx]
+def split_prod_and_test(clean_src: str) -> str:
+    """Strip ONLY items annotated with #[cfg(test)] from already-comment/string-stripped Rust source.
+
+    Handles both external modules (`#[cfg(test)] mod tests;`) and inline blocks
+    (`#[cfg(test)] mod tests { ... }` / `#[cfg(test)] fn helper() { ... }`),
+    preserving all production code that appears after an early `#[cfg(test)] mod tests;`.
+    """
+    out: list[str] = []
+    i = 0
+    n = len(clean_src)
+    marker = "#[cfg(test)]"
+    while i < n:
+        idx = clean_src.find(marker, i)
+        if idx < 0:
+            out.append(clean_src[i:])
+            break
+        out.append(clean_src[i:idx])
+        j = idx + len(marker)
+        # Skip any stacked attributes (e.g. #[allow(...)] / #[derive(...)]) and whitespace
+        while j < n:
+            while j < n and clean_src[j].isspace():
+                j += 1
+            if clean_src.startswith("#[", j):
+                bracket_depth = 0
+                while j < n:
+                    if clean_src[j] == "[":
+                        bracket_depth += 1
+                    elif clean_src[j] == "]":
+                        bracket_depth -= 1
+                        if bracket_depth == 0:
+                            j += 1
+                            break
+                    j += 1
+            else:
+                break
+        # Advance to the end of the annotated item: either `;` or balanced `{ ... }`
+        while j < n and clean_src[j] not in "{;":
+            j += 1
+        if j < n and clean_src[j] == ";":
+            j += 1
+        elif j < n and clean_src[j] == "{":
+            brace_depth = 0
+            while j < n:
+                if clean_src[j] == "{":
+                    brace_depth += 1
+                elif clean_src[j] == "}":
+                    brace_depth -= 1
+                    if brace_depth == 0:
+                        j += 1
+                        break
+                j += 1
+        i = j
+    return "".join(out)
 
 
 def check_dag(root: pathlib.Path, errors: list[str]) -> None:
@@ -152,7 +202,7 @@ def check_v5_sources(root: pathlib.Path, errors: list[str], warnings: list[str])
             raw = rs.read_text(encoding="utf-8")
             lines = raw.splitlines()
             clean_all = strip_comments_and_strings(raw)
-            clean_prod = strip_comments_and_strings(split_prod_and_test(raw))
+            clean_prod = split_prod_and_test(clean_all)
 
             if len(lines) > 800:
                 warnings.append(f"§3.6 watchlist: {rel} has {len(lines)} lines (>800 split review threshold)")
@@ -161,6 +211,8 @@ def check_v5_sources(root: pathlib.Path, errors: list[str], warnings: list[str])
                 errors.append(f"Anti-cheat violation: todo!/unimplemented! in {rel}")
             if ALLOW_WARNINGS_RE.search(clean_all):
                 errors.append(f"Anti-cheat violation: #[allow(warnings)] in {rel}")
+            if ALLOW_DEAD_CODE_RE.search(clean_prod):
+                errors.append(f"Anti-cheat violation: #[allow(dead_code)] in production code {rel}")
 
             if crate == "crates/arrow-game":
                 if ALLOW_DISALLOWED_RE.search(clean_all):
@@ -176,15 +228,11 @@ def check_v5_sources(root: pathlib.Path, errors: list[str], warnings: list[str])
 
             elif crate == "crates/arrow-engine":
                 is_boundary = rel.startswith(r2_allow_dirs)
-                is_state = rel.startswith("crates/arrow-engine/src/state/")
                 if R7_TYPES_RE.search(clean_prod):
                     errors.append(f"R7 violation: non-deterministic HashMap/HashSet/ThreadRng in {rel}")
-                if is_state:
+                if not is_boundary:
                     if R2_TYPES_RE.search(clean_prod):
-                        errors.append(f"R2 violation: lock/interior-mutability/atomic in state module {rel}")
-                    if ALLOW_DISALLOWED_RE.search(clean_all):
-                        errors.append(f"R2 violation: #[allow(clippy::disallowed_*)] forbidden in state module {rel}")
-                elif not is_boundary:
+                        errors.append(f"R2 violation: lock/interior-mutability/atomic outside net/persist/sdk in {rel}")
                     if ALLOW_DISALLOWED_RE.search(clean_all):
                         errors.append(
                             f"R2 violation: #[allow(clippy::disallowed_*)] outside net/persist/sdk in {rel}"

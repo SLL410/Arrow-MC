@@ -826,6 +826,7 @@ dependencies = [
 name = "v5-contracts"
 version = "0.1.0"
 dependencies = [
+ "arrow-engine",
  "arrow-game",
  "arrow-protocol",
  "arrow-sdk",

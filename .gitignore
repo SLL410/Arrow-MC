@@ -5,8 +5,8 @@
 .DS_Store
 Thumbs.db
 generated/
-world/
-playerdata/
+/world/
+/playerdata/
 .plans/
 *.log
 *.tmp

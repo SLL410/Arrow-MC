@@ -11,7 +11,7 @@
     "arrow-game": ["arrow-world"],
     "arrow-engine": ["arrow-game", "arrow-protocol", "arrow-world", "arrow-sdk"],
     "arrow-server": ["arrow-engine", "arrow-sdk"],
-    "v5-contracts": ["arrow-protocol", "arrow-world", "arrow-sdk", "arrow-game"]
+    "v5-contracts": ["arrow-protocol", "arrow-world", "arrow-sdk", "arrow-game", "arrow-engine"]
   },
   "arrow_game_forbidden_external_deps": [
     "tokio",

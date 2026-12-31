@@ -1,7 +1,7 @@
-# Arrow 아키텍처 v5 (개정 7): 새 엔진으로 옮기기
+# Arrow 아키텍처 v5 (개정 8): 새 엔진으로 옮기기
 
 - 작성일: 2026-12-31
-- 상태: **구현·감사 진행 중 (개정 7 — `D-031` 사용자 확정 로드맵 재정렬[N3 `.arw`·300명 부하·컨테이너/엔티티 → N4 바닐라 코어·MC 26.3 패킷 전면 완성 → N5 본격 SDK 711개 일괄 배선·Anvil↔ARW 이전·T4 출시 증명], `D-028`/`D-029`/`D-030` 소배치·프리플라이트·연쇄 틱/공유 컨테이너 불변식 명문화).**
+- 상태: **N2 완료·봉인 (`cdd53d8` + 실TCP T3 5/5 + 독립 Opus 5.6 High `PASS` + §6.2 유지보수성 실측 완료) / N3-0·N3-1 진입 준비 완료 (개정 8 — `D-032` N3-0 구조 정비·`.arw v2`(`ARWWLD02`)·팔레트 `ChunkSection`·Typed NBT 초안 및 `D-033` 2트랙 v5 숫자 원장[`Track 1: 1,126` + `Track 2: 718` = 1,844, `tools/v5_ledger.py` + 대시보드 진행 바] 확정 명문화).**
 - 기준 커밋: `e92e539` (`v2-clean-sdk`)
 - 표기: **[확정]** 사용자가 결정함 · **[기본값]** 추천대로 정함(반대 시 변경) · **[제안]** 바꿀 수 있는 초기 수치 · **[측정 필요]** 실측 후 결정
 - 문서 범위: **이 문서는 단독으로 읽고 구현할 수 있는 완전한 단일 설계 문서다.** `ARROW_ARCHITECTURE_V4.ko.md`를 전체 대체하며, 상태 변경·실행 순서·유지보수·멀티 에이전트 병렬 개발·성능·검증의 필수 규칙을 모두 본문에 포함한다.
@@ -18,6 +18,7 @@
 | **개정 5** | **Opus 5.6 독립 감사 설계 보강**: §9.1.1 **5단계 오류 격리 등급표**(입력 거부 / 연결 종료 / 플러그인 격리 / 엔티티·Footprint 범위 격리 / 서버 중단; bare `Err(String)` 틱 승격 금지), §9.1.2 **Play KeepAlive·읽기/쓰기 시간 제한**(`net/` 경계 한정), §9.1.3 **저장 키별 `SaveGen` 병합·주기 및 N2 드롭 물리 범위(N3 이연)** 명문화 |
 | **개정 6** | **`D-027` 자체 월드 포맷(`.arw`) 정식 배선 확정**(N1/N2 JSON 임시 저장 → N3 `arrow-engine/src/persist/`를 `arrow-world::arw` 컨테이너·`section_codec`·`wal`·`auto_compact`로 교체 → N5 `arw::migrate` Anvil↔ARW 이전 검증), **`D-026` 사용자 확정 N2 범위**(SDK 본격 확장·300명/p99 실TCP 부하는 N3+ 이연), 클린 슬레이트 `Arrow-MC` 단독 `arrow-engine` 운용 및 §8.3 MCP 계약 그래프 운영 명문화 |
 | **개정 7** | **`D-031` 사용자 확정: 바닐라 코어·MC 26.3 패킷 선완성 → 본격 SDK 711개 후속 일괄 배선(N5)**(N3~N4 동안 N2 최소 SDK 이음매 회귀 가드만 유지해 중간 깨짐·재작업 방지), **`D-028`/`D-029`/`D-030`**(N3 3분할·200 KiB 이하 소배치·`tools/v5_preflight.py`·연쇄 틱 평탄 이웃 펌프 루프·공유 컨테이너 저수준 `SetContainerSlot`+`SlotBox` 원칙) 명문화 |
+| **개정 8** | **N2 최종 봉인**(독립 `Opus 5.6 High` `PASS`, `cdd53d8` 실TCP T3 5/5·406/406 테스트·§6.2 유지보수 실측 완료) + **`D-032`**(N3-0 `SaveCommand` 타입 분리·800줄/200줄 파일 분할·`CommandSpec` 피드백 정리 및 N3-1 `.arw v2`(`ARWWLD02`) 버킷/Zstd 사전/팔레트 `ChunkSection`/Typed NBT/정수 WAL v2 설계) + **`D-033`**(2트랙 v5 숫자 원장 `roadmap/obligations_v5.json` [Track 1: 바닐라 866 + 패킷 260 = 1,126 / Track 2: SDK v2 718] + `tools/v5_ledger.py` 이중 지표 자동 집계 및 대시보드 연동) 명문화 |
 
 ---
 
@@ -753,6 +754,8 @@ N2가 끝나면 멈추고 **중대한 구조 결함인지, 고칠 수 있는 구
 | N2 범위 조정 (`D-026`) | **[확정]** | 본격 SDK 확장(711 ABI·도메인 코드젠·플러그인 시간 계측) 및 300명/p99 실TCP 대량 부하 벤치마크는 N3+ 이연 |
 | 바닐라 코어·패킷 선완성 후 SDK 일괄 배선 (`D-031`) | **[확정]** | N3(`.arw`·300명 부하·컨테이너/엔티티) → N4(바닐라 코어·MC 26.3 패킷 전면 완성) → N5(SDK 711개 `abi_codegen.py` 도메인 분할 일괄 배선 + `arw::migrate` + T4 출시 증명). N3~N4 동안 N2 최소 SDK 이음매(`BlockBreak` PRE/POST)는 회귀 가드로 유지 |
 | N3~N4 비대화 방지·연쇄 틱·공유 컨테이너 불변식 (`D-028`·`D-029`·`D-030`) | **[확정]** | 소배치 병합(`<=200 KiB`), `tools/v5_preflight.py` + 통합기 전용 지속 타깃 캐시, 연쇄 틱은 `CommitExecutor` 외부 평탄 이웃 펌프 루프+최소 원자 `ChangeSet`, 공유 컨테이너 고수준 로직은 순수 `arrow-game/src/container/` 한정·`change/`는 저수준 `SetContainerSlot`+`ContainerRevIs`만 허용 |
+| N3-0 사전 구조 정비 & N3-1 `.arw v2` (`ARWWLD02`) (`D-032`) | **[확정]** | N3-0: `SaveCommand`/`LoadCommand` 타입 분리(`engine/persistence.rs` `.expect()` 6곳 제거)·800줄 근접 5파일 및 200줄 초과 `mod.rs` 3곳 분할·`CommandSpec` 피드백 보완·Opus 비차단 후속 5건 정리. N3-1: `Uniform`/`Paletted`/`Direct` `ChunkSection` + 공용 공기 `Arc`·Typed NBT(`BlockEntityData.nbt`)·`ARWWLD02` 4×4/8×8 버킷 `File::read_at`·Zstd 학습 사전·`DirectBitpacked`+Zstd 후 실측·`UniqueSectionPool→Arc` 직결·`OptionalWireCache` 지연 디코드·`CRC_TABLE` 공용 및 `(data_version, palette_hash)` 고정 정수 WAL v2 |
+| 2트랙 v5 숫자 의무 원장 (`D-033`) | **[확정]** | 기존 `master_obligations.json` 1,844개 실구현 카탈로그를 읽기 전용 Protected Zone `roadmap/obligations_v5.json`으로 이식(**Track 1 [N2~N4]: 바닐라 866 + MC 26.3 패킷 260 = 1,126** / **Track 2 [N5]: SDK v2 718**). `tools/v5_ledger.py`가 실제 `cargo test` 통과 로그에서만 `T1/T2/T3` `verified_dev`를 자동 집계하고 Agent Bridge 대시보드에 연동(개발 중 `compile_error!` 잠금 금지, T4 `verified_live`는 N5 동결 시 1회 수확) |
 | 한 월드 수백 명 목표 | **[확정]** | N3+ 300명 최소 검증 + 기능별 부하·증가 추세 지속 관리 |
 | 첫 출시 범위 분리 | **[기본값]** | 첫 출시 범위를 정하고 잔여는 "다음 버전" 표기(구조 지원 범위는 축소 금지). 구체 항목 목록과 생산 빌드 잠금 규칙 변경은 N4 전 별도 승인·감사 |
 | 강제 종료 아이템 복제 방지 | **[확정]** | N3에서 `arrow-world::arw::wal` 기반 상자·줍기·거래 포함 원자적 저장 로그(WAL) 구현·검증 |

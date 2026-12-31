@@ -471,8 +471,7 @@ fn bake_chunk_local(chunk: &DecodedChunk) -> WorkingChunkLight {
     }
 
     // Seed block light emitters across all non-air sections.
-    for sec_idx in 0..SECTION_COUNT {
-        let sec = &chunk.sections[sec_idx];
+    for (sec_idx, sec) in chunk.sections.iter().enumerate() {
         if sec.is_all_air() {
             continue;
         }

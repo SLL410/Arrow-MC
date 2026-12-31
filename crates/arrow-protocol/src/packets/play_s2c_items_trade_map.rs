@@ -340,12 +340,10 @@ impl ItemHolderSetWire {
     }
     pub(crate) fn ingredient(&self)->ProtocolResult<()>{
         // Ingredient constructor rejects empty direct lists and AIR.
-        if let Self::Direct(ids)=self{
-            if ids.is_empty()||ids.iter().any(|&i|item::by_id(i)==Some("minecraft:air")){
-                return Err(bad("empty/air ingredient",-1));
-            }
+        match self{
+            Self::Direct(ids) if ids.is_empty()||ids.iter().any(|&i|item::by_id(i)==Some("minecraft:air"))=>Err(bad("empty/air ingredient",-1)),
+            Self::Direct(_)|Self::Tag(_)=>Ok(()),
         }
-        Ok(())
     }
 }
 #[derive(Clone,Debug,PartialEq,Eq)]

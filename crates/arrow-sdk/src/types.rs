@@ -167,10 +167,10 @@ macro_rules! bounded_text {
             }
         }
 
-        impl TryFrom<&str> for $name {
-            type Error = TextTooLong;
+        impl core::str::FromStr for $name {
+            type Err = TextTooLong;
 
-            fn try_from(text: &str) -> Result<Self, TextTooLong> {
+            fn from_str(text: &str) -> Result<Self, TextTooLong> {
                 Self::new(text)
             }
         }

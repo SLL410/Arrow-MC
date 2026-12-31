@@ -114,9 +114,8 @@ impl<T> PlayerScoped<T> {
         self.entries.remove(&uuid).map(|(_, value)| value)
     }
     fn close_key(&mut self, key: SessionKey) -> Result<Option<T>, ScopedError> {
-        if let Some(w) = self.watermark.get(&key.uuid) {
-            if w.generation == key.generation && w.closed { return Ok(None); }
-        }
+        if let Some(w) = self.watermark.get(&key.uuid)
+            && w.generation == key.generation && w.closed { return Ok(None); }
         self.observe_key(key)?;
         Ok(self.clear_session(key.uuid))
     }
@@ -156,9 +155,8 @@ impl<K: Ord> Default for CooldownMap<K> {
 impl<K: Ord> CooldownMap<K> {
     pub fn new() -> Self { Self::default() }
     fn check_clock(&self, now: u64) -> Result<(), CooldownError> {
-        if let Some(previous) = self.clock {
-            if now < previous { return Err(CooldownError::ClockRegression { previous, supplied: now }); }
-        }
+        if let Some(previous) = self.clock
+            && now < previous { return Err(CooldownError::ClockRegression { previous, supplied: now }); }
         Ok(())
     }
     pub fn remaining_checked(&self, uuid: PlayerUuid, key: &K, now: u64) -> Result<u64, CooldownError> {
@@ -802,8 +800,8 @@ impl Vec3{
     pub const fn new(x:f64,y:f64,z:f64)->Self{Self{x,y,z}}
     pub fn is_finite(self)->bool{self.x.is_finite()&&self.y.is_finite()&&self.z.is_finite()}
     fn checked(self)->Result<Self,MathError>{if self.is_finite(){Ok(self)}else{Err(MathError::NonFinite)}}
-    pub fn add(self,other:Self)->Result<Self,MathError>{Self::new(self.x+other.x,self.y+other.y,self.z+other.z).checked()}
-    pub fn sub(self,other:Self)->Result<Self,MathError>{Self::new(self.x-other.x,self.y-other.y,self.z-other.z).checked()}
+    pub fn checked_add(self,other:Self)->Result<Self,MathError>{Self::new(self.x+other.x,self.y+other.y,self.z+other.z).checked()}
+    pub fn checked_sub(self,other:Self)->Result<Self,MathError>{Self::new(self.x-other.x,self.y-other.y,self.z-other.z).checked()}
     pub fn scale(self,factor:f64)->Result<Self,MathError>{Self::new(self.x*factor,self.y*factor,self.z*factor).checked()}
     pub fn dot(self,other:Self)->Result<f64,MathError>{
         let v=self.x*other.x+self.y*other.y+self.z*other.z;
@@ -820,7 +818,7 @@ impl Vec3{
         let norm=self.length()?;if norm==0.0{return Err(MathError::ZeroLength)}
         Self::new(self.x/norm,self.y/norm,self.z/norm).checked()
     }
-    pub fn distance(self,other:Self)->Result<f64,MathError>{self.sub(other)?.length()}
+    pub fn distance(self,other:Self)->Result<f64,MathError>{self.checked_sub(other)?.length()}
     pub fn block_pos(self)->Result<BlockPos,MathError>{
         fn floor(v:f64)->Result<i32,MathError>{
             let v=v.floor();if !v.is_finite(){return Err(MathError::NonFinite)}
@@ -873,7 +871,7 @@ impl Location{
     pub fn block_pos(self)->Result<BlockPos,MathError>{self.position().block_pos()}
     pub fn translated(self,offset:Vec3)->Result<Self,MathError>{
         if !self.is_finite(){return Err(MathError::NonFinite)}
-        let p=self.position().add(offset)?;Ok(Self::new(p.x,p.y,p.z,self.yaw,self.pitch))
+        let p=self.position().checked_add(offset)?;Ok(Self::new(p.x,p.y,p.z,self.yaw,self.pitch))
     }
     /// Minecraft yaw 0 faces +Z; pitch +90 faces down.
     pub fn direction(self)->Result<Vec3,MathError>{

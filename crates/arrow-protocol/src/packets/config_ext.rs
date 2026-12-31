@@ -406,12 +406,13 @@ impl LinkNbtScan<'_>{
             8=>drop(self.mutf()?),
             9=>{
                 let kind=self.reader.read_u8()?;let n=self.len()?;
-                if kind>12||(kind==0&&n!=0)||(root&&(n==0||!matches!(kind,8|9|10))){return Err(lnbt("invalid component/NBT list"))}
+                if kind>12||(kind==0&&n!=0)||(root&&(n==0||!matches!(kind,8..=10))){return Err(lnbt("invalid component/NBT list"))}
                 for _ in 0..n{self.payload(kind,depth+1,false)?;}
             }
             10=>{
                 let mut names=BTreeSet::new();
-                loop{let kind=self.reader.read_u8()?;if kind==0{break}if kind>12{return Err(lnbt("invalid NBT compound tag"))}
+                loop{let kind=self.reader.read_u8()?;if kind==0{break}
+                    if kind>12{return Err(lnbt("invalid NBT compound tag"))}
                     if !names.insert(self.mutf()?){return Err(lnbt("duplicate NBT compound name"))}
                     self.payload(kind,depth+1,false)?;
                 }

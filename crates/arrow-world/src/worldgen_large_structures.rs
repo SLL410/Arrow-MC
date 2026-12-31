@@ -429,7 +429,7 @@ impl StrongholdBuilder{
     }
     fn choose(&mut self,anchor:[i32;3],dir:LargeDirection,depth:u32)->AssetResult<Option<StrongholdTopologyPiece>>{
         if !self.weights.iter().any(|((_,_,max,_),n)|*max>0&&n<max){return Ok(None);}
-        if let Some(k)=self.imposed.take(){if let Some(p)=self.create(k,anchor,dir,depth)?{return Ok(Some(p));}}
+        if let Some(k)=self.imposed.take() && let Some(p)=self.create(k,anchor,dir,depth)?{return Ok(Some(p));}
         let total=self.weights.iter().map(|((_,w,_,_),_)|*w).sum::<u32>();
         for _ in 0..5{
             let mut selected=self.rng.next_bounded(total)? as i32;
@@ -466,7 +466,9 @@ impl StrongholdBuilder{
             K::StairsDown|K::StraightStairsDown|K::ChestCorridor|K::PrisonHall=>self.child(p,Forward,1,1)?,
             K::Straight=>{
                 let StrongholdPieceFields::Straight{left,right}=p.fields else{return Err(fail("missing straight flags"));};
-                self.child(p,Forward,1,1)?;if left{self.child(p,Left,1,2)?;}if right{self.child(p,Right,1,2)?;}
+                self.child(p,Forward,1,1)?;
+                if left{self.child(p,Left,1,2)?;}
+                if right{self.child(p,Right,1,2)?;}
             }
             K::LeftTurn|K::RightTurn=>{
                 let left=matches!(p.orientation,LargeDirection::North|LargeDirection::East)==(p.kind==K::LeftTurn);
@@ -477,8 +479,10 @@ impl StrongholdBuilder{
                 let StrongholdPieceFields::FiveCrossing{left_low,left_high,right_low,right_high}=p.fields else{return Err(fail("missing five-crossing flags"));};
                 let(low,high)=if matches!(p.orientation,LargeDirection::North|LargeDirection::West){(5,3)}else{(3,5)};
                 self.child(p,Forward,5,1)?;
-                if left_low{self.child(p,Left,low,1)?;}if left_high{self.child(p,Left,high,7)?;}
-                if right_low{self.child(p,Right,low,1)?;}if right_high{self.child(p,Right,high,7)?;}
+                if left_low{self.child(p,Left,low,1)?;}
+                if left_high{self.child(p,Left,high,7)?;}
+                if right_low{self.child(p,Right,low,1)?;}
+                if right_high{self.child(p,Right,high,7)?;}
             }
             K::PortalRoom=>self.portal=Some(i),
             K::Library|K::FillerCorridor=>{},
@@ -560,7 +564,7 @@ impl MineshaftTopology{
             MineshaftTopologyKind::Room{entrances}=>PlannedLargePiece::mineshaft_room(p.bounds,p.depth,self.kind,entrances.clone()),
             MineshaftTopologyKind::Corridor{has_rails,spider_corridor,spawner_placed,sections}=>{
                 let dir=p.orientation.ok_or_else(||fail("mineshaft corridor missing direction"))?;
-                PlannedLargePiece::mineshaft_corridor(p.bounds,p.depth,dir,self.kind,*has_rails,*spider_corridor,*spawner_placed,*sections)
+                PlannedLargePiece::mineshaft_corridor(p.bounds,p.depth,dir,self.kind,MineshaftCorridorSpec{has_rails:*has_rails,spider_corridor:*spider_corridor,spawner_placed:*spawner_placed,sections:*sections})
             }
             MineshaftTopologyKind::Crossing{two_floors}=>PlannedLargePiece::mineshaft_crossing(p.bounds,p.depth,self.kind,*two_floors),
             MineshaftTopologyKind::Stairs=>{
@@ -892,8 +896,8 @@ fn monument_fit(rooms:&BTreeMap<u16,MonumentGraphRoom>,i:u16)->(MonumentFittedRo
     let east=monument_link(rooms,i,MEAST);
     let north=monument_link(rooms,i,MNORTH);
     let up=monument_link(rooms,i,MUP);
-    if let (Some(e),Some(u))=(east,up){if let Some(eu)=monument_link(rooms,e,MUP){return (F::DoubleXY,[2,2,1],vec![i,e,u,eu]);}}
-    if let (Some(n),Some(u))=(north,up){if let Some(nu)=monument_link(rooms,n,MUP){return (F::DoubleYZ,[1,2,2],vec![i,n,u,nu]);}}
+    if let (Some(e),Some(u))=(east,up) && let Some(eu)=monument_link(rooms,e,MUP){return (F::DoubleXY,[2,2,1],vec![i,e,u,eu]);}
+    if let (Some(n),Some(u))=(north,up) && let Some(nu)=monument_link(rooms,n,MUP){return (F::DoubleYZ,[1,2,2],vec![i,n,u,nu]);}
     if let Some(n)=north{return (F::DoubleZ,[1,1,2],vec![i,n]);}
     if let Some(e)=east{return (F::DoubleX,[2,1,1],vec![i,e]);}
     if let Some(u)=up{return (F::DoubleY,[1,2,1],vec![i,u]);}
@@ -1103,7 +1107,8 @@ impl<'a> MansionPlacer<'a>{
         Ok(())
     }
     fn traverse_outer_walls(&mut self,data:&mut MansionPlacementData,grid:&MansionSimpleGrid,start_dir:LargeDirection,
-        sx:i32,sy:i32,end_x:i32,end_y:i32)->AssetResult<()>{
+        start:[i32;2],end:[i32;2])->AssetResult<()>{
+        let [sx,sy]=start;let [end_x,end_y]=end;
         let mut x=sx;let mut y=sy;let mut dir=start_dir;
         for _ in 0..4096{
             let[dx,dz]=mansion_step(dir);
@@ -1378,8 +1383,8 @@ pub fn place_woodland_mansion(assets:&WorldgenAssets,topology:MansionGridTopolog
     placer.entrance(&mut data1)?;
     let mut data2=MansionPlacementData{pos:mansion_pos_above(data1.pos,8)?,rot:data1.rot,wall_type:"wall_window"};
     let(end_x,end_y)=(8,4);
-    placer.traverse_outer_walls(&mut data1,&base,South,placer.start_x,placer.start_y,end_x,end_y)?;
-    placer.traverse_outer_walls(&mut data2,&base,South,placer.start_x,placer.start_y,end_x,end_y)?;
+    placer.traverse_outer_walls(&mut data1,&base,South,[placer.start_x,placer.start_y],[end_x,end_y])?;
+    placer.traverse_outer_walls(&mut data2,&base,South,[placer.start_x,placer.start_y],[end_x,end_y])?;
     let mut data3=MansionPlacementData{pos:mansion_pos_above(data1.pos,19)?,rot:data1.rot,wall_type:"wall_window"};
     let mut found_third=false;
     for y in 0..11{
@@ -1390,7 +1395,7 @@ pub fn place_woodland_mansion(assets:&WorldgenAssets,topology:MansionGridTopolog
                 data3.pos=mansion_pos_rel(data3.pos,mansion_rotate_dir(rot,South),8+(y-placer.start_y)*8)?;
                 data3.pos=mansion_pos_rel(data3.pos,mansion_rotate_dir(rot,East),(x-placer.start_x)*8)?;
                 placer.traverse_wall_piece(&mut data3)?;
-                placer.traverse_outer_walls(&mut data3,&third,South,x,y,x,y)?;
+                placer.traverse_outer_walls(&mut data3,&third,South,[x,y],[x,y])?;
                 found_third=true;
             }
         }
@@ -1399,9 +1404,8 @@ pub fn place_woodland_mansion(assets:&WorldgenAssets,topology:MansionGridTopolog
     placer.create_roof(mansion_pos_above(start_pos,27)?,rot,&third,None)?;
     let rot_e=mansion_rotate_dir(rot,East);let rot_w=mansion_rotate_dir(rot,West);
     let rot_s=mansion_rotate_dir(rot,South);let rot_n=mansion_rotate_dir(rot,North);
-    for floor in 0..3usize{
+    for (floor,rooms) in floors.iter().enumerate(){
         let floor_pos=mansion_pos_above(start_pos,8*(floor as i32)+if floor==2{3}else{0})?;
-        let rooms=&floors[floor];
         let grid=if floor==2{&third}else{&base};
         let carpet_south=if floor==0{"carpet_south_1"}else{"carpet_south_2"};
         let carpet_west=if floor==0{"carpet_west_1"}else{"carpet_west_2"};
@@ -1656,6 +1660,17 @@ fn verify_size(b:P1Box,dir:LargeDirection,size:[i32;3])->AssetResult<()>{
     let expected=if matches!(dir,LargeDirection::East|LargeDirection::West){[size[2],size[1],size[0]]}else{size};
     require(actual==expected.map(i64::from),"selected piece extent differs from official constructor")
 }
+#[derive(Debug,Clone,Copy)]
+pub struct MineshaftCorridorSpec{
+    pub has_rails:bool,pub spider_corridor:bool,pub spawner_placed:bool,pub sections:u8,
+}
+#[derive(Debug,Clone,Copy)]
+pub struct LargeRasterChunk{
+    pub chunk_x:i32,pub chunk_z:i32,pub min_y:i32,pub height:i32,
+}
+struct MineshaftBoxFill{
+    chance:f32,a:[i32;3],b:[i32;3],outer:u32,inner:u32,inside_only:bool,
+}
 impl PlannedLargePiece{
     pub fn fortress(kind:FortressPiece,bounds:P1Box,depth:u32,orientation:LargeDirection,state:FortressPieceState)->AssetResult<Self>{
         verify_size(bounds,orientation,kind.spec().1)?;
@@ -1685,7 +1700,8 @@ impl PlannedLargePiece{
             rotation:BlockRotation::None,mirror:BlockMirror::None,program:PieceProgram::MineshaftRoom{kind,entrances}})
     }
     pub fn mineshaft_corridor(bounds:P1Box,depth:u32,orientation:LargeDirection,kind:MineshaftType,
-        has_rails:bool,spider_corridor:bool,spawner_placed:bool,sections:u8)->AssetResult<Self>{
+        spec:MineshaftCorridorSpec)->AssetResult<Self>{
+        let MineshaftCorridorSpec{has_rails,spider_corridor,spawner_placed,sections}=spec;
         require((1..=4).contains(&sections)&&depth<=9,"mineshaft corridor sections/depth outside native bound")?;
         verify_size(bounds,orientation,[3,3,i32::from(sections)*5])?;
         let(mirror,rotation)=orientation.state_transform();
@@ -3622,9 +3638,10 @@ impl LargeStructurePlacementPlan{
     /// uses the supplied real decoration RNG and preimage; between pieces
     /// it must apply the previous ordered events and consume native BE/
     /// entity RNG outcomes before proceeding. No synthesized loot seed.
-    pub fn rasterize_piece_chunk(&self,assets:&WorldgenAssets,piece_index:usize,chunk_x:i32,chunk_z:i32,min_y:i32,height:i32,
+    pub fn rasterize_piece_chunk(&self,assets:&WorldgenAssets,piece_index:usize,target:LargeRasterChunk,
         mut terrain:impl FnMut([i32;3])->AssetResult<LargeTerrainBlock>,
         mut random:impl FnMut(LargeRandomRequest)->AssetResult<LargeRandomDraw>)->AssetResult<ChunkLargeStructureWrites>{
+        let LargeRasterChunk{chunk_x,chunk_z,min_y,height}=target;
         require(height>0&&height<=4096,"invalid native dimension range")?;
         let x=chunk_x.checked_mul(16).ok_or_else(||fail("chunk x overflow"))?;
         let z=chunk_z.checked_mul(16).ok_or_else(||fail("chunk z overflow"))?;
@@ -3648,7 +3665,7 @@ impl LargeStructurePlacementPlan{
             }
             PieceProgram::MineshaftRoom{kind,entrances}=>p.mineshaft_room(piece.bounds,*kind,entrances,&mut terrain)?,
             PieceProgram::MineshaftCorridor{kind,has_rails,spider_corridor,spawner_placed,sections}=>{
-                p.mineshaft_corridor(piece.bounds,*kind,*has_rails,*spider_corridor,*spawner_placed,*sections,&mut terrain,&mut random)?;
+                p.mineshaft_corridor(piece.bounds,*kind,MineshaftCorridorSpec{has_rails:*has_rails,spider_corridor:*spider_corridor,spawner_placed:*spawner_placed,sections:*sections},&mut terrain,&mut random)?;
             }
             PieceProgram::MineshaftCrossing{kind,two_floors}=>p.mineshaft_crossing(piece.bounds,*kind,*two_floors,&mut terrain)?,
             PieceProgram::MineshaftStairs(kind)=>p.mineshaft_stairs(piece.bounds,*kind,&mut terrain)?,
@@ -3666,13 +3683,13 @@ impl LargeStructurePlacementPlan{
     /// must reconcile that piece's actual native writes/receipts and RNG
     /// with the read/random owner before the following piece's draws.
     /// This API is not wired to the native runtime by this module.
-    pub fn rasterize_chunk(&self,assets:&WorldgenAssets,chunk_x:i32,chunk_z:i32,min_y:i32,height:i32,
+    pub fn rasterize_chunk(&self,assets:&WorldgenAssets,target:LargeRasterChunk,
         mut terrain:impl FnMut([i32;3])->AssetResult<LargeTerrainBlock>,
         mut random:impl FnMut(LargeRandomRequest)->AssetResult<LargeRandomDraw>,
         mut after_piece:impl FnMut(usize,&mut ChunkLargeStructureWrites)->AssetResult<()>)->AssetResult<ChunkLargeStructureWrites>{
         let mut result=ChunkLargeStructureWrites::default();
         for i in 0..self.pieces.len(){
-            let mut writes=self.rasterize_piece_chunk(assets,i,chunk_x,chunk_z,min_y,height,&mut terrain,&mut random)?;
+            let mut writes=self.rasterize_piece_chunk(assets,i,target,&mut terrain,&mut random)?;
             after_piece(i,&mut writes)?;
             let b=result.block_writes.len();let c=result.chest_intents.len();let s=result.spawner_intents.len();let e=result.entity_intents.len();
             for event in writes.events{
@@ -4002,9 +4019,10 @@ impl Projection<'_>{
         }}}
         Ok(())
     }
-    fn mineshaft_maybe_box(&mut self,chance:f32,a:[i32;3],b:[i32;3],outer:u32,inner:u32,inside_only:bool,kind:MineshaftType,
+    fn mineshaft_maybe_box(&mut self,fill:MineshaftBoxFill,kind:MineshaftType,
         terrain:&mut impl FnMut([i32;3])->AssetResult<LargeTerrainBlock>,
         random:&mut impl FnMut(LargeRandomRequest)->AssetResult<LargeRandomDraw>)->AssetResult<()>{
+        let MineshaftBoxFill{chance,a,b,outer,inner,inside_only}=fill;
         let outer=self.state(outer)?;let inner=self.state(inner)?;
         for y in a[1]..=b[1]{for x in a[0]..=b[0]{for z in a[2]..=b[2]{
             if next_float(random)?>chance{continue;}
@@ -4145,10 +4163,10 @@ impl Projection<'_>{
         }
         Ok(())
     }
-    fn mineshaft_corridor(&mut self,bounds:P1Box,kind:MineshaftType,has_rails:bool,spider_corridor:bool,
-        spawner_placed:bool,sections:u8,
+    fn mineshaft_corridor(&mut self,bounds:P1Box,kind:MineshaftType,spec:MineshaftCorridorSpec,
         terrain:&mut impl FnMut([i32;3])->AssetResult<LargeTerrainBlock>,
         random:&mut impl FnMut(LargeRandomRequest)->AssetResult<LargeRandomDraw>)->AssetResult<()>{
+        let MineshaftCorridorSpec{has_rails,spider_corridor,spawner_placed,sections}=spec;
         if self.mineshaft_invalid(bounds,terrain)?{return Ok(());}
         let t=&self.assets.transforms;
         let [_wood_name,planks_name,fence_name]=kind.support_blocks();
@@ -4162,9 +4180,9 @@ impl Projection<'_>{
         let spawner_state=default_state(t,"minecraft:spawner")?;
         let max_z=i32::from(sections)*5-1;
         self.mineshaft_box([0,0,0],[2,1,max_z],cave,cave,kind,terrain)?;
-        self.mineshaft_maybe_box(0.8,[0,2,0],[2,2,max_z],cave,cave,false,kind,terrain,random)?;
+        self.mineshaft_maybe_box(MineshaftBoxFill{chance:0.8,a:[0,2,0],b:[2,2,max_z],outer:cave,inner:cave,inside_only:false},kind,terrain,random)?;
         if spider_corridor{
-            self.mineshaft_maybe_box(0.6,[0,0,0],[2,1,max_z],cobweb,cave,true,kind,terrain,random)?;
+            self.mineshaft_maybe_box(MineshaftBoxFill{chance:0.6,a:[0,0,0],b:[2,1,max_z],outer:cobweb,inner:cave,inside_only:true},kind,terrain,random)?;
         }
         let mut placed_spider=spawner_placed;
         for section in 0..i32::from(sections){
@@ -4955,10 +4973,7 @@ mod tests {
                     let writes = plan
                         .rasterize_chunk(
                             assets,
-                            cx,
-                            cz,
-                            0,
-                            128,
+                            LargeRasterChunk{chunk_x:cx,chunk_z:cz,min_y:0,height:128},
                             |p| {
                                 Ok(solid_terrain(
                                     if p[1] < 32 { netherrack } else { air },
@@ -5055,10 +5070,7 @@ mod tests {
                 let w = portal_plan
                     .rasterize_chunk(
                         assets,
-                        cx,
-                        cz,
-                        -64,
-                        384,
+                        LargeRasterChunk{chunk_x:cx,chunk_z:cz,min_y:-64,height:384},
                         |_| Ok(solid_terrain(stone, false, None, None)),
                         |req| match req {
                             LargeRandomRequest::DecorationFloat => Ok(LargeRandomDraw::Float(0.95)),
@@ -5115,10 +5127,7 @@ mod tests {
             let w = lib_plan
                 .rasterize_chunk(
                     assets,
-                    0,
-                    0,
-                    -64,
-                    384,
+                    LargeRasterChunk{chunk_x:0,chunk_z:0,min_y:-64,height:384},
                     |_| Ok(solid_terrain(stone, false, None, None)),
                     |req| draw_legacy_random(&mut rng, req),
                     |_, _| Ok(()),
@@ -5152,10 +5161,7 @@ mod tests {
         let full_w = plan
             .rasterize_chunk(
                 assets,
-                cx0,
-                cz0,
-                -64,
-                384,
+                LargeRasterChunk{chunk_x:cx0,chunk_z:cz0,min_y:-64,height:384},
                 |_| Ok(solid_terrain(stone, false, None, None)),
                 |req| draw_legacy_random(&mut rng, req),
                 |_, _| Ok(()),
@@ -5197,10 +5203,7 @@ mod tests {
         let normal_w = normal_plan
             .rasterize_chunk(
                 assets,
-                room_chunk[0].div_euclid(16),
-                room_chunk[2].div_euclid(16),
-                -64,
-                384,
+                LargeRasterChunk{chunk_x:room_chunk[0].div_euclid(16),chunk_z:room_chunk[2].div_euclid(16),min_y:-64,height:384},
                 |p| {
                     Ok(solid_terrain(
                         if p[1] < 70 { stone } else { air },
@@ -5227,10 +5230,7 @@ mod tests {
             1,
             LargeDirection::South,
             MineshaftType::Mesa,
-            true,
-            true,
-            false,
-            2,
+            MineshaftCorridorSpec{has_rails:true,spider_corridor:true,spawner_placed:false,sections:2},
         )
         .expect("mesa corridor piece");
         let cross_bounds = P1Box::half_open([8, 20, 4], [13, 27, 9]).expect("crossing bounds");
@@ -5251,10 +5251,7 @@ mod tests {
         let combo_w = mesa_combo
             .rasterize_chunk(
                 assets,
-                0,
-                0,
-                -64,
-                384,
+                LargeRasterChunk{chunk_x:0,chunk_z:0,min_y:-64,height:384},
                 |_| Ok(solid_terrain(stone, false, Some("minecraft:badlands"), Some(80))),
                 |req| {
                     draw_step += 1;
@@ -5318,10 +5315,7 @@ mod tests {
             1,
             LargeDirection::South,
             MineshaftType::Mesa,
-            false,
-            false,
-            false,
-            2,
+            MineshaftCorridorSpec{has_rails:false,spider_corridor:false,spawner_placed:false,sections:2},
         )
         .expect("mesa corridor for downward pillar");
         let pillar_plan = LargeStructurePlacementPlan::from_selected_pieces(
@@ -5334,10 +5328,7 @@ mod tests {
         let pillar_w = pillar_plan
             .rasterize_chunk(
                 assets,
-                0,
-                0,
-                -64,
-                384,
+                LargeRasterChunk{chunk_x:0,chunk_z:0,min_y:-64,height:384},
                 |p| {
                     let st = if p[1] <= 15 { stone } else { air };
                     Ok(solid_terrain(st, false, Some("minecraft:badlands"), Some(80)))
@@ -5363,10 +5354,7 @@ mod tests {
             1,
             LargeDirection::South,
             MineshaftType::Normal,
-            false,
-            false,
-            false,
-            2,
+            MineshaftCorridorSpec{has_rails:false,spider_corridor:false,spawner_placed:false,sections:2},
         )
         .expect("normal corridor for chain");
         let chain_plan = LargeStructurePlacementPlan::from_selected_pieces(
@@ -5379,10 +5367,7 @@ mod tests {
         let chain_w = chain_plan
             .rasterize_chunk(
                 assets,
-                0,
-                0,
-                -64,
-                384,
+                LargeRasterChunk{chunk_x:0,chunk_z:0,min_y:-64,height:384},
                 |p| {
                     // Air below y=20 (all the way down), solid stone at y>=26
                     let st = if p[1] >= 26 { stone } else { air };
@@ -5408,10 +5393,7 @@ mod tests {
         let blocked_biome = chain_plan
             .rasterize_chunk(
                 assets,
-                0,
-                0,
-                -64,
-                384,
+                LargeRasterChunk{chunk_x:0,chunk_z:0,min_y:-64,height:384},
                 |_| Ok(solid_terrain(stone, false, Some("minecraft:deep_dark"), Some(80))),
                 |req| draw_legacy_random(&mut rng_c, req),
                 |_, _| Ok(()),
@@ -5422,10 +5404,7 @@ mod tests {
         let blocked_liquid = chain_plan
             .rasterize_chunk(
                 assets,
-                0,
-                0,
-                -64,
-                384,
+                LargeRasterChunk{chunk_x:0,chunk_z:0,min_y:-64,height:384},
                 |_| Ok(solid_terrain(water, true, Some("minecraft:plains"), Some(80))),
                 |req| draw_legacy_random(&mut rng_c, req),
                 |_, _| Ok(()),
@@ -5471,10 +5450,7 @@ mod tests {
                 let w = plan
                     .rasterize_chunk(
                         assets,
-                        cx,
-                        cz,
-                        -64,
-                        384,
+                        LargeRasterChunk{chunk_x:cx,chunk_z:cz,min_y:-64,height:384},
                         |p| {
                             let (st, liq) = if p[1] <= 34 {
                                 (gravel, false)
@@ -5612,10 +5588,7 @@ mod tests {
                 let w = plan
                     .rasterize_chunk(
                         assets,
-                        cx,
-                        cz,
-                        -64,
-                        384,
+                        LargeRasterChunk{chunk_x:cx,chunk_z:cz,min_y:-64,height:384},
                         |_| Ok(solid_terrain(air, false, None, None)),
                         |req| draw_legacy_random(&mut rng, req),
                         |_, _| Ok(()),
@@ -5688,10 +5661,7 @@ mod tests {
                     let w = single_plan
                         .rasterize_chunk(
                             assets,
-                            cx,
-                            cz,
-                            -64,
-                            384,
+                            LargeRasterChunk{chunk_x:cx,chunk_z:cz,min_y:-64,height:384},
                             |_| Ok(solid_terrain(air, false, None, None)),
                             |req| draw_legacy_random(&mut rng, req),
                             |_, _| Ok(()),
@@ -5734,10 +5704,7 @@ mod tests {
         let writes = plan
             .rasterize_chunk(
                 assets,
-                target_cx,
-                target_cz,
-                -64,
-                384,
+                LargeRasterChunk{chunk_x:target_cx,chunk_z:target_cz,min_y:-64,height:384},
                 |_| Ok(solid_terrain(stone, false, None, None)),
                 |req| draw_legacy_random(&mut rng, req),
                 |_, _| Ok(()),
@@ -5763,10 +5730,7 @@ mod tests {
         let empty = plan
             .rasterize_chunk(
                 assets,
-                cx1 + 50,
-                cz1 + 50,
-                -64,
-                384,
+                LargeRasterChunk{chunk_x:cx1 + 50,chunk_z:cz1 + 50,min_y:-64,height:384},
                 |_| Ok(solid_terrain(stone, false, None, None)),
                 |req| draw_legacy_random(&mut rng, req),
                 |_, _| Ok(()),
@@ -5782,10 +5746,7 @@ mod tests {
             plan.rasterize_piece_chunk(
                 assets,
                 plan.pieces.len(),
-                target_cx,
-                target_cz,
-                -64,
-                384,
+                LargeRasterChunk{chunk_x:target_cx,chunk_z:target_cz,min_y:-64,height:384},
                 |_| Ok(solid_terrain(stone, false, None, None)),
                 |req| draw_legacy_random(&mut rng, req),
             )
@@ -5795,10 +5756,7 @@ mod tests {
             plan.rasterize_piece_chunk(
                 assets,
                 0,
-                target_cx,
-                target_cz,
-                -64,
-                0,
+                LargeRasterChunk{chunk_x:target_cx,chunk_z:target_cz,min_y:-64,height:0},
                 |_| Ok(solid_terrain(stone, false, None, None)),
                 |req| draw_legacy_random(&mut rng, req),
             )
@@ -5808,10 +5766,7 @@ mod tests {
             plan.rasterize_piece_chunk(
                 assets,
                 0,
-                i32::MAX,
-                0,
-                -64,
-                384,
+                LargeRasterChunk{chunk_x:i32::MAX,chunk_z:0,min_y:-64,height:384},
                 |_| Ok(solid_terrain(stone, false, None, None)),
                 |req| draw_legacy_random(&mut rng, req),
             )

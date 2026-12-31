@@ -1660,9 +1660,10 @@ impl EntityDataValue{
     }
 }
 fn validate_metadata_stack(v:&InventoryItemStack)->ProtocolResult<()>{
-    if let InventoryItemStack::Present{item_id,..}=v{
-        if registries::item::by_id(*item_id).is_none(){return Err(metadata_invalid("unknown metadata item",*item_id));}
-    }Ok(())
+    match v{
+        InventoryItemStack::Present{item_id,..} if registries::item::by_id(*item_id).is_none()=>Err(metadata_invalid("unknown metadata item",*item_id)),
+        InventoryItemStack::Present{..}|InventoryItemStack::Empty=>Ok(()),
+    }
 }
 #[derive(Clone,Debug,PartialEq)]
 pub struct EntityDataEntry{pub index:u8,pub value:EntityDataValue}

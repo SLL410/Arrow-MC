@@ -339,7 +339,7 @@ pub enum ComponentValue {
     StewEffects(Vec<StewEffect>),
     WritableBook(WritableBook),
     WrittenBook(WrittenBook),
-    ArmorTrim(ArmorTrim),
+    ArmorTrim(Box<ArmorTrim>),
     DebugStick(BTreeMap<ResourceId,String>),
     Instrument(Holder<InstrumentValue>),
     TrimMaterial(Holder<TrimMaterialValue>),
@@ -683,10 +683,9 @@ fn check_kind(id: DataComponentId, value: &ComponentValue) -> CodecResult<()> {
         };
         if !valid{return Err(ComponentCodecError::InvalidValue("component integer range"));}
     }
-    if let ComponentValue::Enchantments(levels)=value{
-        if levels.values().any(|level|!(1..=255).contains(level)){
-            return Err(ComponentCodecError::InvalidValue("enchantment level range"));
-        }
+    if let ComponentValue::Enchantments(levels)=value
+        && levels.values().any(|level|!(1..=255).contains(level)){
+        return Err(ComponentCodecError::InvalidValue("enchantment level range"));
     }
     Ok(())
 }
@@ -1335,8 +1334,8 @@ impl FieldCodec for PotteryPatternValue{
 #[derive(Clone,Debug,PartialEq)]
 pub struct UseEffects{pub can_sprint:bool,pub interact_vibrations:bool,pub speed_multiplier:f32}
 impl FieldCodec for UseEffects{
- fn put(&self,out:&mut Writer)->CodecResult<()>{if !(self.speed_multiplier>=0.0){return Err(ComponentCodecError::InvalidValue("UseEffects"))}out.scoped(|w|{self.can_sprint.put(w)?;self.interact_vibrations.put(w)?;self.speed_multiplier.put(w)?;Ok(())})}
- fn get(rd:&mut Reader<'_>)->CodecResult<Self>{rd.scoped(|r|{let value=Self{can_sprint:<bool>::get(r)?,interact_vibrations:<bool>::get(r)?,speed_multiplier:<f32>::get(r)?};if !(value.speed_multiplier>=0.0){return Err(ComponentCodecError::InvalidValue("UseEffects"))}Ok(value)})}
+ fn put(&self,out:&mut Writer)->CodecResult<()>{if !matches!(self.speed_multiplier.partial_cmp(&0.0), Some(core::cmp::Ordering::Greater | core::cmp::Ordering::Equal)){return Err(ComponentCodecError::InvalidValue("UseEffects"))}out.scoped(|w|{self.can_sprint.put(w)?;self.interact_vibrations.put(w)?;self.speed_multiplier.put(w)?;Ok(())})}
+ fn get(rd:&mut Reader<'_>)->CodecResult<Self>{rd.scoped(|r|{let value=Self{can_sprint:<bool>::get(r)?,interact_vibrations:<bool>::get(r)?,speed_multiplier:<f32>::get(r)?};if !matches!(value.speed_multiplier.partial_cmp(&0.0), Some(core::cmp::Ordering::Greater | core::cmp::Ordering::Equal)){return Err(ComponentCodecError::InvalidValue("UseEffects"))}Ok(value)})}
 }
 #[derive(Clone,Debug,PartialEq)]
 pub struct TooltipDisplay{pub hide_tooltip:bool,pub hidden_components:Vec<DataComponentId>}
@@ -1365,8 +1364,8 @@ impl FieldCodec for ApplyEffects{
 #[derive(Clone,Debug,PartialEq)]
 pub struct TeleportRandomly{pub diameter:f32,pub directional_particles:bool}
 impl FieldCodec for TeleportRandomly{
- fn put(&self,out:&mut Writer)->CodecResult<()>{if !(self.diameter>=0.0){return Err(ComponentCodecError::InvalidValue("TeleportRandomly"))}out.scoped(|w|{self.diameter.put(w)?;self.directional_particles.put(w)?;Ok(())})}
- fn get(rd:&mut Reader<'_>)->CodecResult<Self>{rd.scoped(|r|{let value=Self{diameter:<f32>::get(r)?,directional_particles:<bool>::get(r)?};if !(value.diameter>=0.0){return Err(ComponentCodecError::InvalidValue("TeleportRandomly"))}Ok(value)})}
+ fn put(&self,out:&mut Writer)->CodecResult<()>{if !matches!(self.diameter.partial_cmp(&0.0), Some(core::cmp::Ordering::Greater | core::cmp::Ordering::Equal)){return Err(ComponentCodecError::InvalidValue("TeleportRandomly"))}out.scoped(|w|{self.diameter.put(w)?;self.directional_particles.put(w)?;Ok(())})}
+ fn get(rd:&mut Reader<'_>)->CodecResult<Self>{rd.scoped(|r|{let value=Self{diameter:<f32>::get(r)?,directional_particles:<bool>::get(r)?};if !matches!(value.diameter.partial_cmp(&0.0), Some(core::cmp::Ordering::Greater | core::cmp::Ordering::Equal)){return Err(ComponentCodecError::InvalidValue("TeleportRandomly"))}Ok(value)})}
 }
 #[derive(Clone,Debug,PartialEq)]
 pub enum ConsumeEffect{ApplyEffects(ApplyEffects),ClearAll,PlaySound(Holder<SoundValue>),RemoveEffects(RegistrySet),TeleportRandomly(TeleportRandomly)}
@@ -1377,14 +1376,14 @@ impl FieldCodec for ConsumeEffect{
 #[derive(Clone,Debug,PartialEq)]
 pub struct Consumable{pub consume_seconds:f32,pub animation:ItemUseAnimation,pub sound:Holder<SoundValue>,pub has_consume_particles:bool,pub on_consume_effects:Vec<ConsumeEffect>}
 impl FieldCodec for Consumable{
- fn put(&self,out:&mut Writer)->CodecResult<()>{if !(self.consume_seconds>=0.0){return Err(ComponentCodecError::InvalidValue("Consumable"))}out.scoped(|w|{self.consume_seconds.put(w)?;self.animation.put(w)?;self.sound.put(w)?;self.has_consume_particles.put(w)?;self.on_consume_effects.put(w)?;Ok(())})}
- fn get(rd:&mut Reader<'_>)->CodecResult<Self>{rd.scoped(|r|{let value=Self{consume_seconds:<f32>::get(r)?,animation:<ItemUseAnimation>::get(r)?,sound:<Holder<SoundValue>>::get(r)?,has_consume_particles:<bool>::get(r)?,on_consume_effects:<Vec<ConsumeEffect>>::get(r)?};if !(value.consume_seconds>=0.0){return Err(ComponentCodecError::InvalidValue("Consumable"))}Ok(value)})}
+ fn put(&self,out:&mut Writer)->CodecResult<()>{if !matches!(self.consume_seconds.partial_cmp(&0.0), Some(core::cmp::Ordering::Greater | core::cmp::Ordering::Equal)){return Err(ComponentCodecError::InvalidValue("Consumable"))}out.scoped(|w|{self.consume_seconds.put(w)?;self.animation.put(w)?;self.sound.put(w)?;self.has_consume_particles.put(w)?;self.on_consume_effects.put(w)?;Ok(())})}
+ fn get(rd:&mut Reader<'_>)->CodecResult<Self>{rd.scoped(|r|{let value=Self{consume_seconds:<f32>::get(r)?,animation:<ItemUseAnimation>::get(r)?,sound:<Holder<SoundValue>>::get(r)?,has_consume_particles:<bool>::get(r)?,on_consume_effects:<Vec<ConsumeEffect>>::get(r)?};if !matches!(value.consume_seconds.partial_cmp(&0.0), Some(core::cmp::Ordering::Greater | core::cmp::Ordering::Equal)){return Err(ComponentCodecError::InvalidValue("Consumable"))}Ok(value)})}
 }
 #[derive(Clone,Debug,PartialEq)]
 pub struct UseCooldown{pub seconds:f32,pub cooldown_group:Option<ResourceId>}
 impl FieldCodec for UseCooldown{
- fn put(&self,out:&mut Writer)->CodecResult<()>{if !(self.seconds>=0.0){return Err(ComponentCodecError::InvalidValue("UseCooldown"))}out.scoped(|w|{self.seconds.put(w)?;self.cooldown_group.put(w)?;Ok(())})}
- fn get(rd:&mut Reader<'_>)->CodecResult<Self>{rd.scoped(|r|{let value=Self{seconds:<f32>::get(r)?,cooldown_group:<Option<ResourceId>>::get(r)?};if !(value.seconds>=0.0){return Err(ComponentCodecError::InvalidValue("UseCooldown"))}Ok(value)})}
+ fn put(&self,out:&mut Writer)->CodecResult<()>{if !matches!(self.seconds.partial_cmp(&0.0), Some(core::cmp::Ordering::Greater | core::cmp::Ordering::Equal)){return Err(ComponentCodecError::InvalidValue("UseCooldown"))}out.scoped(|w|{self.seconds.put(w)?;self.cooldown_group.put(w)?;Ok(())})}
+ fn get(rd:&mut Reader<'_>)->CodecResult<Self>{rd.scoped(|r|{let value=Self{seconds:<f32>::get(r)?,cooldown_group:<Option<ResourceId>>::get(r)?};if !matches!(value.seconds.partial_cmp(&0.0), Some(core::cmp::Ordering::Greater | core::cmp::Ordering::Equal)){return Err(ComponentCodecError::InvalidValue("UseCooldown"))}Ok(value)})}
 }
 #[derive(Clone,Debug,PartialEq)]
 pub struct ToolRule{pub blocks:RegistrySet,pub speed:Option<f32>,pub correct_for_drops:Option<bool>}
@@ -1425,14 +1424,14 @@ impl FieldCodec for DeathProtection{
 #[derive(Clone,Debug,PartialEq)]
 pub struct DamageReduction{pub horizontal_blocking_angle:f32,pub damage_type:Option<RegistrySet>,pub base:f32,pub factor:f32}
 impl FieldCodec for DamageReduction{
- fn put(&self,out:&mut Writer)->CodecResult<()>{if !(self.horizontal_blocking_angle>=0.0){return Err(ComponentCodecError::InvalidValue("DamageReduction"))}out.scoped(|w|{self.horizontal_blocking_angle.put(w)?;self.damage_type.put(w)?;self.base.put(w)?;self.factor.put(w)?;Ok(())})}
- fn get(rd:&mut Reader<'_>)->CodecResult<Self>{rd.scoped(|r|{let value=Self{horizontal_blocking_angle:<f32>::get(r)?,damage_type:<Option<RegistrySet>>::get(r)?,base:<f32>::get(r)?,factor:<f32>::get(r)?};if !(value.horizontal_blocking_angle>=0.0){return Err(ComponentCodecError::InvalidValue("DamageReduction"))}Ok(value)})}
+ fn put(&self,out:&mut Writer)->CodecResult<()>{if !matches!(self.horizontal_blocking_angle.partial_cmp(&0.0), Some(core::cmp::Ordering::Greater | core::cmp::Ordering::Equal)){return Err(ComponentCodecError::InvalidValue("DamageReduction"))}out.scoped(|w|{self.horizontal_blocking_angle.put(w)?;self.damage_type.put(w)?;self.base.put(w)?;self.factor.put(w)?;Ok(())})}
+ fn get(rd:&mut Reader<'_>)->CodecResult<Self>{rd.scoped(|r|{let value=Self{horizontal_blocking_angle:<f32>::get(r)?,damage_type:<Option<RegistrySet>>::get(r)?,base:<f32>::get(r)?,factor:<f32>::get(r)?};if !matches!(value.horizontal_blocking_angle.partial_cmp(&0.0), Some(core::cmp::Ordering::Greater | core::cmp::Ordering::Equal)){return Err(ComponentCodecError::InvalidValue("DamageReduction"))}Ok(value)})}
 }
 #[derive(Clone,Debug,PartialEq)]
 pub struct ItemDamageFunction{pub threshold:f32,pub base:f32,pub factor:f32}
 impl FieldCodec for ItemDamageFunction{
- fn put(&self,out:&mut Writer)->CodecResult<()>{if !(self.threshold>=0.0){return Err(ComponentCodecError::InvalidValue("ItemDamageFunction"))}out.scoped(|w|{self.threshold.put(w)?;self.base.put(w)?;self.factor.put(w)?;Ok(())})}
- fn get(rd:&mut Reader<'_>)->CodecResult<Self>{rd.scoped(|r|{let value=Self{threshold:<f32>::get(r)?,base:<f32>::get(r)?,factor:<f32>::get(r)?};if !(value.threshold>=0.0){return Err(ComponentCodecError::InvalidValue("ItemDamageFunction"))}Ok(value)})}
+ fn put(&self,out:&mut Writer)->CodecResult<()>{if !matches!(self.threshold.partial_cmp(&0.0), Some(core::cmp::Ordering::Greater | core::cmp::Ordering::Equal)){return Err(ComponentCodecError::InvalidValue("ItemDamageFunction"))}out.scoped(|w|{self.threshold.put(w)?;self.base.put(w)?;self.factor.put(w)?;Ok(())})}
+ fn get(rd:&mut Reader<'_>)->CodecResult<Self>{rd.scoped(|r|{let value=Self{threshold:<f32>::get(r)?,base:<f32>::get(r)?,factor:<f32>::get(r)?};if !matches!(value.threshold.partial_cmp(&0.0), Some(core::cmp::Ordering::Greater | core::cmp::Ordering::Equal)){return Err(ComponentCodecError::InvalidValue("ItemDamageFunction"))}Ok(value)})}
 }
 #[derive(Clone,Debug,PartialEq)]
 pub struct BlocksAttacks{pub block_delay_seconds:f32,pub disable_cooldown_scale:f32,pub damage_reductions:Vec<DamageReduction>,pub item_damage:ItemDamageFunction,pub bypassed_by:Option<RegistrySet>,pub block_sound:Option<Holder<SoundValue>>,pub disable_sound:Option<Holder<SoundValue>>}
@@ -1593,8 +1592,8 @@ impl FieldCodec for BrewingFuel{
 #[derive(Clone,Debug,PartialEq)]
 pub struct MobVisibility{pub targeting_entity_types:RegistrySet,pub visibility:f32}
 impl FieldCodec for MobVisibility{
- fn put(&self,out:&mut Writer)->CodecResult<()>{if !(self.visibility>=0.0){return Err(ComponentCodecError::InvalidValue("MobVisibility"))}out.scoped(|w|{self.targeting_entity_types.put(w)?;self.visibility.put(w)?;Ok(())})}
- fn get(rd:&mut Reader<'_>)->CodecResult<Self>{rd.scoped(|r|{let value=Self{targeting_entity_types:<RegistrySet>::get(r)?,visibility:<f32>::get(r)?};if !(value.visibility>=0.0){return Err(ComponentCodecError::InvalidValue("MobVisibility"))}Ok(value)})}
+ fn put(&self,out:&mut Writer)->CodecResult<()>{if !matches!(self.visibility.partial_cmp(&0.0), Some(core::cmp::Ordering::Greater | core::cmp::Ordering::Equal)){return Err(ComponentCodecError::InvalidValue("MobVisibility"))}out.scoped(|w|{self.targeting_entity_types.put(w)?;self.visibility.put(w)?;Ok(())})}
+ fn get(rd:&mut Reader<'_>)->CodecResult<Self>{rd.scoped(|r|{let value=Self{targeting_entity_types:<RegistrySet>::get(r)?,visibility:<f32>::get(r)?};if !matches!(value.visibility.partial_cmp(&0.0), Some(core::cmp::Ordering::Greater | core::cmp::Ordering::Equal)){return Err(ComponentCodecError::InvalidValue("MobVisibility"))}Ok(value)})}
 }
 #[derive(Clone,Debug,PartialEq)]
 pub struct SignText{pub messages:Vec<RichText>,pub filtered_messages:Vec<RichText>,pub color:DyeColor,pub has_glowing_text:bool}
@@ -1861,7 +1860,7 @@ fn write_value(out: &mut Writer, value: &ComponentValue) -> CodecResult<()> {
         ComponentValue::StewEffects(v)=>{out.u8(40)?;v.put(out)}
         ComponentValue::WritableBook(v)=>{out.u8(41)?;v.put(out)}
         ComponentValue::WrittenBook(v)=>{out.u8(42)?;v.put(out)}
-        ComponentValue::ArmorTrim(v)=>{out.u8(43)?;v.put(out)}
+        ComponentValue::ArmorTrim(v)=>{out.u8(43)?;v.as_ref().put(out)}
         ComponentValue::DebugStick(v)=>{out.u8(44)?;v.put(out)}
         ComponentValue::Instrument(v)=>{out.u8(45)?;v.put(out)}
         ComponentValue::TrimMaterial(v)=>{out.u8(46)?;v.put(out)}
@@ -1983,7 +1982,7 @@ fn read_value(rd: &mut Reader<'_>) -> CodecResult<ComponentValue> {
         40=>Ok(ComponentValue::StewEffects(<Vec<StewEffect>>::get(rd)?)),
         41=>Ok(ComponentValue::WritableBook(<WritableBook>::get(rd)?)),
         42=>Ok(ComponentValue::WrittenBook(<WrittenBook>::get(rd)?)),
-        43=>Ok(ComponentValue::ArmorTrim(<ArmorTrim>::get(rd)?)),
+        43=>Ok(ComponentValue::ArmorTrim(Box::new(<ArmorTrim>::get(rd)?))),
         44=>Ok(ComponentValue::DebugStick(<BTreeMap<ResourceId,String> as FieldCodec>::get(rd)?)),
         45=>Ok(ComponentValue::Instrument(<Holder<InstrumentValue>>::get(rd)?)),
         46=>Ok(ComponentValue::TrimMaterial(<Holder<TrimMaterialValue>>::get(rd)?)),
@@ -2101,7 +2100,7 @@ mod tests {
             ComponentValueKind::StewEffects => ComponentValue::StewEffects(vec![StewEffect{effect:rid("minecraft:night_vision"),duration:100}]),
             ComponentValueKind::WritableBook => ComponentValue::WritableBook(WritableBook{pages:vec![Filterable{raw:"hello".into(),filtered:None}]}),
             ComponentValueKind::WrittenBook => ComponentValue::WrittenBook(WrittenBook{title:Filterable{raw:"title".into(),filtered:Some("safe".into())},author:"author".into(),generation:1,pages:vec![Filterable{raw:rich(),filtered:None}],resolved:true}),
-            ComponentValueKind::ArmorTrim => ComponentValue::ArmorTrim(ArmorTrim{material:Holder::Reference(rid("minecraft:netherite")),pattern:Holder::Reference(rid("minecraft:sentry"))}),
+            ComponentValueKind::ArmorTrim => ComponentValue::ArmorTrim(Box::new(ArmorTrim{material:Holder::Reference(rid("minecraft:netherite")),pattern:Holder::Reference(rid("minecraft:sentry"))})),
             ComponentValueKind::DebugStick => ComponentValue::DebugStick(BTreeMap::from([(rid("minecraft:oak_log"),"axis".into())])),
             ComponentValueKind::Instrument => ComponentValue::Instrument(Holder::Reference(rid("minecraft:ponder_goat_horn"))),
             ComponentValueKind::TrimMaterial => ComponentValue::TrimMaterial(Holder::Reference(rid("minecraft:netherite"))),

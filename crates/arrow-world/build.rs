@@ -360,7 +360,7 @@ fn nibble(b:u8)->u8{match b{
 }}
 fn unhex(s:&str)->Vec<u8>{
     assert_eq!(s.len()%2,0,"invalid compact physics hex length");
-    s.as_bytes().chunks_exact(2).map(|x|(nibble(x[0])<<4)|nibble(x[1])).collect()
+    s.as_bytes().as_chunks::<2>().0.iter().map(|x|(nibble(x[0])<<4)|nibble(x[1])).collect()
 }
 fn decompress_index(hex:&str,dictionary_len:usize)->Vec<u8>{
     let data=unhex(hex);
@@ -431,9 +431,9 @@ fn sha256(bytes:&[u8])->[u8;32]{
     padded.extend_from_slice(bytes);padded.push(0x80);
     while padded.len()%64!=56{padded.push(0);}
     padded.extend_from_slice(&bit_len.to_be_bytes());
-    for chunk in padded.chunks_exact(64){
+    for chunk in padded.as_chunks::<64>().0{
         let mut w=[0u32;64];
-        for(i,word)in chunk.chunks_exact(4).enumerate(){w[i]=u32::from_be_bytes(word.try_into().expect("SHA word"));}
+        for(i,word)in chunk.as_chunks::<4>().0.iter().enumerate(){w[i]=u32::from_be_bytes(*word);}
         for i in 16..64{
             let a=w[i-15];let b=w[i-2];
             let s0=a.rotate_right(7)^a.rotate_right(18)^(a>>3);
@@ -452,6 +452,6 @@ fn sha256(bytes:&[u8])->[u8;32]{
         }
         for (slot,value) in hash.iter_mut().zip([a,b,c,d,e,f,g,h]){*slot=slot.wrapping_add(value);}
     }
-    let mut result=[0;32];for (slot,word) in result.chunks_exact_mut(4).zip(hash){slot.copy_from_slice(&word.to_be_bytes());}
+    let mut result=[0;32];for (slot,word) in result.as_chunks_mut::<4>().0.iter_mut().zip(hash){slot.copy_from_slice(&word.to_be_bytes());}
     result
 }

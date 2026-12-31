@@ -80,7 +80,7 @@ impl LegacyWorldgenRandom{
     pub fn next_float(&mut self)->f32{self.next_bits(24) as f32*(1.0/16_777_216.0)}
     pub fn next_int(&mut self,bound:u32)->GenerationResult<u32>{
         require(bound>0&&bound<=i32::MAX as u32,"legacy RNG bound")?;
-        if bound.is_power_of_two(){return Ok((u64::from(bound)*u64::from(self.next_bits(31))>>31)as u32);}
+        if bound.is_power_of_two(){return Ok(((u64::from(bound)*u64::from(self.next_bits(31)))>>31)as u32);}
         loop{let bits=self.next_bits(31);let value=bits%bound;
             if (bits-value).wrapping_add(bound-1)<=i32::MAX as u32{return Ok(value);}
         }
@@ -197,7 +197,7 @@ impl TemplateTransform{
     pub fn block(self,p:[i32;3])->GenerationResult<[i32;3]>{
         let (mut x,mut z)=(i64::from(p[0]),i64::from(p[2]));
         let (px,pz)=(i64::from(self.pivot[0]),i64::from(self.pivot[2]));
-        match self.mirror{BlockMirror::None=>{},BlockMirror::LeftRight=>z=-z,BlockMirror::FrontBack=>x=-x}
+        match self.mirror{BlockMirror::None=>{},BlockMirror::LeftRight=>z = -z,BlockMirror::FrontBack=>x = -x}
         (x,z)=match self.rotation{
             BlockRotation::None=>(x,z),BlockRotation::Counterclockwise90=>(px-pz+z,px+pz-x),
             BlockRotation::Clockwise90=>(px+pz-z,pz-px+x),BlockRotation::Clockwise180=>(2*px-x,2*pz-z),
@@ -570,7 +570,7 @@ impl BuriedTreasureChest{
 }
 #[derive(Debug)]
 pub struct BuriedTreasurePlan{pub fills:Vec<BlockPlacement>,pub chest:Option<BuriedTreasureChest>}
-fn state_name<'a>(transforms:&'a BlockStateTransforms,id:u32)->GenerationResult<&'a str>{
+fn state_name(transforms:&BlockStateTransforms,id:u32)->GenerationResult<&str>{
     transforms.describe(id).map(|v|v.name.as_str()).ok_or_else(||DimensionStructureError::BlockState(id.to_string()))
 }
 fn bare_air_or_liquid(name:&str)->bool{
@@ -1229,6 +1229,10 @@ pub struct HutEntityIntent{
     /// Official cats_spawn_as_black contains minecraft:swamp_hut.
     pub black_cat_structure_tag:bool,
 }
+#[derive(Debug,Clone,Copy)]
+pub struct SwampHutProgress{
+    pub previous_ground:Option<i32>,pub witch_attempted:bool,pub cat_attempted:bool,
+}
 #[derive(Debug)]
 pub struct SwampHutPlan{
     pub ground_y:i32,pub block_writes:Vec<BlockPlacement>,
@@ -1243,9 +1247,10 @@ impl SwampHutStart{
     /// Direct SwampHutPiece.postProcess block geometry from the official
     /// bytecode: 11 filled boxes, 10 fixture/opening blocks, 4 actual stair
     /// roof strips, 4 outer-corner stairs, plus four downward support posts.
-    pub fn plan(&self,assets:&WorldgenAssets,clip:ChunkClip,previous_ground:Option<i32>,witch_attempted:bool,cat_attempted:bool,
+    pub fn plan(&self,assets:&WorldgenAssets,clip:ChunkClip,progress:SwampHutProgress,
         mut height:impl FnMut(StructureHeightmap,i32,i32)->GenerationResult<i32>,
         mut support:impl FnMut([i32;3])->GenerationResult<StructureSupportBlock>)->GenerationResult<Option<SwampHutPlan>>{
+        let SwampHutProgress{previous_ground,witch_attempted,cat_attempted}=progress;
         let(span_x,span_z)=self.direction.spans(7,9);
         let min_x=self.anchor_x;let min_z=self.anchor_z;
         let max_x=add(min_x,span_x-1)?;let max_z=add(min_z,span_z-1)?;
@@ -1384,8 +1389,9 @@ impl EndCityBuilder<'_>{
         // merged-AABB or an arbitrary overlap-epsilon rule.
         for child in &mut children{
             child.generation_depth=generation_depth;
-            if let Some(old)=out.iter().find(|old|old.bounds.intersects(child.bounds)){
-                if old.generation_depth!=parent.generation_depth{self.rejected_branches+=1;return Ok(false);}
+            if let Some(old)=out.iter().find(|old|old.bounds.intersects(child.bounds))
+                && old.generation_depth!=parent.generation_depth{
+                self.rejected_branches+=1;return Ok(false);
             }
         }
         require(out.len().checked_add(children.len()).is_some_and(|n|n<=262_144),"End city branch size")?;
@@ -1446,8 +1452,8 @@ impl EndCityBuilder<'_>{
             CitySection::Bridge=>{
                 let length=1+self.rng.next_int(4)?;
                 let mut top=self.add(out,parent,[0,0,-4],"bridge_piece",rot,true)?;
-                top.generation_depth=-1;
-                if let Some(last)=out.last_mut(){last.generation_depth=-1;}
+                top.generation_depth = -1;
+                if let Some(last)=out.last_mut(){last.generation_depth = -1;}
                 let mut rise=0;
                 for _ in 0..length{
                     if self.coin(){top=self.add(out,&top,[0,rise,-4],"bridge_piece",rot,true)?;rise=0;}
@@ -1464,7 +1470,7 @@ impl EndCityBuilder<'_>{
                     self.add(out,&top,offset,"ship",rot,true)?;self.ship_created=true;
                 }else if !self.recursive(out,CitySection::House,depth+1,&top,Some([-3,rise+1,-11]))?{return Ok(false);}
                 self.add(out,&top,[4,rise,0],"bridge_end",rotate_by(rot,BlockRotation::Clockwise180),true)?;
-                if let Some(last)=out.last_mut(){last.generation_depth=-1;}
+                if let Some(last)=out.last_mut(){last.generation_depth = -1;}
                 Ok(true)
             }
             CitySection::FatTower=>{
@@ -1599,6 +1605,10 @@ impl PortalSetup{
             overgrown:flag("overgrown")?,vines:flag("vines")?,replace_with_blackstone:flag("replace_with_blackstone")?,weight})
     }
 }
+#[derive(Debug,Clone,Copy)]
+pub struct RuinedPortalSelection{
+    pub seed:i64,pub chunk:[i32;2],pub min_y:i32,pub max_y_exclusive:i32,
+}
 #[derive(Debug,Clone)]
 pub struct RuinedPortalStart{
     pub piece:TemplatePiecePlan,pub placement:PortalVerticalPlacement,pub properties:RuinedPortalProperties,
@@ -1608,12 +1618,12 @@ impl RuinedPortalStart{
     /// height-map opacity and selected structure biome validation. ColdEnoughToSnow
     /// takes the block position and sea level, and resolves the noise biome by quart.
     /// No permissive default opacity or biome is supplied.
-    pub fn selected_start(assets:&WorldgenAssets,id:&str,seed:i64,cx:i32,cz:i32,min_y:i32,max_y_exclusive:i32,
+    pub fn selected_start(assets:&WorldgenAssets,id:&str,selection:RuinedPortalSelection,
         base_height:impl FnMut(StructureHeightmap,i32,i32)->GenerationResult<i32>,
         base_opaque:impl FnMut(StructureHeightmap,[i32;3])->GenerationResult<bool>,
         valid_biome:impl FnMut([i32;3])->GenerationResult<bool>,
         mut cold_enough_to_snow:impl FnMut([i32;3])->GenerationResult<bool>)->GenerationResult<Option<Self>>{
-        let Some((name,transform,setup,air))=select_portal_geometry(assets,id,seed,cx,cz,min_y,max_y_exclusive,
+        let Some((name,transform,setup,air))=select_portal_geometry(assets,id,selection,
             base_height,base_opaque,valid_biome)?else{return Ok(None);};
         let cold=setup.can_be_cold&&cold_enough_to_snow(transform.origin)?;
         let properties=RuinedPortalProperties{cold,mossiness:setup.mossiness,air_pocket:air,
@@ -1625,19 +1635,20 @@ impl RuinedPortalStart{
     /// The same selected portal geometry and generation-point gate as
     /// selected_start, before cold-specific piece postprocess properties.
     /// Locate does not need to fabricate a cold property or place anything.
-    pub fn selected_generation_point(assets:&WorldgenAssets,id:&str,seed:i64,cx:i32,cz:i32,min_y:i32,max_y_exclusive:i32,
+    pub fn selected_generation_point(assets:&WorldgenAssets,id:&str,selection:RuinedPortalSelection,
         base_height:impl FnMut(StructureHeightmap,i32,i32)->GenerationResult<i32>,
         base_opaque:impl FnMut(StructureHeightmap,[i32;3])->GenerationResult<bool>,
         valid_biome:impl FnMut([i32;3])->GenerationResult<bool>)->GenerationResult<Option<[i32;3]>>{
-        Ok(select_portal_geometry(assets,id,seed,cx,cz,min_y,max_y_exclusive,base_height,base_opaque,valid_biome)?
+        Ok(select_portal_geometry(assets,id,selection,base_height,base_opaque,valid_biome)?
             .map(|(_,transform,_,_)|transform.origin))
     }
 }
-fn select_portal_geometry(assets:&WorldgenAssets,id:&str,seed:i64,cx:i32,cz:i32,min_y:i32,max_y_exclusive:i32,
+fn select_portal_geometry(assets:&WorldgenAssets,id:&str,selection:RuinedPortalSelection,
     mut base_height:impl FnMut(StructureHeightmap,i32,i32)->GenerationResult<i32>,
     mut base_opaque:impl FnMut(StructureHeightmap,[i32;3])->GenerationResult<bool>,
     mut valid_biome:impl FnMut([i32;3])->GenerationResult<bool>)
     ->GenerationResult<Option<(String,TemplateTransform,PortalSetup,bool)>>{
+        let RuinedPortalSelection{seed,chunk:[cx,cz],min_y,max_y_exclusive}=selection;
         let definition=structure_definition(assets,id,"minecraft:ruined_portal")?;
         require(matches!(id,"minecraft:ruined_portal"|"minecraft:ruined_portal_desert"|"minecraft:ruined_portal_jungle"
             |"minecraft:ruined_portal_mountain"|"minecraft:ruined_portal_nether"|"minecraft:ruined_portal_ocean"
@@ -1968,11 +1979,11 @@ impl<'a> DimensionTerrain<'a>{
         let mut sections=vec![vec![self.air;4096];16];
         let index=|x:usize,y:usize,z:usize|(y/16,crate::types::section_block_index(x,y%16,z));
         let mut top=[[0i32;16];16];
-        for x in 0..16usize{for z in 0..16usize{
+        for (x,row) in top.iter_mut().enumerate(){for (z,cell) in row.iter_mut().enumerate(){
             for y in 0..self.settings.height as usize{
                 let state=self.base_state(&mut d,bx+x as i32,y as i32,bz+z as i32)?;
                 let (section,i)=index(x,y,z);sections[section][i]=state;
-                if state!=self.air{top[x][z]=y as i32+1;}
+                if state!=self.air{*cell=y as i32+1;}
             }
         }}
         for x in 0..16usize{for z in 0..16usize{
@@ -2642,13 +2653,10 @@ fn desert_cellar_room(assets:&WorldgenAssets)->GenerationResult<Vec<DesertCellar
 
 #[derive(Debug,Clone,Copy)]
 pub struct DesertPyramidStart{anchor:[i32;2],direction:PieceDirection}
-#[derive(Debug,Clone,Copy)]
+#[derive(Debug,Clone,Copy,Default)]
 pub struct DesertPyramidProgress{
     /// Native HPos and actual moved bounding-box origin differ by 0..2.
     pub height_position:Option<i32>,pub origin_y:Option<i32>,pub chests:[bool;4],
-}
-impl Default for DesertPyramidProgress{
-    fn default()->Self{Self{height_position:None,origin_y:None,chests:[false;4]}}
 }
 #[derive(Debug,Clone)]
 pub struct DesertChestIntent{pub direction_id:usize,pub loot:LootAssignment}
@@ -4302,9 +4310,7 @@ mod tests {
                 .plan(
                     assets,
                     clip,
-                    persisted_ground,
-                    false,
-                    false,
+                    SwampHutProgress{previous_ground:persisted_ground,witch_attempted:false,cat_attempted:false},
                     |map, _, _| {
                         assert_eq!(map, StructureHeightmap::MotionBlockingNoLeaves);
                         Ok(65)
@@ -4476,11 +4482,7 @@ mod tests {
             let start = RuinedPortalStart::selected_start(
                 assets,
                 id,
-                12345,
-                4,
-                7,
-                min_y,
-                max_y,
+                RuinedPortalSelection{seed:12345,chunk:[4,7],min_y,max_y_exclusive:max_y},
                 |_map, _, _| Ok(68),
                 |_map, p| Ok(p[1] <= 66),
                 |_| Ok(true),
@@ -4573,11 +4575,7 @@ mod tests {
             let start = RuinedPortalStart::selected_start(
                 assets,
                 "minecraft:ruined_portal",
-                12345,
-                cx,
-                0,
-                -64,
-                320,
+                RuinedPortalSelection{seed:12345,chunk:[cx,0],min_y:-64,max_y_exclusive:320},
                 |_, _, _| Ok(68),
                 |_, p| Ok(p[1] <= 66),
                 |_| Ok(true),
@@ -4632,11 +4630,7 @@ mod tests {
         assert!(RuinedPortalStart::selected_start(
             assets,
             "minecraft:ruined_portal_end",
-            12345,
-            0,
-            0,
-            -64,
-            320,
+            RuinedPortalSelection{seed:12345,chunk:[0,0],min_y:-64,max_y_exclusive:320},
             |_, _, _| Ok(64),
             |_, _| Ok(true),
             |_| Ok(true),
@@ -4646,11 +4640,7 @@ mod tests {
         assert!(RuinedPortalStart::selected_start(
             assets,
             "minecraft:ruined_portal",
-            12345,
-            0,
-            0,
-            -64,
-            320,
+            RuinedPortalSelection{seed:12345,chunk:[0,0],min_y:-64,max_y_exclusive:320},
             |_, _, _| Ok(64),
             |_, _| Ok(true),
             |_| Ok(false),

@@ -120,7 +120,7 @@ fn chunk_hash(s:&mut impl Sink,c:&mut ArwChunkInput,section_min_y:i16,section_co
         match bs{ChunkBlockSectionInput::Uniform(i)=>blocks.indices.resize(4096,index_of(*i)?),
             ChunkBlockSectionInput::Dense(v)=>for &i in v.iter(){blocks.indices.push(index_of(i)?);}}
         match bm{ChunkBiomeSectionInput::Uniform(i)=>biomes.indices.resize(64,index_of(*i)?),
-            ChunkBiomeSectionInput::Dense(v)=>for &i in v{biomes.indices.push(index_of(i)?);}}
+            ChunkBiomeSectionInput::Dense(v)=>for &i in v.iter(){biomes.indices.push(index_of(i)?);}}
         grid(s,b"block-states",&blocks)?;grid(s,b"biomes",&biomes)?;
     }
     cap(c.block_entities.len(),MAX_RECORDS)?;c.block_entities.sort_by_key(|e|(e.x,e.y,e.z));
@@ -188,7 +188,7 @@ pub fn audit_existing_generation(out:&Path,compressor:&dyn StreamCompressor,c:&G
     Ok(GenerationAuditReport{generation:m.generation.clone(),source_generation:m.source_generation.clone(),manifest_sha256:view.manifest_sha256(),
         source_fingerprint:m.source_fingerprint,archive_count:m.archives.len(),raw_file_count:m.raw_files.len(),
         raw_bytes:m.anvil_bytes,archive_bytes,generation_payload_bytes,generation_manifest_bytes:view.manifest_byte_len(),
-        payload_over_original_ratio:(m.anvil_bytes>0).then(||generation_payload_bytes as f64/m.anvil_bytes as f64),
+        payload_over_original_ratio:(m.anvil_bytes>0).then_some(generation_payload_bytes as f64/m.anvil_bytes as f64),
         chunks:chunk_count,sections,block_entities,display_entities,normalized_snapshot:world.finish(),
         observed_archive_read_decode_p50_us:percentile(&times,50),observed_archive_read_decode_p95_us:percentile(&times,95),
         observed_archive_read_decode_p99_us:percentile(&times,99),raw_bundle_verified_against_manifest:true})

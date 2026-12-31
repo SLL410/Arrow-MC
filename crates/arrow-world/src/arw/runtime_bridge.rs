@@ -212,7 +212,8 @@ impl PlayerDisplayTracker{
     pub fn ticket_still_needed(&self,t:DisplayTicket)->bool{!self.faulted&&self.pending_ticket(t.id)==Some(t)&&match t.op{DisplayOp::Spawn=>self.desired.contains(&t.id)&&!self.published.contains(&t.id),DisplayOp::Despawn=>!self.desired.contains(&t.id)&&self.published.contains(&t.id)}}
     fn reconcile(&mut self,id:DisplayHandleId,d:&mut DisplayViewDelta){
         let want=self.desired.contains(&id);let sent=self.published.contains(&id);
-        if !want||sent{self.queued_spawn.remove(&id);}if want||!sent{self.queued_despawn.remove(&id);}
+        if !want||sent{self.queued_spawn.remove(&id);}
+        if want||!sent{self.queued_despawn.remove(&id);}
         if self.in_flight.contains_key(&id){return;}
         if want&&!sent&&self.queued_spawn.insert(id){d.to_spawn.push(id);}
         if !want&&sent&&self.queued_despawn.insert(id){d.to_despawn.push(id);}
@@ -329,7 +330,7 @@ fn saved_block_section(s:ChunkBlockSectionInput,palette:&[u32])->R<DecodedBlockS
         ChunkBlockSectionInput::Uniform(i)=>DecodedBlockSection::Uniform(*palette.get(i).ok_or_else(||invalid("saved block palette index"))?),
         ChunkBlockSectionInput::Dense(v)=>{
             let mut out=Box::new([0u32;4096]);
-            for (i,index)in v.iter().enumerate(){out[i]=*palette.get(*index).ok_or_else(||invalid("saved block palette index"))?;}
+            for (i,index)in v.iter().enumerate(){out[i] = *palette.get(*index).ok_or_else(||invalid("saved block palette index"))?;}
             DecodedBlockSection::Dense(out)
         }
     })
@@ -344,7 +345,7 @@ fn saved_biome_section(s:ChunkBiomeSectionInput,palette:&[String],registry:&BTre
         ChunkBiomeSectionInput::Uniform(i)=>DecodedBiomeSection::Uniform(name(i)?.to_owned()),
         ChunkBiomeSectionInput::Dense(v)=>{
             let mut names=Vec::new();let mut ids=BTreeMap::<usize,u8>::new();let mut indices=[0u8;64];
-            for (i,global)in v.into_iter().enumerate(){
+            for (i,global)in v.iter().copied().enumerate(){
                 let local=if let Some(id)=ids.get(&global){*id}else{
                     let id=u8::try_from(names.len()).map_err(|_|invalid("saved biome palette capacity"))?;
                     names.push(name(global)?.to_owned());ids.insert(global,id);id
@@ -748,7 +749,7 @@ impl WalActor{
         if w.is_poisoned()||matches!(&result,Err(WalError::Uncertain(_)|WalError::Poisoned|WalError::Corrupt(_)|WalError::Io(_))){self.failed.insert(region);}
         let r=result.map(|seq|DurableWalReceipt{permit,region_generation:w.generation(),seq}).map_err(walerr);
         self.refresh(region,&w,Some(if r.is_ok(){weight}else{0}));
-        if must_compact{if let Some(s)=self.stats.lock().get_mut(&region){s.compaction_required=true;}}
+        if must_compact && let Some(s)=self.stats.lock().get_mut(&region){s.compaction_required=true;}
         self.put_writer(region,w);r
     }
     fn flush_all(&mut self)->R<FlushReport>{
@@ -813,7 +814,7 @@ impl WalActor{
             w.commit_compaction(&logical,&bytes,t.plan.snapshot_through_seq).map_err(walerr)?;
             Ok(CompactionAck{region,generation:w.generation(),durable_seq:w.last_seq()})
         })();
-        if r.is_err()&&!w.is_poisoned(){if w.cancel_compaction(t.plan.snapshot_through_seq).is_err(){self.failed.insert(region);}}
+        if r.is_err()&&!w.is_poisoned()&&w.cancel_compaction(t.plan.snapshot_through_seq).is_err(){self.failed.insert(region);}
         self.plans.remove(&region);
         if w.is_poisoned(){self.failed.insert(region);}
         self.refresh(region,&w,if r.is_ok(){None}else{Some(0)});self.put_writer(region,w);r
@@ -988,7 +989,7 @@ impl ArwWalPersistenceCoordinator{
     /// any WAL is poisoned, return failure and preserve recovery data.
     pub fn shutdown(mut self)->R<FlushReport>{
         let result=self.request(WalCommand::Stop);self.sender.take();
-        if let Some(j)=self.join.take(){if j.join().is_err(){return Err(RuntimeBridgeError::Wal("WAL actor panic/unknown outcome".into()));}}
+        if let Some(j)=self.join.take() && j.join().is_err(){return Err(RuntimeBridgeError::Wal("WAL actor panic/unknown outcome".into()));}
         result
     }
 }
@@ -996,7 +997,7 @@ impl Drop for ArwWalPersistenceCoordinator{
     fn drop(&mut self){
         // Best effort only; explicit shutdown reports failure. Actor drains
         // accepted queued messages on disconnect, then attempts flush.
-        self.sender.take();if let Some(j)=self.join.take(){if j.join().is_err(){tracing::warn!("ARW WAL actor join failed on drop");}}
+        self.sender.take();if let Some(j)=self.join.take() && j.join().is_err(){tracing::warn!("ARW WAL actor join failed on drop");}
     }
 }
 

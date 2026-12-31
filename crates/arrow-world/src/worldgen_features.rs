@@ -795,8 +795,10 @@ fn face_step(p:Pos,face:Face,n:i32)->FeatureResult<Pos>{
     p.offset(dx*n,dy*n,dz*n)
 }
 fn manhattan(a:Pos,b:Pos)->i64{(i64::from(a.x)-i64::from(b.x)).abs()+(i64::from(a.y)-i64::from(b.y)).abs()+(i64::from(a.z)-i64::from(b.z)).abs()}
-fn cherry_branch(tx:&mut FeatureTxn<'_, '_>,r:&mut FeatureRandom,tree:&Value,cfg:&Value,p:Pos,h:i32,
-    dir:Face,start:i32,above_trunk:bool,logs:&mut BTreeSet<Pos>)->FeatureResult<FoliageAttachment>{
+struct CherryBranchParams{p:Pos,h:i32,dir:Face,start:i32,above_trunk:bool}
+fn cherry_branch(tx:&mut FeatureTxn<'_, '_>,r:&mut FeatureRandom,tree:&Value,cfg:&Value,
+    branch:CherryBranchParams,logs:&mut BTreeSet<Pos>)->FeatureResult<FoliageAttachment>{
+    let CherryBranchParams{p,h,dir,start,above_trunk}=branch;
     let end_y=h-1+sample_int(r,get(cfg,"branch_end_offset_from_top")?,0)?;
     let extra=above_trunk||end_y<start;
     let length=sample_int(r,get(cfg,"branch_horizontal_length")?,0)?+i32::from(extra);
@@ -816,9 +818,16 @@ fn cherry_branch(tx:&mut FeatureTxn<'_, '_>,r:&mut FeatureRandom,tree:&Value,cfg
     }
     Ok(FoliageAttachment::new(end.offset(0,1,0)?,0,false))
 }
-fn cherry_row(tx:&mut FeatureTxn<'_, '_>,r:&mut FeatureRandom,tree:&Value,cfg:&Value,a:FoliageAttachment,
-    center:Pos,radius:i32,y:i32,leaves:&mut BTreeSet<Pos>)->FeatureResult<()>{
-    if radius<0{return Ok(());}if radius>64{return Err(FeatureError::Capacity("cherry leaf radius"));}
+#[derive(Clone,Copy)]
+struct FoliageRow{a:FoliageAttachment,center:Pos,radius:i32,y:i32}
+impl FoliageRow{
+    fn new(a:FoliageAttachment,center:Pos,radius:i32,y:i32)->Self{Self{a,center,radius,y}}
+}
+fn cherry_row(tx:&mut FeatureTxn<'_, '_>,r:&mut FeatureRandom,tree:&Value,cfg:&Value,
+    row:FoliageRow,leaves:&mut BTreeSet<Pos>)->FeatureResult<()>{
+    let FoliageRow{a,center,radius,y}=row;
+    if radius<0{return Ok(());}
+    if radius>64{return Err(FeatureError::Capacity("cherry leaf radius"));}
     let wide=probability(get(cfg,"wide_bottom_layer_hole_chance")?)?;
     let corner_chance=probability(get(cfg,"corner_hole_chance")?)?;
     let d=i32::from(a.double);
@@ -832,9 +841,10 @@ fn cherry_row(tx:&mut FeatureTxn<'_, '_>,r:&mut FeatureRandom,tree:&Value,cfg:&V
         if !skip{try_leaf(tx,r,tree,center.offset(dx,y,dz)?,leaves)?;}
     }}Ok(())
 }
-fn cherry_hanging_row(tx:&mut FeatureTxn<'_, '_>,r:&mut FeatureRandom,tree:&Value,cfg:&Value,a:FoliageAttachment,
-    center:Pos,radius:i32,y:i32,leaves:&mut BTreeSet<Pos>)->FeatureResult<()>{
-    cherry_row(tx,r,tree,cfg,a,center,radius,y,leaves)?;
+fn cherry_hanging_row(tx:&mut FeatureTxn<'_, '_>,r:&mut FeatureRandom,tree:&Value,cfg:&Value,
+    row:FoliageRow,leaves:&mut BTreeSet<Pos>)->FeatureResult<()>{
+    cherry_row(tx,r,tree,cfg,row,leaves)?;
+    let FoliageRow{a,center,radius,y}=row;
     if radius<0{return Ok(());}
     let hanging=probability(get(cfg,"hanging_leaves_chance")?)?;
     let extension=probability(get(cfg,"hanging_leaves_extension_chance")?)?;
@@ -1097,8 +1107,8 @@ fn place_trunk_family(tx:&mut FeatureTxn<'_, '_>,r:&mut FeatureRandom,tree:&Valu
             let mut out=Vec::new();
             if count==3{out.push(FoliageAttachment::new(p.offset(0,trunk_height,0)?,0,false));}
             let dir=HORIZONTAL[r.next_int(4)? as usize];
-            out.push(cherry_branch(tx,r,tree,cfg,p,h,dir,first,first<trunk_height-1,logs)?);
-            if count>=2{out.push(cherry_branch(tx,r,tree,cfg,p,h,dir.opposite(),second,second<trunk_height-1,logs)?);}
+            out.push(cherry_branch(tx,r,tree,cfg,CherryBranchParams{p,h,dir,start:first,above_trunk:first<trunk_height-1},logs)?);
+            if count>=2{out.push(cherry_branch(tx,r,tree,cfg,CherryBranchParams{p,h,dir:dir.opposite(),start:second,above_trunk:second<trunk_height-1},logs)?);}
             Ok(out)
         }
 
@@ -1150,8 +1160,9 @@ fn base_skip(r:&mut FeatureRandom,kind:&str,dx:i32,y:i32,dz:i32,radius:i32,doubl
         ty=>Err(missing(format!("foliage row predicate {ty}"))),
     }
 }
-fn leaf_row(tx:&mut FeatureTxn<'_, '_>,r:&mut FeatureRandom,tree:&Value,kind:&str,a:FoliageAttachment,center:Pos,radius:i32,
-    y:i32,leaves:&mut BTreeSet<Pos>)->FeatureResult<()>{
+fn leaf_row(tx:&mut FeatureTxn<'_, '_>,r:&mut FeatureRandom,tree:&Value,kind:&str,
+    row:FoliageRow,leaves:&mut BTreeSet<Pos>)->FeatureResult<()>{
+    let FoliageRow{a,center,radius,y}=row;
     if radius<0{return Ok(());}
     if radius>64{return Err(FeatureError::Capacity("foliage radius"));}
     let d=i32::from(a.double);
@@ -1164,8 +1175,12 @@ fn poplar_corner_cut(dx:i32,dz:i32,radius:i32,partial:bool,flip:bool)->i32{
     let chosen=if flip{(dx>0&&dz>0)||(dx<0&&dz<0)}else{(dx>0&&dz<0)||(dx<0&&dz>0)};
     if chosen{radius-1}else if partial{radius+1}else{radius}
 }
-fn poplar_row(tx:&mut FeatureTxn<'_, '_>,r:&mut FeatureRandom,tree:&Value,a:FoliageAttachment,center:Pos,
-    radius:i32,y:i32,height:i32,flip:bool,chance:f32,leaves:&mut BTreeSet<Pos>)->FeatureResult<()>{
+#[derive(Clone,Copy)]
+struct PoplarGeometry{row:FoliageRow,height:i32,flip:bool}
+fn poplar_row(tx:&mut FeatureTxn<'_, '_>,r:&mut FeatureRandom,tree:&Value,
+    geometry:PoplarGeometry,chance:f32,leaves:&mut BTreeSet<Pos>)->FeatureResult<()>{
+    let PoplarGeometry{row,height,flip}=geometry;
+    let FoliageRow{a,center,radius,y}=row;
     if radius<0{return Ok(());}
     if radius>64{return Err(FeatureError::Capacity("poplar radius"));}
     let d=i32::from(a.double);let partial=y==height-1||y==height-2;
@@ -1177,8 +1192,10 @@ fn poplar_row(tx:&mut FeatureTxn<'_, '_>,r:&mut FeatureRandom,tree:&Value,a:Foli
         if x+z<=2*radius-cut-hole{try_leaf(tx,r,tree,center.offset(dx,y,dz)?,leaves)?;}
     }}Ok(())
 }
-fn poplar_replace_logs(tx:&mut FeatureTxn<'_, '_>,r:&mut FeatureRandom,tree:&Value,a:FoliageAttachment,center:Pos,
-    radius:i32,y:i32,height:i32,flip:bool,logs:&mut BTreeSet<Pos>,leaves:&mut BTreeSet<Pos>)->FeatureResult<()>{
+fn poplar_replace_logs(tx:&mut FeatureTxn<'_, '_>,r:&mut FeatureRandom,tree:&Value,
+    geometry:PoplarGeometry,logs:&mut BTreeSet<Pos>,leaves:&mut BTreeSet<Pos>)->FeatureResult<()>{
+    let PoplarGeometry{row,height,flip}=geometry;
+    let FoliageRow{a,center,radius,y}=row;
     let d=i32::from(a.double);let partial=y==height-1||y==height-2;
     for dx in -radius..=radius+d{for dz in -radius..=radius+d{
         let x=dx.abs();let z=dz.abs();
@@ -1197,8 +1214,10 @@ fn poplar_replace_logs(tx:&mut FeatureTxn<'_, '_>,r:&mut FeatureRandom,tree:&Val
         leaves.insert(q);
     }}Ok(())
 }
-fn place_foliage_family(tx:&mut FeatureTxn<'_, '_>,r:&mut FeatureRandom,tree:&Value,a:FoliageAttachment,foliage_height:i32,
-    radius:i32,logs:&mut BTreeSet<Pos>,leaves:&mut BTreeSet<Pos>)->FeatureResult<()>{
+struct FoliageDimensions{foliage_height:i32,radius:i32}
+fn place_foliage_family(tx:&mut FeatureTxn<'_, '_>,r:&mut FeatureRandom,tree:&Value,a:FoliageAttachment,
+    dimensions:FoliageDimensions,logs:&mut BTreeSet<Pos>,leaves:&mut BTreeSet<Pos>)->FeatureResult<()>{
+    let FoliageDimensions{foliage_height,radius}=dimensions;
     let cfg=get(tree,"foliage_placer")?;let kind=string(get(cfg,"type")?)?;
     let offset=sample_int(r,get(cfg,"offset")?,0)?;
     let h=foliage_height+a.height;let rad=radius+a.radius;
@@ -1207,26 +1226,26 @@ fn place_foliage_family(tx:&mut FeatureTxn<'_, '_>,r:&mut FeatureRandom,tree:&Va
         "minecraft:blob_foliage_placer"|"minecraft:bush_foliage_placer"=>{
             for y in (offset-h..=offset).rev(){
                 let row=if kind=="minecraft:blob_foliage_placer"{(rad-1-y/2).max(0)}else{rad-1-y};
-                leaf_row(tx,r,tree,kind,a,a.pos,row,y,leaves)?;
+                leaf_row(tx,r,tree,kind,FoliageRow::new(a,a.pos,row,y),leaves)?;
             }
         }
         "minecraft:acacia_foliage_placer"=>{
             let center=a.pos.offset(0,offset,0)?;
-            leaf_row(tx,r,tree,kind,a,center,rad,-1-h,leaves)?;
-            leaf_row(tx,r,tree,kind,a,center,radius-1,-h,leaves)?;
-            leaf_row(tx,r,tree,kind,a,center,rad-1,0,leaves)?;
+            leaf_row(tx,r,tree,kind,FoliageRow::new(a,center,rad,-1-h),leaves)?;
+            leaf_row(tx,r,tree,kind,FoliageRow::new(a,center,radius-1,-h),leaves)?;
+            leaf_row(tx,r,tree,kind,FoliageRow::new(a,center,rad-1,0),leaves)?;
         }
         "minecraft:spruce_foliage_placer"=>{
             let mut row=r.next_int(2)?;let mut target=1;let mut previous=0;
             for y in (-h..=offset).rev(){
-                leaf_row(tx,r,tree,kind,a,a.pos,row,y,leaves)?;
+                leaf_row(tx,r,tree,kind,FoliageRow::new(a,a.pos,row,y),leaves)?;
                 if row>=target{row=previous;previous=1;target=(target+1).min(rad);}else{row+=1;}
             }
         }
         "minecraft:pine_foliage_placer"=>{
             let mut row=0;
             for y in (offset-h..=offset).rev(){
-                leaf_row(tx,r,tree,kind,a,a.pos,row,y,leaves)?;
+                leaf_row(tx,r,tree,kind,FoliageRow::new(a,a.pos,row,y),leaves)?;
                 if row>=1&&y==offset-h+1{row-=1;}else if row<rad{row+=1;}
             }
         }
@@ -1237,19 +1256,19 @@ fn place_foliage_family(tx:&mut FeatureTxn<'_, '_>,r:&mut FeatureRandom,tree:&Va
                 let raw=rad+(((-dy) as f32/h as f32)*3.5).floor() as i32;
                 let center=a.pos.offset(0,dy,0)?;
                 let row=if -dy>0&&raw==previous&&center.y&1==0{raw+1}else{raw};
-                leaf_row(tx,r,tree,kind,a,center,row,0,leaves)?;previous=raw;
+                leaf_row(tx,r,tree,kind,FoliageRow::new(a,center,row,0),leaves)?;previous=raw;
             }
         }
         "minecraft:dark_oak_foliage_placer"=>{
             let center=a.pos.offset(0,offset,0)?;
             if a.double{
-                leaf_row(tx,r,tree,kind,a,center,radius+2,-1,leaves)?;
-                leaf_row(tx,r,tree,kind,a,center,radius+3,0,leaves)?;
-                leaf_row(tx,r,tree,kind,a,center,radius+2,1,leaves)?;
-                if r.bits(1)!=0{leaf_row(tx,r,tree,kind,a,center,radius,2,leaves)?;}
+                leaf_row(tx,r,tree,kind,FoliageRow::new(a,center,radius+2,-1),leaves)?;
+                leaf_row(tx,r,tree,kind,FoliageRow::new(a,center,radius+3,0),leaves)?;
+                leaf_row(tx,r,tree,kind,FoliageRow::new(a,center,radius+2,1),leaves)?;
+                if r.bits(1)!=0{leaf_row(tx,r,tree,kind,FoliageRow::new(a,center,radius,2),leaves)?;}
             }else{
-                leaf_row(tx,r,tree,kind,a,center,radius+2,-1,leaves)?;
-                leaf_row(tx,r,tree,kind,a,center,radius+1,0,leaves)?;
+                leaf_row(tx,r,tree,kind,FoliageRow::new(a,center,radius+2,-1),leaves)?;
+                leaf_row(tx,r,tree,kind,FoliageRow::new(a,center,radius+1,0),leaves)?;
             }
         }
         "minecraft:random_spread_foliage_placer"=>{
@@ -1265,31 +1284,31 @@ fn place_foliage_family(tx:&mut FeatureTxn<'_, '_>,r:&mut FeatureRandom,tree:&Va
         "minecraft:poplar_foliage_placer"=>{
             let center=a.pos.offset(0,offset,0)?;let radius=rad-1;let flip=r.bits(1)!=0;
             let chance=probability(get(cfg,"side_hole_chance")?)?;
-            poplar_row(tx,r,tree,a,center,radius-2,h-1,h,flip,chance,leaves)?;
-            poplar_row(tx,r,tree,a,center,radius-1,h-2,h,flip,chance,leaves)?;
-            poplar_row(tx,r,tree,a,center,radius-1,h-3,h,flip,chance,leaves)?;
-            for y in (1..=h-4).rev(){poplar_row(tx,r,tree,a,center,radius,y,h,flip,chance,leaves)?;}
-            poplar_replace_logs(tx,r,tree,a,center,radius,h-4,h,flip,logs,leaves)?;
-            poplar_row(tx,r,tree,a,center,radius-1,0,h,flip,chance,leaves)?;
-            poplar_row(tx,r,tree,a,center,(radius-2).clamp(1,2),-1,h,flip,chance,leaves)?;
+            poplar_row(tx,r,tree,PoplarGeometry{row:FoliageRow::new(a,center,radius-2,h-1),height:h,flip},chance,leaves)?;
+            poplar_row(tx,r,tree,PoplarGeometry{row:FoliageRow::new(a,center,radius-1,h-2),height:h,flip},chance,leaves)?;
+            poplar_row(tx,r,tree,PoplarGeometry{row:FoliageRow::new(a,center,radius-1,h-3),height:h,flip},chance,leaves)?;
+            for y in (1..=h-4).rev(){poplar_row(tx,r,tree,PoplarGeometry{row:FoliageRow::new(a,center,radius,y),height:h,flip},chance,leaves)?;}
+            poplar_replace_logs(tx,r,tree,PoplarGeometry{row:FoliageRow::new(a,center,radius,h-4),height:h,flip},logs,leaves)?;
+            poplar_row(tx,r,tree,PoplarGeometry{row:FoliageRow::new(a,center,radius-1,0),height:h,flip},chance,leaves)?;
+            poplar_row(tx,r,tree,PoplarGeometry{row:FoliageRow::new(a,center,(radius-2).clamp(1,2),-1),height:h,flip},chance,leaves)?;
         }
         "minecraft:jungle_foliage_placer"=>{
             let depth=if a.double{foliage_height}else{1+r.next_int(2)?}+a.height;
-            for y in (offset-depth..=offset).rev(){leaf_row(tx,r,tree,kind,a,a.pos,rad+1-y,y,leaves)?;}
+            for y in (offset-depth..=offset).rev(){leaf_row(tx,r,tree,kind,FoliageRow::new(a,a.pos,rad+1-y,y),leaves)?;}
         }
         "minecraft:fancy_foliage_placer"=>{
             for y in (offset-foliage_height..=offset).rev(){
                 let row=radius+i32::from(y!=offset&&y!=offset-foliage_height);
-                leaf_row(tx,r,tree,kind,a,a.pos,row,y,leaves)?;
+                leaf_row(tx,r,tree,kind,FoliageRow::new(a,a.pos,row,y),leaves)?;
             }
         }
         "minecraft:cherry_foliage_placer"=>{
             let center=a.pos.offset(0,offset,0)?;let rad=rad-1;
-            cherry_row(tx,r,tree,cfg,a,center,rad-2,h-3,leaves)?;
-            cherry_row(tx,r,tree,cfg,a,center,rad-1,h-4,leaves)?;
-            for y in (0..=h-5).rev(){cherry_row(tx,r,tree,cfg,a,center,rad,y,leaves)?;}
-            cherry_hanging_row(tx,r,tree,cfg,a,center,rad,-1,leaves)?;
-            cherry_hanging_row(tx,r,tree,cfg,a,center,rad-1,-2,leaves)?;
+            cherry_row(tx,r,tree,cfg,FoliageRow::new(a,center,rad-2,h-3),leaves)?;
+            cherry_row(tx,r,tree,cfg,FoliageRow::new(a,center,rad-1,h-4),leaves)?;
+            for y in (0..=h-5).rev(){cherry_row(tx,r,tree,cfg,FoliageRow::new(a,center,rad,y),leaves)?;}
+            cherry_hanging_row(tx,r,tree,cfg,FoliageRow::new(a,center,rad,-1),leaves)?;
+            cherry_hanging_row(tx,r,tree,cfg,FoliageRow::new(a,center,rad-1,-2),leaves)?;
         }
 
         ty=>return Err(missing(format!("foliage placer {ty}"))),
@@ -1329,7 +1348,7 @@ fn tree_feature(tx:&mut FeatureTxn<'_, '_>,r:&mut FeatureRandom,v:&Value,origin:
     if free_height<=0{return Ok(false);}
     let mut logs=BTreeSet::new();let mut leaves=BTreeSet::new();
     let attachments=place_trunk_family(tx,r,v,origin,free_height,&mut logs)?;
-    for a in attachments{place_foliage_family(tx,r,v,a,foliage_height,radius,&mut logs,&mut leaves)?;}
+    for a in attachments{place_foliage_family(tx,r,v,a,FoliageDimensions{foliage_height,radius},&mut logs,&mut leaves)?;}
     if logs.is_empty()&&leaves.is_empty(){return Ok(false);}
     tree_decorators(tx,r,array(get(v,"decorators")?)?,&logs,&leaves)?;
     // Poplar's foliage setter also tracks logs placed through the leaf row
@@ -1608,10 +1627,12 @@ fn nested_placed(tx:&mut FeatureTxn<'_, '_>,r:&mut FeatureRandom,v:&Value,p:Pos,
     if depth>MAX_RECURSION{return Err(FeatureError::Capacity("placed feature recursion"));}
     let placed=placed_value(tx.data,v)?;
     let feature=configured_value(tx.data,get(&placed,"feature")?)?;
-    nested_chain(tx,r,&feature,array(get(&placed,"placement")?)?,0,p,budget,depth)
+    nested_chain(tx,r,PlacementChain{feature:&feature,mods:array(get(&placed,"placement")?)?,at:0},p,budget,depth)
 }
-fn nested_chain(tx:&mut FeatureTxn<'_, '_>,r:&mut FeatureRandom,feature:&Value,mods:&[Value],at:usize,p:Pos,
+struct PlacementChain<'a>{feature:&'a Value,mods:&'a [Value],at:usize}
+fn nested_chain(tx:&mut FeatureTxn<'_, '_>,r:&mut FeatureRandom,chain:PlacementChain<'_>,p:Pos,
     budget:&mut AttemptBudget,depth:usize)->FeatureResult<bool>{
+    let PlacementChain{feature,mods,at}=chain;
     budget.consume()?;
     if mods.len()>MAX_RECURSION{return Err(FeatureError::Capacity("placement chain length"));}
     if at==mods.len(){
@@ -1626,13 +1647,14 @@ fn nested_chain(tx:&mut FeatureTxn<'_, '_>,r:&mut FeatureRandom,feature:&Value,m
         // 26.3 FeaturePlacer pushes emitted positions in reverse onto a
         // stack, then consumes them in original order. Subsequent modifier
         // and feature RNG consumption interleaves with each branch.
-        let one=nested_chain(tx,r,feature,mods,at+1,q,budget,depth)?;
+        let one=nested_chain(tx,r,PlacementChain{feature,mods,at:at+1},q,budget,depth)?;
         success|=one;
     }
     Ok(success)
 }
-fn root_chain(tx:&mut FeatureTxn<'_, '_>,r:&mut FeatureRandom,feature:&Value,mods:&[Value],at:usize,p:Pos,
+fn root_chain(tx:&mut FeatureTxn<'_, '_>,r:&mut FeatureRandom,chain:PlacementChain<'_>,p:Pos,
     inv:&FeatureInvocation,budget:&mut AttemptBudget,report:&mut FeatureDecorationReport)->FeatureResult<()>{
+    let PlacementChain{feature,mods,at}=chain;
     budget.consume()?;
     if mods.len()>MAX_RECURSION{return Err(FeatureError::Capacity("placement chain length"));}
     if at==mods.len(){
@@ -1655,7 +1677,7 @@ fn root_chain(tx:&mut FeatureTxn<'_, '_>,r:&mut FeatureRandom,feature:&Value,mod
         Ok(v)=>v,Err(e)=>{report.error(inv,p,e);return Ok(());}
     };
     if positions.is_empty(){report.skipped+=1;}
-    for q in positions{root_chain(tx,r,feature,mods,at+1,q,inv,budget,report)?;}
+    for q in positions{root_chain(tx,r,PlacementChain{feature,mods,at:at+1},q,inv,budget,report)?;}
     Ok(())
 }
 /// Local full attempt isolation. Prior successful postimages are retained
@@ -1682,7 +1704,7 @@ pub fn decorate_region(data:&OfficialFeatureData<'_>,region:&mut DecorationRegio
         let modifiers=array(get(row,"placement")?)?;
         let mut budget=AttemptBudget{remaining:65_536};
         let mut tx=FeatureTxn::new(region,data);
-        if let Err(error)=root_chain(&mut tx,&mut r,&feature,modifiers,0,origin,inv,&mut budget,&mut report){
+        if let Err(error)=root_chain(&mut tx,&mut r,PlacementChain{feature:&feature,mods:modifiers,at:0},origin,inv,&mut budget,&mut report){
             tx.discard();report.error(inv,origin,error);
         }
     }
@@ -1909,9 +1931,7 @@ impl LegacyFeatureNoise{
         let amplitude=get(params,"base_amplitude")?.as_f64().filter(|v|v.is_finite()&&*v>=0.0).ok_or_else(||invalid("noise base amplitude"))?;
         let count=int_field(params,"octave_count",1)?;
         if !(-32..=32).contains(&base)||!(1..=32).contains(&count){return Err(invalid("normal noise octave range"));}
-        if let Some(n)=params.get("normalization"){
-            if !matches!(n.as_str(),Some("enabled")|Some("minecraft:enabled")){return Err(missing("normal noise normalization variant"));}
-        }
+        if let Some(n)=params.get("normalization") && !matches!(n.as_str(),Some("enabled")|Some("minecraft:enabled")){return Err(missing("normal noise normalization variant"));}
         let modifiers=if let Some(v)=params.get("amplitude_modifiers"){
             let list=array(v)?;if list.len()!=count as usize{return Err(invalid("octave modifier count"));}
             list.iter().map(|v|v.as_f64().filter(|v|v.is_finite()).ok_or_else(||invalid("octave modifier"))).collect::<FeatureResult<Vec<_>>>()?

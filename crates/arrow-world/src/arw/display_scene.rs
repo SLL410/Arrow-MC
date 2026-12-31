@@ -131,7 +131,7 @@ pub fn effective_view_blocks(e:&DisplaySceneEntity)->f32{
 
 fn shuffle_checked(src:&[u8],elem_size:usize,reverse:bool)->R<Vec<u8>>{
     cap(src.len(),MAX_STREAM,"shuffle bytes")?;
-    if elem_size==0||src.len()%elem_size!=0{return invalid("shuffle element size");}
+    if elem_size==0||!src.len().is_multiple_of(elem_size){return invalid("shuffle element size");}
     if src.is_empty(){return Ok(vec![]);}
     let n=src.len()/elem_size;let mut out=vec![0;src.len()];
     for b in 0..elem_size{for i in 0..n{if reverse{out[i*elem_size+b]=src[b*n+i];}else{out[b*n+i]=src[i*elem_size+b];}}}Ok(out)
@@ -281,7 +281,7 @@ impl DisplayTemplateTable{
 }
 fn shuffled<const N:usize>(data:&[u8],count:usize,col:usize,row:usize)->R<[u8;N]>{
     if row>=count{return invalid("column row");}let start=times(times(col,count)?,N)?;
-    let mut out=[0;N];for (b,x) in out.iter_mut().enumerate(){let at=plus(start,plus(times(b,count)?,row)?)?;*x=*data.get(at).ok_or(DisplaySceneError::Truncated)?;}Ok(out)
+    let mut out=[0;N];for (b,x) in out.iter_mut().enumerate(){let at=plus(start,plus(times(b,count)?,row)?)?;*x = *data.get(at).ok_or(DisplaySceneError::Truncated)?;}Ok(out)
 }
 fn shuffled32(data:&[u8],n:usize,c:usize,i:usize)->R<u32>{Ok(u32::from_le_bytes(shuffled(data,n,c,i)?))}
 fn shuffled64(data:&[u8],n:usize,c:usize,i:usize)->R<u64>{Ok(u64::from_le_bytes(shuffled(data,n,c,i)?))}
@@ -348,7 +348,7 @@ impl<'a> Shared<'a>{
 }
 type TemplateCache=BTreeMap<usize,(Template,usize)>;
 fn template_ref<'a>(shared:&Shared<'_>,cache:&'a mut TemplateCache,id:usize,b:&mut Budget)->R<&'a Template>{
-    if !cache.contains_key(&id){let v=shared.template(id,b)?;cache.insert(id,v);}
+    if let std::collections::btree_map::Entry::Vacant(entry)=cache.entry(id){let v=shared.template(id,b)?;entry.insert(v);}
     let (t,cost)=cache.get(&id).ok_or(DisplaySceneError::Invalid("template index"))?;b.add(*cost)?;Ok(t)
 }
 fn row_refs<'a>(roots:impl IntoIterator<Item=&'a DisplaySceneEntity>)->R<(usize,Vec<&'a DisplaySceneEntity>)>{
@@ -382,8 +382,10 @@ fn put_rows<'a>(roots:impl IntoIterator<Item=&'a DisplaySceneEntity>,anchor:Opti
     for e in rows{
         let id=ids.next().ok_or(DisplaySceneError::Invalid("template row IDs"))?;
         w.var(id as usize)?;let (abs,p)=decompose(e.pos,anchor);let mut flags=0u16;
-        if e.uuid.is_some(){flags|=HAS_UUID;}if !e.extra_nbt.is_empty(){flags|=HAS_EXTRA;}
-        if abs{flags|=EXACT_ABS_POS;}if !e.passengers.is_empty(){flags|=HAS_CHILDREN;}
+        if e.uuid.is_some(){flags|=HAS_UUID;}
+        if !e.extra_nbt.is_empty(){flags|=HAS_EXTRA;}
+        if abs{flags|=EXACT_ABS_POS;}
+        if !e.passengers.is_empty(){flags|=HAS_CHILDREN;}
         w.u16(flags)?;if let Some(u)=e.uuid{w.put(&u)?;}
         if flags&HAS_EXTRA!=0{put_blobs(&mut w,pool,&e.extra_nbt)?;}
         if flags&HAS_CHILDREN!=0{w.var(cap(e.passengers.len(),MAX_LIST,"children")?)?;}

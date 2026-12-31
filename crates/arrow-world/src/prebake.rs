@@ -712,7 +712,7 @@ pub fn load_anvil_dimension_cached(
             .and_then(|mut f| {
                 let mut hdr = [0u8; HEADER_V2_LEN];
                 f.read_exact(&mut hdr).ok()?;
-                Some(&hdr[0..8] == ARROWMAP_V2_MAGIC && &hdr[20..52] == &fingerprint)
+                Some(&hdr[0..8] == ARROWMAP_V2_MAGIC && hdr[20..52] == fingerprint)
             })
             .unwrap_or(false);
 

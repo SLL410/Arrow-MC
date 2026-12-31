@@ -29,6 +29,9 @@ pub type BlockEntityEntry = BlockEntityData;
 pub type ChunkPos = (i32, i32);
 pub type BlockPos = (i32, i32, i32);
 
+/// Inclusive minimum/maximum Y and the exact block-state override map.
+pub type OverrideNeighborhood = (i32, i32, BTreeMap<BlockPos, u32>);
+
 /// Official 26.3 BlockEntityType.validBlocks mapping, derived from the pinned
 /// Mojang BlockEntityTypes registration and verified by iterating actual
 /// registry entries with isValid(defaultBlockState()).
@@ -143,63 +146,49 @@ fn default_block_entity_tags(type_id: i32) -> Result<(NbtCompound, Option<NbtCom
                 "6400116d696e6563726166743a6675726e6163650300126c69745f74696d655f72656d61696e696e67000000000a000b5265",
                 "6369706573557365640000",
             ),
-            concat!(
-                "0a00",
-            ),
+            "0a00",
         ),
         "minecraft:chest" => (
             concat!(
                 "0a0a000a636f6d706f6e656e747300030001780000000003000179000000000900054974656d7300000000000300017a0000",
                 "00000800026964000f6d696e6563726166743a636865737400",
             ),
-            concat!(
-                "0a00",
-            ),
+            "0a00",
         ),
         "minecraft:trapped_chest" => (
             concat!(
                 "0a0a000a636f6d706f6e656e747300030001780000000003000179000000000900054974656d7300000000000300017a0000",
                 "0000080002696400176d696e6563726166743a747261707065645f636865737400",
             ),
-            concat!(
-                "0a00",
-            ),
+            "0a00",
         ),
         "minecraft:ender_chest" => (
             concat!(
                 "0a0a000a636f6d706f6e656e747300030001780000000003000179000000000300017a00000000080002696400156d696e65",
                 "63726166743a656e6465725f636865737400",
             ),
-            concat!(
-                "0a00",
-            ),
+            "0a00",
         ),
         "minecraft:jukebox" => (
             concat!(
                 "0a0a000a636f6d706f6e656e747300030001780000000003000179000000000300017a00000000080002696400116d696e65",
                 "63726166743a6a756b65626f7800",
             ),
-            concat!(
-                "0a00",
-            ),
+            "0a00",
         ),
         "minecraft:dispenser" => (
             concat!(
                 "0a0a000a636f6d706f6e656e747300030001780000000003000179000000000900054974656d7300000000000300017a0000",
                 "0000080002696400136d696e6563726166743a64697370656e73657200",
             ),
-            concat!(
-                "0a00",
-            ),
+            "0a00",
         ),
         "minecraft:dropper" => (
             concat!(
                 "0a0a000a636f6d706f6e656e747300030001780000000003000179000000000900054974656d7300000000000300017a0000",
                 "0000080002696400116d696e6563726166743a64726f7070657200",
             ),
-            concat!(
-                "0a00",
-            ),
+            "0a00",
         ),
         "minecraft:sign" => (
             concat!(
@@ -250,9 +239,7 @@ fn default_block_entity_tags(type_id: i32) -> Result<(NbtCompound, Option<NbtCom
                 "0a0a000a636f6d706f6e656e747300030001780000000003000179000000000300017a00000000080002696400186d696e65",
                 "63726166743a637265616b696e675f686561727400",
             ),
-            concat!(
-                "0a00",
-            ),
+            "0a00",
         ),
         "minecraft:brewing_stand" => (
             concat!(
@@ -261,81 +248,63 @@ fn default_block_entity_tags(type_id: i32) -> Result<(NbtCompound, Option<NbtCom
                 "66743a62726577696e675f7374616e640300084272657754696d650000000003000f746f74616c5f627265775f74696d6500",
                 "00000003000a746f74616c5f6675656c0000000000",
             ),
-            concat!(
-                "0a00",
-            ),
+            "0a00",
         ),
         "minecraft:enchanting_table" => (
             concat!(
                 "0a0a000a636f6d706f6e656e747300030001780000000003000179000000000300017a000000000800026964001a6d696e65",
                 "63726166743a656e6368616e74696e675f7461626c6500",
             ),
-            concat!(
-                "0a00",
-            ),
+            "0a00",
         ),
         "minecraft:end_portal" => (
             concat!(
                 "0a0a000a636f6d706f6e656e747300030001780000000003000179000000000300017a00000000080002696400146d696e65",
                 "63726166743a656e645f706f7274616c00",
             ),
-            concat!(
-                "0a00",
-            ),
+            "0a00",
         ),
         "minecraft:beacon" => (
             concat!(
                 "0a0a000a636f6d706f6e656e74730003000178000000000300064c6576656c730000000003000179000000000300017a0000",
                 "0000080002696400106d696e6563726166743a626561636f6e00",
             ),
-            concat!(
-                "0a0300064c6576656c730000000000",
-            ),
+            "0a0300064c6576656c730000000000",
         ),
         "minecraft:skull" => (
             concat!(
                 "0a0a000a636f6d706f6e656e747300030001780000000003000179000000000300017a000000000800026964000f6d696e65",
                 "63726166743a736b756c6c00",
             ),
-            concat!(
-                "0a00",
-            ),
+            "0a00",
         ),
         "minecraft:daylight_detector" => (
             concat!(
                 "0a0a000a636f6d706f6e656e747300030001780000000003000179000000000300017a000000000800026964001b6d696e65",
                 "63726166743a6461796c696768745f6465746563746f7200",
             ),
-            concat!(
-                "0a00",
-            ),
+            "0a00",
         ),
         "minecraft:hopper" => (
             concat!(
                 "0a0a000a636f6d706f6e656e7473000300105472616e73666572436f6f6c646f776effffffff030001780000000003000179",
                 "000000000900054974656d7300000000000300017a00000000080002696400106d696e6563726166743a686f7070657200",
             ),
-            concat!(
-                "0a00",
-            ),
+            "0a00",
         ),
         "minecraft:comparator" => (
             concat!(
                 "0a0a000a636f6d706f6e656e747300030001780000000003000179000000000300017a00000000080002696400146d696e65",
                 "63726166743a636f6d70617261746f7203000c4f75747075745369676e616c0000000000",
             ),
-            concat!(
-                "0a00",
-            ),
+            "0a00",
         ),
         "minecraft:banner" => (
             concat!(
                 "0a0a000a636f6d706f6e656e747300030001780000000003000179000000000300017a00000000080002696400106d696e65",
                 "63726166743a62616e6e657200",
             ),
-            concat!(
-                "0a0a000a636f6d706f6e656e74730000",
-            ),
+            "0a0a000a636f6d706f6e656e74730000",
         ),
         "minecraft:structure_block" => (
             concat!(
@@ -360,9 +329,7 @@ fn default_block_entity_tags(type_id: i32) -> Result<(NbtCompound, Option<NbtCom
                 "0a0a000a636f6d706f6e656e747300030001780000000003000179000000000300017a00000000080002696400156d696e65",
                 "63726166743a656e645f67617465776179040003416765000000000000000000",
             ),
-            concat!(
-                "0a040003416765000000000000000000",
-            ),
+            "0a040003416765000000000000000000",
         ),
         "minecraft:command_block" => (
             concat!(
@@ -371,36 +338,28 @@ fn default_block_entity_tags(type_id: i32) -> Result<(NbtCompound, Option<NbtCom
                 "66743a636f6d6d616e645f626c6f636b03000c53756363657373436f756e740000000001000b547261636b4f757470757401",
                 "0100135570646174654c617374457865637574696f6e0100",
             ),
-            concat!(
-                "0a00",
-            ),
+            "0a00",
         ),
         "minecraft:shulker_box" => (
             concat!(
                 "0a0a000a636f6d706f6e656e747300030001780000000003000179000000000300017a00000000080002696400156d696e65",
                 "63726166743a7368756c6b65725f626f7800",
             ),
-            concat!(
-                "0a00",
-            ),
+            "0a00",
         ),
         "minecraft:conduit" => (
             concat!(
                 "0a0a000a636f6d706f6e656e747300030001780000000003000179000000000300017a00000000080002696400116d696e65",
                 "63726166743a636f6e6475697400",
             ),
-            concat!(
-                "0a00",
-            ),
+            "0a00",
         ),
         "minecraft:barrel" => (
             concat!(
                 "0a0a000a636f6d706f6e656e747300030001780000000003000179000000000900054974656d7300000000000300017a0000",
                 "0000080002696400106d696e6563726166743a62617272656c00",
             ),
-            concat!(
-                "0a00",
-            ),
+            "0a00",
         ),
         "minecraft:smoker" => (
             concat!(
@@ -410,9 +369,7 @@ fn default_block_entity_tags(type_id: i32) -> Result<(NbtCompound, Option<NbtCom
                 "6400106d696e6563726166743a736d6f6b65720300126c69745f74696d655f72656d61696e696e67000000000a000b526563",
                 "69706573557365640000",
             ),
-            concat!(
-                "0a00",
-            ),
+            "0a00",
         ),
         "minecraft:blast_furnace" => (
             concat!(
@@ -422,27 +379,21 @@ fn default_block_entity_tags(type_id: i32) -> Result<(NbtCompound, Option<NbtCom
                 "6400176d696e6563726166743a626c6173745f6675726e6163650300126c69745f74696d655f72656d61696e696e67000000",
                 "000a000b52656369706573557365640000",
             ),
-            concat!(
-                "0a00",
-            ),
+            "0a00",
         ),
         "minecraft:lectern" => (
             concat!(
                 "0a0a000a636f6d706f6e656e747300030001780000000003000179000000000300017a00000000080002696400116d696e65",
                 "63726166743a6c65637465726e00",
             ),
-            concat!(
-                "0a00",
-            ),
+            "0a00",
         ),
         "minecraft:bell" => (
             concat!(
                 "0a0a000a636f6d706f6e656e747300030001780000000003000179000000000300017a000000000800026964000e6d696e65",
                 "63726166743a62656c6c00",
             ),
-            concat!(
-                "0a00",
-            ),
+            "0a00",
         ),
         "minecraft:jigsaw" => (
             concat!(
@@ -466,18 +417,14 @@ fn default_block_entity_tags(type_id: i32) -> Result<(NbtCompound, Option<NbtCom
                 "616c54696d65730000000400000000000000000000000000000000080002696400126d696e6563726166743a63616d706669",
                 "726500",
             ),
-            concat!(
-                "0a0900054974656d73000000000000",
-            ),
+            "0a0900054974656d73000000000000",
         ),
         "minecraft:beehive" => (
             concat!(
                 "0a0a000a636f6d706f6e656e747300030001780000000003000179000000000300017a00000000080002696400116d696e65",
                 "63726166743a6265656869766509000462656573000000000000",
             ),
-            concat!(
-                "0a00",
-            ),
+            "0a00",
         ),
         "minecraft:sculk_sensor" => (
             concat!(
@@ -486,9 +433,7 @@ fn default_block_entity_tags(type_id: i32) -> Result<(NbtCompound, Option<NbtCom
                 "000000030001780000000003000179000000000300017a00000000080002696400166d696e6563726166743a7363756c6b5f",
                 "73656e736f7200",
             ),
-            concat!(
-                "0a00",
-            ),
+            "0a00",
         ),
         "minecraft:calibrated_sculk_sensor" => (
             concat!(
@@ -497,18 +442,14 @@ fn default_block_entity_tags(type_id: i32) -> Result<(NbtCompound, Option<NbtCom
                 "000000030001780000000003000179000000000300017a00000000080002696400216d696e6563726166743a63616c696272",
                 "617465645f7363756c6b5f73656e736f7200",
             ),
-            concat!(
-                "0a00",
-            ),
+            "0a00",
         ),
         "minecraft:sculk_catalyst" => (
             concat!(
                 "0a090007637572736f727300000000000a000a636f6d706f6e656e747300030001780000000003000179000000000300017a",
                 "00000000080002696400186d696e6563726166743a7363756c6b5f636174616c79737400",
             ),
-            concat!(
-                "0a00",
-            ),
+            "0a00",
         ),
         "minecraft:sculk_shrieker" => (
             concat!(
@@ -516,9 +457,7 @@ fn default_block_entity_tags(type_id: i32) -> Result<(NbtCompound, Option<NbtCom
                 "656c6563746f720400047469636bffffffffffffffff0003000b6576656e745f64656c617900000000000300017800000000",
                 "03000179000000000300017a00000000080002696400186d696e6563726166743a7363756c6b5f73687269656b657200",
             ),
-            concat!(
-                "0a00",
-            ),
+            "0a00",
         ),
         "minecraft:chiseled_bookshelf" => (
             concat!(
@@ -526,36 +465,28 @@ fn default_block_entity_tags(type_id: i32) -> Result<(NbtCompound, Option<NbtCom
                 "03000179000000000900054974656d7300000000000300017a000000000800026964001c6d696e6563726166743a63686973",
                 "656c65645f626f6f6b7368656c6600",
             ),
-            concat!(
-                "0a00",
-            ),
+            "0a00",
         ),
         "minecraft:shelf" => (
             concat!(
                 "0a0a000a636f6d706f6e656e747300010015616c69676e5f6974656d735f746f5f626f74746f6d0003000178000000000300",
                 "0179000000000900054974656d7300000000000300017a000000000800026964000f6d696e6563726166743a7368656c6600",
             ),
-            concat!(
-                "0a010015616c69676e5f6974656d735f746f5f626f74746f6d000900054974656d73000000000000",
-            ),
+            "0a010015616c69676e5f6974656d735f746f5f626f74746f6d000900054974656d73000000000000",
         ),
         "minecraft:brushable_block" => (
             concat!(
                 "0a0a000a636f6d706f6e656e747300030001780000000003000179000000000300017a00000000080002696400196d696e65",
                 "63726166743a627275736861626c655f626c6f636b00",
             ),
-            concat!(
-                "0a00",
-            ),
+            "0a00",
         ),
         "minecraft:decorated_pot" => (
             concat!(
                 "0a0a000a636f6d706f6e656e747300030001780000000003000179000000000300017a00000000080002696400176d696e65",
                 "63726166743a6465636f72617465645f706f7400",
             ),
-            concat!(
-                "0a00",
-            ),
+            "0a00",
         ),
         "minecraft:crafter" => (
             concat!(
@@ -563,18 +494,14 @@ fn default_block_entity_tags(type_id: i32) -> Result<(NbtCompound, Option<NbtCom
                 "72696767657265640000000003000178000000000b000e64697361626c65645f736c6f747300000000030001790000000009",
                 "00054974656d7300000000000300017a00000000080002696400116d696e6563726166743a6372616674657200",
             ),
-            concat!(
-                "0a00",
-            ),
+            "0a00",
         ),
         "minecraft:trial_spawner" => (
             concat!(
                 "0a0a000a636f6d706f6e656e747300030001780000000003000179000000000300017a00000000080002696400176d696e65",
                 "63726166743a747269616c5f737061776e657200",
             ),
-            concat!(
-                "0a00",
-            ),
+            "0a00",
         ),
         "minecraft:vault" => (
             concat!(
@@ -583,9 +510,7 @@ fn default_block_entity_tags(type_id: i32) -> Result<(NbtCompound, Option<NbtCom
                 "6f756e7400000001080002696400136d696e6563726166743a747269616c5f6b657900000a000b7368617265645f64617461",
                 "0000",
             ),
-            concat!(
-                "0a0a000b7368617265645f646174610000",
-            ),
+            "0a0a000b7368617265645f646174610000",
         ),
         "minecraft:test_block" => (
             concat!(
@@ -593,9 +518,7 @@ fn default_block_entity_tags(type_id: i32) -> Result<(NbtCompound, Option<NbtCom
                 "0179000000000300017a00000000080002696400146d696e6563726166743a746573745f626c6f636b0800076d6573736167",
                 "65000000",
             ),
-            concat!(
-                "0a0800046d6f646500057374617274010007706f7765726564000800076d657373616765000000",
-            ),
+            "0a0800046d6f646500057374617274010007706f7765726564000800076d657373616765000000",
         ),
         "minecraft:test_instance_block" => (
             concat!(
@@ -614,18 +537,14 @@ fn default_block_entity_tags(type_id: i32) -> Result<(NbtCompound, Option<NbtCom
                 "0a0a000a636f6d706f6e656e747300030001780000000003000179000000000300017a000000000800026964001d6d696e65",
                 "63726166743a636f707065725f676f6c656d5f73746174756500",
             ),
-            concat!(
-                "0a00",
-            ),
+            "0a00",
         ),
         "minecraft:potent_sulfur" => (
             concat!(
                 "0a0a000a636f6d706f6e656e747300030009636f756e74646f776effffffff03000178000000000300017900000000030001",
                 "7a00000000080002696400176d696e6563726166743a706f74656e745f73756c66757200",
             ),
-            concat!(
-                "0a00",
-            ),
+            "0a00",
         ),
         _ => return Err(EditError::InvalidBlockEntity),
     };
@@ -642,11 +561,11 @@ fn decode_default_compound(hex: &str) -> Result<NbtCompound, EditError> {
             _ => Err(EditError::InvalidBlockEntity),
         }
     }
-    if hex.len() % 2 != 0 {
+    if !hex.len().is_multiple_of(2) {
         return Err(EditError::InvalidBlockEntity);
     }
     let mut data = Vec::with_capacity(hex.len() / 2);
-    for pair in hex.as_bytes().chunks_exact(2) {
+    for pair in hex.as_bytes().as_chunks::<2>().0 {
         data.push((nibble(pair[0])? << 4) | nibble(pair[1])?);
     }
     let mut reader = arrow_protocol::types::PacketReader::new(&data);
@@ -1363,7 +1282,7 @@ impl MutableDimensionLayer {
         &self,
         cx: i32,
         cz: i32,
-    ) -> Option<(i32, i32, BTreeMap<(i32, i32, i32), u32>)> {
+    ) -> Option<OverrideNeighborhood> {
         let mut map = BTreeMap::new();
         let mut min_y = i32::MAX;
         let mut max_y = i32::MIN;

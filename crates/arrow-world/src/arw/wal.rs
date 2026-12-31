@@ -161,11 +161,14 @@ fn decode_record(c:RegionCoord,b:&[u8])->Result<WalRecord>{
 fn receipt(seq:u64,end:u64,b:&[u8])->Vec<u8>{let mut v=Vec::with_capacity(ACK_LEN);v.extend(seq.to_le_bytes());v.extend(end.to_le_bytes());v.extend(sha(b));let crc=crc32(&v);v.extend(crc.to_le_bytes());v}
 fn read_exact_at(f:&mut File,off:u64,n:usize)->Result<Vec<u8>>{f.seek(SeekFrom::Start(off))?;let mut b=vec![0;n];f.read_exact(&mut b)?;Ok(b)}
 
+pub type LocalBlockEdits=BTreeMap<(u8,i16,u8),String>;
+pub type BlockEntityEdit=Option<(String,Vec<u8>)>;
+
 #[derive(Debug,Clone,Default,PartialEq,Eq)]
 pub struct RegionWalOverlay{
-    pub block_edits:BTreeMap<(i32,i32),BTreeMap<(u8,i16,u8),String>>,
+    pub block_edits:BTreeMap<(i32,i32),LocalBlockEdits>,
     pub replaced_chunks:BTreeMap<(i32,i32),Vec<u8>>,pub deleted_chunks:BTreeSet<(i32,i32)>,
-    pub block_entity_edits:BTreeMap<(i32,i32,i32),Option<(String,Vec<u8>)>>,
+    pub block_entity_edits:BTreeMap<(i32,i32,i32),BlockEntityEdit>,
     pub display_edits:BTreeMap<[u8;16],Option<Vec<u8>>>,
     /// Counts ordered post-checkpoint operations, not distinct positions.
     pub pending_edit_count:usize,pub last_seq:u64,pub compacted_through_seq:u64,
@@ -596,17 +599,17 @@ fn read_manifest(p:&Path)->Result<(Manifest,Hash)>{
 }
 fn latest(dir:&Path,c:RegionCoord)->Result<Option<(Manifest,Hash)>>{
     let prefix=format!("{}.arw.g",stem(c));let mut gs=BTreeSet::new();
-    for (idx,entry) in fs::read_dir(dir)?.enumerate(){if idx>=MAX_DIRECTORY_ENTRIES{return Err(WalError::Limit("region directory entries"));}let e=entry?;let name=e.file_name();if let Some(n)=name.to_str(){if let Some(g)=n.strip_prefix(&prefix).and_then(|v|v.strip_suffix(".manifest")){
+    for (idx,entry) in fs::read_dir(dir)?.enumerate(){if idx>=MAX_DIRECTORY_ENTRIES{return Err(WalError::Limit("region directory entries"));}let e=entry?;let name=e.file_name();if let Some(n)=name.to_str() && let Some(g)=n.strip_prefix(&prefix).and_then(|v|v.strip_suffix(".manifest")){
         if g.len()!=20||!g.bytes().all(|b|b.is_ascii_digit()){return corrupt("manifest name");}let g=g.parse::<u64>().map_err(|_|WalError::Corrupt("manifest generation"))?;
         if g>=MAX_GENERATIONS{return Err(WalError::Limit("generation count"));}gs.insert(g);
-    }}}
+    }}
     let mut prev:Option<(Manifest,Hash)>=None;
     for (i,g) in gs.into_iter().enumerate(){if g!=i as u64{return corrupt("manifest lineage gap");}
         let(m,h)=read_manifest(&manifest_path(dir,c,g))?;
         if m.magic!="ARWGEN01"||m.version!=1||m.coord!=c||m.generation!=g||m.published_seq<m.through||
             m.base_len==0||m.base_len>MAX_BASE_BYTES||m.wal_seed_len<WAL_HEADER_LEN as u64||m.wal_seed_len>MAX_WAL_BYTES||
             m.ack_seed_len<ACK_HEADER as u64||m.ack_seed_len>ACK_HEADER as u64+MAX_RECORDS as u64*ACK_LEN as u64||
-            (m.ack_seed_len-ACK_HEADER as u64)%ACK_LEN as u64!=0{return corrupt("manifest shape");}
+            !(m.ack_seed_len-ACK_HEADER as u64).is_multiple_of(ACK_LEN as u64){return corrupt("manifest shape");}
         match &prev{
             None if m.through!=0||m.published_seq!=0||m.attempt!=0||m.parent_sha!=[0;32]||
                 m.wal_seed_len!=WAL_HEADER_LEN as u64||m.ack_seed_len!=ACK_HEADER as u64=>return corrupt("invalid bootstrap"),
@@ -621,7 +624,9 @@ fn hash_prefix(p:&Path,n:u64)->Result<Hash>{
 }
 fn verify_base(p:&Path,m:&Manifest)->Result<()>{if regular(p)?!=m.base_len||hash_prefix(p,m.base_len)?!=m.base_sha{return corrupt("base digest/length");}Ok(())}
 fn write_new(p:&Path,b:&[u8])->Result<File>{let mut f=OpenOptions::new().read(true).write(true).create_new(true).open(p)?;f.write_all(b)?;f.sync_all()?;Ok(f)}
-fn make_manifest(dir:&Path,p:&Paths,c:RegionCoord,g:u64,a:u64,through:u64,last:u64,parent:Hash)->Result<Manifest>{
+struct GenerationIdentity{coord:RegionCoord,generation:u64,attempt:u64}
+fn make_manifest(dir:&Path,p:&Paths,identity:GenerationIdentity,through:u64,last:u64,parent:Hash)->Result<Manifest>{
+    let GenerationIdentity{coord:c,generation:g,attempt:a}=identity;
     let base_len=regular(&p.base)?;let wal_seed_len=regular(&p.wal)?;let ack_seed_len=regular(&p.ack)?;
     let expected=generation_paths(dir,c,g,a);
     if p.base!=expected.base||p.wal!=expected.wal||p.ack!=expected.ack{
@@ -630,7 +635,7 @@ fn make_manifest(dir:&Path,p:&Paths,c:RegionCoord,g:u64,a:u64,through:u64,last:u
     if through>last{return Err(WalError::Conflict("published sequence before compacted cut"));}
     if base_len==0||base_len>MAX_BASE_BYTES||wal_seed_len<WAL_HEADER_LEN as u64||wal_seed_len>MAX_WAL_BYTES
         ||ack_seed_len<ACK_HEADER as u64||ack_seed_len>ACK_HEADER as u64+MAX_RECORDS as u64*ACK_LEN as u64
-        ||(ack_seed_len-ACK_HEADER as u64)%ACK_LEN as u64!=0{
+        ||!(ack_seed_len-ACK_HEADER as u64).is_multiple_of(ACK_LEN as u64){
         return Err(WalError::Limit("generation bytes or incomplete acknowledgement frame"));
     }
     Ok(Manifest{magic:"ARWGEN01".into(),version:1,coord:c,generation:g,attempt:a,through,published_seq:last,base_len,base_sha:hash_prefix(&p.base,base_len)?,
@@ -668,11 +673,13 @@ fn read_receipt(b:&[u8])->Result<(u64,u64,Hash)>{
 /// Validates a suffix that is provably NOT acknowledged. The single writer
 /// stops at first IO error, so any additional record bytes are corruption.
 fn uncommitted_tail(f:&mut File,c:RegionCoord,start:u64,len:u64,next:u64)->Result<bool>{
-    if len==0{return Ok(false);}if len>MAX_PAYLOAD as u64+REC_OVERHEAD as u64{return corrupt("multiple/unbounded uncommitted records");}
+    if len==0{return Ok(false);}
+    if len>MAX_PAYLOAD as u64+REC_OVERHEAD as u64{return corrupt("multiple/unbounded uncommitted records");}
     if len<REC_HEAD as u64{return Ok(true);}
     let h=read_exact_at(f,start,REC_HEAD)?;let mut r=Reader{left:&h};let seq=r.u64()?;let tag=r.u8()?;let n=r.count(MAX_PAYLOAD)?;
     if seq!=next||!(1..=8).contains(&tag){return corrupt("uncommitted record identity");}
-    let total=(REC_OVERHEAD+n) as u64;if len>total{return corrupt("corruption before physical end");}if len<total{return Ok(true);}
+    let total=(REC_OVERHEAD+n) as u64;if len>total{return corrupt("corruption before physical end");}
+    if len<total{return Ok(true);}
     let b=read_exact_at(f,start,total as usize)?;let expected=u32::from_le_bytes(b[b.len()-4..].try_into().map_err(|_|WalError::Corrupt("tail CRC bytes"))?);
     if crc32(&b[..b.len()-4])!=expected{return Ok(true);}decode_record(c,&b)?;Ok(false)
 }
@@ -702,7 +709,8 @@ fn recover(c:RegionCoord,m:&Manifest,p:&Paths,v:&dyn WalValidation)->Result<(Fil
     let torn=if tail>0{let next=o.last_seq.checked_add(1).ok_or(WalError::Corrupt("sequence overflow"))?;uncommitted_tail(&mut wal,c,off,tail,next)?}else{false};
     // Only AFTER validating the complete durable prefix and single suffix:
     // trim partial unack receipt first, then WAL. Crash between trims safe.
-    if ack_tail>0{ack.set_len(ack_end)?;ack.sync_all()?;}if tail>0{wal.set_len(off)?;wal.sync_all()?;}
+    if ack_tail>0{ack.set_len(ack_end)?;ack.sync_all()?;}
+    if tail>0{wal.set_len(off)?;wal.sync_all()?;}
     let report=WalReplayReport{valid_records:count,last_seq:o.last_seq,compacted_through_seq:m.through,
         truncated_tail_bytes:tail as usize,corrupt_tail_detected:torn||ack_tail>0};
     Ok((wal,ack,o,report,off,ack_end))
@@ -748,7 +756,7 @@ impl RegionWalWriter{
         validator.validate_base_bytes(c,base_bytes)?;let p=generation_paths(&dir,c,0,0);
         if existing(&p.base)?||existing(&p.wal)?||existing(&p.ack)?{return Err(WalError::MissingManifest);}
         drop(write_new(&p.base,base_bytes)?);let wal=write_new(&p.wal,&header(c))?;let ack=write_new(&p.ack,&ack_header(c,0))?;
-        validator.validate_base_file(c,&p.base)?;let m=make_manifest(&dir,&p,c,0,0,0,0,[0;32])?;let manifest_sha=publish(&dir,&m,durability.as_ref())?;
+        validator.validate_base_file(c,&p.base)?;let m=make_manifest(&dir,&p,GenerationIdentity{coord:c,generation:0,attempt:0},0,0,[0;32])?;let manifest_sha=publish(&dir,&m,durability.as_ref())?;
         let report=WalReplayReport{valid_records:0,last_seq:0,compacted_through_seq:0,truncated_tail_bytes:0,corrupt_tail_detected:false};
         Ok((Self{dir,coord:c,paths:p,m,manifest_sha,_lease:lease,wal,ack,wal_end:WAL_HEADER_LEN as u64,ack_end:ACK_HEADER as u64,
             overlay:RegionWalOverlay::default(),poisoned:false,validator,durability,plan:Mutex::new(None)},report))
@@ -917,7 +925,7 @@ impl RegionWalWriter{
         }
         if next.last_seq!=self.last_seq(){return corrupt("lost compaction tail");}
         wal.sync_all()?;ack.sync_all()?;
-        let m=make_manifest(&self.dir,&p,self.coord,g,a,snapshot_through_seq,next.last_seq,self.manifest_sha)?;
+        let m=make_manifest(&self.dir,&p,GenerationIdentity{coord:self.coord,generation:g,attempt:a},snapshot_through_seq,next.last_seq,self.manifest_sha)?;
         let h=match publish(&self.dir,&m,self.durability.as_ref()){Ok(h)=>h,Err(e)=>{self.poisoned=true;return Err(e);}};
         // Publication durable. Old base/WAL/ACK/manifests remain untouched.
         // No fallible IO after commit point; replace in-memory active handles.

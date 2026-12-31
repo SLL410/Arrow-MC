@@ -6,3 +6,14 @@
 
 #![forbid(unsafe_code)]
 #![deny(clippy::disallowed_types, clippy::disallowed_methods)]
+
+pub mod types;
+pub mod item;
+pub mod change;
+pub mod movement;
+pub mod flight;
+pub mod drops;
+pub mod effects;
+pub mod test_support;
+pub mod mining;
+pub mod command;

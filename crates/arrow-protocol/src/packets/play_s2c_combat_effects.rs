@@ -416,7 +416,7 @@ fn read_text_value(r:&mut PacketReader<'_>,tag:u8,depth:usize,nodes:&mut usize,a
 fn read_text_list(r:&mut PacketReader<'_>,depth:usize,nodes:&mut usize,arguments:bool)->ProtocolResult<Vec<TrustedText>>{
     let tag=r.read_u8()?;let count=r.read_i32()?;let n=usize::try_from(count).map_err(|_|ProtocolError::NegativeLength(count))?;
     limit(n,MAX_COMPONENT_NODES.saturating_sub(*nodes))?;
-    let allowed=matches!(tag,8|9|10)||(arguments&&(1..=6).contains(&tag));
+    let allowed=matches!(tag,8..=10)||(arguments&&(1..=6).contains(&tag));
     if n==0{if tag==0||allowed{return Ok(Vec::new());}return Err(nbt_error("invalid empty component list type"));}
     if !allowed{return Err(nbt_error("invalid Component list element type"));}
     let mut result=Vec::with_capacity(n);
@@ -424,7 +424,7 @@ fn read_text_list(r:&mut PacketReader<'_>,depth:usize,nodes:&mut usize,arguments
         // MC 26.3 ListTag.tryUnwrap: a raw compound element with exactly
         // one empty-name tag denotes that element (mixed list shape).
         // Require both the empty key and immediate end after its sole value.
-        let wrapper=tag==10&&r.remaining_slice().get(0).is_some_and(|v|*v!=0)
+        let wrapper=tag==10&&r.remaining_slice().first().is_some_and(|v|*v!=0)
             &&r.remaining_slice().get(1..3)==Some(&[0,0]);
         if wrapper{
             visit_text(depth+1,nodes)?;

@@ -252,6 +252,16 @@ pub fn bake_single_decoded_chunk(
     ))
 }
 
+/// Dimension/profile, biome, and transport context for live chunk encoding.
+pub struct MutableChunkEncodeOptions<'a> {
+    pub profile: arrow_protocol::packets::play_s2c_world_blocks::LightProfile,
+    /// Retained input: live encoding preserves biome palettes from the base
+    /// frame, rather than substituting these optional decoded sections.
+    pub biome_sections: Option<&'a [DecodedBiomeSection]>,
+    pub biome_registry_map: &'a BTreeMap<String, i32>,
+    pub compression_threshold: Option<usize>,
+}
+
 /// Rebuilds a framed S2C `LevelChunkWithLight` wire packet directly from a live
 /// [`crate::mutable::MutableDimensionLayer`] and freshly computed protocol [`LightUpdateData`]
 /// so cached chunk frames reflect post-edit block mutations and BFS lighting.
@@ -260,11 +270,11 @@ pub fn encode_mutable_chunk_with_light(
     chunk_x: i32,
     chunk_z: i32,
     light: LightUpdateData,
-    profile: arrow_protocol::packets::play_s2c_world_blocks::LightProfile,
-    _biome_sections: Option<&[DecodedBiomeSection]>,
-    biome_registry_map: &BTreeMap<String, i32>,
-    compression_threshold: Option<usize>,
+    options: MutableChunkEncodeOptions<'_>,
 ) -> WorldResult<Arc<Bytes>> {
+    let MutableChunkEncodeOptions {
+        profile, biome_sections: _, biome_registry_map, compression_threshold,
+    } = options;
     let invalid=|reason:&str|WorldError::InvalidChunkNbt{cx:chunk_x,cz:chunk_z,reason:reason.into()};
     let start=profile.section_min_y.checked_sub(crate::types::MIN_SECTION_Y).and_then(|v|usize::try_from(v).ok()).ok_or_else(||invalid("physical profile below storage"))?;
     let end=start.checked_add(usize::from(profile.section_count)).filter(|&n|n<=SECTION_COUNT).ok_or_else(||invalid("physical profile exceeds storage"))?;
@@ -289,7 +299,7 @@ pub fn encode_mutable_chunk_with_light(
     }else{return Err(invalid("base frame sections do not match physical dimension"));};
     let base_x = chunk_x * 16;
     let base_z = chunk_z * 16;
-    for sec_idx in 0..SECTION_COUNT {
+    for (sec_idx, section) in chunk.sections.iter_mut().enumerate() {
         let base_y = crate::types::MIN_Y + (sec_idx as i32) * 16;
         if !(start..end).contains(&sec_idx){
             for ly in 0..16i32{for lz in 0..16i32{for lx in 0..16i32{
@@ -316,7 +326,7 @@ pub fn encode_mutable_chunk_with_light(
                 }
             }
         }
-        chunk.sections[sec_idx].blocks = if uniform {
+        section.blocks = if uniform {
             DecodedBlockSection::Uniform(first)
         } else {
             DecodedBlockSection::Dense(dense)
@@ -339,7 +349,7 @@ fn original_chunk_biomes(frame:&[u8],cx:i32,cz:i32,compression:Option<usize>) ->
     framer.set_compression_threshold(compression);
     let mut bytes=BytesMut::from(frame);
     let raw=framer.try_decode_frame(&mut bytes)?.ok_or_else(||invalid("truncated base chunk frame"))?;
-    if !bytes.is_empty() || raw.id!=i32::from(<ChunkPacketData as ClientboundPacket>::PACKET_ID) {
+    if !bytes.is_empty() || raw.id!=<ChunkPacketData as ClientboundPacket>::PACKET_ID {
         return Err(invalid("unexpected base frame"));
     }
     let mut r=PacketReader::new(&raw.payload);
@@ -1033,8 +1043,12 @@ mod w8_s3b_tests {
             sky_updates:light.sky_update_arrays(),block_updates:light.block_update_arrays()};
         let profile=arrow_protocol::packets::play_s2c_world_blocks::LightProfile{
             section_min_y:-4,section_count:24,has_sky:true};
-        encode_mutable_chunk_with_light(layer,0,0,wire_light,profile,None,
-            &BTreeMap::from([("minecraft:plains".to_owned(),0)]),None).unwrap()
+        encode_mutable_chunk_with_light(layer, 0, 0, wire_light, MutableChunkEncodeOptions {
+            profile,
+            biome_sections: None,
+            biome_registry_map: &BTreeMap::from([("minecraft:plains".to_owned(), 0)]),
+            compression_threshold: None,
+        }).unwrap()
     }
 
     fn decode_rows(framed: &Bytes) -> BTreeMap<(i32,i32,i32),(i32,Option<NbtTag>)> {

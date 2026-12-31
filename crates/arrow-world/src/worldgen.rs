@@ -144,7 +144,7 @@ fn compound(t:&NbtTag)->AssetResult<&NbtCompound>{if let NbtTag::Compound(c)=t{O
 fn list(t:&NbtTag)->AssetResult<&[NbtTag]>{if let NbtTag::List(v)=t{Ok(v)}else{Err(invalid("expected NBT list"))}}
 fn field<'a>(c:&'a NbtCompound,k:&str)->AssetResult<&'a NbtTag>{c.get(k).ok_or_else(||invalid(format!("missing NBT field {k}")))}
 fn nbt_int(t:&NbtTag)->AssetResult<i32>{if let NbtTag::Int(n)=t{Ok(*n)}else{Err(invalid("expected NBT int"))}}
-fn nbt_double(t:&NbtTag)->AssetResult<f64>{if let NbtTag::Double(n)=t{if n.is_finite(){return Ok(*n);}}Err(invalid("expected finite NBT double"))}
+fn nbt_double(t:&NbtTag)->AssetResult<f64>{if let NbtTag::Double(n)=t && n.is_finite(){return Ok(*n);}Err(invalid("expected finite NBT double"))}
 fn nbt_str(t:&NbtTag)->AssetResult<String>{if let NbtTag::String(s)=t{Ok(s.clone())}else{Err(invalid("expected NBT string"))}}
 fn triple_i(t:&NbtTag)->AssetResult<[i32;3]>{let a=list(t)?;checked(a.len()==3,"NBT position requires 3 ints")?;Ok([nbt_int(&a[0])?,nbt_int(&a[1])?,nbt_int(&a[2])?])}
 fn triple_f(t:&NbtTag)->AssetResult<[f64;3]>{let a=list(t)?;checked(a.len()==3,"NBT position requires 3 doubles")?;Ok([nbt_double(&a[0])?,nbt_double(&a[1])?,nbt_double(&a[2])?])}
@@ -438,8 +438,11 @@ impl DensityExpr{
         // 26.3 densityfunction generator/op MapCodecs, including the unused
         // round/constant/pow variants, discovered from pinned javap.
         // No arbitrary node-count cap: bounded bytes and nesting only.
+        type DensityFields = (&'static [&'static str], &'static [&'static str], &'static [&'static str],
+            &'static [&'static str], &'static [&'static str], &'static [&'static str], &'static [&'static str],
+            &'static [&'static str], &'static [&'static str], &'static [&'static str], bool);
         let (expression,number,integer,resource,axis,metric,expr_list,num_list,optional_expr,optional_number,spline):
-            (&[&str],&[&str],&[&str],&[&str],&[&str],&[&str],&[&str],&[&str],&[&str],&[&str],bool)=match kind{
+            DensityFields=match kind{
             "beardifier"|"blend_alpha"|"blend_offset"|"end_outer_islands" => (&[],&[],&[],&[],&[],&[],&[],&[],&[],&[],false),
             "abs"|"blend_density"|"cache"|"cube"|"half_negative"|"log"|"negate"|"quarter_negative"|"reciprocal"|"sign"|"sqrt"|"square"|"squeeze" => (&["input"],&[],&[],&[],&[],&[],&[],&[],&[],&[],false),
             "add"|"div"|"max"|"min"|"mul"|"sub"=>(&["left","right"],&[],&[],&[],&[],&[],&[],&[],&[],&[],false),
@@ -466,7 +469,7 @@ impl DensityExpr{
         if spline{required.push("spline");}
         let mut optional=optional_expr.to_vec();optional.extend_from_slice(optional_number); if kind=="gradient"{optional.push("tiling");}
         keys(o,&required,&optional)?;
-        let mut args=BTreeMap::new(); if kind=="gradient"{if let Some(v)=o.get("tiling"){let s=string(v)?;checked(matches!(s.as_str(),"clamp_to_edge"|"repeat"|"mirrored_repeat"),"density tiling")?;args.insert("tiling".into(),DensityValue::Tiling(s));}}
+        let mut args=BTreeMap::new(); if kind=="gradient" && let Some(v)=o.get("tiling"){let s=string(v)?;checked(matches!(s.as_str(),"clamp_to_edge"|"repeat"|"mirrored_repeat"),"density tiling")?;args.insert("tiling".into(),DensityValue::Tiling(s));}
         for k in expression.iter().chain(optional_expr){
             if let Some(v)=o.get(*k){args.insert((*k).into(),DensityValue::Expression(Box::new(Self::parse(v,depth+1,observed)?)));}
         }
@@ -487,10 +490,8 @@ impl DensityExpr{
         }
         if spline{args.insert("spline".into(),DensityValue::Spline(Box::new(DensitySpline::parse(get(o,"spline")?,depth+1,observed)?)));}
         if kind=="distance_to_point"{checked(matches!(args.get("point"),Some(DensityValue::Numbers(v)) if v.len()==3),"density distance point length")?;}
-        if kind=="interval_select"{
-            if let (Some(DensityValue::Numbers(t)),Some(DensityValue::Expressions(f)))=(args.get("thresholds"),args.get("functions")){
-                checked(t.windows(2).all(|w|w[0]<w[1])&&f.len()==t.len()+1,"density interval count/order")?;
-            }
+        if kind=="interval_select" && let (Some(DensityValue::Numbers(t)),Some(DensityValue::Expressions(f)))=(args.get("thresholds"),args.get("functions")){
+            checked(t.windows(2).all(|w|w[0]<w[1])&&f.len()==t.len()+1,"density interval count/order")?;
         }
         Ok(Self::Node{kind:full,args})
     }
@@ -504,7 +505,7 @@ impl DensityExpr{
                         DensityValue::Expression(v)=>v.verify_refs(densities,noises)?,
                         DensityValue::Expressions(v)=>for x in v{x.verify_refs(densities,noises)?;},
                         DensityValue::Spline(v)=>v.verify_refs(densities,noises)?,
-                        DensityValue::Resource(id) if k=="noise"=>if !noises.contains(id){return Err(invalid(format!("missing noise reference {id}")));},
+                        DensityValue::Resource(id) if k=="noise"&&!noises.contains(id)=>return Err(invalid(format!("missing noise reference {id}"))),
                         _=>{},
                     }
                 }Ok(())
@@ -720,8 +721,8 @@ fn registry_keys(reg:&Value,key:&str)->AssetResult<BTreeSet<String>>{
 fn validate_types(v:&Value,known:&BTreeSet<String>)->AssetResult<()>{
     match v{
         Value::Object(o)=>for(k,v)in o{
-            if matches!(k.as_str(),"type"|"processor_type"|"predicate_type"|"element_type"){
-                if let Some(s)=v.as_str(){if !known.contains(s){return Err(invalid(format!("unknown JSON type {s}")));}}
+            if matches!(k.as_str(),"type"|"processor_type"|"predicate_type"|"element_type") && let Some(s)=v.as_str() && !known.contains(s){
+                return Err(invalid(format!("unknown JSON type {s}")));
             }
             validate_types(v,known)?;
         },
@@ -886,7 +887,7 @@ impl WorldgenAssets{
                             return Err(invalid(format!("missing template {location} in pool {pool_id}")));
                         }
                     }
-                    if let ProcessorBinding::Reference(key)=binding{if !processors.contains_key(key){return Err(invalid(format!("missing processors {key}")));}}
+                    if let ProcessorBinding::Reference(key)=binding && !processors.contains_key(key){return Err(invalid(format!("missing processors {key}")));}
                 },
                 PoolElement::Feature{feature,..}=>if !features.contains_key(feature){return Err(invalid(format!("missing placed feature {feature}")));},
                 PoolElement::List{elements,..}=>for e in elements{validate_element(pool_id,e,templates,processors,features,unresolved)?;},
@@ -999,7 +1000,7 @@ impl LegacyWorldgenRandom {
     pub fn next_bounded(&mut self, bound: u32) -> AssetResult<u32> {
         checked(bound > 0 && bound <= i32::MAX as u32, "random bound outside Java positive int")?;
         if bound.is_power_of_two() {
-            return Ok((u64::from(bound) * u64::from(self.bits(31)) >> 31) as u32);
+            return Ok(((u64::from(bound) * u64::from(self.bits(31))) >> 31) as u32);
         }
         loop {
             let bits = self.bits(31);
@@ -1093,7 +1094,7 @@ impl DimensionRandomFactory{
     fn from_world_seed(seed:i64,legacy:bool)->Self{
         if legacy{DimensionRandom::legacy(seed).fork_positional()}else{Self::Xoroshiro(WorldgenRandomFactory::from_world_seed(seed))}
     }
-    fn from_hash(self,name:&str)->DimensionRandom{
+    fn random_for_hash(self,name:&str)->DimensionRandom{
         match self{Self::Xoroshiro(r)=>DimensionRandom::Xoroshiro(r.from_hash(name)),Self::Legacy(seed)=>{
             // Java String.hashCode is the legacy positional identifier
             // hash, not MD5 and not a Rust hash seed.
@@ -1108,7 +1109,7 @@ impl DimensionRandomFactory{
             DimensionRandom::legacy(hash^seed)
         }}
     }
-    fn named_factory(self,name:&str)->Self{self.from_hash(name).fork_positional()}
+    fn named_factory(self,name:&str)->Self{self.random_for_hash(name).fork_positional()}
 }
 // RFC 1321 MD5, exclusively as Minecraft's deterministic non-security
 // identifier hash. Digest halves are interpreted as Java big-endian longs.
@@ -1142,15 +1143,14 @@ fn worldgen_name_hash(input: &[u8]) -> [u64;2] {
         for (s,v) in state.iter_mut().zip([a,b,c,d]){*s=s.wrapping_add(v);}
     }
     let mut state=[0x67452301,0xefcdab89,0x98badcfe,0x10325476];
-    let mut chunks=input.chunks_exact(64);
-    for b in &mut chunks { block(&mut state,b); }
-    let last=chunks.remainder();
+    let (chunks,last)=input.as_chunks::<64>();
+    for b in chunks { block(&mut state,b); }
     let mut pad=[0u8;128];
     pad[..last.len()].copy_from_slice(last);
     pad[last.len()]=0x80;
     let end=if last.len()<56 {64}else{128};
     pad[end-8..end].copy_from_slice(&(input.len() as u64).wrapping_mul(8).to_le_bytes());
-    for b in pad[..end].chunks_exact(64){block(&mut state,b);}
+    for b in pad[..end].as_chunks::<64>().0{block(&mut state,b);}
 
     let [a,b,c,d]=state;
     // Explicit word byte reversal is host-independent: convert little-endian bytes to big-endian integers.
@@ -1292,7 +1292,7 @@ impl NamedWorldgenNoise{
             }
             return Ok(Self{layers});
         }
-        let mut rng=random.from_hash(name);
+        let mut rng=random.random_for_hash(name);
         let first=rng.fork_positional();let second=rng.fork_positional();
         let mut layers=Vec::with_capacity(octaves.len()*2);
         for (index,frequency,a) in octaves{
@@ -1300,7 +1300,7 @@ impl NamedWorldgenNoise{
             let amplitude=(a*norm) as f32;
             checked(amplitude.is_finite(),"nonfinite octave amplitude")?;
             for (factory,scale) in [(first,1.0),(second,1.0181268882175227)]{
-                layers.push(NoiseLayer{gradient:GradientLayer::new(&mut factory.from_hash(&key)),frequency:frequency*scale,amplitude,smear:None});
+                layers.push(NoiseLayer{gradient:GradientLayer::new(&mut factory.random_for_hash(&key)),frequency:frequency*scale,amplitude,smear:None});
             }
         }
         Ok(Self{layers})
@@ -1727,7 +1727,8 @@ impl<'a> DensityCompiler<'a>{
             }
             "noise"=>{
                 let noise=self.noise(resource("noise")?)?;let xz=number("xz_scale")?;let y=number("y_scale")?;
-                if xz!=0.0{axes|=5;}if y!=0.0{axes|=2;}
+                if xz!=0.0{axes|=5;}
+                if y!=0.0{axes|=2;}
                 let mut shift=[None;3];for (i,key) in ["shift_x","shift_y","shift_z"].iter().enumerate(){if args.contains_key(*key){let n=self.compile(expression(key)?)?;axes|=self.axes(n);shift[i]=Some(n);}}
                 CompiledDensityOp::Noise{noise,xz,y,shift}
             }
@@ -1738,7 +1739,7 @@ impl<'a> DensityCompiler<'a>{
             }
             "old_blended_noise"=>{
                 axes=7;
-                let rng=if self.legacy{DimensionRandom::legacy(self.seed)}else{self.random.from_hash("minecraft:terrain")};
+                let rng=if self.legacy{DimensionRandom::legacy(self.seed)}else{self.random.random_for_hash("minecraft:terrain")};
                 let n=BlendedTerrainNoise::from_random(rng,number("xz_scale")?,number("y_scale")?,number("xz_factor")?,number("y_factor")?,number("smear_scale_multiplier")?)?;
                 let id=self.graph.blended.len();self.graph.blended.push(n);CompiledDensityOp::Blended(id)
             }
@@ -1923,7 +1924,7 @@ impl DensityCursor<'_>{
                 };
                 *start+offset as f32**slope
             }
-            CompiledDensityOp::Slice{input,axis,coordinate}=>{let mut q=p;q[*axis]=*coordinate;self.eval(*input,q)}
+            CompiledDensityOp::Slice{input,axis,coordinate}=>{let mut q=p;q[*axis] = *coordinate;self.eval(*input,q)}
             CompiledDensityOp::FindTop{density,upper,lower,cell}=>{
                 let upper=self.eval(*upper,p);
                 let mut y=((upper/(*cell as f32)).floor() as i32).wrapping_mul(*cell);
@@ -1940,14 +1941,14 @@ impl DensityCursor<'_>{
                 let base:[i32;3]=std::array::from_fn(|i|p[i].wrapping_sub(r[i]));
                 let t:[f32;3]=std::array::from_fn(|i|r[i] as f32/cell[i] as f32);
                 let mut plane=[0.0f32;2];
-                for z in 0..2{
+                for (z, plane_value) in plane.iter_mut().enumerate(){
                     let mut row=[0.0f32;2];
-                    for y in 0..2{
+                    for (y, row_value) in row.iter_mut().enumerate(){
                         let q=[base[0],base[1].wrapping_add(y as i32*cell[1]),base[2].wrapping_add(z as i32*cell[2])];
                         let a=self.vertex(*input,q);let b=self.vertex(*input,[q[0].wrapping_add(cell[0]),q[1],q[2]]);
-                        row[y]=lerp_f32(t[0],a,b);
+                        *row_value=lerp_f32(t[0],a,b);
                     }
-                    plane[z]=lerp_f32(t[1],row[0],row[1]);
+                    *plane_value=lerp_f32(t[1],row[0],row[1]);
                 }
                 lerp_f32(t[2],plane[0],plane[1])
             }
@@ -2079,8 +2080,9 @@ impl NoiseBasedAquifer{
             }else{AQUIFER_DRY_LEVEL}
         };
         let mut state=global.state;
-        if level<=-10&&level!=AQUIFER_DRY_LEVEL&&state!=self.lava{
-            if f64::from(density.aquifer("lava",x.div_euclid(64),y.div_euclid(40),z.div_euclid(64))?).abs()>0.3{state=self.lava;}
+        if level<=-10&&level!=AQUIFER_DRY_LEVEL&&state!=self.lava
+            &&f64::from(density.aquifer("lava",x.div_euclid(64),y.div_euclid(40),z.div_euclid(64))?).abs()>0.3{
+            state=self.lava;
         }
         let result=AquiferFluidStatus{level,state};self.statuses.insert(grid,result);Ok(result)
     }
@@ -2299,7 +2301,7 @@ impl DimensionMaterialProgram{
         let block=|name:&str|material_block(assets,&Value::String(format!("minecraft:{name}")));
         let mut bands=[block("terracotta")?;192];
         let orange=block("orange_terracotta")?;let white=block("white_terracotta")?;let light_gray=block("light_gray_terracotta")?;
-        let mut rng=random.from_hash("minecraft:clay_bands");
+        let mut rng=random.random_for_hash("minecraft:clay_bands");
         let mut i=0usize;
         while i<bands.len(){i+=rng.bounded_nonzero(5) as usize+1;if i<bands.len(){bands[i]=orange;}i+=1;}
         for (min,state) in [(1,block("yellow_terracotta")?),(2,block("brown_terracotta")?),(1,block("red_terracotta")?)]{
@@ -2433,6 +2435,13 @@ pub struct OverworldGenerator<'a>{
     assets:&'a WorldgenAssets,seed:i64,zoom_seed:i64,
     graph:CompiledDensityGraph,climate:BiomeClimateTree,materials:MaterialProgram,
     stone:u32,water:u32,
+}
+struct CarvingCursors<'a, 'density, 'climate>{
+    density:&'a mut DensityCursor<'density>,
+    climate:&'a mut BiomeClimateCursor<'climate>,
+}
+struct FrozenOceanColumn{
+    x:usize,z:usize,gx:i32,gz:i32,
 }
 impl<'a> OverworldGenerator<'a>{
     pub fn new(assets:&'a WorldgenAssets,seed:i64)->Result<Self,WorldgenError>{
@@ -2614,7 +2623,7 @@ impl<'a> OverworldGenerator<'a>{
         self.apply_materials(&mut chunk,&mut d,&mut climates,&mut cache,&mut fluid_updates)?;
         if carve{
             let mask=crate::worldgen_p1::generate_overworld_carving_mask(self,chunk_x,chunk_z)?;
-            self.apply_carving_mask(&mut chunk,&mask,&mut aquifer,&mut d,&mut climates,&mut cache,&mut fluid_updates)?;
+            self.apply_carving_mask(&mut chunk,&mask,&mut aquifer,CarvingCursors{density:&mut d,climate:&mut climates},&mut cache,&mut fluid_updates)?;
         }
         chunk.compact_sections();
         Ok(GeneratedOverworldChunk{chunk,fluid_updates})
@@ -2636,7 +2645,8 @@ impl<'a> OverworldGenerator<'a>{
         let point=MaterialPoint{pos,above:1,below:1,water_height:if has_fluid{y+1}else{i32::MIN},surface_depth,secondary,min_surface,gradient_x,gradient_z,biome:&biome};
         m.eval(&m.root,&point,self.assets,d)
     }
-    fn apply_carving_mask(&self,chunk:&mut crate::anvil::DecodedChunk,mask:&crate::worldgen_p1::P1CarvingMask,aquifer:&mut NoiseBasedAquifer,d:&mut DensityCursor<'_>,climate:&mut BiomeClimateCursor<'_>,cache:&mut BTreeMap<[i32;3],String>,fluid_updates:&mut BTreeSet<[i32;3]>)->AssetResult<()>{
+    fn apply_carving_mask(&self,chunk:&mut crate::anvil::DecodedChunk,mask:&crate::worldgen_p1::P1CarvingMask,aquifer:&mut NoiseBasedAquifer,cursors:CarvingCursors<'_, '_, '_>,cache:&mut BTreeMap<[i32;3],String>,fluid_updates:&mut BTreeSet<[i32;3]>)->AssetResult<()>{
+        let CarvingCursors{density:d,climate}=cursors;
         let [bx,bz]=aq_coords(chunk.chunk_x,chunk.chunk_z)?;
         let uncarvable=self.assets.block_tags.get("minecraft:uncarvable").ok_or_else(||invalid("missing UNCARVABLE tag"))?;
         // Actual 26.3 iterates marked contiguous vertical segments top-down;
@@ -2661,12 +2671,10 @@ impl<'a> OverworldGenerator<'a>{
                 if seen_surface&&y>-64{
                     let below=chunk.get_block(x,y-1,z);
                     let name=self.assets.transforms.describe(below).ok_or_else(||invalid("unknown carve-floor state"))?;
-                    if name.name=="minecraft:dirt"{
-                        if let Some(floor)=self.top_material(chunk,d,climate,cache,[gx,y-1,gz],has_fluid)?{
-                            chunk.set_block(x,y-1,z,floor);
-                            if crate::block_props::block_meta(floor).has_fluid(){fluid_updates.insert([gx,y-1,gz]);}
-                            else{fluid_updates.remove(&[gx,y-1,gz]);}
-                        }
+                    if name.name=="minecraft:dirt" && let Some(floor)=self.top_material(chunk,d,climate,cache,[gx,y-1,gz],has_fluid)?{
+                        chunk.set_block(x,y-1,z,floor);
+                        if crate::block_props::block_meta(floor).has_fluid(){fluid_updates.insert([gx,y-1,gz]);}
+                        else{fluid_updates.remove(&[gx,y-1,gz]);}
                     }
                 }
             }
@@ -2685,7 +2693,8 @@ impl<'a> OverworldGenerator<'a>{
         let target=(64.0+(pillar*pillar*2.5).min((roof*50.0).ceil()+24.0)).floor() as i32;
         if top>target{return Ok(());}
         for y in (-64..=target).rev(){
-            let b=chunk.get_block(x,y,z);if b==self.stone{break;}if b==self.water{return Ok(());}
+            let b=chunk.get_block(x,y,z);if b==self.stone{break;}
+            if b==self.water{return Ok(());}
         }
         for y in (-64..=target).rev(){
             if !crate::block_props::block_meta(chunk.get_block(x,y,z)).is_air(){break;}
@@ -2693,7 +2702,8 @@ impl<'a> OverworldGenerator<'a>{
         }
         Ok(())
     }
-    fn frozen_ocean(&self,chunk:&mut crate::anvil::DecodedChunk,x:usize,z:usize,gx:i32,gz:i32,top:i32,min_surface:i32,biome:&str)->AssetResult<()>{
+    fn frozen_ocean(&self,chunk:&mut crate::anvil::DecodedChunk,column:FrozenOceanColumn,top:i32,min_surface:i32,biome:&str)->AssetResult<()>{
+        let FrozenOceanColumn{x,z,gx,gz}=column;
         let m=&self.materials;let fx=f64::from(gx);let fz=f64::from(gz);
         let pillar=(f64::from(m.noise("minecraft:iceberg_surface",fx,0.0,fz)?)*8.25).abs().min(f64::from(m.noise("minecraft:iceberg_pillar",fx*1.28,0.0,fz*1.28)?*15.0));
         if pillar<=1.8{return Ok(());}
@@ -2750,7 +2760,7 @@ impl<'a> OverworldGenerator<'a>{
                     if crate::block_props::block_meta(state).has_fluid(){fluid_updates.insert([gx,y,gz]);}
                 }
             }
-            if biome_at_top=="minecraft:frozen_ocean"||biome_at_top=="minecraft:deep_frozen_ocean"{self.frozen_ocean(chunk,x,z,gx,gz,original_top,min_surface,&biome_at_top)?;}
+            if biome_at_top=="minecraft:frozen_ocean"||biome_at_top=="minecraft:deep_frozen_ocean"{self.frozen_ocean(chunk,FrozenOceanColumn{x,z,gx,gz},original_top,min_surface,&biome_at_top)?;}
         }}
         fluid_updates.retain(|p|{
             if p[0]<bx||p[0]>=bx+16||p[2]<bz||p[2]>=bz+16{return false;}

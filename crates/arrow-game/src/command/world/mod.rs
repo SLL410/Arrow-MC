@@ -1,0 +1,1 @@
+super::spec::commands! { setblock }

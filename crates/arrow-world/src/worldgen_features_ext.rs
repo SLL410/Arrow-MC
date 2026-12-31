@@ -43,7 +43,7 @@ fn add(a:Pos,b:Pos)->R<Pos>{Ok([
 fn mul(v:i32,n:i32)->R<i32>{v.checked_mul(n).ok_or(ExtFeatureError::Overflow)}
 fn int(v:&Value)->R<i32>{v.as_i64().and_then(|n|i32::try_from(n).ok()).ok_or_else(||invalid("integer"))}
 fn field<'a>(v:&'a Value,k:&str)->R<&'a Value>{v.get(k).ok_or_else(||invalid(format!("missing {k}")))}
-fn text<'a>(v:&'a Value)->R<&'a str>{v.as_str().ok_or_else(||invalid("string"))}
+fn text(v:&Value)->R<&str>{v.as_str().ok_or_else(||invalid("string"))}
 fn array(v:&Value)->R<&[Value]>{let data=v.as_array().ok_or_else(||invalid("array"))?;if data.len()>MAX_PROVIDER_COUNT{return Err(ExtFeatureError::Capacity)}Ok(data)}
 fn flag(v:&Value,k:&str,default:bool)->R<bool>{v.get(k).map_or(Ok(default),|x|x.as_bool().ok_or_else(||invalid(k)))}
 fn opt_int(v:&Value,k:&str,d:i32)->R<i32>{v.get(k).map_or(Ok(d),int)}
@@ -244,9 +244,8 @@ impl<'a> Builder<'a>{
             return Ok(Some(FluidWitness{id:id.into(),properties:BTreeMap::from([
                 ("falling".into(),(level>=8).to_string()),("level".into(),if level>=8{"8".into()}else{(8-level).to_string()})])}))
         }
-        if features.is_waterlogged()||matches!(name,"minecraft:seagrass"|"minecraft:tall_seagrass"|"minecraft:kelp"|"minecraft:kelp_plant"|"minecraft:bubble_column"){
-            if features.has_water(){return Ok(source("minecraft:water"))}
-        }
+        if (features.is_waterlogged()||matches!(name,"minecraft:seagrass"|"minecraft:tall_seagrass"|"minecraft:kelp"|"minecraft:kelp_plant"|"minecraft:bubble_column"))
+            &&features.has_water(){return Ok(source("minecraft:water"))}
         Err(missing(format!("exact FluidState for {name}")))
     }
     fn replaceable(&self,s:u32)->R<bool>{
@@ -490,7 +489,7 @@ impl Builder<'_>{
                 if spheres[j].1<=0.0{continue}
                 let d=spheres[i].1-spheres[j].1;
                 let dx=spheres[i].0[0]-spheres[j].0[0];let dy=spheres[i].0[1]-spheres[j].0[1];let dz=spheres[i].0[2]-spheres[j].0[2];
-                if d*d>dx*dx+dy*dy+dz*dz{if d>0.0{spheres[j].1=-1.0}else{spheres[i].1=-1.0}}
+                if d*d>dx*dx+dy*dy+dz*dz{if d>0.0{spheres[j].1 = -1.0}else{spheres[i].1 = -1.0}}
             }
         }
         // Native BitSet index uses X + Y*w + Z*w*h; do not replace with an ordering
@@ -579,7 +578,8 @@ impl Builder<'_>{
         let d=match text(field(v,"direction")?)?{"down"=>DIRECTIONS[0],"up"=>DIRECTIONS[1],"north"=>DIRECTIONS[2],"south"=>DIRECTIONS[3],"west"=>DIRECTIONS[4],"east"=>DIRECTIONS[5],_=>return Err(invalid("column direction"))};
         let layers=array(field(v,"layers")?)?;let mut heights=Vec::with_capacity(layers.len());let mut total=0i32;
         for layer in layers{let n=self.int_provider(field(layer,"height")?,0)?;if n<0{return Err(invalid("negative layer height"))}total=total.checked_add(n).ok_or(ExtFeatureError::Capacity)?;heights.push(n)}
-        if total==0{return Ok(false)}if total>MAX_WRITES as i32{return Err(ExtFeatureError::Capacity)}
+        if total==0{return Ok(false)}
+        if total>MAX_WRITES as i32{return Err(ExtFeatureError::Capacity)}
         let mut cursor=add(origin,d)?;let pred=field(v,"allowed_placement")?;
         for i in 0..total{
             if !self.predicate(pred,cursor,0)?{
@@ -616,9 +616,7 @@ impl Builder<'_>{
         if name=="minecraft:tall_seagrass"{
             let above=add(p,[0,1,0])?;
             let old=self.state(above)?;
-            if !self.air_state(old)?{
-                if self.fluid(old)?!=self.fluid(s)?||!self.replaceable(old)?{return Ok(false)}
-            }
+            if !self.air_state(old)?&&(self.fluid(old)?!=self.fluid(s)?||!self.replaceable(old)?){return Ok(false)}
             let lower=self.property(s,"half","lower")?;let upper=self.property(s,"half","upper")?;
             self.write(p,lower,2)?;self.write(above,upper,2)?;
         }else{self.write(p,s,2)?;}

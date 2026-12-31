@@ -430,9 +430,7 @@ impl BlockEntityTagQueryC2S {
         {
             let mut writer = PacketWriter::new(&mut staged);
             let w = &mut writer;
-            (|| -> ProtocolResult<()> {
-    w.write_varint(s.transaction_id);put_pos(w,s.pos)
-})()?;
+            w.write_varint(s.transaction_id);put_pos(w,s.pos)?;
         }
         bound(staged.len(), MAX_PACKET)?;
         buf.extend_from_slice(&staged);
@@ -462,9 +460,7 @@ impl EntityTagQueryC2S {
         {
             let mut writer = PacketWriter::new(&mut staged);
             let w = &mut writer;
-            (|| -> ProtocolResult<()> {
-    w.write_varint(s.transaction_id);w.write_varint(s.entity_id);Ok(())
-})()?;
+            w.write_varint(s.transaction_id);w.write_varint(s.entity_id);
         }
         bound(staged.len(), MAX_PACKET)?;
         buf.extend_from_slice(&staged);

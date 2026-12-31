@@ -190,7 +190,7 @@ fn uniform<const N:usize>(values:&[u32;N])->Option<Vec<u8>>{
 }
 fn layer_uniform(blocks:&[u32;SECTION_VOLUME])->Option<Vec<u8>>{
     let mut out=vec![SectionMode::YLayerUniform as u8];
-    for slice in blocks.chunks_exact(LAYER){
+    for slice in blocks.as_chunks::<LAYER>().0{
         let id=slice[0];if slice.iter().any(|&v|v!=id){return None;}
         write_var_u32(&mut out,id);
     }Some(out)
@@ -231,7 +231,7 @@ fn rle<const N:usize>(tag:u8,p:&Palette<N>,index:fn(usize)->usize)->Vec<u8>{
     let mut runs:Vec<(u32,u32)> = Vec::new(); // (len, local ID)
     for pos in 0..N{
         let i=p.local[index(pos)];
-        if let Some((n,last))=runs.last_mut(){if *last==i{*n+=1;continue;}}
+        if let Some((n,last))=runs.last_mut() && *last==i{*n+=1;continue;}
         runs.push((1,i));
     }
     let mut out=header(tag,&p.ids);write_var_u32(&mut out,runs.len() as u32);
@@ -382,7 +382,7 @@ pub fn decode_section(bytes:&[u8])->Result<[u32;SECTION_VOLUME]>{
         SectionMode::Uniform=>[read_var_u32(&mut src)?;SECTION_VOLUME],
         SectionMode::YLayerUniform=>{
             let mut out=[0;SECTION_VOLUME];
-            for layer in out.chunks_exact_mut(LAYER){layer.fill(read_var_u32(&mut src)?);}out
+            for layer in out.as_chunks_mut::<LAYER>().0{layer.fill(read_var_u32(&mut src)?);}out
         }
         SectionMode::SparseDiff=>read_sparse(&mut src)?,
         SectionMode::YSliceXorBitpacked=>read_slice(&mut src)?,
@@ -430,7 +430,7 @@ mod tests{
     }
     fn floor()->[u32;SECTION_VOLUME]{section(|_,y,_|if y==0{11}else{0})}
     fn lamps()->[u32;SECTION_VOLUME]{let mut s=[0;SECTION_VOLUME];for i in 0..10{s[13+i*397]=8;}s}
-    fn walls()->[u32;SECTION_VOLUME]{section(|x,_,_|if x%2==0{7}else{0})}
+    fn walls()->[u32;SECTION_VOLUME]{section(|x,_,_|if x.is_multiple_of(2){7}else{0})}
     fn rooms()->[u32;SECTION_VOLUME]{section(|x,y,z|((x/8)|((y/8)<<1)|((z/8)<<2)) as u32)}
     // x-parity changes h by 7 at fixed z. Surface cells cannot occupy both
     // Morton-adjacent x pairs; many separated runs, broad Y changes.

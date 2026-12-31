@@ -47,7 +47,7 @@ impl OptimizableOp for HeightmapPack9Bit {
         const MASK: u64 = (1u64 << HEIGHTMAP_BITS_PER_ENTRY) - 1;
         let mut longs = Vec::with_capacity(HEIGHTMAP_LONGS_LEN);
         // 36 full 7-entry words (252 columns) with zero division/modulo on hot loop.
-        for chunk in values[..252].chunks_exact(7) {
+        for chunk in values[..252].as_chunks::<7>().0 {
             let word = (u64::from(chunk[0]) & MASK)
                 | ((u64::from(chunk[1]) & MASK) << 9)
                 | ((u64::from(chunk[2]) & MASK) << 18)

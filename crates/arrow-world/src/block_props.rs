@@ -555,7 +555,7 @@ impl BlockStateTransforms {
             let mut row=[0;7];
             for (operation,dst) in row.iter_mut().enumerate() {
                 let mapped=transform_properties(state,operation);
-                *dst=*ids.get(&mapped).ok_or(BlockTransformError::Missing{
+                *dst = *ids.get(&mapped).ok_or(BlockTransformError::Missing{
                     state_id:id as u32,state:mapped,operation})?;
             }
             table.push(row);
@@ -600,16 +600,14 @@ fn transform_properties(state:&ExactBlockState,op:usize)->ExactBlockState{
     for prop in ["facing","vertical_direction"] {
         if let Some(value)=old.get(prop){new.insert(prop.into(),transformed_direction(value,op).to_owned());}
     }
-    if matches!(op,1|3){
-        if let Some(axis)=old.get("axis"){
-            new.insert("axis".into(),match axis.as_str(){"x"=>"z","z"=>"x",v=>v}.to_owned());
-        }
+    if matches!(op,1|3)
+        && let Some(axis)=old.get("axis"){
+        new.insert("axis".into(),match axis.as_str(){"x"=>"z","z"=>"x",v=>v}.to_owned());
     }
-    if let Some(value)=old.get("rotation"){
-        if let Ok(x)=value.parse::<i32>(){
-            let r=match op{1..=3=>(x+4*op as i32).rem_euclid(16),5=>(8-x).rem_euclid(16),6=>(-x).rem_euclid(16),_=>x};
-            new.insert("rotation".into(),r.to_string());
-        }
+    if let Some(value)=old.get("rotation")
+        && let Ok(x)=value.parse::<i32>(){
+        let r=match op{1..=3=>(x+4*op as i32).rem_euclid(16),5=>(8-x).rem_euclid(16),6=>(-x).rem_euclid(16),_=>x};
+        new.insert("rotation".into(),r.to_string());
     }
     // Fence/pane/vine booleans, wall low/tall/none, wire side/up/none:
     // carry the unchanged property value to the transformed direction key.
@@ -619,8 +617,9 @@ fn transform_properties(state:&ExactBlockState,op:usize)->ExactBlockState{
     if let Some(value)=old.get("orientation"){
         new.insert("orientation".into(),value.split('_').map(|d|transformed_direction(d,op)).collect::<Vec<_>>().join("_"));
     }
-    if matches!(op,5|6){
-        if let Some(value)=old.get("hinge"){new.insert("hinge".into(),left_right(value).to_owned());}
+    if matches!(op,5|6)
+        && let Some(value)=old.get("hinge"){
+        new.insert("hinge".into(),left_right(value).to_owned());
         // ChestBlock's type (single/left/right) is preserved on mirror.
     }
     if let Some(shape)=old.get("shape"){

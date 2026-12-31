@@ -217,7 +217,7 @@ impl ChatDecorationWire{
 pub enum ChatTypeWire{
     Reference(i32),
     Direct{chat:ChatDecorationWire,narration:ChatDecorationWire},
-    DirectStyled{chat:ChatDecorationWire,chat_style:BasicStyleWire,narration:ChatDecorationWire,narration_style:BasicStyleWire},
+    DirectStyled{chat:ChatDecorationWire,chat_style:Box<BasicStyleWire>,narration:ChatDecorationWire,narration_style:Box<BasicStyleWire>},
 }
 impl ChatTypeWire{
     fn read(r:&mut PacketReader<'_>)->ProtocolResult<Self>{
@@ -227,7 +227,7 @@ impl ChatTypeWire{
                 let (narration,narration_style)=ChatDecorationWire::read(r)?;
                 if chat_style.is_default()&&narration_style.is_default(){
                     Ok(Self::Direct{chat,narration})
-                }else{Ok(Self::DirectStyled{chat,chat_style,narration,narration_style})}
+                }else{Ok(Self::DirectStyled{chat,chat_style:Box::new(chat_style),narration,narration_style:Box::new(narration_style)})}
             }
             v if v>0=>Ok(Self::Reference(v-1)),
             v=>Err(bad("chat type holder",v)),
@@ -241,7 +241,7 @@ impl ChatTypeWire{
             }
             Self::Direct{chat,narration}=>{w.write_varint(0);chat.put(w,None)?;narration.put(w,None)?;}
             Self::DirectStyled{chat,chat_style,narration,narration_style}=>{
-                w.write_varint(0);chat.put(w,Some(chat_style))?;narration.put(w,Some(narration_style))?;
+                w.write_varint(0);chat.put(w,Some(chat_style.as_ref()))?;narration.put(w,Some(narration_style.as_ref()))?;
             }
         }
         Ok(())
@@ -471,7 +471,7 @@ mod s8i_chat_common_tests {
             global_index:7,sender:Uuid::from_u128(2),index:3,signature:None,
             signed_body:SignedMessageBodyPackedWire{content:"x".into(),timestamp_millis:123,salt:9,last_seen:Vec::new()},
             unsigned_content:Some(name.clone()),filter:FilterMaskWire::PassThrough,
-            chat_type:ChatTypeWire::DirectStyled{chat:deco.clone(),chat_style,narration:deco,narration_style:default_style},
+            chat_type:ChatTypeWire::DirectStyled{chat:deco.clone(),chat_style:Box::new(chat_style),narration:deco,narration_style:Box::new(default_style)},
             name:name.clone(),target_name:Some(MapNameWire::literal("target").unwrap()),
         };
         let mut b=BytesMut::new();p.encode(&mut b).unwrap();

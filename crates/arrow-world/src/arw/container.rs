@@ -176,12 +176,10 @@ fn validate_profile(flags:u16,data_version:i32,min:i16,count:u16,chunks:usize,fp
     Ok(n)
 }
 fn check_shard(flags:u16, coords:&[(i32,i32)])->Result<()> {
-    if flags&ArwFlags::SHARDED_REGION!=0 {
-        if let Some(&(x,z))=coords.first() {
-            if coords.iter().any(|&(cx,cz)|cx.div_euclid(32)!=x.div_euclid(32)||cz.div_euclid(32)!=z.div_euclid(32)) {
-                return Err(E::Invalid("mixed region shard"));
-            }
-        }
+    if flags&ArwFlags::SHARDED_REGION!=0
+        && let Some(&(x,z))=coords.first()
+        && coords.iter().any(|&(cx,cz)|cx.div_euclid(32)!=x.div_euclid(32)||cz.div_euclid(32)!=z.div_euclid(32)) {
+        return Err(E::Invalid("mixed region shard"));
     }
     Ok(())
 }
@@ -242,7 +240,7 @@ impl ArwArchiveHeader {
 #[derive(Debug,Clone,PartialEq,Eq)]
 pub enum ChunkBlockSectionInput { Uniform(usize), Dense(Box<[usize;4096]>) }
 #[derive(Debug,Clone,PartialEq,Eq)]
-pub enum ChunkBiomeSectionInput { Uniform(usize), Dense([usize;64]) }
+pub enum ChunkBiomeSectionInput { Uniform(usize), Dense(Box<[usize;64]>) }
 #[derive(Debug,Clone,PartialEq,Eq)]
 pub struct InternedBlockEntity {pub x:i32,pub y:i32,pub z:i32,pub id:String,pub nbt_payload:Vec<u8>}
 #[derive(Debug,Clone,PartialEq,Eq)]
@@ -293,6 +291,20 @@ impl Budget {
         if self.0>MAX_DECODED_BYTES {Err(E::Limit("expanded archive"))} else {Ok(())}
     }
     fn items<T>(&mut self,n:usize)->Result<()> { self.charge(checked_mul(n,size_of::<T>())?) }
+    // Keep the original inline-biome logical admission floor (64 usize cells
+    // plus the variant tag), even for uniform rows. Boxed dense storage now
+    // also has a heap array: charge any excess over that floor before allocating.
+    fn biome_descriptor_bytes()->usize {
+        size_of::<[usize;65]>().max(size_of::<ChunkBiomeSectionInput>())
+    }
+    fn biome_descriptors(&mut self,n:usize)->Result<()> {
+        self.charge(checked_mul(n,Self::biome_descriptor_bytes())?)
+    }
+    fn biome_dense_boxes(&mut self,n:usize)->Result<()> {
+        let actual=checked_add(size_of::<ChunkBiomeSectionInput>(),size_of::<[usize;64]>())?;
+        let additional=actual.saturating_sub(Self::biome_descriptor_bytes());
+        self.charge(checked_mul(n,additional)?)
+    }
 }
 struct Reader<'a>{b:&'a[u8],at:usize}
 impl<'a> Reader<'a>{
@@ -452,7 +464,7 @@ pub fn build_archive(input:&ArwArchiveInput,compressor:&dyn StreamCompressor)->R
     // and each unique dense section requires a fixed-size sibling codec pass.
     let mut expansion=Budget::new();
     expansion.items::<ChunkBlockSectionInput>(n)?;
-    expansion.items::<ChunkBiomeSectionInput>(n)?;
+    expansion.biome_descriptors(n)?;
     expansion.items::<DecodedTerrainChunk>(input.chunks.len())?;
     let mut dense_cells=0usize;
     for c in &input.chunks {
@@ -483,7 +495,7 @@ pub fn build_archive(input:&ArwArchiveInput,compressor:&dyn StreamCompressor)->R
         }}
         for s in &c.biome_sections {match s {
             ChunkBiomeSectionInput::Uniform(i)=>add_weight(&mut biome_counts,local_name(&c.biome_palette,*i)?,64)?,
-            ChunkBiomeSectionInput::Dense(v)=>for &i in v{add_weight(&mut biome_counts,local_name(&c.biome_palette,i)?,1)?;},
+            ChunkBiomeSectionInput::Dense(v)=>for &i in v.iter(){add_weight(&mut biome_counts,local_name(&c.biome_palette,i)?,1)?;},
         }}
     }
     let mut budget=Budget::new();
@@ -547,7 +559,7 @@ pub fn build_archive(input:&ArwArchiveInput,compressor:&dyn StreamCompressor)->R
     // arrays, and an additional copy of every input dense cell.
     expansion.items::<&[u8]>(checked_add(bp.entries.len(),mp.entries.len())?)?;
     expansion.items::<ChunkBlockSectionInput>(bp.entries.len())?;
-    expansion.items::<ChunkBiomeSectionInput>(mp.entries.len())?;
+    expansion.biome_descriptors(mp.entries.len())?;
     expansion.items::<usize>(checked_mul(n,2)?)?;
     expansion.charge(checked_add(bp.entries.len(),mp.entries.len())?)?;
     expansion.items::<usize>(dense_cells)?;
@@ -730,19 +742,21 @@ impl<'a> ArwReader<'a>{
         if checked_add(block_work,checked_mul(encoded.len(),64)?)?>MAX_CODEC_WORK_CELLS{
             return Err(E::Limit("biome pool decode work"));
         }
-        budget.items::<ChunkBiomeSectionInput>(encoded.len())?;let mut mp=capacity(encoded.len())?;
+        budget.biome_descriptors(encoded.len())?;let mut mp=capacity(encoded.len())?;
         for b in encoded {
             let v=decode_biomes(b).map_err(|e|E::SubCodec(format!("{e:?}")))?;
             if v.iter().any(|&i|i as usize>=palettes.biomes.len()){return Err(E::Invalid("biome palette index"));}
             if v.iter().all(|&i|i==v[0]){mp.push(ChunkBiomeSectionInput::Uniform(v[0] as usize));}
-            else{mp.push(ChunkBiomeSectionInput::Dense(v.map(|x|x as usize)));}
+            else{budget.biome_dense_boxes(1)?;mp.push(ChunkBiomeSectionInput::Dense(Box::new(v.map(|x|x as usize))));}
         }
         let mr=read_refs(&mut r,n,mp.len(),budget)?;r.finish()?;drop(raw);
         // Charge all expanded descriptors/arrays, even references to one unique dense section.
         budget.items::<DecodedTerrainChunk>(coords.len())?;budget.items::<ChunkBlockSectionInput>(n)?;
-        budget.items::<ChunkBiomeSectionInput>(n)?;
+        budget.biome_descriptors(n)?;
         let dense=br.iter().filter(|&&i|matches!(&bp[i],ChunkBlockSectionInput::Dense(_))).count();
         budget.items::<usize>(checked_mul(dense,4096)?)?;
+        let dense_biomes=mr.iter().filter(|&&i|matches!(&mp[i],ChunkBiomeSectionInput::Dense(_))).count();
+        budget.biome_dense_boxes(dense_biomes)?;
         let mut chunks=capacity(coords.len())?;let count=usize::from(self.header.section_count);
         for (ci,(cx,cz)) in coords.into_iter().enumerate(){
             let mut block_sections=capacity(count)?;let mut biome_sections=capacity(count)?;

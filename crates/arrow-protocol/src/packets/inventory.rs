@@ -2106,7 +2106,8 @@ impl MapDecorations{
         let mut input=PacketReader::new(nbt.as_bytes());input.read_u8()?;
         let mut entries=BTreeMap::new();
         loop{
-            let kind=input.read_u8()?;if kind==0{break;}if kind!=10{return Err(ProtocolError::Nbt("expected map decoration entry".into()));}
+            let kind=input.read_u8()?;if kind==0{break;}
+            if kind!=10{return Err(ProtocolError::Nbt("expected map decoration entry".into()));}
             if entries.len()>=MAX_LIST{return Err(ProtocolError::LengthExceedsLimit{len:entries.len()+1,max:MAX_LIST});}
             let key=JavaString::read_nbt(&mut input)?;
             let (mut typ,mut x,mut z,mut rotation)=(None,None,None,None);
@@ -2202,13 +2203,11 @@ impl DfuNbt{
                 let mut v=Vec::with_capacity(n);
                 for _ in 0..n{
                     let mut x=Self::read_body(r,tag,depth+1,budget)?;
-                    if tag==10{
-                        if let Self::Compound(c)=&mut x{
-                            if c.len()==1{
-                                if let Some(inner)=c.remove(&JavaString(Vec::new())){x=inner;}
-                            }
-                        }
-                    }
+                    let inner=match &mut x{
+                        Self::Compound(c) if tag==10&&c.len()==1=>c.remove(&JavaString(Vec::new())),
+                        _=>None,
+                    };
+                    if let Some(inner)=inner{x=inner;}
                     v.push(x);
                 }
                 Self::List(v)
@@ -2396,8 +2395,8 @@ impl TextComponent{
     fn to_dfu(&self,depth:usize)->ProtocolResult<DfuNbt>{
         rich_depth(depth)?;
         if self.extra.len()>MAX_LIST{return Err(rich_err("text extra limit"));}
-        if self.style==TextStyle::default()&&self.extra.is_empty(){
-            if let TextContent::Literal(v)=&self.content{return Ok(DfuNbt::String(v.clone()));}
+        if let (true,TextContent::Literal(v))=(self.style==TextStyle::default()&&self.extra.is_empty(),&self.content){
+            return Ok(DfuNbt::String(v.clone()));
         }
         let mut m=BTreeMap::new();
         match &self.content{
@@ -2417,7 +2416,8 @@ impl TextComponent{
             }
             TextContent::NbtStorage{path,storage,interpret,plain,separator}=>{
                 simple_nbt_path(path)?;put_field(&mut m,"nbt",DfuNbt::String(path.clone()));put_field(&mut m,"storage",DfuNbt::string(storage.as_str()));
-                if *interpret{put_field(&mut m,"interpret",DfuNbt::Byte(1));}if *plain{put_field(&mut m,"plain",DfuNbt::Byte(1));}
+                if *interpret{put_field(&mut m,"interpret",DfuNbt::Byte(1));}
+                if *plain{put_field(&mut m,"plain",DfuNbt::Byte(1));}
                 set_optional_component(&mut m,"separator",separator.as_deref(),depth)?;
             }
             TextContent::AtlasSprite{atlas,sprite,fallback}=>{
@@ -2468,7 +2468,7 @@ impl TextComponent{
                 let path=dstring(&mut m,"nbt")?;simple_nbt_path(&path)?;
                 if has_field(&m,"block")||has_field(&m,"entity"){return Err(rich_err("compiled NBT source requires native coordinate/selector codec"));}
                 let storage=did(&mut m,"storage")?;
-                if let Some(source)=take_field(&mut m,"source"){if source.into_scalar()? !="storage"{return Err(rich_err("NBT source mismatch"));}}
+                if take_field(&mut m,"source").map(DfuNbt::into_scalar).transpose()?.is_some_and(|source|source!="storage"){return Err(rich_err("NBT source mismatch"));}
                 let interpret=dbool(&mut m,"interpret")?.unwrap_or(false);let plain=dbool(&mut m,"plain")?.unwrap_or(false);
                 TextContent::NbtStorage{path,storage,interpret,plain,separator:optional_component(&mut m,"separator",depth)?}
             }
@@ -2533,7 +2533,7 @@ fn check_url(url:&str)->ProtocolResult<()>{
         }
         port
     };
-    if let Some(port)=port{if port.is_empty()||port.parse::<u16>().ok().is_none_or(|p|p==0){return Err(rich_err("invalid URI port"));}}
+    if port.is_some_and(|port|port.is_empty()||port.parse::<u16>().ok().is_none_or(|p|p==0)){return Err(rich_err("invalid URI port"));}
     if rest.matches('#').count()>1{return Err(rich_err("invalid URI fragment"));}
     let bytes=rest.as_bytes();let mut i=0;
     while i<bytes.len(){
@@ -2836,13 +2836,13 @@ impl AttributeModifier{
     fn read(r:&mut PacketReader<'_>)->ProtocolResult<Self>{let id=r.read_identifier()?;let amount=r.read_f64()?;if !amount.is_finite(){return Err(rich_err("nonfinite attribute amount"));}Ok(Self{id,amount,operation:AttributeOperation::read(r)?})}
 }
 #[derive(Debug,Clone,PartialEq)]
-pub enum AttributeDisplay{Default,Hidden,Override(TextComponent)}
+pub enum AttributeDisplay{Default,Hidden,Override(Box<TextComponent>)}
 impl AttributeDisplay{
     fn write(&self,out:&mut BytesMut)->ProtocolResult<()>{
         match self{Self::Default=>{write_varint(0,out);Ok(())},Self::Hidden=>{write_varint(1,out);Ok(())},Self::Override(v)=>{write_varint(2,out);v.write(out)}}
     }
     fn read(r:&mut PacketReader<'_>)->ProtocolResult<Self>{
-        match r.read_varint()?{0=>Ok(Self::Default),1=>Ok(Self::Hidden),2=>Ok(Self::Override(TextComponent::read(r)?)),n=>Err(invalid("attribute display type",n))}
+        match r.read_varint()?{0=>Ok(Self::Default),1=>Ok(Self::Hidden),2=>Ok(Self::Override(Box::new(TextComponent::read(r)?))),n=>Err(invalid("attribute display type",n))}
     }
 }
 #[derive(Debug,Clone,PartialEq)]
@@ -2858,10 +2858,11 @@ impl AttributeModifierEntry{
 pub struct IntBounds{pub min:Option<i32>,pub max:Option<i32>}
 impl IntBounds{
     fn validate(&self)->ProtocolResult<()>{if matches!((self.min,self.max),(Some(a),Some(b)) if a>b){Err(rich_err("swapped integer bounds"))}else{Ok(())}}
-    fn to_dfu(&self)->ProtocolResult<DfuNbt>{
+    fn to_dfu(self)->ProtocolResult<DfuNbt>{
         self.validate()?;
-        if let (Some(a),Some(b))=(self.min,self.max){if a==b{return Ok(DfuNbt::Int(a));}}
-        let mut m=BTreeMap::new();if let Some(v)=self.min{put_field(&mut m,"min",DfuNbt::Int(v));}if let Some(v)=self.max{put_field(&mut m,"max",DfuNbt::Int(v));}Ok(DfuNbt::Compound(m))
+        if let Some(a)=self.min.filter(|a|self.max==Some(*a)){return Ok(DfuNbt::Int(a));}
+        let mut m=BTreeMap::new();if let Some(v)=self.min{put_field(&mut m,"min",DfuNbt::Int(v));}
+        if let Some(v)=self.max{put_field(&mut m,"max",DfuNbt::Int(v));}Ok(DfuNbt::Compound(m))
     }
     fn from_dfu(v:DfuNbt)->ProtocolResult<Self>{
         let result=if let DfuNbt::Compound(mut m)=v{
@@ -2884,10 +2885,11 @@ fn dfu_double(v:DfuNbt)->ProtocolResult<f64>{
 }
 impl DoubleBounds{
     fn validate(&self)->ProtocolResult<()>{if self.min.is_some_and(|v|!v.is_finite())||self.max.is_some_and(|v|!v.is_finite())||matches!((self.min,self.max),(Some(a),Some(b)) if a>b){Err(rich_err("invalid double bounds"))}else{Ok(())}}
-    fn to_dfu(&self)->ProtocolResult<DfuNbt>{
+    fn to_dfu(self)->ProtocolResult<DfuNbt>{
         self.validate()?;
-        if let (Some(a),Some(b))=(self.min,self.max){if a==b{return Ok(DfuNbt::Double(a));}}
-        let mut m=BTreeMap::new();if let Some(v)=self.min{put_field(&mut m,"min",DfuNbt::Double(v));}if let Some(v)=self.max{put_field(&mut m,"max",DfuNbt::Double(v));}Ok(DfuNbt::Compound(m))
+        if let Some(a)=self.min.filter(|a|self.max==Some(*a)){return Ok(DfuNbt::Double(a));}
+        let mut m=BTreeMap::new();if let Some(v)=self.min{put_field(&mut m,"min",DfuNbt::Double(v));}
+        if let Some(v)=self.max{put_field(&mut m,"max",DfuNbt::Double(v));}Ok(DfuNbt::Compound(m))
     }
     fn from_dfu(v:DfuNbt)->ProtocolResult<Self>{
         let result=if let DfuNbt::Compound(mut m)=v{
@@ -3028,7 +3030,8 @@ impl<'a> SnbtParser<'a>{
     }
 }
 fn parse_snbt_atom(s:&str)->ProtocolResult<DfuNbt>{
-    if s=="true"{return Ok(DfuNbt::Byte(1));}if s=="false"{return Ok(DfuNbt::Byte(0));}
+    if s=="true"{return Ok(DfuNbt::Byte(1));}
+    if s=="false"{return Ok(DfuNbt::Byte(0));}
     if let Ok(v)=s.parse::<i32>(){return Ok(DfuNbt::Int(v));}
     if let Some(last)=s.chars().last(){
         let base=&s[..s.len()-last.len_utf8()];
@@ -3041,9 +3044,8 @@ fn parse_snbt_atom(s:&str)->ProtocolResult<DfuNbt>{
             _=>{}
         }
     }
-    if s.contains('.')||s.contains('e')||s.contains('E'){
-        if let Ok(v)=s.parse::<f64>(){if !v.is_finite(){return Err(rich_err("nonfinite SNBT double"));}return Ok(DfuNbt::Double(v));}
-    }
+    let double=if s.contains('.')||s.contains('e')||s.contains('E'){s.parse::<f64>().ok()}else{None};
+    if let Some(v)=double{if !v.is_finite(){return Err(rich_err("nonfinite SNBT double"));}return Ok(DfuNbt::Double(v));}
     // Ordinary unquoted strings are an actual SNBT form. Reject tokens
     // beginning with number/special sign when numeric conversion failed,
     // instead of silently converting an unsupported numeric suffix to text.
@@ -3134,7 +3136,8 @@ pub struct MobEffectsPredicate{pub effects:BTreeMap<Identifier,MobEffectPredicat
 impl PredicateDfu for MobEffectsPredicate{
     fn to_predicate(&self,_d:usize)->ProtocolResult<DfuNbt>{
         let mut m=BTreeMap::new();
-        for (id,v) in &self.effects{let mut e=BTreeMap::new();put_bounds(&mut e,"amplifier",&v.amplifier)?;put_bounds(&mut e,"duration",&v.duration)?;if let Some(n)=v.ambient{put_field(&mut e,"ambient",DfuNbt::Byte(i8::from(n)));}if let Some(n)=v.visible{put_field(&mut e,"visible",DfuNbt::Byte(i8::from(n)));}put_field(&mut m,id.as_str(),DfuNbt::Compound(e));}
+        for (id,v) in &self.effects{let mut e=BTreeMap::new();put_bounds(&mut e,"amplifier",&v.amplifier)?;put_bounds(&mut e,"duration",&v.duration)?;if let Some(n)=v.ambient{put_field(&mut e,"ambient",DfuNbt::Byte(i8::from(n)));}
+            if let Some(n)=v.visible{put_field(&mut e,"visible",DfuNbt::Byte(i8::from(n)));}put_field(&mut m,id.as_str(),DfuNbt::Compound(e));}
         Ok(DfuNbt::Compound(m))
     }
     fn from_predicate(v:DfuNbt,_d:usize)->ProtocolResult<Self>{
@@ -3150,7 +3153,9 @@ fn parse_firework_shape(s:&str)->ProtocolResult<FireworkShape>{match s{"small_ba
 #[derive(Debug,Clone,PartialEq)]
 pub struct FireworkPredicate{pub shape:Option<FireworkShape>,pub twinkle:Option<bool>,pub trail:Option<bool>}
 impl PredicateDfu for FireworkPredicate{
-    fn to_predicate(&self,_d:usize)->ProtocolResult<DfuNbt>{let mut m=BTreeMap::new();if let Some(v)=self.shape{put_field(&mut m,"shape",DfuNbt::string(firework_shape_name(v)));}if let Some(v)=self.twinkle{put_field(&mut m,"has_twinkle",DfuNbt::Byte(i8::from(v)));}if let Some(v)=self.trail{put_field(&mut m,"has_trail",DfuNbt::Byte(i8::from(v)));}Ok(DfuNbt::Compound(m))}
+    fn to_predicate(&self,_d:usize)->ProtocolResult<DfuNbt>{let mut m=BTreeMap::new();if let Some(v)=self.shape{put_field(&mut m,"shape",DfuNbt::string(firework_shape_name(v)));}
+        if let Some(v)=self.twinkle{put_field(&mut m,"has_twinkle",DfuNbt::Byte(i8::from(v)));}
+        if let Some(v)=self.trail{put_field(&mut m,"has_trail",DfuNbt::Byte(i8::from(v)));}Ok(DfuNbt::Compound(m))}
     fn from_predicate(v:DfuNbt,_d:usize)->ProtocolResult<Self>{let mut m=v.into_map()?;let shape=take_field(&mut m,"shape").map(|v|parse_firework_shape(&v.into_scalar()?)).transpose()?;let twinkle=dbool(&mut m,"has_twinkle")?;let trail=dbool(&mut m,"has_trail")?;strict_fields(&m)?;Ok(Self{shape,twinkle,trail})}
 }
 #[derive(Debug,Clone,PartialEq)]
@@ -5385,7 +5390,7 @@ mod tests {
                     operation: AttributeOperation::AddValue,
                 },
                 slot: EquipmentSlotGroup::MainHand,
-                display: AttributeDisplay::Override(txt.clone()),
+                display: AttributeDisplay::Override(Box::new(txt.clone())),
             }]),
             DataComponent::RepairCost(3),
             DataComponent::CreativeSlotLock,

@@ -169,12 +169,14 @@ fn checked_join(root:&Path,rel:&str)->R<PathBuf>{
     for c in p.components(){out.push(c.as_os_str());checked_meta(&out)?;}
     Ok(out)
 }
-fn mtime(m:&fs::Metadata)->R<(bool,u64,u32)>{
+type FileMtime=(bool,u64,u32);
+type CheckedFileHash=(u64,[u8;32],FileMtime);
+fn mtime(m:&fs::Metadata)->R<FileMtime>{
     let t=m.modified()?;Ok(match t.duration_since(UNIX_EPOCH){Ok(d)=>(false,d.as_secs(),d.subsec_nanos()),Err(e)=>{let d=e.duration();(true,d.as_secs(),d.subsec_nanos())}})
 }
 fn same_meta(a:&fs::Metadata,b:&fs::Metadata)->R<bool>{Ok(a.len()==b.len()&&mtime(a)?==mtime(b)?)}
 fn exists(p:&Path)->R<bool>{match fs::symlink_metadata(p){Ok(m)=>{require(ordinary(&m),"unsafe existing target")?;Ok(true)},Err(e) if e.kind()==io::ErrorKind::NotFound=>Ok(false),Err(e)=>Err(e.into())}}
-fn hash_file(p:&Path,max:u64)->R<(u64,[u8;32],(bool,u64,u32))>{
+fn hash_file(p:&Path,max:u64)->R<CheckedFileHash>{
     let before=checked_meta(p)?;require(before.is_file()&&before.len()<=max,"file size/type limit")?;
     let mut f=File::open(p)?;require(same_meta(&before,&f.metadata()?)?,"file metadata changed before open")?;
     let mut h=Sha256::new();let mut total=0u64;let mut buf=[0u8;64*1024];
@@ -285,7 +287,7 @@ fn scan_mca(root:&Path,files:&[RawFileRecord])->R<BTreeSet<(i32,i32)>>{
             require(offset>=last,"overlapping MCA sectors")?;last=offset+count;
             f.seek(SeekFrom::Start(offset*SECTOR))?;let mut b=[0u8;5];f.read_exact(&mut b)?;
             let n=u64::from(u32::from_be_bytes([b[0],b[1],b[2],b[3]]));require(n>=1&&n<=count*SECTOR-4,"chunk payload length")?;
-            let codec=b[4]&0x7f;require(matches!(codec,1|2|3),"unsupported Anvil compression codec")?;
+            let codec=b[4]&0x7f;require(matches!(codec,1..=3),"unsupported Anvil compression codec")?;
             let(cx,cz)=coord(rx,rz,slot)?;
             if b[4]&0x80!=0{
                 require(n==1,"invalid external MCA payload marker")?;
@@ -550,7 +552,7 @@ impl AnvilMigrationAdapter for OfficialAnvilMigrationAdapter{
                         }
                         let first=mapped[0];
                         if mapped.iter().all(|&v|v==first){ChunkBiomeSectionInput::Uniform(first)}
-                        else{ChunkBiomeSectionInput::Dense(mapped)}
+                        else{ChunkBiomeSectionInput::Dense(Box::new(mapped))}
                     }
                 };
                 biome_sections.push(bm);

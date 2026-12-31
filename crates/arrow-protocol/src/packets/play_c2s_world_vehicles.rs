@@ -191,7 +191,7 @@ impl ComponentNbt{
         let mut scanner=NbtScanner{reader:PacketReader::new(before),nodes:0};
         let tag=scanner.reader.read_u8()?;
         // ComponentSerialization.createCodec: string | nonempty list | map.
-        if !matches!(tag,8|9|10){return Err(nbt_bad("component root must be string, list or map"))}
+        if !matches!(tag,8..=10){return Err(nbt_bad("component root must be string, list or map"))}
         scanner.payload(tag,0,true)?;
         let n=before.len().checked_sub(scanner.reader.remaining()).ok_or_else(||nbt_bad("component cursor"))?;
         bounded(n,MAX_TEST_BODY)?;
@@ -249,7 +249,7 @@ impl NbtScanner<'_>{
             9=>{
                 let kind=self.reader.read_u8()?;let n=self.length()?;
                 if kind>12||(kind==0&&n!=0)||(component_root&&n==0){return Err(nbt_bad("invalid NBT list"))}
-                if component_root&&!matches!(kind,8|9|10){return Err(nbt_bad("component list element kind"))}
+                if component_root&&!matches!(kind,8..=10){return Err(nbt_bad("component list element kind"))}
                 for _ in 0..n{self.payload(kind,depth+1,false)?;}
             }
             10=>{
@@ -597,7 +597,7 @@ fn read_optional_entity(r:&mut PacketReader<'_>)->ProtocolResult<Option<i32>>{
     if v!=expected{return Err(bad("OptionalVarInt helper mismatch",marker))}Ok(v)
 }
 fn optional_entity_ok(v:Option<i32>)->ProtocolResult<()>{
-    if let Some(n)=v{if n<0||n==i32::MAX{return Err(bad("optional entity ID",n))}}Ok(())
+    if let Some(n)=v.filter(|n|*n<0||*n==i32::MAX){return Err(bad("optional entity ID",n))}Ok(())
 }
 pub struct ServerboundSpectatorAction{pub spectate_entity_id:Option<i32>}
 impl ServerboundSpectatorAction{

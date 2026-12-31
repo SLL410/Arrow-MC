@@ -1,0 +1,273 @@
+use super::*;
+use crate::item::{ItemStack, SlotIndex};
+use crate::types::{
+    BlockPos, BlockStateId, ConnGen, EntityGen, EntityId, EntityKey, Footprint, InventoryRev,
+    ItemId, PlayerId, Rotation, Vec3d,
+};
+use std::collections::BTreeMap;
+
+const POS: BlockPos = BlockPos { x: 3, y: 64, z: -1 };
+const PLAYER: PlayerId = PlayerId(17);
+const OLD: BlockStateId = BlockStateId(2);
+const NEW: BlockStateId = BlockStateId(3);
+
+/// Independent in-memory state owner: verifies actual preimages, stages an
+/// atomic block replacement and owns real reservation and isolation ledgers.
+struct BlockBackend {
+    blocks: BTreeMap<BlockPos, BlockStateId>,
+    grants: BTreeMap<u64, ReservationRequest>,
+    dirty_isolation: BTreeMap<u64, BlockPos>,
+    next_ticket: u64,
+    fail_after_write: bool,
+    apply_calls: usize,
+}
+
+impl BlockBackend {
+    fn new() -> Self {
+        Self {
+            blocks: BTreeMap::from([(POS, OLD)]),
+            grants: BTreeMap::new(),
+            dirty_isolation: BTreeMap::new(),
+            next_ticket: 1, fail_after_write: false, apply_calls: 0,
+        }
+    }
+}
+
+impl PreconditionVerifier for BlockBackend {
+    fn matches(&self, condition: &Precondition) -> bool {
+        match condition {
+            Precondition::BlockStateIs { pos, expected } => self.blocks.get(pos) == Some(expected),
+            Precondition::BlockEntityGenIs { .. } | Precondition::InventoryRevIs { .. }
+            | Precondition::ToolEpochIs { .. } | Precondition::ConnGenIs { .. }
+            | Precondition::EntityAlive { .. } | Precondition::DropStackIs { .. }
+            | Precondition::MiningSessionIs { .. } | Precondition::PlayerAbilitiesAre { .. } => false,
+        }
+    }
+}
+
+impl TransactionBackend for BlockBackend {
+    fn reserve(&mut self, request: ReservationRequest) -> Result<Reservations, Reject> {
+        if request.drop_slots != 0 {
+            return Err(Reject::new(RejectCode::ReservationFailed, "test world has no drop allocator", None));
+        }
+        let id = self.next_ticket;
+        self.next_ticket += 1;
+        self.grants.insert(id, request);
+        Ok(Reservations::new(request, id))
+    }
+
+    fn release(&mut self, reservation: Reservations) {
+        assert_eq!(self.grants.remove(&reservation.ticket()), Some(reservation.request()));
+    }
+
+    fn apply(&mut self, tx: &PreparedTx, _mint: &CommitMint) -> BackendOutcome {
+        self.apply_calls += 1;
+        if self.grants.get(&tx.reservations().ticket()) != Some(&tx.reservations().request()) {
+            return BackendOutcome::Rejected(Reject::new(RejectCode::ReservationFailed, "grant missing", None));
+        }
+        let mut staged = self.blocks.clone();
+        for op in tx.operations() {
+            match op {
+                StateOp::SetBlock { pos, state } => {
+                    assert!(tx.footprint().contains_block(*pos));
+                    if !staged.contains_key(pos) {
+                        return BackendOutcome::Rejected(Reject::new(RejectCode::BackendRejected, "block unloaded", None));
+                    }
+                    staged.insert(*pos, *state);
+                }
+                StateOp::SetPlayerSlot { .. } | StateOp::DamagePlayerHeldTool { .. }
+                | StateOp::GivePlayerItem { .. } | StateOp::ClearPlayerInventory { .. }
+                | StateOp::SpawnItemDrop { .. } | StateOp::DespawnEntity { .. }
+                | StateOp::SetPlayerPosition { .. } | StateOp::SetPlayerGameMode { .. }
+                | StateOp::SetPlayerFlight { .. } | StateOp::ApplyMobEffect { .. }
+                | StateOp::RemoveMobEffect { .. } | StateOp::SetDropStack { .. }
+                | StateOp::BeginMining { .. } | StateOp::UpdateMiningProgress { .. }
+                | StateOp::ClearMining { .. } => {
+                    return BackendOutcome::Rejected(Reject::new(RejectCode::BackendRejected, "not a block transaction", None));
+                }
+            }
+        }
+        if staged == self.blocks {
+            return BackendOutcome::Unchanged;
+        }
+        self.blocks = staged;
+        if self.fail_after_write {
+            // Models an application whose acknowledgement/rollback failed after
+            // the write. Keep the actual affected location quarantined.
+            let id = self.next_ticket;
+            self.next_ticket += 1;
+            self.dirty_isolation.insert(id, POS);
+            return BackendOutcome::Indeterminate(id);
+        }
+        BackendOutcome::Applied(ActualCommitWork::default())
+    }
+}
+
+fn block_plan(expected: BlockStateId, desired: BlockStateId) -> PlannedTx {
+    let mut b = PlannedTxBuilder::new(MutationCause::PlayerAction);
+    b.resync(ResyncHint::Block(POS));
+    b.require(Precondition::BlockStateIs { pos: POS, expected });
+    b.push(StateOp::SetBlock { pos: POS, state: desired }).expect("valid block plan");
+    b.pre_event(PreEventSpec { name: "before-block".into() });
+    b.post_event(PostEventSpec { name: "after-block".into() });
+    b.build()
+}
+
+#[test]
+fn happy_path() {
+    let mut backend = BlockBackend::new();
+    // A real but mismatched grant must be returned, never lost or applied.
+    let validated = block_plan(OLD, NEW).approve(PreEventDecision::Continue).expect("approved")
+        .validate(&backend).expect("valid");
+    let wrong = backend.reserve(ReservationRequest { neighbor_slots: 0, drop_slots: 0 }).expect("grant");
+    let wrong_ticket = wrong.ticket();
+    let error = validated.prepare(wrong).expect_err("mismatched reservation");
+    assert_eq!(error.reject.code, RejectCode::ReservationFailed);
+    assert_eq!(error.reservations.ticket(), wrong_ticket);
+    assert!(backend.grants.contains_key(&wrong_ticket));
+    backend.release(error.reservations);
+    assert!(backend.grants.is_empty());
+    assert_eq!(backend.blocks[&POS], OLD);
+
+    let planned = block_plan(OLD, NEW);
+    assert_eq!(planned.pre_event().expect("pre-event").name, "before-block");
+    let prepared = planned.approve(PreEventDecision::Continue).expect("approved")
+        .validate(&backend).expect("valid").prepare_with(&mut backend).expect("reserved");
+    assert_eq!(backend.blocks[&POS], OLD);
+    assert_eq!(backend.grants.len(), 1);
+    let CommitOutcome::Applied(receipt) = prepared.commit(&mut backend) else { panic!("real change required") };
+    assert_eq!(backend.blocks[&POS], NEW);
+    assert!(backend.grants.is_empty());
+    assert!(receipt.footprint().contains_block(POS));
+    let work = receipt.into_post_commit();
+    assert_eq!(work.neighbor_updates, vec![POS]);
+    assert!(work.dirty_chunks.contains(&POS.chunk_pos()));
+    assert!(work.packet_hints.contains(&PublishHint::Resync(ResyncHint::Block(POS))));
+    assert_eq!(work.post_events, vec![PostEventSpec { name: "after-block".into() }]);
+}
+
+#[test]
+fn pre_event_cancel_with_resync() {
+    let backend = BlockBackend::new();
+    let reject = match block_plan(OLD, NEW).approve(PreEventDecision::Cancel) {
+        Err(reject) => reject, Ok(_) => panic!("cancel cannot approve"),
+    };
+    assert_eq!(reject.code, RejectCode::Cancelled);
+    assert_eq!(reject.resync, Some(ResyncHint::Block(POS)));
+    assert_eq!(backend.blocks[&POS], OLD);
+    assert!(backend.grants.is_empty());
+    assert_eq!(backend.apply_calls, 0);
+}
+
+#[test]
+fn precondition_mismatch_reject_without_refiring_pre_event() {
+    let mut backend = BlockBackend::new();
+    let mut event_calls = 0;
+    let plan = block_plan(OLD, NEW);
+    if plan.pre_event().is_some() {
+        event_calls += 1;
+    }
+    let prepared = plan.approve(PreEventDecision::Continue).expect("approved")
+        .validate(&backend).expect("valid").prepare_with(&mut backend).expect("reserved");
+    let replacement = BlockStateId(4);
+    backend.blocks.insert(POS, replacement);
+    let CommitOutcome::Rejected(reject) = prepared.commit(&mut backend) else { panic!("stale transaction applied") };
+    assert_eq!(reject.code, RejectCode::StalePrecondition);
+    assert_eq!(reject.resync, Some(ResyncHint::Block(POS)));
+    assert_eq!(backend.blocks[&POS], replacement);
+    assert_eq!(backend.apply_calls, 0);
+    assert_eq!(event_calls, 1);
+    assert!(backend.grants.is_empty());
+}
+
+#[test]
+fn unchanged_idempotency() {
+    let mut backend = BlockBackend::new();
+    let prepared = block_plan(OLD, NEW).approve(PreEventDecision::Continue).expect("approved")
+        .validate(&backend).expect("valid").prepare_with(&mut backend).expect("reserved");
+    assert!(matches!(prepared.commit(&mut backend), CommitOutcome::Applied(_)));
+    let prepared = block_plan(NEW, NEW).approve(PreEventDecision::Continue).expect("approved")
+        .validate(&backend).expect("valid").prepare_with(&mut backend).expect("reserved");
+    let CommitOutcome::Unchanged(evidence) = prepared.commit(&mut backend) else { panic!("already true must not be Applied") };
+    assert!(evidence.footprint().contains_block(POS));
+    assert_eq!(backend.blocks[&POS], NEW);
+    assert_eq!(backend.apply_calls, 2);
+    assert!(backend.grants.is_empty());
+}
+
+#[test]
+fn indeterminate_ticket_isolation() {
+    let mut backend = BlockBackend::new();
+    backend.fail_after_write = true;
+    let prepared = block_plan(OLD, NEW).approve(PreEventDecision::Continue).expect("approved")
+        .validate(&backend).expect("valid").prepare_with(&mut backend).expect("reserved");
+    let CommitOutcome::Indeterminate(ticket) = prepared.commit(&mut backend) else { panic!("uncertain state must be quarantined") };
+    assert_eq!(backend.dirty_isolation[&ticket.id()], POS);
+    assert_eq!(backend.blocks[&POS], NEW);
+    assert_eq!(backend.apply_calls, 1);
+    assert!(backend.grants.is_empty());
+}
+
+#[test]
+fn footprint_completeness() {
+    let mut b = PlannedTxBuilder::new(MutationCause::Command);
+    let actual_write = StateOp::SetBlock { pos: POS, state: NEW };
+    assert!(!actual_write.fits_footprint(&Footprint::new()));
+    let entity = EntityKey { id: EntityId(77), r#gen: EntityGen(5) };
+    let position = Vec3d { x: -17.0, y: 64.0, z: 1.0 };
+    b.require(Precondition::InventoryRevIs { player: PLAYER, expected: InventoryRev(1) });
+    b.require(Precondition::ConnGenIs { player: PLAYER, expected: ConnGen(2) });
+    b.push(StateOp::SetBlock { pos: POS, state: NEW }).expect("block");
+    b.push(StateOp::SetPlayerSlot { player: PLAYER, slot: SlotIndex(0), item: Some(ItemStack::new(ItemId(5), 1)) }).expect("slot");
+    b.push(StateOp::SetPlayerPosition { player: PLAYER, position, rotation: Rotation { yaw: 0.0, pitch: 0.0 }, on_ground: None }).expect("movement");
+    b.push(StateOp::DespawnEntity { entity }).expect("entity");
+    b.push(StateOp::BeginMining { player: PLAYER, target: POS, expected_state: OLD, start_tick: 40,
+        held_slot: SlotIndex(0), tool_epoch: 1, progress: 0.0 }).expect("mining");
+    b.push(StateOp::UpdateMiningProgress { player: PLAYER, progress: 0.5, delayed: false }).expect("update mining");
+    b.push(StateOp::ClearMining { player: PLAYER }).expect("clear mining");
+    b.push(StateOp::RemoveMobEffect { player: PLAYER, effect: None }).expect("effect removal");
+    b.push_drop(StateOp::SpawnItemDrop {
+        position, velocity: Vec3d { x: 0.0, y: 0.0, z: 0.0 },
+        item: ItemStack::new(ItemId(5), 1), pickup_delay_ticks: 10,
+    }).expect("drop");
+    b.pre_event(PreEventSpec { name: "before-drop".into() });
+    let planned = b.build();
+    let drop_chunk = BlockPos { x: -17, y: 64, z: 1 }.chunk_pos();
+    assert!(planned.footprint().contains_block(POS));
+    assert!(actual_write.fits_footprint(planned.footprint()));
+    assert!(planned.footprint().contains_chunk(POS.chunk_pos()));
+    assert!(planned.footprint().contains_chunk(drop_chunk));
+    assert!(planned.footprint().contains_player(PLAYER));
+    assert!(planned.footprint().contains_entity(entity.id));
+    assert_eq!(planned.operations().len(), 9);
+    // An event-suppressed drop must not reserve an entity slot or dirty its
+    // chunk. The genuine surviving ops still define the footprint.
+    struct ReadOnly;
+    impl PreconditionVerifier for ReadOnly {
+        fn matches(&self, condition: &Precondition) -> bool {
+            matches!(condition,
+                Precondition::InventoryRevIs { player: PLAYER, expected: InventoryRev(1) } |
+                Precondition::ConnGenIs { player: PLAYER, expected: ConnGen(2) }
+            )
+        }
+    }
+    let validated = planned.approve(PreEventDecision::OverrideDrop(false)).expect("drop override")
+        .validate(&ReadOnly).expect("preimages");
+    let request = validated.reservation_request();
+    assert_eq!(request.neighbor_slots, 1);
+    assert_eq!(request.drop_slots, 0);
+    assert_eq!(validated.operations().len(), 8);
+    assert!(!validated.footprint().contains_chunk(drop_chunk));
+    assert!(validated.footprint().contains_player(PLAYER));
+    assert!(validated.footprint().contains_entity(entity.id));
+
+    // A live owner can report a resolved allocation/removal chunk separately
+    // from the plan. Preserve the full entity key in publication hints.
+    let resolved_chunk = BlockPos { x: 81, y: 64, z: 97 }.chunk_pos();
+    let mut actual = ActualCommitWork::default();
+    actual.record_entity_change(entity, resolved_chunk);
+    assert!(actual.footprint.contains_entity(entity.id));
+    assert!(actual.footprint.contains_chunk(resolved_chunk));
+    assert!(actual.dirty_chunks.contains(&resolved_chunk));
+    assert_eq!(actual.packet_hints, vec![PublishHint::Entity(entity)]);
+}

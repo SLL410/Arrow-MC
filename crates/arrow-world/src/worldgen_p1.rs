@@ -532,15 +532,15 @@ pub fn prepare_template_geometry(
             continue;
         }
         if mode != TemplateGeometryMode::Raw && original.name == "minecraft:structure_block" {
-            if let Some(nbt) = &b.block_entity {
-                if nbt.get_str("mode") == Some("DATA") {
-                    data_markers.push(PreparedTemplateBlock {
-                        position: transform.block(b.position)?,
-                        state: transform.state(&assets.transforms, raw)?,
-                        nbt: Some(nbt.clone()),
-                        original_index: index,
-                    });
-                }
+            if let Some(nbt) = &b.block_entity
+                && nbt.get_str("mode") == Some("DATA")
+            {
+                data_markers.push(PreparedTemplateBlock {
+                    position: transform.block(b.position)?,
+                    state: transform.state(&assets.transforms, raw)?,
+                    nbt: Some(nbt.clone()),
+                    original_index: index,
+                });
             }
             continue;
         }
@@ -847,14 +847,12 @@ impl ClippedTemplateGeometry {
                         .properties
                         .get("waterlogged")
                         .is_some_and(|v| v == "true");
-                if water {
-                    if let Some(v) = desc.properties.get_mut("waterlogged") {
-                        *v = "true".to_owned();
-                        state = assets.transforms.resolve_exact(&desc).ok_or_else(|| {
-                            fail("waterlogged block state not in official registry")
-                        })?;
-                        fluid_updates.insert(p);
-                    }
+                if water && let Some(v) = desc.properties.get_mut("waterlogged") {
+                    *v = "true".to_owned();
+                    state = assets.transforms.resolve_exact(&desc).ok_or_else(|| {
+                        fail("waterlogged block state not in official registry")
+                    })?;
+                    fluid_updates.insert(p);
                 }
             }
             chunk.set_block(x, p[1], z, state);
@@ -1894,16 +1892,22 @@ impl CanyonConfig {
 /// Actual carver shape geometries are common to Overworld and Nether.
 /// The source seed follows generateCarvers: world seed plus ordered
 /// biome carver ordinal, followed by setLargeFeatureSeed(source chunk).
+#[derive(Debug, Clone, Copy)]
+pub struct CarverSourceInput {
+    pub world_seed: i64,
+    pub ordinal: usize,
+    pub source: [i32; 2],
+    pub generation_min_y: i32,
+    pub generation_height: i32,
+}
+
 pub fn carve_configured_source(
     assets: &WorldgenAssets,
     name: &str,
-    world_seed: i64,
-    ordinal: usize,
-    source: [i32; 2],
-    generation_min_y: i32,
-    generation_height: i32,
+    input: CarverSourceInput,
     mask: &mut P1CarvingMask,
 ) -> AssetResult<bool> {
+    let CarverSourceInput { world_seed, ordinal, source, generation_min_y, generation_height } = input;
     require(
         generation_height > 0 && generation_height <= 4064,
         "invalid worldgen carver height",
@@ -1969,11 +1973,13 @@ pub(crate) fn generate_overworld_carving_mask(
                         carve_configured_source(
                             assets,
                             name,
-                            generator.seed(),
-                            ordinal,
-                            source,
-                            settings.min_y,
-                            settings.height,
+                            CarverSourceInput {
+                                world_seed: generator.seed(),
+                                ordinal,
+                                source,
+                                generation_min_y: settings.min_y,
+                                generation_height: settings.height,
+                            },
                             &mut mask,
                         )?;
                     }
@@ -2039,11 +2045,13 @@ fn concentric_ring_placements_near(
         .map(|(initial,search_seed)|resolve_concentric_ring_candidate(generator,initial,search_seed,&preferred)).collect()
 }
 
+type ConcentricRingCandidates = (Vec<([i32;2],i64)>, BTreeSet<String>);
+
 /// Independent candidate tasks receive a forked RNG seed before biome
 /// sampling. Keep their original slot order and every original RNG draw.
 fn concentric_ring_candidates(
     generator:&crate::worldgen::OverworldGenerator<'_>,set:&str,
-)->AssetResult<(Vec<([i32;2],i64)>,BTreeSet<String>)>{
+)->AssetResult<ConcentricRingCandidates>{
     let assets = generator.assets();
     let p = &assets
         .structure_sets
@@ -2536,10 +2544,10 @@ fn apply_rule_list(
         {
             continue;
         }
-        if let Some(pos) = rule.get("position_predicate") {
-            if !position_rule(pos, block.position, reference, &mut r)? {
-                continue;
-            }
+        if let Some(pos) = rule.get("position_predicate")
+            && !position_rule(pos, block.position, reference, &mut r)?
+        {
+            continue;
         }
         block.state = processor_block_state(assets, json_field(rule, "output_state")?)?;
         if let Some(modifier) = rule.get("block_entity_modifier") {
@@ -2605,10 +2613,10 @@ fn process_each_block(
             block,
         )?)),
         "minecraft:block_rot" => {
-            if let Some(holder) = p.get("rottable_blocks") {
-                if !block_holder_matches(assets, holder, block.state)? {
-                    return Ok(Some(block));
-                }
+            if let Some(holder) = p.get("rottable_blocks")
+                && !block_holder_matches(assets, holder, block.state)?
+            {
+                return Ok(Some(block));
             }
             let integrity = float_json(field(p, "integrity")?)?;
             require((0.0..=1.0).contains(&integrity),"block rot integrity outside codec")?;
@@ -2682,12 +2690,12 @@ fn project_gravity(region:&GeneratedStructureRegion,block:&mut PreparedTemplateB
     block.position[1]=narrow(i64::from(region.heightmap(kind,block.position[0],block.position[2])?)+i64::from(offset)+i64::from(original_y))?;
     Ok(())
 }
-fn raw_processed_template(
-    assets: &WorldgenAssets,
-    region: &GeneratedStructureRegion,
-    location: &str,
+type FullShapeRead<'a> = &'a dyn Fn([i32;3],u32)->AssetResult<bool>;
+
+struct RawTemplateInput<'a> {
+    location: &'a str,
     legacy: bool,
-    processors: &crate::worldgen::ProcessorBinding,
+    processors: &'a crate::worldgen::ProcessorBinding,
     projection: crate::worldgen::PoolProjection,
     transform: TemplateTransform,
     reference: [i32; 3],
@@ -2696,8 +2704,15 @@ fn raw_processed_template(
     seed: i64,
     keep_jigsaws: bool,
     command_clip: bool,
-    full_shape: Option<&dyn Fn([i32;3],u32)->AssetResult<bool>>,
+    full_shape: Option<FullShapeRead<'a>>,
+}
+
+fn raw_processed_template(
+    assets: &WorldgenAssets,
+    region: &GeneratedStructureRegion,
+    input: RawTemplateInput<'_>,
 ) -> AssetResult<ClippedTemplateGeometry> {
+    let RawTemplateInput { location, legacy, processors, projection, transform, reference, cx, cz, seed, keep_jigsaws, command_clip, full_shape } = input;
     let t = assets
         .templates
         .get(location)?;
@@ -2753,12 +2768,11 @@ fn raw_processed_template(
             .describe(raw)
             .ok_or_else(|| fail("unknown original state"))?
             .name;
-        if name == "minecraft:structure_block" && legacy {
-            if let Some(nbt) = &original.block_entity {
-                if nbt.get_str("mode") == Some("DATA") {
-                    geometry.data_markers.push(b.clone());
-                }
-            }
+        if name == "minecraft:structure_block" && legacy
+            && let Some(nbt) = &original.block_entity
+            && nbt.get_str("mode") == Some("DATA")
+        {
+            geometry.data_markers.push(b.clone());
         }
         b.state = if name == "minecraft:jigsaw" && !keep_jigsaws {
             if let Some(nbt) = &original.block_entity {
@@ -2785,7 +2799,7 @@ fn raw_processed_template(
                 "minecraft:lava_submerged_block"=>{
                     let old=region.state_at(current.position)?;
                     current.state=crate::worldgen_dims_structures::lava_submerged_state(assets,old,current.state,||{
-                        let read=full_shape.ok_or_else(||crate::worldgen_dims_structures::DimensionStructureError::Invalid("native outline-shape owner required for lava-submerged processor"))?;
+                        let read=full_shape.ok_or(crate::worldgen_dims_structures::DimensionStructureError::Invalid("native outline-shape owner required for lava-submerged processor"))?;
                         read(current.position,current.state).map_err(crate::worldgen_dims_structures::DimensionStructureError::from)
                     }).map_err(|e|fail(e.to_string()))?;
                     Some(current)
@@ -2840,6 +2854,17 @@ fn raw_processed_template(
     result.data_markers.retain(|b| clip.contains(b.position));
     Ok(result)
 }
+#[derive(Debug, Clone, Copy)]
+pub struct PoolElementPlacement {
+    pub transform: TemplateTransform,
+    pub reference: [i32; 3],
+    pub cx: i32,
+    pub cz: i32,
+    pub seed: i64,
+    pub keep_jigsaws: bool,
+    pub keep_liquids: bool,
+}
+
 /// Execute actual selected pool elements against owned generated chunk
 /// values, including four pinned list processor types and injected terrain
 /// projection. Each list child observes prior placed block values. Features
@@ -2850,15 +2875,10 @@ pub fn place_pool_element_in_generated_region(
     mut region: GeneratedStructureRegion,
     assets: &WorldgenAssets,
     element: &crate::worldgen::PoolElement,
-    transform: TemplateTransform,
-    reference: [i32; 3],
-    cx: i32,
-    cz: i32,
-    seed: i64,
+    placement: PoolElementPlacement,
     random: &mut TemplatePlacementRandom,
-    keep_jigsaws: bool,
-    keep_liquids: bool,
 ) -> AssetResult<GeneratedStructureRegion> {
+    let PoolElementPlacement { transform, reference, cx, cz, seed, keep_jigsaws, keep_liquids } = placement;
     struct Context<'a> {
         assets: &'a WorldgenAssets,
         transform: TemplateTransform,
@@ -2913,18 +2933,20 @@ pub fn place_pool_element_in_generated_region(
                 let mut clipped = raw_processed_template(
                     c.assets,
                     region,
-                    location,
-                    *legacy,
-                    processors,
-                    inherited.unwrap_or(*projection),
-                    c.transform,
-                    c.reference,
-                    c.cx,
-                    c.cz,
-                    c.seed,
-                    c.keep_jigsaws,
-                    false,
-                    None,
+                    RawTemplateInput {
+                        location,
+                        legacy: *legacy,
+                        processors,
+                        projection: inherited.unwrap_or(*projection),
+                        transform: c.transform,
+                        reference: c.reference,
+                        cx: c.cx,
+                        cz: c.cz,
+                        seed: c.seed,
+                        keep_jigsaws: c.keep_jigsaws,
+                        command_clip: false,
+                        full_shape: None,
+                    },
                 )?;
                 clipped.stamp_container_seeds(r);
                 for b in &clipped.blocks {
@@ -3457,12 +3479,11 @@ fn select_jigsaw_root(
     let shift = center_height - bounds.min[1] - root_ground;
     origin = add_pos(origin, [0, shift, 0])?;
     bounds = move_box(bounds, [0, shift, 0])?;
-    if padding_bottom != 0 || padding_top != 0 {
-        if bounds.min[1] < min_y + padding_bottom
-            || bounds.max_exclusive[1] > min_y + height - padding_top
-        {
-            return Ok(None);
-        }
+    if (padding_bottom != 0 || padding_top != 0)
+        && (bounds.min[1] < min_y + padding_bottom
+            || bounds.max_exclusive[1] > min_y + height - padding_top)
+    {
+        return Ok(None);
     }
     let generation_point = [center_x, center_height + anchor_offset[1], center_z];
     if let Some(valid)=valid{
@@ -3910,7 +3931,7 @@ pub enum NativeJigsawChunkStep {
     /// NBT is not stamped with a guessed loot seed: actual BE creation and
     /// RandomizableContainer acceptance determine that draw during native
     /// publication. Reconcile these writes/entities/markers in order first.
-    Template { overlay:GeometryOverlay, next_step:usize },
+    Template { overlay:Box<GeometryOverlay>, next_step:usize },
     /// Caller runs the actual configured feature using the genuine RNG and
     /// updates the preimage/RNG before next_step; do not skip it.
     Feature { intent:DeferredPoolFeature, next_step:usize },
@@ -3992,9 +4013,12 @@ impl NativeJigsawChunkPlan {
         let [cx,cz]=self.target;let chunk=region.chunk_at(narrow(i64::from(cx)*16)?,narrow(i64::from(cz)*16)?)?;
         match leaf{
             NativeJigsawLeaf::Template{legacy,location,processors,projection,transform}=>{
-                let clipped=raw_processed_template(assets,region,location,*legacy,processors,*projection,*transform,self.reference,cx,cz,self.seed,false,true,full_shape)?;
+                let clipped=raw_processed_template(assets,region,RawTemplateInput{
+                    location,legacy:*legacy,processors,projection:*projection,transform:*transform,
+                    reference:self.reference,cx,cz,seed:self.seed,keep_jigsaws:false,command_clip:true,full_shape,
+                })?;
                 let overlay=clipped.overlay_geometry_only(assets,chunk.clone(),self.keep_liquids)?;
-                Ok(Some(NativeJigsawChunkStep::Template{overlay,next_step:step+1}))
+                Ok(Some(NativeJigsawChunkStep::Template{overlay:Box::new(overlay),next_step:step+1}))
             }
             NativeJigsawLeaf::Feature{feature,transform}=>{
                 require(assets.registries.get("placed_feature").is_some_and(|entries|entries.contains_key(feature)),"unknown native placed feature")?;
@@ -4071,7 +4095,7 @@ fn admits_overworld_structure_start(
                 })
             };
             let point=dims::RuinedPortalStart::selected_generation_point(
-                assets,id,seed,cx,cz,crate::types::MIN_Y,crate::types::MAX_Y_EXCLUSIVE,
+                assets,id,dims::RuinedPortalSelection{seed,chunk:[cx,cz],min_y:crate::types::MIN_Y,max_y_exclusive:crate::types::MAX_Y_EXCLUSIVE},
                 |map,x,z|{
                     let mut cache=portal_columns.borrow_mut();
                     if let std::collections::btree_map::Entry::Vacant(e)=cache.entry([x,z]){
@@ -4169,15 +4193,16 @@ fn search_structure_ring<T>(ring:i64,mut visit:impl FnMut(i64,i64)->AssetResult<
     Ok(None)
 }
 fn placement_locate_offset(placement:&crate::worldgen::StructurePlacement)->AssetResult<[i32;3]>{
-    if let crate::worldgen::StructurePlacement::RandomSpread{extras,..}=placement{
-        if let Some(v)=extras.get("locate_offset"){
-            let a=v.as_array().ok_or_else(||fail("invalid structure locate offset"))?;
-            require(a.len()==3,"invalid structure locate offset length")?;
-            return Ok([int_json(&a[0])?,int_json(&a[1])?,int_json(&a[2])?]);
-        }
+    if let crate::worldgen::StructurePlacement::RandomSpread{extras,..}=placement
+        && let Some(v)=extras.get("locate_offset"){
+        let a=v.as_array().ok_or_else(||fail("invalid structure locate offset"))?;
+        require(a.len()==3,"invalid structure locate offset length")?;
+        return Ok([int_json(&a[0])?,int_json(&a[1])?,int_json(&a[2])?]);
     }
     Ok([0;3])
 }
+
+type LocateOverworldMembers<'a> = (Vec<(&'a String,&'a crate::worldgen::StructureSet)>, BTreeMap<String,BTreeSet<String>>);
 
 /// Resolve the requested official placement sets and their members eligible
 /// for this generator's Overworld biome source, without compiling noise,
@@ -4185,7 +4210,7 @@ fn placement_locate_offset(placement:&crate::worldgen::StructurePlacement)->Asse
 /// synchronous preflight and the actual search use this same authority.
 fn locate_overworld_members<'a>(
     assets:&'a WorldgenAssets,structure:&str,
-)->AssetResult<(Vec<(&'a String,&'a crate::worldgen::StructureSet)>,BTreeMap<String,BTreeSet<String>>)>{
+)->AssetResult<LocateOverworldMembers<'a>>{
     require(assets.structures.contains_key(structure),&format!("There is no structure with type \"{structure}\""))?;
     let possible:BTreeSet<_>=assets.biome_parameters.iter().map(|p|p.biome.as_str()).collect();
     let mut valid_members=BTreeMap::new();
@@ -4302,7 +4327,7 @@ fn locate_overworld_structure_position_in_range(
                     for r in concentric_ring_placements_near(generator,set_id,Some(wanted))?{
                         let p=[narrow(i64::from(r.chosen_chunk[0])*16+8)?,32,narrow(i64::from(r.chosen_chunk[1])*16+8)?];
                         let d=dist(p);
-                        if d<ring_dist{if let Some(hit)=visit(set_id,set,r.chosen_chunk)?{ring_best=Some(hit);ring_dist=d;}}
+                        if d<ring_dist && let Some(hit)=visit(set_id,set,r.chosen_chunk)?{ring_best=Some(hit);ring_dist=d;}
                     }
                 }else{
                     // No radius cutoff. Resolve every candidate that can
@@ -4320,12 +4345,12 @@ fn locate_overworld_structure_position_in_range(
                         let r=resolve_concentric_ring_candidate(generator,initial,seed,&preferred)?;
                         let p=[narrow(i64::from(r.chosen_chunk[0])*16+8)?,32,narrow(i64::from(r.chosen_chunk[1])*16+8)?];
                         let d=dist(p);
-                        if (d,slot)<(ring_dist,best_slot){if let Some(hit)=visit(set_id,set,r.chosen_chunk)?{
+                        if (d,slot)<(ring_dist,best_slot) && let Some(hit)=visit(set_id,set,r.chosen_chunk)?{
                             ring_best=Some(hit);ring_dist=d;best_slot=slot;
-                        }}
+                        }
                     }
                 }
-                if let Some(hit)=ring_best{if best.is_none_or(|p|dist(hit)<dist(p)){best=Some(hit);}}
+                if let Some(hit)=ring_best && best.is_none_or(|p|dist(hit)<dist(p)){best=Some(hit);}
             }
             StructurePlacement::RandomSpread{spacing,..}=>{
                 let step=i64::from(*spacing);
@@ -4481,14 +4506,16 @@ impl JigsawChunkPlan {
                 region,
                 assets,
                 &p.element,
-                p.transform,
-                c.reference_point,
-                self.target[0],
-                self.target[1],
-                self.seed,
+                PoolElementPlacement {
+                    transform: p.transform,
+                    reference: c.reference_point,
+                    cx: self.target[0],
+                    cz: self.target[1],
+                    seed: self.seed,
+                    keep_jigsaws: false,
+                    keep_liquids: start.keep_liquids,
+                },
                 random,
-                false,
-                start.keep_liquids,
             )?;
             if !region.deferred_features.is_empty() {
                 let next = self
@@ -5709,14 +5736,16 @@ mod tests {
                 region,
                 assets,
                 &missing_element,
-                origin_transform,
-                [0, 64, 0],
-                0,
-                0,
-                12345,
+                PoolElementPlacement {
+                    transform: origin_transform,
+                    reference: [0, 64, 0],
+                    cx: 0,
+                    cz: 0,
+                    seed: 12345,
+                    keep_jigsaws: false,
+                    keep_liquids: true,
+                },
                 &mut rng,
-                false,
-                true,
             )
             .is_err()
         );
@@ -5765,14 +5794,16 @@ mod tests {
                 region_for_inline,
                 assets,
                 &unknown_inline_proc_element,
-                origin_transform,
-                [0, 64, 0],
-                0,
-                0,
-                12345,
+                PoolElementPlacement {
+                    transform: origin_transform,
+                    reference: [0, 64, 0],
+                    cx: 0,
+                    cz: 0,
+                    seed: 12345,
+                    keep_jigsaws: false,
+                    keep_liquids: true,
+                },
                 &mut rng,
-                false,
-                true,
             )
             .is_err()
         );
@@ -5792,14 +5823,16 @@ mod tests {
                 region_for_ref,
                 assets,
                 &missing_proc_ref_element,
-                origin_transform,
-                [0, 64, 0],
-                0,
-                0,
-                12345,
+                PoolElementPlacement {
+                    transform: origin_transform,
+                    reference: [0, 64, 0],
+                    cx: 0,
+                    cz: 0,
+                    seed: 12345,
+                    keep_jigsaws: false,
+                    keep_liquids: true,
+                },
                 &mut rng,
-                false,
-                true,
             )
             .is_err()
         );
@@ -5815,11 +5848,13 @@ mod tests {
             carve_configured_source(
                 assets,
                 "minecraft:nonexistent_carver",
-                12345,
-                0,
-                [0, 0],
-                -64,
-                384,
+                CarverSourceInput {
+                    world_seed: 12345,
+                    ordinal: 0,
+                    source: [0, 0],
+                    generation_min_y: -64,
+                    generation_height: 384,
+                },
                 &mut mask,
             )
             .is_err()
@@ -6150,7 +6185,7 @@ mod tests {
         let center=[(min[0]+max[0])/2,(min[2]+max[2])/2];let target=[center[0].div_euclid(16),center[1].div_euclid(16)];
         let mut region=GeneratedStructureRegion::default();for x in target[0]-1..=target[0]+1{for z in target[1]-1..=target[1]+1{region.chunks.insert([x,z],generator.generate_chunk(x,z).unwrap());}}
         let mut r=crate::worldgen::WorldgenRandom::legacy(12345);
-        let writes=plan.rasterize_piece_chunk(assets,portal,target[0],target[1],crate::types::MIN_Y,crate::types::WORLD_HEIGHT as i32,|p|{
+        let writes=plan.rasterize_piece_chunk(assets,portal,crate::worldgen_large_structures::LargeRasterChunk{chunk_x:target[0],chunk_z:target[1],min_y:crate::types::MIN_Y,height:crate::types::WORLD_HEIGHT as i32},|p|{
             let state=region.state_at(p)?;let facts=crate::block_props::official_block_physics_26_3(state).ok_or_else(||fail("missing pinned terrain state"))?;
             Ok(crate::worldgen_large_structures::LargeTerrainBlock{state_id:state,liquid:facts.is_liquid(),biome:None,ocean_floor_wg:None})
         },|req|crate::worldgen_large_structures::draw_legacy_random(&mut r,req)).unwrap();

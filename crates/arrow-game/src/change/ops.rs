@@ -1,0 +1,250 @@
+use crate::item::{ItemStack, SlotIndex};
+use crate::types::{
+    BlockEntityGen, BlockPos, BlockStateId, ChunkPos, ConnGen, EntityKey, Footprint,
+    GameMode, InventoryRev, MobEffectId, PlayerId, Rotation, Vec3d,
+};
+use std::collections::BTreeSet;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MutationCause {
+    PlayerAction,
+    Command,
+    Tick,
+    Sdk,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Precondition {
+    BlockStateIs { pos: BlockPos, expected: BlockStateId },
+    BlockEntityGenIs { pos: BlockPos, expected: BlockEntityGen },
+    InventoryRevIs { player: PlayerId, expected: InventoryRev },
+    ToolEpochIs { player: PlayerId, slot: SlotIndex, expected: u64 },
+    ConnGenIs { player: PlayerId, expected: ConnGen },
+    EntityAlive { entity: EntityKey },
+    DropStackIs { entity: EntityKey, expected: ItemStack },
+    MiningSessionIs { player: PlayerId, expected_epoch: u64 },
+    PlayerAbilitiesAre { player: PlayerId, mode: GameMode, allow_flight: bool },
+}
+
+impl Precondition {
+    pub(super) fn record(&self, footprint: &mut Footprint) {
+        match self {
+            Self::BlockStateIs { pos, .. } | Self::BlockEntityGenIs { pos, .. } => footprint.record_block(*pos),
+            Self::InventoryRevIs { player, .. } | Self::ToolEpochIs { player, .. }
+            | Self::ConnGenIs { player, .. } | Self::MiningSessionIs { player, .. }
+            | Self::PlayerAbilitiesAre { player, .. } => footprint.record_player(*player),
+            Self::EntityAlive { entity } | Self::DropStackIs { entity, .. } => footprint.record_entity(entity.id),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum StateOp {
+    SetBlock { pos: BlockPos, state: BlockStateId },
+    SetPlayerSlot { player: PlayerId, slot: SlotIndex, item: Option<ItemStack> },
+    DamagePlayerHeldTool { player: PlayerId, delta: u32, max_damage: u32 },
+    GivePlayerItem { player: PlayerId, item: ItemStack, max_stack: u16 },
+    ClearPlayerInventory { player: PlayerId },
+    SpawnItemDrop {
+        position: Vec3d, velocity: Vec3d, item: ItemStack, pickup_delay_ticks: u32,
+    },
+    DespawnEntity { entity: EntityKey },
+    SetPlayerPosition {
+        player: PlayerId, position: Vec3d, rotation: Rotation, on_ground: Option<bool>,
+    },
+    SetPlayerGameMode { player: PlayerId, mode: GameMode },
+    SetPlayerFlight { player: PlayerId, allow_flight: bool, flying: bool },
+    ApplyMobEffect { player: PlayerId, effect: MobEffectId, amplifier: u8, duration_ticks: u32 },
+    RemoveMobEffect { player: PlayerId, effect: Option<MobEffectId> },
+    SetDropStack { entity: EntityKey, item: ItemStack, pickup_delay_ticks: Option<u16>, age_ticks: Option<u32> },
+    BeginMining {
+        player: PlayerId, target: BlockPos, expected_state: BlockStateId, start_tick: u64,
+        held_slot: SlotIndex, tool_epoch: u64, progress: f32,
+    },
+    UpdateMiningProgress { player: PlayerId, progress: f32, delayed: bool },
+    ClearMining { player: PlayerId },
+}
+
+impl StateOp {
+    /// Check an actual requested write against the declared write footprint.
+    /// Backends can use the same check before applying each staged operation.
+    /// Newly allocated entity IDs and old drop chunks need live-owner checks.
+    pub fn fits_footprint(&self, footprint: &Footprint) -> bool {
+        match self {
+            Self::SetBlock { pos, .. } => {
+                footprint.contains_block(*pos) && footprint.contains_chunk(pos.chunk_pos())
+            }
+            Self::SetPlayerSlot { player, .. } | Self::DamagePlayerHeldTool { player, .. }
+            | Self::GivePlayerItem { player, .. } | Self::ClearPlayerInventory { player }
+            | Self::SetPlayerPosition { player, .. } | Self::SetPlayerGameMode { player, .. }
+            | Self::SetPlayerFlight { player, .. } | Self::ApplyMobEffect { player, .. }
+            | Self::RemoveMobEffect { player, .. } => footprint.contains_player(*player),
+            Self::SpawnItemDrop { position, .. } => {
+                chunk_at(*position).is_ok_and(|chunk| footprint.contains_chunk(chunk))
+            }
+            Self::DespawnEntity { entity } | Self::SetDropStack { entity, .. } => {
+                footprint.contains_entity(entity.id)
+            }
+            Self::BeginMining { player, target, .. } => {
+                footprint.contains_player(*player) && footprint.contains_block(*target)
+                    && footprint.contains_chunk(target.chunk_pos())
+            }
+            Self::UpdateMiningProgress { player, .. } | Self::ClearMining { player } => footprint.contains_player(*player),
+        }
+    }
+    pub(super) fn record(&self, footprint: &mut Footprint, work: &mut PostCommitWork, neighbor_sources: &mut BTreeSet<BlockPos>) -> Result<(), Reject> {
+        match self {
+            Self::SetBlock { pos, .. } => {
+                footprint.record_block(*pos);
+                work.dirty_chunks.insert(pos.chunk_pos());
+                // One queue job per changed source; the executor expands its neighbors.
+                if neighbor_sources.insert(*pos) {
+                    work.neighbor_updates.push(*pos);
+                }
+                work.packet_hints.push(PublishHint::Resync(ResyncHint::Block(*pos)));
+            }
+            Self::SetPlayerSlot { player, .. } | Self::DamagePlayerHeldTool { player, .. }
+            | Self::GivePlayerItem { player, .. } | Self::ClearPlayerInventory { player } => {
+                footprint.record_player(*player);
+                work.dirty_players.insert(*player);
+                work.packet_hints.push(PublishHint::Resync(ResyncHint::PlayerInventory(*player)));
+            }
+            Self::SpawnItemDrop { position, velocity, item, .. } => {
+                let chunk = chunk_at(*position)?;
+                if !velocity.is_finite() || item.count == 0 {
+                    return Err(Reject::new(RejectCode::InvalidInput, "invalid drop velocity or empty stack", None));
+                }
+                footprint.record_chunk(chunk);
+                work.dirty_chunks.insert(chunk);
+                work.packet_hints.push(PublishHint::Chunk(chunk));
+            }
+            Self::DespawnEntity { entity } => {
+                footprint.record_entity(entity.id);
+                work.packet_hints.push(PublishHint::Entity(*entity));
+                // Its owner resolves and marks the actual old chunk from the live entity.
+            }
+            Self::SetPlayerPosition { player, position, rotation, .. } => {
+                if !position.is_finite() || !rotation.yaw.is_finite() || !rotation.pitch.is_finite() {
+                    return Err(Reject::new(RejectCode::InvalidInput, "non-finite movement", Some(ResyncHint::PlayerPosition(*player))));
+                }
+                footprint.record_player(*player);
+                work.dirty_players.insert(*player);
+                work.packet_hints.push(PublishHint::Resync(ResyncHint::PlayerPosition(*player)));
+            }
+            Self::SetPlayerGameMode { player, .. } | Self::SetPlayerFlight { player, .. } => {
+                footprint.record_player(*player);
+                work.dirty_players.insert(*player);
+                work.packet_hints.push(PublishHint::Resync(ResyncHint::PlayerAbilities(*player)));
+            }
+            Self::ApplyMobEffect { player, .. } | Self::RemoveMobEffect { player, .. } => {
+                footprint.record_player(*player);
+                work.dirty_players.insert(*player);
+                // Effect packets are feature-provided publish hints, not ability packets.
+            }
+            Self::SetDropStack { entity, item, .. } => {
+                if item.count == 0 {
+                    return Err(Reject::new(RejectCode::InvalidInput, "empty drop must be despawned", None));
+                }
+                footprint.record_entity(entity.id);
+                work.packet_hints.push(PublishHint::Entity(*entity));
+            }
+            Self::BeginMining { player, target, progress, .. } => {
+                check_progress(*progress)?;
+                footprint.record_player(*player);
+                footprint.record_block(*target);
+                // Mining session state is transient; no player save dirty mark.
+            }
+            Self::UpdateMiningProgress { player, progress, .. } => {
+                check_progress(*progress)?;
+                footprint.record_player(*player);
+            }
+            Self::ClearMining { player } => footprint.record_player(*player),
+        }
+        Ok(())
+    }
+}
+
+fn check_progress(progress: f32) -> Result<(), Reject> {
+    if !progress.is_finite() || progress < 0.0 {
+        return Err(Reject::new(RejectCode::InvalidInput, "invalid mining progress", None));
+    }
+    Ok(())
+}
+
+fn chunk_at(position: Vec3d) -> Result<ChunkPos, Reject> {
+    let x = position.x.floor();
+    let z = position.z.floor();
+    if !position.is_finite() || x < f64::from(i32::MIN) || x > f64::from(i32::MAX)
+        || z < f64::from(i32::MIN) || z > f64::from(i32::MAX) {
+        return Err(Reject::new(RejectCode::InvalidInput, "drop location outside coordinate range", None));
+    }
+    Ok(BlockPos { x: x as i32, y: 0, z: z as i32 }.chunk_pos())
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ResyncHint {
+    Block(BlockPos),
+    PlayerInventory(PlayerId),
+    PlayerPosition(PlayerId),
+    PlayerAbilities(PlayerId),
+    Batch(Vec<ResyncHint>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RejectCode {
+    InvalidInput,
+    Cancelled,
+    StalePrecondition,
+    ReservationFailed,
+    BackendRejected,
+    RuleViolation,
+    PermissionDenied,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Reject {
+    pub code: RejectCode,
+    pub message: String,
+    pub resync: Option<ResyncHint>,
+}
+
+impl Reject {
+    pub fn new(code: RejectCode, message: impl Into<String>, resync: Option<ResyncHint>) -> Self {
+        Self { code, message: message.into(), resync }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PreEventSpec {
+    pub name: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PreEventDecision {
+    Continue,
+    Cancel,
+    OverrideDrop(bool),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PostEventSpec {
+    pub name: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum PublishHint {
+    Resync(ResyncHint),
+    Entity(EntityKey),
+    Chunk(ChunkPos),
+}
+
+/// Four independently reconciled channels: neighbors, dirty marks, current-state
+/// packets and at-most-once post events. A dirty chunk and player are the same channel.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct PostCommitWork {
+    pub neighbor_updates: Vec<BlockPos>,
+    pub dirty_chunks: BTreeSet<ChunkPos>,
+    pub dirty_players: BTreeSet<PlayerId>,
+    pub packet_hints: Vec<PublishHint>,
+    pub post_events: Vec<PostEventSpec>,
+}

@@ -1,0 +1,5 @@
+{
+  "schema": "arrow-v5-claims/v1",
+  "note": "Coordinator-managed obligation claim table; verified_dev counts require real passing cargo test logs.",
+  "claims": []
+}

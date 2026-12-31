@@ -35,16 +35,28 @@ R4_IO_RE = re.compile(
 UNSAFE_RE = re.compile(r"\bunsafe\b")
 
 
+def _is_ident_char(ch: str) -> bool:
+    return ch.isalnum() or ch == "_"
+
+
 def strip_comments_and_strings(src: str) -> str:
-    # Remove line/block comments and string literals conservatively for regex scanning
-    out = []
+    """Strip Rust line/block comments, normal/byte/raw strings, and char literals.
+
+    Preserves newlines and Rust lifetimes (`'a`, `'static`, `'_`) while neutralizing
+    comments and literal contents (`r#"..."#`, `'"'`, `'\\''`, etc.) so regex and
+    brace/item scanners cannot be confused by tokens inside literals.
+    """
+    out: list[str] = []
     i, n = 0, len(src)
     while i < n:
         ch = src[i]
+        # Line comment
         if ch == "/" and i + 1 < n and src[i + 1] == "/":
             while i < n and src[i] != "\n":
                 i += 1
-        elif ch == "/" and i + 1 < n and src[i + 1] == "*":
+            continue
+        # Nested block comment
+        if ch == "/" and i + 1 < n and src[i + 1] == "*":
             i += 2
             depth = 1
             while i + 1 < n and depth > 0:
@@ -55,12 +67,43 @@ def strip_comments_and_strings(src: str) -> str:
                     depth -= 1
                     i += 2
                 else:
+                    if src[i] == "\n":
+                        out.append("\n")
                     i += 1
-        elif ch == '"':
+            continue
+        # Raw string / raw byte string / raw C-string: r"...", r#"..."#, br#"..."#, cr#"..."#
+        raw_prefix = 0
+        if (i == 0 or not _is_ident_char(src[i - 1])):
+            if ch == "r":
+                raw_prefix = 1
+            elif ch in ("b", "c") and i + 1 < n and src[i + 1] == "r":
+                raw_prefix = 2
+        if raw_prefix:
+            j = i + raw_prefix
+            hashes = 0
+            while j < n and src[j] == "#":
+                hashes += 1
+                j += 1
+            if j < n and src[j] == '"':
+                out.append('""')
+                i = j + 1
+                close_seq = '"' + ("#" * hashes)
+                while i < n:
+                    if src.startswith(close_seq, i):
+                        i += len(close_seq)
+                        break
+                    if src[i] == "\n":
+                        out.append("\n")
+                    i += 1
+                continue
+        # Normal / byte / C string literal
+        if ch == '"':
             out.append('"')
             i += 1
             while i < n:
                 if src[i] == "\\" and i + 1 < n:
+                    if src[i + 1] == "\n":
+                        out.append("\n")
                     i += 2
                 elif src[i] == '"':
                     out.append('"')
@@ -70,9 +113,26 @@ def strip_comments_and_strings(src: str) -> str:
                     if src[i] == "\n":
                         out.append("\n")
                     i += 1
-        else:
-            out.append(ch)
-            i += 1
+            continue
+        # Char / byte-char literal ('a', '"', '\'', '\x7f', '\u{...}') — NOT lifetimes ('a, 'static)
+        if ch == "'":
+            if i + 2 < n and src[i + 1] == "\\":
+                # Escaped char literal: find closing `'` on same line
+                j = i + 2
+                if j < n:
+                    j += 1  # consume escaped char (handles '\'' and '\\')
+                while j < n and src[j] not in ("'", "\n"):
+                    j += 1
+                if j < n and src[j] == "'":
+                    out.append("' '")
+                    i = j + 1
+                    continue
+            elif i + 2 < n and src[i + 1] not in ("'", "\n", "\r") and src[i + 2] == "'":
+                out.append("' '")
+                i += 3
+                continue
+        out.append(ch)
+        i += 1
     return "".join(out)
 
 
@@ -228,8 +288,17 @@ def check_v5_sources(root: pathlib.Path, errors: list[str], warnings: list[str])
 
             elif crate == "crates/arrow-engine":
                 is_boundary = rel.startswith(r2_allow_dirs)
+                is_feature_prod = (
+                    rel.startswith("crates/arrow-engine/src/features/")
+                    and rs.name != "tests.rs"
+                    and "/tests/" not in rel
+                )
                 if R7_TYPES_RE.search(clean_prod):
                     errors.append(f"R7 violation: non-deterministic HashMap/HashSet/ThreadRng in {rel}")
+                if is_feature_prod and R4_IO_RE.search(clean_prod):
+                    errors.append(
+                        f"R4/R9 violation: filesystem/net/thread/clock/env usage in feature module {rel}"
+                    )
                 if not is_boundary:
                     if R2_TYPES_RE.search(clean_prod):
                         errors.append(f"R2 violation: lock/interior-mutability/atomic outside net/persist/sdk in {rel}")

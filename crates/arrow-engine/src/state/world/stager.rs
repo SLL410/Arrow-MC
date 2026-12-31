@@ -42,6 +42,10 @@ impl<'a> ChunkTickStager<'a> {
         Err(error)
     }
 
+    pub fn is_loaded(&self, chunk: ChunkPos) -> bool {
+        self.world.chunks.contains_key(&chunk)
+    }
+
     pub fn set_block(&mut self, pos: BlockPos, state: BlockStateId) -> Result<(), WorldError> {
         if let Some(error) = self.failure {
             return Err(error);

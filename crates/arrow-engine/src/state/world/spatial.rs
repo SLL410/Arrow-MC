@@ -1,7 +1,7 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
-use arrow_game::types::{EntityKey, PlayerId, Vec3d};
+use arrow_game::types::{ChunkPos, EntityKey, PlayerId, Vec3d};
 
 const CELL_SIZE: f64 = 16.0;
 type BucketKey = (i32, i32);
@@ -161,6 +161,33 @@ impl SpatialCellGrid {
             }
         }
         Ok(staged)
+    }
+
+    /// Exact horizontal chunk-view membership, independent of player height.
+    /// Grid cells are the same 16x16 chunks used by the wire view. Visit
+    /// only populated columns/buckets in the closed Chebyshev square.
+    pub fn query_chunk_square(&self, center: ChunkPos, distance: u8) -> SpatialQuery {
+        let distance = i32::from(distance);
+        let min_x = center.x.saturating_sub(distance);
+        let max_x = center.x.saturating_add(distance);
+        let min_z = center.z.saturating_sub(distance);
+        let max_z = center.z.saturating_add(distance);
+        let mut result = SpatialQuery::default();
+        let mut next_x = min_x;
+        while next_x <= max_x {
+            let Some((&(x, _), _)) = self.cells.range((next_x, i32::MIN)..=(max_x, i32::MAX)).next() else {
+                break;
+            };
+            for (_, bucket) in self.cells.range((x, min_z)..=(x, max_z)) {
+                result.visited_buckets += 1;
+                result.examined_entries += bucket.len();
+                result.entries.extend(bucket.iter().copied());
+            }
+            let Some(after) = x.checked_add(1) else { break; };
+            next_x = after;
+        }
+        radix_order(&mut result.entries);
+        result
     }
 
     /// Exact three-dimensional distance. Only relevant horizontal buckets are

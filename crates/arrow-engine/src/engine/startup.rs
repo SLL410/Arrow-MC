@@ -108,7 +108,7 @@ pub(super) async fn prepare_startup_world(
         .map_err(StartupError::World)?;
 
     let mut chunk_save_generations = BTreeMap::new();
-    for record in persist.list_chunk_deltas()? {
+    for mut record in persist.list_chunk_deltas()? {
         if record.save_gen.0 == u64::MAX {
             return Err(StartupError::ChunkSaveGenExhausted(record.chunk));
         }
@@ -121,6 +121,24 @@ pub(super) async fn prepare_startup_world(
                 chunk: record.chunk,
                 state,
             });
+        }
+        if record.blocks.keys().any(|local| local.section_block_index().is_none()) {
+            return Err(StartupError::World(WorldError::InvalidBlockPosition));
+        }
+        // Unknown IDs above are still fatal registry/asset mismatches.
+        // Known states requiring a BE owner are outside N2. Quarantine
+        // only those entries, preserving every other durable overlay.
+        let before = record.blocks.len();
+        record.blocks.retain(|local, state| {
+            let supported = arrow_world::mutable::block_entity_type_for_state(state.0).is_none();
+            if !supported {
+                tracing::warn!(chunk = ?record.chunk, ?local, ?state, "quarantined unsupported N2 persisted block entity state");
+            }
+            supported
+        });
+        let quarantined = before - record.blocks.len();
+        if quarantined != 0 {
+            tracing::warn!(chunk = ?record.chunk, quarantined, "quarantined persisted block entries");
         }
         world
             .apply_chunk_delta(&record)
@@ -226,10 +244,14 @@ struct CachedChunkFrame {
 pub(super) struct InitialChunkFrames {
     compression: Option<usize>,
     frames: BTreeMap<ChunkPos, CachedChunkFrame>,
+    // A failed exact stamp is quarantined until the actual terrain changes.
+    // Unchanged corrupt targets cannot repeatedly consume the job budget.
+    isolated: BTreeMap<ChunkPos, LightRevisionStamp>,
+    startup_isolations: u64,
 }
 
 impl InitialChunkFrames {
-    fn build(
+    pub(super) fn build(
         official: &OfficialData,
         world: &mut WorldState,
         compression: Option<usize>,
@@ -240,7 +262,7 @@ impl InitialChunkFrames {
         if catalog.is_empty() {
             return Err(StartupError::ChunkWire("authoritative loaded chunk catalog is empty".into()));
         }
-        let mut cache = Self { compression, frames: BTreeMap::new() };
+        let mut cache = Self { compression, frames: BTreeMap::new(), isolated: BTreeMap::new(), startup_isolations: 0 };
         // Only actual available tickets are queued before binding. Unqueued
         // loaded targets have no cache entry and are retried by the ordinary
         // tick request path. A large catalog is not a boot failure.
@@ -268,9 +290,12 @@ impl InitialChunkFrames {
                 && failure.is_none() { failure = Some(error); }
         }
         if let Some(error) = failure { return Err(error); }
+        cache.startup_isolations = completion.isolated_chunks.len() as u64;
         Ok(cache)
     }
 
+
+    pub(super) fn take_startup_isolations(&mut self) -> u64 { std::mem::take(&mut self.startup_isolations) }
 
     pub(super) fn frame_if_current(
         &self, world: &WorldState, pos: ChunkPos, compression: Option<usize>,
@@ -405,7 +430,12 @@ pub(super) fn abort_prepared_start(
 }
 
 
-type BakeResult = Result<(CachedChunkFrame, LightResult), StartupError>;
+enum BakeFailure {
+    Encode(String),
+    Invariant(StartupError),
+}
+
+type BakeResult = Result<(CachedChunkFrame, LightResult), BakeFailure>;
 
 struct BakeCompletion {
     results: Vec<(BackgroundJob, BakeResult)>,
@@ -417,6 +447,7 @@ struct BakeCompletion {
 pub(super) struct WorldWireCompletion {
     pub(super) updated: Vec<ChunkPos>,
     pub(super) completed_lighting: u64,
+    pub(super) isolated_chunks: Vec<ChunkPos>,
 }
 
 /// One bounded batch in the common background pool. Each target owns its
@@ -447,7 +478,8 @@ impl WorldWireQueue {
         // Only compare cheap revision stamps, not section/block data. A
         // change invalidates exactly the changed chunk and its 3x3 viewers.
         let dirty = world.loaded_chunk_positions().into_iter()
-            .filter(|&pos| cache.frame_if_current(world, pos, compression).is_none())
+            .filter(|&pos| cache.frame_if_current(world, pos, compression).is_none()
+                && !cache.isolated.get(&pos).is_some_and(|&stamp| world.light_stamp(pos) == Some(stamp)))
             .collect::<Vec<_>>();
         if dirty.is_empty() { return Ok(()); }
         let biome_registry = official_biomes(official)?;
@@ -497,6 +529,7 @@ impl WorldWireQueue {
         }
         if let Some(error) = failure { return Err(error); }
         cache.frames.retain(|&pos, _| world.chunk(pos).is_some());
+        cache.isolated.retain(|&pos, _| world.chunk(pos).is_some());
         Ok(completion)
     }
 }
@@ -518,8 +551,21 @@ fn adopt_bake(
     let (frame, light) = match result {
         Ok(result) => result,
         Err(error) => {
+            let stamp = job.ticket().light_stamp();
             world.abort_background(job).map_err(|_| StartupError::ChunkWire("misrouted failed lighting job".into()))?;
-            return Err(error);
+            match error {
+                BakeFailure::Invariant(error) => return Err(error),
+                BakeFailure::Encode(error) => {
+                    let stamp = stamp.ok_or_else(|| StartupError::ChunkWire("failed lighting job has no stamp".into()))?;
+                    if world.light_stamp(pos) == Some(stamp) {
+                        cache.frames.remove(&pos);
+                        cache.isolated.insert(pos, stamp);
+                    }
+                    completion.isolated_chunks.push(pos);
+                    tracing::warn!(?pos, %error, "isolated chunk wire encode failure");
+                    return Ok(());
+                }
+            }
         }
     };
     match world.finish_lighting(job, light)
@@ -528,6 +574,7 @@ fn adopt_bake(
             completion.completed_lighting = completion.completed_lighting.checked_add(1)
                 .ok_or_else(|| StartupError::ChunkWire("accepted lighting count overflow".into()))?;
             if world.light_stamp(pos) == Some(frame.stamp) {
+                cache.isolated.remove(&pos);
                 cache.frames.insert(pos, frame);
                 completion.updated.push(pos);
             }
@@ -543,27 +590,27 @@ fn bake_job(
 ) -> BakeResult {
     let target = job.ticket().chunk();
     let stamp = job.ticket().light_stamp().ok_or_else(||
-        StartupError::ChunkWire("lighting ticket has no 3x3 stamp".into()))?;
+        BakeFailure::Invariant(StartupError::ChunkWire("lighting ticket has no 3x3 stamp".into())))?;
     let mut input = BTreeMap::new();
     for (pos, snapshot) in job.snapshots() {
         let biome = snapshot.uniform_biome_registry_id()
             .and_then(|value| i32::try_from(value).ok())
-            .ok_or_else(|| StartupError::ChunkWire("actual encoded chunk biome missing".into()))?;
+            .ok_or_else(|| BakeFailure::Encode(format!("chunk {pos:?} actual encoded biome missing")))?;
         let mut sections = Vec::with_capacity(snapshot.section_count());
         for index in 0..snapshot.section_count() {
-            let section = snapshot.section(index).ok_or_else(|| StartupError::ChunkWire("actual snapshot section missing".into()))?;
+            let section = snapshot.section(index).ok_or_else(|| BakeFailure::Invariant(StartupError::ChunkWire("actual snapshot section missing".into())))?;
             sections.push(section.blocks().map(|state| state.0));
         }
         if input.insert((pos.x, pos.z), V5ChunkSnapshot {
             sections, biome_registry_id: biome, has_unsupported_block_entities: !snapshot.block_entities().is_empty(),
-        }).is_some() { return Err(StartupError::ChunkWire("duplicate lighting snapshot".into())); }
+        }).is_some() { return Err(BakeFailure::Invariant(StartupError::ChunkWire("duplicate lighting snapshot".into()))); }
     }
     // R369: real cross-border bake on actual loaded neighborhood, encode
     // only the dirty target, not all supplied neighbors.
     let frame = EncodedPacket(encode_world_chunk_with_lighting(
         &input, (target.x, target.z), biome_registry, compression,
-    ).map_err(StartupError::ChunkWire)?);
+    ).map_err(BakeFailure::Encode)?);
     let light = extract_inner_light(&frame, target, compression)
-        .map_err(|error| StartupError::ChunkWire(error.to_string()))?;
+        .map_err(|error| BakeFailure::Invariant(StartupError::ChunkWire(error.to_string())))?;
     Ok((CachedChunkFrame { stamp, frame }, light))
 }

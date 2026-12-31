@@ -131,6 +131,11 @@ impl PlayerStore {
     pub fn new() -> Self { Self::default() }
     pub fn get(&self, id: PlayerId) -> Option<&PlayerRecord> { self.players.get(&id) }
 
+    pub fn by_uuid(&self, uuid: Uuid) -> Option<(PlayerId, &PlayerRecord)> {
+        let id = *self.uuids.get(&uuid)?;
+        Some((id, self.get(id)?))
+    }
+
     pub fn by_name(&self, name: &str) -> Option<(PlayerId, &PlayerRecord)> {
         let id = *self.names.get(&name.to_ascii_lowercase())?;
         Some((id, self.get(id)?))

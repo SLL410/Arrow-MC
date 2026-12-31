@@ -313,7 +313,7 @@ fn indeterminate_isolation_blocks_only_overlapping_footprint() {
     overlap.push(StateOp::DespawnEntity { entity: key }).unwrap();
     let FlowOutcome::Rejected(reject) = FlowRunner::run(&mut fx.executor(), Ok(overlap.build()), &mut hooks)
         else { panic!("isolated owner write was allowed"); };
-    assert_eq!(reject.code, RejectCode::ReservationFailed);
+    assert_eq!(reject.code, RejectCode::IsolatedFootprint);
     assert_eq!(fx.world.block_state(POS), Some(BlockStateId::AIR));
     assert!(fx.players.get(PLAYER).unwrap().inventory().slot(SlotIndex(0)).is_none());
     assert!(fx.entities.is_alive(key));

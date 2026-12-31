@@ -207,7 +207,7 @@ impl PostCommitDispatcher {
     pub(super) fn reserve_neighbors(&mut self, count: usize) -> Result<u64, Reject> {
         if self.unknown_isolation() || self.reservation_faults != 0 {
             return Err(Reject::new(
-                RejectCode::ReservationFailed,
+                RejectCode::IsolatedFootprint,
                 "commit dispatcher contains an unresolved transaction",
                 None,
             ));

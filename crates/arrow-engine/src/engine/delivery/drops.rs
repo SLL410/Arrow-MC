@@ -2,13 +2,13 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use arrow_game::types::{ChunkPos, ConnGen, EntityKey, PlayerId, Vec3d};
-use arrow_protocol::{Angle, packets::display::{AddEntity, RemoveEntities}};
+use arrow_protocol::{Angle, ProtocolError, packets::display::{AddEntity, RemoveEntities}};
 use uuid::Uuid;
 use crate::config::EngineConfig;
 use crate::features::inventory::game_to_wire_stack;
 use crate::net::InboxMetrics;
 use crate::official::OfficialData;
-use crate::publish::{PublishReport, Recipient, RecipientRead, publish_drop_spawn, publish_entity_remove};
+use crate::publish::{PublishError, PublishReport, Recipient, RecipientRead, publish_drop_spawn, publish_entity_remove};
 use crate::state::entity::EntityStore;
 use super::{WireError, chunk_of, within_view, wire_pos};
 use super::super::{EngineState, ingress::ConnectionLifecycle};
@@ -51,9 +51,9 @@ impl DropVisibility {
         let stack = game_to_wire_stack(Some(&drop.stack), owners.official)?;
         let report = {
             let (_, mut sink) = owners.connections.publish_owners(owners.metrics);
-            publish_drop_spawn(&mut sink, &[recipient], &packet, &stack)?
+            publish_drop_spawn(&mut sink, &[recipient], &packet, &stack)
         };
-        Ok(owners.retain(report))
+        owners.retain_single(recipient, report)
     }
 
     fn remove_visible(
@@ -63,9 +63,9 @@ impl DropVisibility {
             let (_, mut sink) = owners.connections.publish_owners(owners.metrics);
             publish_entity_remove(&mut sink, &[recipient], &RemoveEntities {
                 entity_ids: vec![i32::try_from(entity.id.0).map_err(|_| WireError::Unavailable("drop wire ID"))?],
-            })?
+            })
         };
-        Ok(owners.retain(report))
+        owners.retain_single(recipient, report)
     }
 
     fn desired_view(
@@ -220,9 +220,23 @@ impl DropVisibility {
             let id = i32::try_from(entity.id.0).map_err(|_| WireError::Unavailable("drop wire ID"))?;
             let report = {
                 let (_, mut sink) = owners.connections.publish_owners(owners.metrics);
-                crate::publish::publish_drop_update(&mut sink, &recipients, id, &stack)?
+                crate::publish::publish_drop_update(&mut sink, &recipients, id, &stack)
             };
-            owners.retain(report);
+            match report {
+                Ok(report) => { owners.retain(report); }
+                // The grouped publisher encodes before any enqueue. A
+                // failing profile must not suppress unrelated recipients.
+                Err(PublishError::Protocol(ProtocolError::Compression(_) | ProtocolError::FrameTooLarge { .. })) => {
+                    for recipient in recipients {
+                        let result = {
+                            let (_, mut sink) = owners.connections.publish_owners(owners.metrics);
+                            crate::publish::publish_drop_update(&mut sink, &[recipient], id, &stack)
+                        };
+                        owners.retain_single(recipient, result)?;
+                    }
+                }
+                Err(error) => return Err(error.into()),
+            }
         }
         Ok(())
     }
@@ -237,6 +251,18 @@ pub(in crate::engine) struct DropWireOwners<'a> {
 }
 
 impl DropWireOwners<'_> {
+    fn retain_single(&mut self, recipient: Recipient, result: Result<PublishReport, PublishError>) -> Result<bool, WireError> {
+        match result {
+            Ok(report) => Ok(self.retain(report)),
+            Err(error @ PublishError::Protocol(ProtocolError::Compression(_) | ProtocolError::FrameTooLarge { .. })) => {
+                let _ = self.connections.isolate_publication::<(), _>(recipient, Err(error));
+                Ok(false)
+            }
+            // Invalid entity data remains an entity fault at the caller.
+            Err(error) => Err(error.into()),
+        }
+    }
+
     fn retain(&mut self, report: PublishReport) -> bool {
         let observed = self.connections.retain_publication(report, self.config.network.critical_cap);
         // The exact failed connection was already closed by outbound owner.

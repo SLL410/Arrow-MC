@@ -37,6 +37,7 @@ use crate::publish::{publish_system_chat, PublishError, PublishReport, PublishSi
 use crate::state::{entity::EntityStore, player::PlayerStore, shared::SharedStore, world::WorldState};
 use arrow_game::change::{PlannedTx, Reject, RejectCode, StateOp};
 use arrow_game::command::dispatch;
+use arrow_game::types::BlockPos;
 use arrow_protocol::state::ProtocolState;
 use crate::features::mining::MiningTables;
 use crate::official::OfficialData;
@@ -206,6 +207,29 @@ impl<'a> CommandIngress<'a> {
             // The immutable resolver borrow ends before the exclusive flow.
             line.and_then(|line| dispatch(issuer, line, &resolver))
         };
+        // N2 has no block-entity owner or unloaded destination authority.
+        // Validate the typed plan before pre-events, reservations or writes.
+        let plan = plan.and_then(|plan| {
+            for op in plan.operations() {
+                match op {
+                    StateOp::SetBlock { state, .. } if arrow_world::mutable::block_entity_type_for_state(state.0).is_some() =>
+                        return Err(Reject::new(RejectCode::InvalidInput, "unsupported block entity block state in N2", None)),
+                    StateOp::SetPlayerPosition { position, .. } => {
+                        let x = position.x.floor();
+                        let z = position.z.floor();
+                        if !position.is_finite()
+                            || !(f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(&x)
+                            || !(f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(&z)
+                            || owners.world.chunk(BlockPos::new(x as i32, 0, z as i32).chunk_pos()).is_none()
+                        {
+                            return Err(Reject::new(RejectCode::InvalidInput, "teleport destination chunk is not loaded", None));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Ok(plan)
+        });
         // Classify the real pure command plan, not the command's spelling
         // or issuer. Among the six N2 commands only teleport plans a
         // SetPlayerPosition; aliases follow the same typed operation.

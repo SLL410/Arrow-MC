@@ -28,10 +28,8 @@ pub(super) struct SdkOwners<'a> {
 }
 
 fn player_for(state: &EngineState, player: PlayerRef) -> Option<(PlayerId, ConnGen)> {
-    state.players.iter().find_map(|(id, record)| {
-        (*record.uuid().as_bytes() == player.uuid() && record.conn_gen().0 == player.generation())
-            .then_some((id, record.conn_gen()))
-    })
+    let (id, record) = state.players.by_uuid(uuid::Uuid::from_bytes(player.uuid()))?;
+    (record.conn_gen().0 == player.generation()).then_some((id, record.conn_gen()))
 }
 
 impl SdkOwners<'_> {

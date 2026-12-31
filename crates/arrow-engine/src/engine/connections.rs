@@ -364,6 +364,26 @@ use crate::publish::{Recipient, RecipientRead};
 use super::delivery::{WireError, critical, game_mode_id, wire_pos};
 use super::ingress::{ConnectionEntry, ConnectionLifecycle, LifecyclePhase};
 
+impl ConnectionLifecycle {
+    /// A wire error for one actual recipient cannot close its replacement
+    /// generation or abort the shared tick. The fault owner records it.
+    pub(in crate::engine) fn isolate_publication<T, E: std::fmt::Debug>(
+        &mut self, recipient: Recipient, result: Result<T, E>,
+    ) -> Option<T> {
+        match result {
+            Ok(value) => Some(value),
+            Err(error) => {
+                if let Some(&conn) = self.active_by_player.get(&recipient.player)
+                    && self.play_recipient(conn) == Some(recipient)
+                {
+                    self.fault_disconnect(conn, DisconnectReason::Protocol(format!("{error:?}")));
+                }
+                None
+            }
+        }
+    }
+}
+
 /// Real player entity identity and profile visibility, separate from drop
 /// UUID allocation. Both UUID and wire ID come from the PlayerRecord.
 type SeenPlayer = (ConnGen, arrow_game::types::EntityId, Uuid);
@@ -386,8 +406,8 @@ impl PlayerVisibility {
             connections.read_directory().recipient(id).map(|r| (r, record.position()))).collect::<Vec<_>>();
         self.seen.retain(|&(id, conn_gen), _| connections.read_directory().recipient(id).is_some_and(|r| r.conn_gen == conn_gen));
         for (recipient, position) in viewers {
-            let query = state.world.spatial().query_radius(position, crate::publish::VISIBILITY_RADIUS)
-                .map_err(|_| WireError::Unavailable("player visibility spatial query"))?;
+            let query = state.world.spatial().query_radius(position, crate::publish::VISIBILITY_RADIUS);
+            let Some(query) = connections.isolate_publication(recipient, query) else { continue; };
             let mut wanted = BTreeMap::new();
             for entry in query.entries {
                 let SpatialId::Player(id) = entry.id else { continue; };
@@ -396,39 +416,50 @@ impl PlayerVisibility {
                 wanted.insert(id, (record.conn_gen(), record.entity_id(), record.uuid()));
             }
             let current = self.seen.entry((recipient.player, recipient.conn_gen)).or_default();
-            let mut framer = PacketFramer::new();
-            framer.set_compression_threshold(recipient.compression_threshold);
-            let mut frames = Vec::new();
-            for (&id, &identity) in current.iter() {
-                if wanted.get(&id) != Some(&identity) {
-                    critical(&framer, &mut frames, &RemoveEntities {
-                        entity_ids: vec![i32::try_from(identity.1.0).map_err(|_| WireError::Unavailable("player wire ID"))?],
-                    })?;
-                    critical(&framer, &mut frames, &PlayerInfoRemove { ids: vec![identity.2] })?;
+            let built = (|| -> Result<Vec<crate::publish::OutboundFrame>, WireError> {
+                let mut framer = PacketFramer::new();
+                framer.set_compression_threshold(recipient.compression_threshold);
+                let mut frames = Vec::new();
+                for (&id, &identity) in current.iter() {
+                    if wanted.get(&id) != Some(&identity) {
+                        critical(&framer, &mut frames, &RemoveEntities {
+                            entity_ids: vec![i32::try_from(identity.1.0).map_err(|_| WireError::Unavailable("player wire ID"))?],
+                        })?;
+                        critical(&framer, &mut frames, &PlayerInfoRemove { ids: vec![identity.2] })?;
+                    }
                 }
-            }
-            for (&id, &identity) in &wanted {
-                if current.get(&id) == Some(&identity) { continue; }
-                let player = state.players.get(id).ok_or(WireError::Unavailable("new visible player"))?;
-                let entry = PlayerInfoEntry {
-                    id: player.uuid(),
-                    add_player: Some(AddedPlayer { name: player.name().to_owned(), properties: Vec::new() }),
-                    initialize_chat: Some(None),
-                    game_mode: Some(match player.mode() {
-                        GameMode::Survival => WireMode::Survival, GameMode::Creative => WireMode::Creative,
-                        GameMode::Adventure => WireMode::Adventure, GameMode::Spectator => WireMode::Spectator,
-                    }),
-                    listed: Some(true), latency: None, display_name: None, list_order: None, show_hat: None,
-                };
-                critical(&framer, &mut frames, &PlayerInfoUpdate { actions: entry.actions(), entries: vec![entry] })?;
-                let rot = player.rotation();
-                critical(&framer, &mut frames, &AddEntity {
-                    entity_id: i32::try_from(player.entity_id().0).map_err(|_| WireError::Unavailable("player wire ID"))?,
-                    entity_uuid: player.uuid(), entity_type, position: wire_pos(player.position()),
-                    velocity: DVec3::ZERO, pitch: Angle::from_degrees(rot.pitch),
-                    yaw: Angle::from_degrees(rot.yaw), head_yaw: Angle::from_degrees(rot.yaw), data: 0,
-                })?;
-            }
+                for (&id, &identity) in &wanted {
+                    if current.get(&id) == Some(&identity) { continue; }
+                    let player = state.players.get(id).ok_or(WireError::Unavailable("new visible player"))?;
+                    let entry = PlayerInfoEntry {
+                        id: player.uuid(),
+                        add_player: Some(AddedPlayer { name: player.name().to_owned(), properties: Vec::new() }),
+                        initialize_chat: Some(None),
+                        game_mode: Some(match player.mode() {
+                            GameMode::Survival => WireMode::Survival, GameMode::Creative => WireMode::Creative,
+                            GameMode::Adventure => WireMode::Adventure, GameMode::Spectator => WireMode::Spectator,
+                        }),
+                        listed: Some(true), latency: None, display_name: None, list_order: None, show_hat: None,
+                    };
+                    critical(&framer, &mut frames, &PlayerInfoUpdate { actions: entry.actions(), entries: vec![entry] })?;
+                    let rot = player.rotation();
+                    critical(&framer, &mut frames, &AddEntity {
+                        entity_id: i32::try_from(player.entity_id().0).map_err(|_| WireError::Unavailable("player wire ID"))?,
+                        entity_uuid: player.uuid(), entity_type, position: wire_pos(player.position()),
+                        velocity: DVec3::ZERO, pitch: Angle::from_degrees(rot.pitch),
+                        yaw: Angle::from_degrees(rot.yaw), head_yaw: Angle::from_degrees(rot.yaw), data: 0,
+                    })?;
+                }
+                Ok(frames)
+            })();
+            let frames = match built {
+                Ok(frames) => frames,
+                Err(error @ (WireError::Protocol(_) | WireError::Publish(_))) => {
+                    let _ = connections.isolate_publication::<(), _>(recipient, Err(error));
+                    continue;
+                }
+                Err(error) => return Err(error), // missing authoritative owner / wire ID
+            };
             if !frames.is_empty() {
                 let observed = connections.publish_critical_frames(recipient, frames, metrics, config.network.critical_cap);
                 if observed.indeterminate_frames == 0 && observed.closed_connections == 0 && observed.stale_frames == 0 { *current = wanted; }
@@ -508,15 +539,7 @@ impl PlayerStateWire {
                 }
                 Ok(frames)
             })();
-            let frames = match built {
-                Ok(frames) => frames,
-                Err(error) => {
-                    if let Some(&conn) = connections.active_by_player.get(&id) {
-                        connections.fault_disconnect(conn, DisconnectReason::Protocol(error.to_string()));
-                    }
-                    continue;
-                }
-            };
+            let Some(frames) = connections.isolate_publication(recipient, built) else { continue; };
             if !frames.is_empty() {
                 let observed = connections.publish_critical_frames(recipient, frames, metrics, config.network.critical_cap);
                 if observed.indeterminate_frames != 0 || observed.closed_connections != 0 || observed.stale_frames != 0 { continue; }

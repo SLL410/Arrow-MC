@@ -184,7 +184,7 @@ fn record_drop_change(actual: &mut ActualCommitWork, entity: EntityKey, chunk: C
 }
 
 fn isolated_reject() -> Reject {
-    Reject::new(RejectCode::ReservationFailed, "transaction footprint overlaps an isolated commit", None)
+    Reject::new(RejectCode::IsolatedFootprint, "transaction footprint overlaps an isolated commit", None)
 }
 
 impl TransactionBackend for CommitExecutor<'_> {
@@ -263,10 +263,16 @@ impl TransactionBackend for CommitExecutor<'_> {
             for op in tx.operations() {
                 match op {
                     StateOp::SetBlock { pos, state } => {
+                        if arrow_world::mutable::block_entity_type_for_state(state.0).is_some() {
+                            return Err(Reject::new(RejectCode::InvalidInput, "unsupported block entity block state in N2", None));
+                        }
                         WorldSpatialStage::set_block(&mut world, *pos, *state).map_err(backend_reject)?;
                     }
                     StateOp::SpawnItemDrop { position, velocity, item, pickup_delay_ticks, pickup_owner } => {
                         let chunk = owner_chunk(*position)?;
+                        if !world.is_loaded(chunk) {
+                            return Err(Reject::new(RejectCode::InvalidInput, "drop chunk is not loaded", None));
+                        }
                         let delay = u16::try_from(*pickup_delay_ticks).map_err(backend_reject)?;
                         let key = entities.spawn_drop(*position, *velocity, item.clone(), delay, *pickup_owner)
                             .map_err(backend_reject)?;

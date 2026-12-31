@@ -11,7 +11,7 @@ use arrow_game::change::{
 };
 use arrow_game::drops::player_toss_velocity;
 use arrow_game::item::{InventoryError, InventoryRead};
-use arrow_game::types::{ConnGen, DeterministicRng, PlayerId};
+use arrow_game::types::{ConnGen, DeterministicRng, PlayerId, Vec3d};
 use std::sync::Arc;
 use arrow_protocol::{offline_player_uuid, ProtocolState};
 use arrow_protocol::packets::config::ClientInformation;
@@ -81,6 +81,7 @@ fn plan_cursor_return(
     player: PlayerId,
     generation: ConnGen,
     current: &PlayerRecord,
+    world: &crate::state::world::WorldState,
     rng: &DeterministicRng,
 ) -> Result<Option<ReturnPlan>, CursorReturnError> {
     if current.conn_gen() != generation {
@@ -136,9 +137,14 @@ fn plan_cursor_return(
 
     let mut trial_rng = rng.clone();
     if let Some(mut remainder) = remainder {
-        let position = current.position();
-        if !position.is_finite() {
-            return Err(CursorReturnError::InvalidDropPose);
+        let mut position = current.position();
+        let chunk = super::delivery::chunk_of(position).map_err(|_| CursorReturnError::InvalidDropPose)?;
+        if world.chunk(chunk).is_none() {
+            // The cursor must not disappear when a player disconnects after
+            // walking beyond the loaded world. Keep the whole atomic return.
+            position = Vec3d::new(0.5, 65.0, 0.5);
+            let fallback = super::delivery::chunk_of(position).map_err(|_| CursorReturnError::InvalidDropPose)?;
+            if world.chunk(fallback).is_none() { return Err(CursorReturnError::InvalidDropPose); }
         }
         while remainder.count > 0 {
             let count = remainder.count.min(max_stack);
@@ -146,8 +152,8 @@ fn plan_cursor_return(
             stack.count = count;
             remainder.count -= count;
             // Actual shared player-toss motion and its 40-tick pickup delay.
-            // R319 requires the overflow at the player's actual feet and
-            // ordinary ownerless v1-compatible drops, not an invented owner.
+            // R319: actual loaded feet (or verified courtyard fallback)
+            // and ordinary ownerless drops, not an invented owner.
             let velocity = player_toss_velocity(current.rotation(), &mut trial_rng)
                 .ok_or(CursorReturnError::InvalidDropPose)?;
             builder
@@ -180,12 +186,9 @@ pub(super) fn return_cursor_before_final_save<H: PreEventHook + PostEventHook>(
     hooks: &mut H,
 ) -> Result<CursorReturn, CursorReturnError> {
     let planned = {
-        let current = executor
-            .read()
-            .players
-            .get(player)
-            .ok_or(CursorReturnError::StaleGeneration)?;
-        plan_cursor_return(official, player, generation, current, rng)?
+        let view = executor.read();
+        let current = view.players.get(player).ok_or(CursorReturnError::StaleGeneration)?;
+        plan_cursor_return(official, player, generation, current, view.world, rng)?
     };
     let Some(planned) = planned else {
         return Ok(CursorReturn::AlreadyEmpty);
@@ -267,6 +270,8 @@ pub(super) struct ConnectionLifecycle {
     pub(super) closed_unsent_frames: usize,
     pub(super) abnormal_disconnects: u64,
     pub(super) unloaded_block_hints_discarded: u64,
+    pub(super) unloaded_chunk_hints_discarded: u64,
+    pub(super) chunk_encode_isolations: u64,
     pub(super) entity_isolations: u64,
 }
 
@@ -300,6 +305,8 @@ impl ConnectionLifecycle {
             closed_unsent_frames: 0,
             abnormal_disconnects: 0,
             unloaded_block_hints_discarded: 0,
+            unloaded_chunk_hints_discarded: 0,
+            chunk_encode_isolations: 0,
             entity_isolations: 0,
         }
     }

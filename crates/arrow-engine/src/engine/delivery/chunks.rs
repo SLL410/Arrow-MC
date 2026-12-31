@@ -62,26 +62,39 @@ impl ConnectionLifecycle {
                     && cache.frame_if_current(&state.world, pos, recipient.compression_threshold).is_some()
             }).copied().collect::<Vec<_>>();
             if previous.center == center && previous.visible == visible && additions.is_empty() { continue; }
-            let mut framer = PacketFramer::new();
-            framer.set_compression_threshold(recipient.compression_threshold);
-            let mut frames = Vec::new();
-            if previous.center != center {
-                critical(&framer, &mut frames, &SetChunkCacheCenter { chunk_x: center.x, chunk_z: center.z })?;
-            }
-            for removed in previous.visible.difference(&desired) {
-                critical(&framer, &mut frames, &ForgetLevelChunk { chunk_x: removed.x, chunk_z: removed.z })?;
-            }
-            if !additions.is_empty() {
-                critical(&framer, &mut frames, &ChunkBatchStart)?;
-                for pos in &additions {
-                    frames.push(OutboundFrame::Critical(cache.frame_if_current(&state.world, *pos, recipient.compression_threshold)
-                        .ok_or(WireError::Unavailable("current view chunk"))?.clone()));
-                    visible.insert(*pos);
+            let built = (|| -> Result<Vec<OutboundFrame>, WireError> {
+                let mut framer = PacketFramer::new();
+                framer.set_compression_threshold(recipient.compression_threshold);
+                let mut frames = Vec::new();
+                if previous.center != center {
+                    critical(&framer, &mut frames, &SetChunkCacheCenter { chunk_x: center.x, chunk_z: center.z })?;
                 }
-                critical(&framer, &mut frames, &ChunkBatchFinished {
-                    batch_size: i32::try_from(additions.len()).map_err(|_| WireError::Unavailable("chunk batch count outside i32"))?,
-                })?;
-            }
+                for removed in previous.visible.difference(&desired) {
+                    critical(&framer, &mut frames, &ForgetLevelChunk { chunk_x: removed.x, chunk_z: removed.z })?;
+                }
+                if !additions.is_empty() {
+                    critical(&framer, &mut frames, &ChunkBatchStart)?;
+                    for pos in &additions {
+                        frames.push(OutboundFrame::Critical(cache.frame_if_current(&state.world, *pos, recipient.compression_threshold)
+                            .ok_or(WireError::Unavailable("current view chunk"))?.clone()));
+                        visible.insert(*pos);
+                    }
+                    critical(&framer, &mut frames, &ChunkBatchFinished {
+                        batch_size: i32::try_from(additions.len()).map_err(|_| WireError::Unavailable("chunk batch count outside i32"))?,
+                    })?;
+                }
+                Ok(frames)
+            })();
+            let frames = match built {
+                Ok(frames) => frames,
+                Err(error @ (WireError::Protocol(_) | WireError::Publish(_))) => {
+                    let _ = self.isolate_publication::<(), _>(recipient, Err(error));
+                    continue;
+                }
+                // Cache lookup or actual owner count inconsistency is not
+                // a transport issue; it still fails closed.
+                Err(error) => return Err(error),
+            };
             let observed = self.publish_critical_frames(recipient, frames, metrics, config.network.critical_cap);
             // retain_publication already closed the exact affected connection.
             if observed.closed_connections == 0 && observed.stale_frames == 0 && observed.indeterminate_frames == 0 {

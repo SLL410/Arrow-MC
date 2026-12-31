@@ -5,7 +5,7 @@ use arrow_game::change::{
 };
 use arrow_game::drops::{DropEntitySnapshot, DropPickupInput, plan_drop_merge, plan_drop_pickup};
 use arrow_game::types::{EntityKey, GameMode, PlayerId, Vec3d};
-use arrow_protocol::ProtocolState;
+use arrow_protocol::{ProtocolError, ProtocolState};
 use arrow_protocol::packets::play_s2c_combat_effects::TakeItemEntityS2C;
 use arrow_game::item::InventoryRead;
 use arrow_world::collision::WorldAabb;
@@ -14,7 +14,7 @@ use crate::features::inventory::{ItemWireError, effective_max_stack, game_to_wir
 use crate::flow::{CommitExecutor, FlowOutcome, FlowReadView, FlowRunner, PostEventHook, PreEventHook};
 use crate::official::OfficialData;
 use crate::publish::{
-    PublishError, PublishReport, PublishSink, RecipientRead, SpatialPublishStats,
+    PublishError, PublishReport, PublishSink, Recipient, RecipientRead, SpatialPublishStats,
     VISIBILITY_RADIUS, publish_pickup_animation,
 };
 use crate::state::{entity::DropEntityRecord, player::PlayerRecord};
@@ -338,6 +338,9 @@ pub struct DropTickReport {
     pub invalid_drop_errors: BTreeMap<EntityKey, ItemWireError>,
     pub rejected_pickups: Vec<Reject>,
     pub pickup_publications: Vec<Result<PublishReport, PublishError>>,
+    /// Actual recipient-specific framing failures discovered before enqueue.
+    /// The connection owner closes only these exact generations.
+    pub pickup_recipient_faults: Vec<(Recipient, PublishError)>,
     pub interrupted: Option<DropTickInterruption>,
 }
 
@@ -456,6 +459,7 @@ fn publish_committed_pickup(
     packet: &TakeItemEntityS2C,
     read: &impl RecipientRead,
     sink: &mut impl PublishSink,
+    faults: &mut Vec<(Recipient, PublishError)>,
 ) -> Result<PublishReport, PublishError> {
     let query = view.world.spatial().query_radius(pos, VISIBILITY_RADIUS)
         .map_err(|error| PublishError::Spatial(format!("{error:?}")))?;
@@ -480,7 +484,29 @@ fn publish_committed_pickup(
             _ => unavailable.push(id),
         }
     }
-    let mut report = publish_pickup_animation(sink, &recipients, packet)?;
+    let mut report = match publish_pickup_animation(sink, &recipients, packet) {
+        Ok(report) => report,
+        Err(PublishError::Protocol(ProtocolError::Compression(_) | ProtocolError::FrameTooLarge { .. })) => {
+            // Grouped encoding fails before any frame is enqueued. Retry
+            // those same valid recipients individually only on actual
+            // framing failure, preserving successful peer publications.
+            let mut report = PublishReport::default();
+            for recipient in recipients {
+                match publish_pickup_animation(sink, &[recipient], packet) {
+                    Ok(mut part) => {
+                        report.queued_frames += part.queued_frames;
+                        report.dropped_visual_frames += part.dropped_visual_frames;
+                        report.pending.append(&mut part.pending);
+                    }
+                    Err(error @ PublishError::Protocol(ProtocolError::Compression(_) | ProtocolError::FrameTooLarge { .. })) =>
+                        faults.push((recipient, error)),
+                    Err(error) => return Err(error),
+                }
+            }
+            report
+        }
+        Err(error) => return Err(error),
+    };
     report.unavailable = unavailable;
     report.spatial = Some(stats);
     Ok(report)
@@ -551,7 +577,7 @@ fn contact_live_players<H: PreEventHook + PostEventHook>(
                     // sole owner of inventory/drop metadata/critical removal.
                     let packet = TakeItemEntityS2C { item_id, player_id, amount: i32::from(amount) };
                     report.pickup_publications.push(
-                        publish_committed_pickup(executor.read(), pos, &packet, read, sink),
+                        publish_committed_pickup(executor.read(), pos, &packet, read, sink, &mut report.pickup_recipient_faults),
                     );
                 }
                 FlowOutcome::Rejected(reject) => report.rejected_pickups.push(reject),

@@ -53,8 +53,10 @@ use arrow_game::change::{PublishHint, RejectCode, ResyncHint};
 use arrow_game::types::{BlockPos, BlockRead, ChunkPos, ConnGen, PlayerId};
 use crate::features::{flight::publish_current_abilities, movement::publish_committed_movement};
 use crate::flow::{FlowOutcome, FlowRunner, NeighborDelivery, PostCommitSink, PublicationOrigin};
-use crate::net::{DisconnectReason, InboxMetrics};
-use crate::publish::PublishReport;
+use crate::net::InboxMetrics;
+use crate::publish::{PublishError, PublishReport};
+use crate::state::world::SpatialId;
+use arrow_protocol::ProtocolError;
 use crate::tick::{BacklogDepths, TickHooks, TickPhase, TickPhaseError, TickPhaseHook, TickTelemetry, TrafficCounters, WorkCounters};
 use super::delivery::{chunk_of, inventory_content, within_view};
 use super::{ArrowEngine, EngineFault};
@@ -82,6 +84,9 @@ impl ArrowEngine {
             tracing::warn!(?key, ?error, "isolated invalid drop wire conversion");
         }
         for report in observations.report.pickup_publications { self.retain_report(report.map_err(|e| EngineFault::InvariantFault(e.to_string()))?)?; }
+        for (recipient, error) in observations.report.pickup_recipient_faults {
+            let _ = self.connections.isolate_publication::<(), _>(recipient, Err(error));
+        }
         if let Some(error) = observations.report.interrupted {
             match &error {
                 DropTickInterruption::Flow(outcome) => match outcome.as_ref() {
@@ -92,8 +97,7 @@ impl ArrowEngine {
                         tracing::warn!(?ticket, "isolated uncertain drop footprint");
                     }
                     FlowOutcome::Rejected(reject)
-                        if reject.code == RejectCode::ReservationFailed
-                            && reject.message == "transaction footprint overlaps an isolated commit" =>
+                        if reject.code == RejectCode::IsolatedFootprint =>
                     {
                         self.connections.entity_isolations = self.connections.entity_isolations.saturating_add(1);
                     }
@@ -139,7 +143,7 @@ impl ArrowEngine {
                     self.connections.entity_isolations = self.connections.entity_isolations.saturating_add(1);
                 }
                 FlowOutcome::Rejected(reject) if reject.code == RejectCode::StalePrecondition
-                    || (reject.code == RejectCode::ReservationFailed && reject.message == "transaction footprint overlaps an isolated commit") => {}
+                    || reject.code == RejectCode::IsolatedFootprint => {}
                 _ => return Err(EngineFault::InvariantFault(format!("effect tick not applied: {result:?}"))),
             }
         }
@@ -149,6 +153,9 @@ impl ArrowEngine {
     pub(super) fn advance_world_wire(&mut self) -> Result<(u64, u64), EngineFault> {
         let completed = self.world_bakes.poll(&mut self.state.world, &mut self.initial_chunks)
             .map_err(|error| EngineFault::InvariantFault(error.to_string()))?;
+        self.connections.chunk_encode_isolations = self.connections.chunk_encode_isolations
+            .saturating_add(self.initial_chunks.take_startup_isolations())
+            .saturating_add(completed.isolated_chunks.len() as u64);
         self.connections.publish_current_chunks(
             &self.config, &self.state, &self.initial_chunks, self.inbox.metrics_mut(), &completed.updated,
         ).map_err(|error| EngineFault::InvariantFault(error.to_string()))?;
@@ -194,32 +201,37 @@ impl ReceiptSink<'_> {
                 let Some(record) = self.state.players.get(*player) else { return Ok(()); };
                 if generation != Some(record.conn_gen()) { return Ok(()); }
                 let Some(recipient) = self.connections.read_directory().recipient(*player) else { return Ok(()); };
-                let content = inventory_content(record, self.official).map_err(|e| EngineFault::InvariantFault(e.to_string()))?;
                 let generation = record.conn_gen();
+                let content = inventory_content(record, self.official);
+                let Some(content) = self.connections.isolate_publication(recipient, content) else { return Ok(()); };
                 let report = {
                     let (_, mut sink) = self.connections.publish_owners(self.metrics);
-                    publish_inventory_content(&mut sink, &[recipient], &content).map_err(|e| EngineFault::InvariantFault(e.to_string()))?
+                    publish_inventory_content(&mut sink, &[recipient], &content)
                 };
+                let Some(report) = self.connections.isolate_publication(recipient, report) else { return Ok(()); };
                 self.retain(report)?;
                 let report = {
                     let (_, mut sink) = self.connections.publish_owners(self.metrics);
-                    publish_current_held_slot(&self.state.players, *player, generation, recipient, &mut sink).map_err(|e| EngineFault::InvariantFault(format!("{e:?}")))?
+                    publish_current_held_slot(&self.state.players, *player, generation, recipient, &mut sink)
                 };
+                let Some(report) = self.connections.isolate_publication(recipient, report) else { return Ok(()); };
                 self.retain(report)?;
                 let report = {
                     let (_, mut sink) = self.connections.publish_owners(self.metrics);
-                    publish_current_cursor(&self.state.players, *player, generation, recipient, self.official, &mut sink).map_err(|e| EngineFault::InvariantFault(format!("{e:?}")))?
+                    publish_current_cursor(&self.state.players, *player, generation, recipient, self.official, &mut sink)
                 };
-                self.retain(report)
+                if let Some(report) = self.connections.isolate_publication(recipient, report) { self.retain(report)?; }
+                Ok(())
             }
             PublishHint::Resync(ResyncHint::PlayerPosition(player)) => {
                 let Some(record) = self.state.players.get(*player) else { return Ok(()); };
                 if generation != Some(record.conn_gen()) { return Ok(()); }
                 match origin {
                     PublicationOrigin::Rejected => {
-                        if self.connections.read_directory().recipient(*player).is_some() {
-                            self.connections.correct_player_position(*player, record.conn_gen(), self.state, self.metrics,
-                                self.config.network.critical_cap).map_err(|e| EngineFault::InvariantFault(e.to_string()))?;
+                        if let Some(recipient) = self.connections.read_directory().recipient(*player) {
+                            let result = self.connections.correct_player_position(*player, record.conn_gen(), self.state, self.metrics,
+                                self.config.network.critical_cap);
+                            let _ = self.connections.isolate_publication(recipient, result);
                         }
                         Ok(())
                     }
@@ -240,9 +252,9 @@ impl ReceiptSink<'_> {
                 let report = {
                     let (_, mut sink) = self.connections.publish_owners(self.metrics);
                     publish_current_abilities(*player, record.conn_gen(), record, recipient, &mut sink)
-                        .map_err(|e| EngineFault::InvariantFault(format!("{e:?}")))?
                 };
-                self.retain(report)
+                if let Some(report) = self.connections.isolate_publication(recipient, report) { self.retain(report)?; }
+                Ok(())
             }
             PublishHint::Resync(ResyncHint::Block(pos)) => {
                 let Some(state) = self.state.world.block_state(*pos) else {
@@ -250,7 +262,10 @@ impl ReceiptSink<'_> {
                     return Ok(());
                 };
                 let mut recipients = Vec::new();
-                for (id, player) in self.state.players.iter() {
+                let query = self.state.world.spatial().query_chunk_square(pos.chunk_pos(), self.config.view_distance);
+                for entry in query.entries {
+                    let SpatialId::Player(id) = entry.id else { continue; };
+                    let player = self.state.players.get(id).ok_or_else(|| EngineFault::InvariantFault("block resync spatial player missing from owner".into()))?;
                     if within_view(chunk_of(player.position()).map_err(|e| EngineFault::InvariantFault(e.to_string()))?, pos.chunk_pos(), self.config.view_distance)
                         && let Some(recipient) = self.connections.read_directory().recipient(id)
                         && self.connections.block_corrections.get(&(id, recipient.conn_gen, *pos)) != Some(&state)
@@ -264,9 +279,31 @@ impl ReceiptSink<'_> {
                 };
                 let report = {
                     let (_, mut sink) = self.connections.publish_owners(self.metrics);
-                    publish_block_update(&mut sink, &recipients, &packet).map_err(|e| EngineFault::InvariantFault(e.to_string()))?
+                    publish_block_update(&mut sink, &recipients, &packet)
                 };
-                self.retain(report)
+                match report {
+                    Ok(report) => self.retain(report),
+                    // Grouped publication pre-encodes every profile before
+                    // enqueueing. Only a framing failure can be retried per
+                    // exact recipient here, without replaying any frame.
+                    Err(PublishError::Protocol(ProtocolError::Compression(_) | ProtocolError::FrameTooLarge { .. })) => {
+                        for recipient in recipients {
+                            let result = {
+                                let (_, mut sink) = self.connections.publish_owners(self.metrics);
+                                publish_block_update(&mut sink, &[recipient], &packet)
+                            };
+                            match result {
+                                Err(error @ PublishError::Protocol(ProtocolError::Compression(_) | ProtocolError::FrameTooLarge { .. })) => {
+                                    let _ = self.connections.isolate_publication::<(), _>(recipient, Err(error));
+                                }
+                                Ok(report) => self.retain(report)?,
+                                Err(error) => return Err(EngineFault::InvariantFault(error.to_string())),
+                            }
+                        }
+                        Ok(())
+                    }
+                    Err(error) => Err(EngineFault::InvariantFault(error.to_string())),
+                }
             }
             PublishHint::Entity(entity) => {
                 self.persistence.mark_drops_dirty();
@@ -282,7 +319,11 @@ impl ReceiptSink<'_> {
             PublishHint::Chunk(chunk) => {
                 // Actual spawn hint from the sealed receipt. Regional item
                 // visibility has been reconciled; aggregate drops need saving.
-                if self.state.world.chunk(*chunk).is_none() { return Err(EngineFault::InvariantFault("chunk hint unavailable".into())); }
+                if self.state.world.chunk(*chunk).is_none() {
+                    self.connections.unloaded_chunk_hints_discarded = self.connections.unloaded_chunk_hints_discarded.saturating_add(1);
+                    tracing::warn!(?chunk, "discarded unloaded chunk publication hint");
+                    return Ok(());
+                }
                 self.persistence.mark_drops_dirty();
                 Ok(())
             }
@@ -323,26 +364,7 @@ impl PostCommitSink for ReceiptSink<'_> {
     fn publish_current(&mut self, origin: PublicationOrigin, generation: Option<ConnGen>, hint: &PublishHint) -> bool {
         match self.publication(origin, generation, hint) {
             Ok(()) => true,
-            Err(error) => {
-                let player = match hint {
-                    PublishHint::Resync(ResyncHint::PlayerInventory(player)
-                        | ResyncHint::PlayerPosition(player) | ResyncHint::PlayerAbilities(player)) => Some(*player),
-                    _ => None,
-                };
-                if let Some(player) = player {
-                    if let Some(&conn) = self.connections.active_by_player.get(&player)
-                        && self.state.players.get(player).is_some_and(|record| generation == Some(record.conn_gen()))
-                    {
-                        self.connections.fault_disconnect(conn, DisconnectReason::Protocol(error.to_string()));
-                    }
-                    // A malformed per-player wire observation is not a
-                    // global invariant, and a departed generation is stale.
-                    true
-                } else {
-                    self.fail(error);
-                    false
-                }
-            }
+            Err(error) => { self.fail(error); false }
         }
     }
 }

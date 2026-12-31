@@ -288,6 +288,37 @@ impl TickMetrics {
         duration_us
     }
 
+    /// Number of actual completed tick observations over the entire run,
+    /// including samples already evicted from the bounded history.
+    pub fn tick_count(&self) -> u64 {
+        self.total_recorded
+    }
+
+    /// Full-run count of recorded ticks exceeding the 50 ms budget.
+    pub fn overrun_count(&self) -> u64 {
+        self.skipped_ticks
+    }
+
+    /// [p50, p95, p99, max] wall duration in microseconds, from the retained
+    /// history only (at most the configured capacity, 1200 by default).
+    /// Nearest-rank percentiles: ceil(p*n/100), indexed from one. With zero
+    /// observations all four values are zero; tick_count distinguishes this
+    /// case. Sort a duration-only copy on demand, never on the tick path.
+    pub fn duration_quantiles_us(&self) -> [u64; 4] {
+        let mut durations: Vec<_> = self.samples.iter().map(|report| report.duration_us).collect();
+        let count = durations.len();
+        if count == 0 {
+            return [0; 4];
+        }
+        durations.sort_unstable();
+        [
+            durations[count.div_ceil(2) - 1],
+            durations[count - count / 20 - 1],
+            durations[count - count / 100 - 1],
+            durations[count - 1],
+        ]
+    }
+
     pub fn export_report(&self) -> TickSummaryReport {
         let window_samples = self.samples.len();
         let phase_timings = self.phase_summary(window_samples);

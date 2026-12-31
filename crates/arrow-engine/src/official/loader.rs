@@ -9,7 +9,7 @@ use std::{collections::{BTreeMap, BTreeSet}, fs, path::{Path, PathBuf}};
 
 use super::{
     BlockTransform, NameResolution, OfficialData, OfficialError,
-    blocks::{Blocks, Transforms}, config::ConfigData, items::{Items, Material},
+    block_entities::BlockEntities, blocks::{Blocks, Transforms}, config::ConfigData, items::{Items, Material},
     jar_reader::Jar, loot::LootTables, tags::{BlockTags, ItemTags},
 };
 
@@ -154,6 +154,7 @@ impl OfficialData {
         let item_registry = Registry::load("minecraft:item", &mut registries)?;
         let effects = Registry::load("minecraft:mob_effect", &mut registries)?;
         let entities = Registry::load("minecraft:entity_type", &mut registries)?;
+        let block_entity_types = Registry::load("minecraft:block_entity_type", &mut registries)?;
         if effects.len() > usize::from(u16::MAX) + 1 || entities.len() > usize::from(u16::MAX) + 1 {
             return Err(invalid("official effect/entity IDs exceed newtype range"));
         }
@@ -168,10 +169,11 @@ impl OfficialData {
         let loot = LootTables::load(&jar, &block_registry)?;
         let blocks_bytes = read_verified(&reports.join("blocks.json"), BLOCKS_SHA)?;
         let blocks = Blocks::load(&blocks_bytes, block_registry, &tags)?;
+        let block_entities = BlockEntities::load(block_entity_types, &blocks)?;
         let items = Items::load(reports, item_registry, blocks.registry(), &tags)?;
         let transforms = Transforms::load(&jar, &blocks, &tags)?;
         let packets = load_packets(&read_verified(&reports.join("packets.json"), PACKETS_SHA)?)?;
-        Ok(Self { blocks, items, effects, entities, tags, item_tags, configuration, loot, packets, transforms, overworld_sea_level })
+        Ok(Self { blocks, items, effects, entities, block_entities, tags, item_tags, configuration, loot, packets, transforms, overworld_sea_level })
     }
 
     pub fn block_by_name(&self, name: &str) -> Option<BlockId> { self.blocks.id(name) }

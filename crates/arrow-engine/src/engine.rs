@@ -319,10 +319,21 @@ impl ArrowEngine {
                 other => Err(EngineFault::InvariantFault(format!("listener shutdown failed: {other:?}"))),
             }
         };
+        // The shutdown routine consumes the engine. Capture the recorded
+        // tick summary after the last scheduled tick, before draining owners.
+        // The summary excludes pacing and shutdown, and is emitted only on
+        // the existing successful shutdown path. Missing scheduler is not
+        // an observed zero-tick run.
+        let tick_metrics = self.tick_metrics().map(|metrics| {
+            (metrics.tick_count(), metrics.duration_quantiles_us(), metrics.overrun_count())
+        });
         let report = self.shutdown().await;
         result?;
         network_result?;
         let report = report?;
+        let (tick_count, [p50, p95, p99, max], overruns) = tick_metrics
+            .ok_or_else(|| EngineFault::InvariantFault("tick scheduler unavailable at shutdown".into()))?;
+        println!("ARROW_TICK_METRICS tick_count={tick_count} tick_p50_us={p50} tick_p95_us={p95} tick_p99_us={p99} tick_max_us={max} overruns={overruns}");
         println!("ARROW_STOP pending_saves={} unresolved_failed_saves={} critical_overflows={} sdk_snapshot_overflows={} sdk_command_overflows={} sdk_callback_faults={} closed_unsent_frames={} written={}",
             report.persistence.metrics.pending_saves, report.persistence.metrics.unresolved_failed_saves,
             report.critical_overflows, report.snapshot_overflows, report.sdk_command_overflows, report.sdk_callback_faults, report.closed_unsent_frames,

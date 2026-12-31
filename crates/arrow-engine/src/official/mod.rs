@@ -3,6 +3,7 @@
 //! Only this directory reads official data. The startup owner constructs one
 //! value and lends pure read views to game rules. No runtime disk reads or
 //! fallback registry IDs are performed.
+mod block_entities;
 mod blocks;
 mod config;
 mod items;
@@ -15,6 +16,7 @@ mod tests;
 
 use std::path::PathBuf;
 
+use block_entities::BlockEntities;
 use blocks::{Blocks, Transforms};
 use config::ConfigData;
 use items::Items;
@@ -50,6 +52,7 @@ pub struct OfficialData {
     items: Items,
     effects: Registry,
     entities: Registry,
+    block_entities: BlockEntities,
     tags: BlockTags,
     item_tags: ItemTags,
     configuration: ConfigData,

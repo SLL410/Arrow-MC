@@ -65,6 +65,8 @@ pub(super) struct ConnectionLifecycle {
     pub(super) entries: BTreeMap<ConnId, ConnectionEntry>,
     pub(super) endpoints: BTreeMap<ConnId, ConnectionIo>,
     pub(super) active_by_player: BTreeMap<PlayerId, ConnId>,
+    /// Every retained frame's logical bytes are charged to its exact
+    /// ConnectionIo until transferred or this generation is disconnected.
     pub(super) pending_frames: BTreeMap<ConnId, VecDeque<OutboundFrame>>,
     pub(super) mining_acks: BTreeMap<ConnId, (Recipient, i32)>,
     pub(super) block_corrections: BTreeMap<(PlayerId, ConnGen, arrow_game::types::BlockPos), arrow_game::types::BlockStateId>,

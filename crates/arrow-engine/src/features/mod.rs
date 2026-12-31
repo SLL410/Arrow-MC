@@ -3,6 +3,7 @@
 
 pub mod chat;
 pub mod command;
+pub mod container;
 pub mod drops;
 pub mod effects;
 pub mod flight;

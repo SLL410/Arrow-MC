@@ -49,6 +49,7 @@ struct StateEntry {
 pub(super) struct Blocks {
     registry: Registry,
     xp_blocks: BTreeSet<BlockId>,
+    slipperiness: Vec<f32>,
     blocks: Vec<BlockEntry>,
     states: Vec<StateEntry>,
 }
@@ -60,6 +61,13 @@ impl Blocks {
         }).collect::<Result<BTreeSet<_>, _>>()?;
         if xp_blocks.len() != XP_BLOCK_NAMES.len() {
             return Err(invalid("duplicate official XP block ID"));
+        }
+        // Pinned 26.3 Blocks.class and Properties constructor (board #1180).
+        let mut slipperiness = vec![0.6_f32; registry.len()];
+        for (name, value) in [("ice", 0.98_f32), ("packed_ice", 0.98), ("frosted_ice", 0.98),
+            ("slime_block", 0.8), ("blue_ice", 0.989)] {
+            let id = registry.id(name).ok_or_else(|| invalid(format!("missing official friction block {name}")))?;
+            slipperiness[id as usize] = value;
         }
         let mut report: BTreeMap<String, ReportBlock> = parse_json("blocks.json", bytes)?;
         if report.len() != registry.len() {
@@ -121,7 +129,7 @@ impl Blocks {
             return Err(invalid("non-dense or duplicate official block states"));
         }
         let states = all_states.into_values().collect();
-        Ok(Self { registry, xp_blocks, blocks, states })
+        Ok(Self { registry, xp_blocks, slipperiness, blocks, states })
     }
 
     pub(super) fn id(&self, name: &str) -> Option<BlockId> { self.registry.id(name).map(BlockId) }
@@ -129,6 +137,7 @@ impl Blocks {
     pub(super) fn drops_experience(&self, block: BlockId) -> bool {
         self.name(block).is_some() && self.xp_blocks.contains(&block)
     }
+    pub(super) fn slipperiness(&self, block: BlockId) -> Option<f32> { self.slipperiness.get(block.0 as usize).copied() }
     pub(super) fn default_state(&self, block: BlockId) -> Option<BlockStateId> { Some(self.blocks.get(block.0 as usize)?.default_state) }
     pub(super) fn state_for(&self, block: BlockId, properties: &Properties) -> Option<BlockStateId> {
         self.blocks.get(block.0 as usize)?.states.get(properties).copied()

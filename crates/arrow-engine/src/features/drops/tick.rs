@@ -590,6 +590,8 @@ fn contact_live_players<H: PreEventHook + PostEventHook>(
 
 /// Synchronous single-owner DropTickAndMerge. One timer advance per key,
 /// deterministic same-tick merges, then contact pickups via the common flow.
+/// The read-only motion helper is not scheduled here: current StateOp and
+/// the drop owner cannot commit motion flags/postimages or publish motion.
 /// The owner must account for isolated conversion failures, process returned
 /// genuine interruptions/publications and run its generic critical dispatcher
 /// afterwards (no duplicate drop hints).

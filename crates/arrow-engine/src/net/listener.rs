@@ -1,9 +1,10 @@
+use crate::config::DEFAULT_MAX_OUTBOUND_BYTES;
 use super::codec::{ConfigurationPackets, PacketCodec, PreparedConfiguration, negotiate, transport_error, write_frame};
 use super::phase::TeleportIds;
 use super::{ConnId, ConnPhase, InboundPacket, InboxMetrics};
 use arrow_game::types::{ConnGen, PlayerId};
 use arrow_protocol::packets::config::ClientInformation;
-use arrow_protocol::packets::play::{PlayKeepAliveC2S, PlayKeepAliveS2C, SystemChat};
+use arrow_protocol::packets::play::{PlayKeepAliveC2S, SystemChat};
 use arrow_protocol::packets::status::StatusPayload;
 use arrow_protocol::{ClientboundPacket, EncodedPacket, PacketFramer, PacketReader, ProtocolResult, ServerboundPacket};
 use bytes::BytesMut;
@@ -14,7 +15,7 @@ use std::sync::Arc;
 // R2 boundary: socket tasks publish an immutable Play identity and transport
 // counters to the tick thread; no mutable game/player/world state is shared.
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream, ToSocketAddrs};
@@ -22,6 +23,11 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 use uuid::Uuid;
+
+// Private listener child in the net boundary; avoid a public module export.
+#[path = "outbound_budget.rs"]
+mod outbound_budget;
+use outbound_budget::{BudgetCharge, ChargedFrame, WriterFrame, wait_outbound_budget_close};
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum DisconnectReason {
@@ -87,6 +93,8 @@ pub(super) struct BoundaryCounters {
     tick: AtomicU64,
     refused_connections: AtomicU64,
     packet_floods: AtomicU64,
+    retained_visual_drops: AtomicU64,
+    retained_critical_overflows: AtomicU64,
 }
 
 /// Tick-thread receive endpoint; all methods are non-blocking.
@@ -110,6 +118,8 @@ impl NetHandle {
         let floods = self.counters.packet_floods.swap(0, Ordering::Relaxed);
         metrics.rejected_count += floods;
         metrics.kicked_flood_count += floods;
+        metrics.visual_drops = metrics.visual_drops.saturating_add(self.counters.retained_visual_drops.swap(0, Ordering::Relaxed));
+        metrics.critical_overflows = metrics.critical_overflows.saturating_add(self.counters.retained_critical_overflows.swap(0, Ordering::Relaxed));
     }
 }
 
@@ -212,11 +222,48 @@ impl ConnDeliveryCounter {
     }
 }
 
+// R2 boundary: one logical encoded-byte budget spans the tick-owned
+// retained suffix, socket queues and the writer's not-yet-flushed batch.
+// No player/world data is shared and transport KeepAlive is independent.
+struct OutboundBudget {
+    limit: usize,
+    used: AtomicUsize,
+}
+impl OutboundBudget {
+    fn reserve(&self, bytes: usize) -> bool {
+        if bytes == 0 { return true; }
+        let mut current = self.used.load(Ordering::Relaxed);
+        loop {
+            let Some(next) = current.checked_add(bytes).filter(|&next| next <= self.limit) else { return false; };
+            match self.used.compare_exchange_weak(current, next, Ordering::Relaxed, Ordering::Relaxed) {
+                Ok(_) => return true,
+                Err(actual) => current = actual,
+            }
+        }
+    }
+
+    fn release(&self, bytes: usize) {
+        if bytes == 0 { return; }
+        let mut current = self.used.load(Ordering::Relaxed);
+        loop {
+            let next = current.checked_sub(bytes).expect("outbound byte ownership underflow");
+            match self.used.compare_exchange_weak(current, next, Ordering::Relaxed, Ordering::Relaxed) {
+                Ok(_) => return,
+                Err(actual) => current = actual,
+            }
+        }
+    }
+}
+
 /// Tick-owned connection endpoint (not Clone, so one ordered outbound producer).
 pub struct ConnectionIo {
     packets: Receiver<InboundPacket>,
-    critical: Sender<EncodedPacket>,
-    visual: Sender<EncodedPacket>,
+    critical: Sender<ChargedFrame>,
+    visual: Sender<ChargedFrame>,
+    budget: Arc<OutboundBudget>,
+    retained_bytes: usize,
+    budget_closed: watch::Sender<bool>,
+    counters: Arc<BoundaryCounters>,
     // One order notification per successfully enqueued frame. Its maximum
     // outstanding length is bounded by the sum of the two frame queue capacities.
     order: mpsc::UnboundedSender<FrameClass>,
@@ -274,53 +321,16 @@ impl ConnectionIo {
         framer.encode_to_encoded(packet)
     }
 
-    /// Caller must retry a full critical frame before submitting later frames.
-    pub fn try_send_critical(&mut self, frame: EncodedPacket, metrics: &mut InboxMetrics) -> Result<(), OutboundError> {
-        match self.critical.try_send(frame) {
-            Ok(()) => self.order.send(FrameClass::Critical).map_err(|_| OutboundError::Closed),
-            Err(TrySendError::Full(frame)) => {
-                metrics.critical_overflows += 1;
-                Err(OutboundError::CriticalFull(frame))
-            }
-            Err(TrySendError::Disconnected(_)) => Err(OutboundError::Closed),
-        }
-    }
-
-    pub fn try_send_visual(&mut self, frame: EncodedPacket, metrics: &mut InboxMetrics) -> Result<(), OutboundError> {
-        match self.visual.try_send(frame) {
-            Ok(()) => self.order.send(FrameClass::Visual).map_err(|_| OutboundError::Closed),
-            Err(TrySendError::Full(_)) => {
-                metrics.visual_drops += 1;
-                Err(OutboundError::VisualDropped)
-            }
-            Err(TrySendError::Disconnected(_)) => Err(OutboundError::Closed),
-        }
-    }
-}
-
-// A staged frame has already been dequeued and checked. Keep its transport
-// origin so a later gameplay frame cannot overtake it and a ready KeepAlive
-// still takes priority over a staged gameplay frame at the next batch.
-struct WriterFrame {
-    frame: EncodedPacket,
-    packet_id: i32,
-    keepalive: bool,
-}
-
-impl WriterFrame {
-    fn keepalive(framer: &PacketFramer, id: i64) -> Result<Self, DisconnectReason> {
-        let frame = framer.encode_to_encoded(&PlayKeepAliveS2C { id })
-            .map_err(|error| DisconnectReason::Protocol(error.to_string()))?;
-        Ok(Self { frame, packet_id: PlayKeepAliveS2C::PACKET_ID, keepalive: true })
-    }
 }
 
 pub(super) struct SocketQueues {
     pub(super) packets: Sender<InboundPacket>,
-    critical: Receiver<EncodedPacket>,
-    visual: Receiver<EncodedPacket>,
+    critical: Receiver<ChargedFrame>,
+    visual: Receiver<ChargedFrame>,
     order: mpsc::UnboundedReceiver<FrameClass>,
     delivery: Arc<ConnDeliveryCounter>,
+    budget: Arc<OutboundBudget>,
+    budget_closed: watch::Receiver<bool>,
 }
 
 impl SocketQueues {
@@ -341,7 +351,9 @@ impl SocketQueues {
         // R2 boundary: one bounded transport-only control lane; neither
         // heartbeats nor timers consume a tick-owned ingress/egress slot.
         let (requests, mut keepalives) = mpsc::channel(1);
+        let mut budget_closed = self.budget_closed.clone();
         tokio::select! {
+            _ = wait_outbound_budget_close(&mut budget_closed) => DisconnectReason::Transport("outbound byte budget exceeded".into()),
             reason = read_play(reader, codec, &packets, counters, &requests, timing) => reason,
             reason = self.write_play_with_keepalive(writer, compression, &mut keepalives, timing.write_timeout) => reason,
         }
@@ -352,19 +364,11 @@ impl SocketQueues {
         &mut self, writer: &mut (impl tokio::io::AsyncWrite + Unpin), compression: Option<usize>,
     ) -> DisconnectReason {
         let (_requests, mut keepalives) = mpsc::channel(1);
-        self.write_play_with_keepalive(writer, compression, &mut keepalives, KeepAliveConfig::default().write_timeout).await
-    }
-
-    fn ordered_writer_frame(&self, framer: &PacketFramer, class: FrameClass) -> Result<WriterFrame, DisconnectReason> {
-        let frame = match class {
-            FrameClass::Critical => self.critical.try_recv(),
-            FrameClass::Visual => self.visual.try_recv(),
-        }.map_err(|error| DisconnectReason::Transport(format!("outbound ordering invariant: {error}")))?;
-        // W5 passes encoded bytes, not packet IDs. Peek the actual wire prefix
-        // produced by the outbound encoders for the flushed delivery counter.
-        let packet_id = framer.peek_packet_id(frame.as_bytes())
-            .map_err(|error| DisconnectReason::Protocol(error.to_string()))?;
-        Ok(WriterFrame { frame, packet_id, keepalive: false })
+        let mut budget_closed = self.budget_closed.clone();
+        tokio::select! {
+            _ = wait_outbound_budget_close(&mut budget_closed) => DisconnectReason::Transport("outbound byte budget exceeded".into()),
+            reason = self.write_play_with_keepalive(writer, compression, &mut keepalives, KeepAliveConfig::default().write_timeout) => reason,
+        }
     }
 
     async fn write_play_with_keepalive(
@@ -413,10 +417,12 @@ impl SocketQueues {
                     }
                 }
             };
-            let first = match first {
+            let mut first = match first {
                 Ok(frame) => frame,
                 Err(reason) => return reason,
             };
+            let mut batch_charge = BudgetCharge { budget: Arc::clone(&self.budget), bytes: 0 };
+            if let Some(charge) = first.charge.take() { batch_charge.absorb(charge); }
             let mut batch_packets = 1;
             let mut batch_system_chat = u64::from(first.packet_id == SystemChat::PACKET_ID);
             let mut terminal = None;
@@ -437,7 +443,7 @@ impl SocketQueues {
                             Err(mpsc::error::TryRecvError::Empty) => break,
                         },
                     };
-                    let next = match next {
+                    let mut next = match next {
                         Ok(frame) => frame,
                         Err(reason) => {
                             // Earlier valid frames must retain their flush and
@@ -451,6 +457,7 @@ impl SocketQueues {
                         break;
                     }
                     write_buf.extend_from_slice(next.frame.as_bytes());
+                    if let Some(charge) = next.charge.take() { batch_charge.absorb(charge); }
                     batch_packets += 1;
                     batch_system_chat += u64::from(next.packet_id == SystemChat::PACKET_ID);
                 }
@@ -470,6 +477,7 @@ impl SocketQueues {
                 Err(_) => return DisconnectReason::Timeout("write timeout".into()),
             }
             write_buf.clear();
+            drop(batch_charge);
             if let Err(reason) = self.delivery.record_flushed_batch(batch_packets, batch_system_chat) {
                 return reason;
             }
@@ -480,24 +488,37 @@ impl SocketQueues {
     }
 }
 
+#[cfg(test)]
 pub(super) fn connection_channels(config: &ListenerConfig, admission: Arc<OwnedSemaphorePermit>) -> (ConnectionIo, SocketQueues) {
+    connection_channels_with_budget(config, admission, DEFAULT_MAX_OUTBOUND_BYTES, Arc::new(BoundaryCounters::default()))
+}
+
+fn connection_channels_with_budget(
+    config: &ListenerConfig, admission: Arc<OwnedSemaphorePermit>, max_outbound_bytes: usize,
+    counters: Arc<BoundaryCounters>,
+) -> (ConnectionIo, SocketQueues) {
     let (packet_tx, packets) = bounded(config.packet_capacity);
     let (critical, critical_rx) = bounded(config.critical_capacity);
     let (visual, visual_rx) = bounded(config.visual_capacity);
     let (order, order_rx) = mpsc::unbounded_channel();
     let delivery = Arc::new(ConnDeliveryCounter::new());
+    let budget = Arc::new(OutboundBudget { limit: max_outbound_bytes, used: AtomicUsize::new(0) });
+    let (budget_closed, closed_rx) = watch::channel(false);
     (
         ConnectionIo {
             packets, critical, visual, order, compression: config.compression_threshold,
+            budget: Arc::clone(&budget), retained_bytes: 0, budget_closed, counters,
             teleports: TeleportIds::default(), delivery: Arc::clone(&delivery), _admission: admission,
         },
-        SocketQueues { packets: packet_tx, critical: critical_rx, visual: visual_rx, order: order_rx, delivery },
+        SocketQueues { packets: packet_tx, critical: critical_rx, visual: visual_rx, order: order_rx,
+            delivery, budget, budget_closed: closed_rx },
     )
 }
 
 pub struct TcpServerListener {
     listener: TcpListener,
     config: Arc<ListenerConfig>,
+    max_outbound_bytes: usize,
     configuration: Arc<PreparedConfiguration>,
     events: Sender<LifecycleEvent>,
     counters: Arc<BoundaryCounters>,
@@ -509,7 +530,19 @@ impl TcpServerListener {
         config: ListenerConfig,
         configuration: ConfigurationPackets,
     ) -> io::Result<(Self, NetHandle)> {
+        Self::bind_with_outbound_budget(addr, config, configuration, DEFAULT_MAX_OUTBOUND_BYTES).await
+    }
+
+    pub async fn bind_with_outbound_budget(
+        addr: impl ToSocketAddrs,
+        config: ListenerConfig,
+        configuration: ConfigurationPackets,
+        max_outbound_bytes: usize,
+    ) -> io::Result<(Self, NetHandle)> {
         config.validate()?;
+        if max_outbound_bytes == 0 {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "outbound byte budget must be positive"));
+        }
         let configuration = configuration.prepare(config.compression_threshold)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))?;
         let listener = TcpListener::bind(addr).await?;
@@ -517,6 +550,7 @@ impl TcpServerListener {
         Ok((Self {
             listener,
             config: Arc::new(config),
+            max_outbound_bytes,
             configuration: Arc::new(configuration),
             events,
             counters: Arc::clone(&handle.counters),
@@ -559,7 +593,9 @@ impl TcpServerListener {
                     next_conn = id;
                     let conn = ConnId(id);
                     let permit = Arc::new(permit);
-                    let (endpoint, queues) = connection_channels(&self.config, Arc::clone(&permit));
+                    let (endpoint, queues) = connection_channels_with_budget(
+                        &self.config, Arc::clone(&permit), self.max_outbound_bytes, Arc::clone(&self.counters),
+                    );
                     if self.events.send(LifecycleEvent::Connected { conn, peer, io: endpoint }).is_err() {
                         break Err(io::Error::other("tick lifecycle receiver closed"));
                     }

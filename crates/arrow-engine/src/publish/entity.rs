@@ -40,6 +40,20 @@ pub fn publish_entity_move(
     publish_packet(sink, recipients, packet, FrameClass::Critical)
 }
 
+/// Publish a committed item drop's absolute position and velocity. The
+/// receipt owner supplies the current viewers and on-ground state; this
+/// helper uses the same critical, compression-profile-grouped entity path.
+pub fn publish_drop_motion(
+    sink: &mut impl PublishSink,
+    recipients: &[Recipient],
+    packet: &TeleportEntity,
+) -> Result<PublishReport, PublishError> {
+    if !packet.flags.is_empty() {
+        return Err(PublishError::InvalidInput("drop motion requires absolute position and velocity"));
+    }
+    publish_entity_move(sink, recipients, packet)
+}
+
 pub fn publish_entity_relative_move(
     sink: &mut impl PublishSink,
     recipients: &[Recipient],

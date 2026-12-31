@@ -1,15 +1,13 @@
 //! Tick-side dispatch and completion routing at the existing worker boundary.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use crate::flow::PostCommitDispatcher;
 use crate::persist::{PersistCommand, PersistError, PersistEvent, PersistKey, SubmitError};
 
 use super::super::{EngineState, connections::AdmissionIds};
 use super::PersistQueueError;
-use super::queue::{FinalAccepted, FinalSaveIntent, LoadCommand, PendingCommand, PendingSave, PersistenceQueue, SaveCommand};
-
-const AUTOSAVE_INTERVAL_TICKS: u64 = 100;
+use super::queue::{AUTOSAVE_INTERVAL_TICKS, FinalAccepted, FinalSaveIntent, LoadCommand, PendingCommand, PendingSave, PersistenceQueue, SaveCommand};
 const MAX_SAVE_ATTEMPTS: u8 = 3;
 
 impl PendingCommand {
@@ -70,20 +68,26 @@ impl PersistenceQueue {
         tick: u64, shutdown: bool,
     ) -> Result<(), PersistQueueError> {
         self.flush_pending(ids, dispatcher)?;
-        if !shutdown && !tick.is_multiple_of(AUTOSAVE_INTERVAL_TICKS) { return Ok(()); }
+        let mut queued_player = false;
+        // Only the actual due dirty bucket is snapshotted. Final shutdown
+        // snapshots already belong to the exact disconnect lifecycle path.
+        if !shutdown {
+            for (player, generation) in self.dirty_players.due(tick) {
+                if dispatcher.is_player_isolated(player) || state.players.get(player).is_none() { continue; }
+                if self.queue_periodic_player_save(&mut state.players, player, generation)? {
+                    self.dirty_players.saved(player);
+                    queued_player = true;
+                }
+            }
+        }
+        // Preserve the original global terrain/drop/failed-write cadence.
+        if !shutdown && !tick.is_multiple_of(AUTOSAVE_INTERVAL_TICKS) {
+            if queued_player { self.flush_pending(ids, dispatcher)?; }
+            return Ok(());
+        }
         if !shutdown || !self.shutdown_checkpoint {
             self.drops_dirty |= !state.entities.is_empty();
             self.shutdown_checkpoint |= shutdown;
-        }
-        // New current snapshots supersede older failed ordinary writes;
-        // a disconnected owner's exact failed snapshot remains retryable.
-        let players = if shutdown { BTreeMap::new() } else { self.dirty_players.clone() };
-        for (player, generation) in players {
-            if dispatcher.is_player_isolated(player) { continue; }
-            if state.players.get(player).is_none() { continue; }
-            if self.queue_periodic_player_save(&mut state.players, player, generation)? {
-                self.dirty_players.remove(&player);
-            }
         }
         // Only terrain dirty keys trigger an overlay copy, never drop-only
         // ticks or a periodic checkpoint of moving/ticking ground items.
@@ -113,12 +117,12 @@ impl PersistenceQueue {
         for key in keys {
             if key_is_isolated(&key, ids, dispatcher) || !self.can_queue_save(&key)
                 || self.in_flight.contains_key(&key)
-                || self.pending.iter().any(|item| item.key() == key)
+                || self.pending.contains_key(&key)
             { continue; }
             if self.failed.get(&key).is_some_and(|retry| retry.attempts < MAX_SAVE_ATTEMPTS)
                 && let Some(retry) = self.failed.remove(&key)
             {
-                self.push_save(retry);
+                self.push_save(retry)?;
             }
         }
         self.flush_pending(ids, dispatcher)?;
@@ -171,8 +175,12 @@ impl PersistenceQueue {
         let mut accepted = 0;
         let mut blocked = BTreeSet::new();
         for _ in 0..self.pending.len() {
-            let Some(pending) = self.pending.pop_front() else { break; };
+            let Some((token, pending)) = self.pending.pop_front() else { break; };
             let key = pending.key();
+            if self.pending.has_earlier(&key, token) {
+                self.pending.restore(token, pending, false);
+                continue;
+            }
             let already_owned = self.failed.contains_key(&key);
             let save_capacity_exhausted = matches!(&pending, PendingCommand::Save(_))
                 && !already_owned && self.failed.len() + self.in_flight.len() >= self.capacity;
@@ -180,7 +188,7 @@ impl PersistenceQueue {
                 || save_capacity_exhausted || key_is_isolated(&key, ids, dispatcher)
             {
                 blocked.insert(key);
-                self.pending.push_back(pending);
+                self.pending.restore(token, pending, false);
                 continue;
             }
             if let PendingCommand::Save(PendingSave {
@@ -188,11 +196,11 @@ impl PersistenceQueue {
             }) = &pending
             {
                 if record.uuid != intent.uuid || record.save_gen != intent.save_gen {
-                    self.pending.push_front(pending);
+                    self.pending.restore(token, pending, true);
                     return Err(PersistQueueError::FinalSaveFenceMismatch);
                 }
                 if self.latest_admission.get(&intent.player).is_none_or(|&latest| latest < intent.generation) {
-                    self.pending.push_front(pending);
+                    self.pending.restore(token, pending, true);
                     return Err(PersistQueueError::FinalSaveFenceMismatch);
                 }
             }
@@ -214,11 +222,11 @@ impl PersistenceQueue {
                     }
                 }
                 Err(SubmitError::Full(command)) => {
-                    self.pending.push_front(PendingCommand::from_wire(*command, final_save, attempts).map_err(|_| unsupported_persistence())?);
+                    self.pending.restore(token, PendingCommand::from_wire(*command, final_save, attempts).map_err(|_| unsupported_persistence())?, true);
                     break;
                 }
                 Err(SubmitError::Closed(command)) => {
-                    self.pending.push_front(PendingCommand::from_wire(*command, final_save, attempts).map_err(|_| unsupported_persistence())?);
+                    self.pending.restore(token, PendingCommand::from_wire(*command, final_save, attempts).map_err(|_| unsupported_persistence())?, true);
                     return Err(PersistQueueError::Closed);
                 }
             }

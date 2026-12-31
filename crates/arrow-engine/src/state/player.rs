@@ -1,6 +1,6 @@
 //! The admitted tick-thread player owner and touched-player transaction staging.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use arrow_game::change::{CommitMint, MutationCause, StateOp};
 use arrow_game::effects::ActiveEffect;
@@ -123,6 +123,7 @@ pub struct PlayerStore {
     names: BTreeMap<String, PlayerId>,
     uuids: BTreeMap<Uuid, PlayerId>,
     wire_ids: BTreeMap<EntityId, PlayerId>,
+    active_miners: BTreeSet<PlayerId>,
     // Only disconnected identities retain a generation fence.
     retired: BTreeMap<PlayerId, ConnGen>,
 }
@@ -143,6 +144,11 @@ impl PlayerStore {
 
     pub fn iter(&self) -> impl Iterator<Item = (PlayerId, &PlayerRecord)> {
         self.players.iter().map(|(&id, record)| (id, record))
+    }
+
+    /// Derived index of committed players whose mining state has a target.
+    pub fn active_miners(&self) -> impl Iterator<Item = PlayerId> + '_ {
+        self.active_miners.iter().copied()
     }
 
     pub fn len(&self) -> usize { self.players.len() }
@@ -167,6 +173,7 @@ impl PlayerStore {
         self.uuids.insert(record.uuid, id);
         self.wire_ids.insert(record.entity_id, id);
         self.retired.remove(&id);
+        if record.mining.state.target().is_some() { self.active_miners.insert(id); }
         self.players.insert(id, record);
         Ok(())
     }
@@ -284,6 +291,7 @@ impl PlayerStore {
         self.names.remove(&record.name.to_ascii_lowercase());
         self.uuids.remove(&record.uuid);
         self.wire_ids.remove(&record.entity_id);
+        self.active_miners.remove(&id);
         self.retired.insert(id, expected);
         Ok(record)
     }
@@ -575,7 +583,14 @@ impl PlayerStage<'_> {
     /// Holding the unique owner borrow prevents intervening record replacement.
     pub fn commit(self, _mint: &CommitMint) {
         for (id, edit) in self.edits {
-            edit.install(self.owner.players.get_mut(&id).expect("staged player is still present"));
+            let record = self.owner.players.get_mut(&id).expect("staged player is still present");
+            let was_active = record.mining.state.target().is_some();
+            edit.install(record);
+            let active = record.mining.state.target().is_some();
+            if active != was_active {
+                if active { self.owner.active_miners.insert(id); }
+                else { self.owner.active_miners.remove(&id); }
+            }
         }
     }
 }

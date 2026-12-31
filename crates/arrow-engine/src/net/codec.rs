@@ -1,7 +1,7 @@
 use super::listener::{DisconnectReason, LifecycleEvent, LoginDecision};
 use super::{ConnId, ConnPhase};
 use arrow_protocol::packets::config::{
-    ClientInformation, ConfigServerbound, FinishConfiguration, RegistryData,
+    ClientInformation, ConfigServerbound, FinishConfiguration, KnownPack, RegistryData,
     SelectKnownPacksS2C, UpdateEnabledFeatures, UpdateTags,
 };
 use arrow_protocol::packets::config_ext::ServerboundCustomPayload;
@@ -13,18 +13,19 @@ use arrow_protocol::{
     PacketReader, ProtocolResult, ProtocolState, RawPacket, ServerboundPacket, PROTOCOL_VERSION,
     decode_serverbound, offline_player_uuid,
 };
-use bytes::BytesMut;
+use bytes::{Bytes, BytesMut};
 use crossbeam_channel::Sender;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::oneshot;
 
 /// Data is supplied by the official-data owner at startup, not read by the
-/// network boundary. No omitted registry values: we advertise no known packs.
+/// network boundary. Keep the complete source data for every fallback.
 pub struct ConfigurationPackets {
     registries: Vec<RegistryData>,
     tags: UpdateTags,
     features: UpdateEnabledFeatures,
+    known_packs: Vec<KnownPack>,
 }
 
 impl ConfigurationPackets {
@@ -32,6 +33,17 @@ impl ConfigurationPackets {
         registries: Vec<RegistryData>,
         tags: UpdateTags,
         features: UpdateEnabledFeatures,
+    ) -> Result<Self, String> {
+        Self::with_known_packs(registries, tags, features, Vec::new())
+    }
+
+    /// Advertise only the protocol's supported official core pack. The pack
+    /// identifier is not a per-entry proof that registry NBT may be omitted.
+    pub fn with_known_packs(
+        registries: Vec<RegistryData>,
+        tags: UpdateTags,
+        features: UpdateEnabledFeatures,
+        known_packs: Vec<KnownPack>,
     ) -> Result<Self, String> {
         let unique: std::collections::BTreeSet<_> =
             registries.iter().map(|registry| registry.registry_id.as_str()).collect();
@@ -49,28 +61,41 @@ impl ConfigurationPackets {
         if features.features.is_empty() {
             return Err("configuration requires enabled features".into());
         }
-        Ok(Self { registries, tags, features })
+        let unique_features: std::collections::BTreeSet<_> =
+            features.features.iter().map(|feature| feature.as_str()).collect();
+        if unique_features.len() != features.features.len() {
+            return Err("duplicate configuration enabled features".into());
+        }
+        if !known_packs.is_empty() && known_packs != [KnownPack::minecraft_core_26_3()] {
+            return Err("unsupported or duplicate configuration known packs".into());
+        }
+        Ok(Self { registries, tags, features, known_packs })
     }
 
     pub(super) fn prepare(self, threshold: Option<usize>) -> ProtocolResult<PreparedConfiguration> {
         let mut framer = PacketFramer::new();
         framer.set_compression_threshold(threshold);
-        let features = framer.encode_to_encoded(&self.features)?;
-        let known_packs = framer.encode_to_encoded(&SelectKnownPacksS2C { packs: Vec::new() })?;
-        let mut finish = Vec::with_capacity(self.registries.len() + 2);
-        for registry in self.registries {
-            finish.push(framer.encode_to_encoded(&registry)?);
+        let mut initial_burst = BytesMut::new();
+        framer.encode_packet(&self.features, &mut initial_burst)?;
+        framer.encode_packet(&SelectKnownPacksS2C { packs: self.known_packs.clone() }, &mut initial_burst)?;
+        let mut finish_full = BytesMut::new();
+        for registry in &self.registries {
+            framer.encode_packet(registry, &mut finish_full)?;
         }
-        finish.push(framer.encode_to_encoded(&self.tags)?);
-        finish.push(framer.encode_to_encoded(&FinishConfiguration)?);
-        Ok(PreparedConfiguration { features, known_packs, finish })
+        framer.encode_packet(&self.tags, &mut finish_full)?;
+        framer.encode_packet(&FinishConfiguration, &mut finish_full)?;
+        Ok(PreparedConfiguration {
+            initial_burst: initial_burst.freeze(),
+            finish_full: finish_full.freeze(),
+            known_packs: self.known_packs,
+        })
     }
 }
 
 pub(super) struct PreparedConfiguration {
-    features: EncodedPacket,
-    known_packs: EncodedPacket,
-    finish: Vec<EncodedPacket>,
+    initial_burst: Bytes,
+    finish_full: Bytes,
+    known_packs: Vec<KnownPack>,
 }
 
 pub(super) struct PacketCodec {
@@ -260,8 +285,7 @@ async fn configure(
     phase: &ConnPhase,
     config: &PreparedConfiguration,
 ) -> Result<Option<ClientInformation>, DisconnectReason> {
-    write_frame(stream, &config.features).await?;
-    write_frame(stream, &config.known_packs).await?;
+    stream.write_all(&config.initial_burst).await.map_err(transport_error)?;
     let mut information = None;
     let mut sent_finish = false;
     loop {
@@ -271,10 +295,16 @@ async fn configure(
         };
         match packet {
             ConfigServerbound::ClientInformation(info) => information = Some(info),
-            ConfigServerbound::SelectKnownPacks(reply) if !sent_finish && reply.packs.is_empty() => {
-                for frame in &config.finish {
-                    write_frame(stream, frame).await?;
+            ConfigServerbound::SelectKnownPacks(reply) if !sent_finish => {
+                // A non-empty selection must exactly match the one supported,
+                // uniquely offered pack. No duplicate or unoffered pack is valid.
+                if !reply.packs.is_empty() && reply.packs != config.known_packs {
+                    return Err(DisconnectReason::Protocol("unsupported or duplicate selected known packs".into()));
                 }
+                // HOLD: finish_elided pending verified matched-core official capture/provenance provider.
+                // R445: the existing full-NBT capture does not prove entry ownership;
+                // selection alone never elides NBT.
+                stream.write_all(&config.finish_full).await.map_err(transport_error)?;
                 sent_finish = true;
             }
             ConfigServerbound::ConfigurationAcknowledged(_) if sent_finish => return Ok(information),

@@ -61,6 +61,8 @@ impl Default for EngineConfig {
     }
 }
 
+pub const DEFAULT_MAX_OUTBOUND_BYTES: usize = 4 * 1024 * 1024;
+
 /// D-008/R-161 initial configured queue limits; not measured capacity claims.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -73,6 +75,8 @@ pub struct NetworkLimits {
     pub max_global_tick: usize,
     pub critical_cap: usize,
     pub visual_cap: usize,
+    /// Logical encoded bytes retained, queued or awaiting a successful flush.
+    pub max_outbound_bytes: usize,
     pub negotiation_timeout_ms: u64,
     pub compression_threshold: Option<usize>,
 }
@@ -86,6 +90,7 @@ impl Default for NetworkLimits {
             max_global_tick: 2048,
             critical_cap: 2048,
             visual_cap: 512,
+            max_outbound_bytes: DEFAULT_MAX_OUTBOUND_BYTES,
             negotiation_timeout_ms: 15000,
             compression_threshold: Some(256),
         }
@@ -104,7 +109,7 @@ impl NetworkLimits {
             || self.max_per_conn_tick > self.per_conn_inbox
             || self.max_global_tick < self.max_per_conn_tick
             || self.critical_cap == 0 || self.visual_cap == 0
-            || self.negotiation_timeout_ms == 0
+            || self.max_outbound_bytes == 0 || self.negotiation_timeout_ms == 0
         {
             return Err(ConfigError::Invalid {
                 field: "network",

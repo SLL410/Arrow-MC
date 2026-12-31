@@ -9,6 +9,7 @@
 //! held by the caller after backpressure.
 
 mod arw_wal;
+pub mod region_store;
 mod format;
 mod worker;
 
@@ -17,6 +18,7 @@ pub use format::{
     SavedEffect, WorldDeltaRecord, WorldStorageKey,
 };
 pub use arw_wal::PersistWalConfig;
+pub use arw_wal::RegionArchiveCodec;
 pub use worker::{
     PersistCommand, PersistError, PersistEvent, PersistHandle, PersistKey, PersistMetrics,
     PersistRecord, ShutdownReport, SubmitError,

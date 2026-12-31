@@ -1,9 +1,10 @@
 //! Owned background jobs, revision fences and bounded snapshot telemetry.
 
+use std::ops::Index;
 use std::sync::{Arc, Weak};
 use arrow_game::types::{ChunkPos, ChunkRev};
 
-use super::{Chunk, ChunkSection, ChunkSnapshot, LightResult, LightRevisionStamp, WorldState};
+use super::{Chunk, ChunkSection, ChunkSnapshot, LightResult, LightRevisionStamp, WorldError, WorldState, chunk::LIGHT_BYTES};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum BackgroundKind {
@@ -74,7 +75,65 @@ pub(super) struct InFlight {
     stale_sections: usize,
 }
 
-pub type LightSections<'a> = (&'a [Vec<u8>], &'a [Vec<u8>]);
+/// An accepted immutable light section; Uniform stores a nibble (0..=15),
+/// not an arbitrary repeated byte. Nibbles preserves the exact wire bytes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LightSection {
+    Uniform(u8),
+    Nibbles(Box<[u8; LIGHT_BYTES]>),
+}
+
+static UNIFORM_LIGHT_BYTES: [u8; 16] = [
+    0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77,
+    0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff,
+];
+
+impl LightSection {
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, WorldError> {
+        let bytes: &[u8; LIGHT_BYTES] = bytes.try_into().map_err(|_| WorldError::InvalidLightData)?;
+        let nibble = bytes[0] & 0xf;
+        if bytes.iter().all(|&byte| byte == UNIFORM_LIGHT_BYTES[usize::from(nibble)]) {
+            Ok(Self::Uniform(nibble))
+        } else {
+            Ok(Self::Nibbles(Box::new(*bytes)))
+        }
+    }
+
+    pub fn len(&self) -> usize { LIGHT_BYTES }
+    pub fn is_empty(&self) -> bool { false }
+
+    /// Minecraft packs the even block index in the low nibble.
+    pub fn get_nibble(&self, block_idx: usize) -> u8 {
+        let byte = self[block_idx / 2];
+        if block_idx.is_multiple_of(2) { byte & 0xf } else { byte >> 4 }
+    }
+
+    pub fn to_vec(&self) -> Vec<u8> {
+        match self {
+            Self::Uniform(nibble) => vec![UNIFORM_LIGHT_BYTES[usize::from(*nibble)]; LIGHT_BYTES],
+            Self::Nibbles(bytes) => bytes.to_vec(),
+        }
+    }
+
+    /// Actual owned byte payload, excluding enum/allocator metadata.
+    pub fn heap_bytes(&self) -> usize {
+        match self { Self::Uniform(_) => 0, Self::Nibbles(_) => LIGHT_BYTES }
+    }
+}
+
+impl Index<usize> for LightSection {
+    type Output = u8;
+
+    fn index(&self, index: usize) -> &Self::Output {
+        assert!(index < LIGHT_BYTES, "light section index out of bounds");
+        match self {
+            Self::Uniform(nibble) => &UNIFORM_LIGHT_BYTES[usize::from(*nibble)],
+            Self::Nibbles(bytes) => &bytes[index],
+        }
+    }
+}
+
+pub type LightSections<'a> = (&'a [LightSection], &'a [LightSection]);
 
 impl WorldState {
     /// A loaded center has a full 3x3 stamp even at the finite world edge.
@@ -263,9 +322,14 @@ impl WorldState {
         if !result.is_valid() {
             return Ok(BackgroundCompletion::InvalidLightData);
         }
+        let compact = |sections: Vec<Vec<u8>>| sections.into_iter()
+            .map(|section| LightSection::from_bytes(&section)).collect::<Result<Vec<_>, _>>();
+        let (Ok(sky_light), Ok(block_light)) = (compact(result.sky_light), compact(result.block_light)) else {
+            return Ok(BackgroundCompletion::InvalidLightData);
+        };
         let chunk = self.chunks.get_mut(&ticket.chunk).expect("current nine-chunk stamp");
-        chunk.sky_light = result.sky_light;
-        chunk.block_light = result.block_light;
+        chunk.sky_light = sky_light;
+        chunk.block_light = block_light;
         chunk.light_stamp = Some(stamp);
         Ok(BackgroundCompletion::LightAccepted { refresh_required: active.newer.is_some() })
     }

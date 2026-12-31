@@ -4,17 +4,18 @@ use std::{
     collections::{BTreeMap, BTreeSet, btree_map::Entry},
     num::NonZeroU64,
     path::PathBuf,
+    sync::Arc,
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
 
-use arrow_game::types::{ChunkPos, SaveGen};
-use arrow_world::arw::wal::{RegionCoord, WalError};
+use arrow_game::types::{BlockStateId, ChunkPos, SaveGen};
+use arrow_world::arw::wal::{DirectorySync, RegionCoord, WalError, WalSchemaBinding};
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TryRecvError, TrySendError, bounded, never, select};
 use thiserror::Error;
 use uuid::Uuid;
 
-use super::arw_wal::{PersistWalConfig, WalJournal};
+use super::arw_wal::{PersistWalConfig, RegionArchiveCodec, WalCodecConfig, WalJournal};
 use super::format::{ChunkDeltaRecord, CoupledSaveOp, DropSaveRecord, PlayerSaveRecord, WorldDeltaRecord, WorldStorageKey, allocate_world_incarnation, list_primary_chunk_deltas, read_record, write_json};
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -171,9 +172,23 @@ impl PersistHandle {
     }
     pub fn open(root: impl Into<PathBuf>, capacity: usize) -> Result<Self, PersistError> { Self::start(root, capacity) }
     pub fn open_with_wal(root: impl Into<PathBuf>, capacity: usize, config: PersistWalConfig) -> Result<Self, PersistError> {
-        Self::start_inner(root.into(), capacity, Some(config))
+        Self::start_inner(root.into(), capacity, Some(config.into()))
     }
-    fn start_inner(root: PathBuf, capacity: usize, config: Option<PersistWalConfig>) -> Result<Self, PersistError> {
+
+    /// Open with a real archive codec while retaining the existing V1
+    /// struct-literal API. All recovery, saves and compaction use the same worker.
+    pub fn open_with_wal_codec(
+        root: impl Into<PathBuf>, capacity: usize, schema: WalSchemaBinding,
+        codec: Arc<dyn RegionArchiveCodec>, durability: Arc<dyn DirectorySync>,
+        initial_regions: BTreeMap<(WorldStorageKey, RegionCoord), PathBuf>,
+    ) -> Result<Self, PersistError> {
+        // The bound codec must validate schema even for an empty region WAL.
+        // AIR is the actual registry identity, not a synthetic validation op.
+        codec.validate_block_state_id(schema, BlockStateId::AIR.0)?;
+        Self::start_inner(root.into(), capacity, Some(WalCodecConfig { schema, codec, durability, initial_regions }))
+    }
+
+    fn start_inner(root: PathBuf, capacity: usize, config: Option<WalCodecConfig>) -> Result<Self, PersistError> {
         if capacity == 0 {
             return Err(PersistError::InvalidCapacity);
         }
@@ -361,7 +376,7 @@ struct DiskWorker {
     journal: WalJournal,
 }
 
-fn run_worker(root: PathBuf, config: Option<PersistWalConfig>, commands: Receiver<PersistCommand>, events: Sender<PersistEvent>, mut startup: Receiver<StartupRequest>, ready: Sender<Result<(), PersistError>>) {
+fn run_worker(root: PathBuf, config: Option<WalCodecConfig>, commands: Receiver<PersistCommand>, events: Sender<PersistEvent>, mut startup: Receiver<StartupRequest>, ready: Sender<Result<(), PersistError>>) {
     let journal = match WalJournal::open(root.clone(), config) {
         Ok(journal) => journal,
         Err(error) => { let _ = ready.send(Err(error)); return; }

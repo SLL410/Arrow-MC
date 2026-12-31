@@ -1,6 +1,7 @@
 //! Bounded FIFO ownership, generation fences, and authoritative snapshots.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::ops::Bound::{Excluded, Unbounded};
 
 use arrow_game::item::{InventoryRead, SlotIndex};
 use arrow_game::types::{BlockStateId, ChunkPos, ConnGen, LocalPos, PlayerId, SaveGen};
@@ -92,19 +93,136 @@ impl PendingCommand {
 /// exact final record. It is not a durable-write acknowledgement.
 pub(super) struct FinalAccepted(pub(super) FinalSaveIntent);
 
+pub(super) const AUTOSAVE_INTERVAL_TICKS: u64 = 100;
+const PLAYER_BUCKETS: usize = AUTOSAVE_INTERVAL_TICKS as usize;
+
+/// Only the due bucket is traversed. A cursor advances on successful queue
+/// ownership so a repeatedly dirtied low ID cannot starve deferred peers.
+pub(super) struct DirtyPlayers {
+    buckets: [BTreeMap<PlayerId, ConnGen>; PLAYER_BUCKETS],
+    cursors: [Option<PlayerId>; PLAYER_BUCKETS],
+}
+
+impl Default for DirtyPlayers {
+    fn default() -> Self {
+        Self { buckets: std::array::from_fn(|_| BTreeMap::new()), cursors: [None; PLAYER_BUCKETS] }
+    }
+}
+
+impl DirtyPlayers {
+    fn bucket(player: PlayerId) -> usize {
+        (player.0.saturating_sub(1) % AUTOSAVE_INTERVAL_TICKS) as usize
+    }
+
+    fn insert(&mut self, player: PlayerId, generation: ConnGen) {
+        self.buckets[Self::bucket(player)].insert(player, generation);
+    }
+
+    fn remove(&mut self, player: PlayerId) { self.buckets[Self::bucket(player)].remove(&player); }
+
+    pub(super) fn due(&self, tick: u64) -> Vec<(PlayerId, ConnGen)> {
+        let bucket = (tick % AUTOSAVE_INTERVAL_TICKS) as usize;
+        let players = &self.buckets[bucket];
+        let pair = |(&player, &generation): (&PlayerId, &ConnGen)| (player, generation);
+        match self.cursors[bucket] {
+            Some(last) => players.range((Excluded(last), Unbounded)).chain(players.range(..=last)).map(pair).collect(),
+            None => players.iter().map(pair).collect(),
+        }
+    }
+
+    pub(super) fn saved(&mut self, player: PlayerId) {
+        self.remove(player);
+        self.cursors[Self::bucket(player)] = Some(player);
+    }
+
+    pub(super) fn keys(&self) -> impl Iterator<Item = &PlayerId> {
+        self.buckets.iter().flat_map(BTreeMap::keys)
+    }
+
+    fn len(&self) -> usize { self.buckets.iter().map(BTreeMap::len).sum() }
+}
+
+/// One owned command per monotonic token. Physical FIFO rotation never
+/// changes chronological same-key order or the latest replacement fence.
+#[derive(Default)]
+pub(super) struct IndexedPending {
+    latest_token: u64,
+    fifo: VecDeque<u64>,
+    commands: BTreeMap<u64, PendingCommand>,
+    by_key: BTreeMap<PersistKey, BTreeSet<u64>>,
+    save_count: usize,
+}
+
+impl IndexedPending {
+    fn next_token(&self) -> Option<u64> { self.latest_token.checked_add(1) }
+    pub(super) fn len(&self) -> usize { self.fifo.len() }
+    pub(super) fn contains_key(&self, key: &PersistKey) -> bool { self.by_key.contains_key(key) }
+    pub(super) fn iter(&self) -> impl Iterator<Item = &PendingCommand> { self.commands.values() }
+
+    fn has_save(&self, key: &PersistKey) -> bool {
+        self.by_key.get(key).is_some_and(|tokens| tokens.iter().any(|token|
+            matches!(self.commands.get(token), Some(PendingCommand::Save(_)))))
+    }
+
+    fn replaceable(&self, key: &PersistKey) -> Option<(u64, SaveGen)> {
+        let &token = self.by_key.get(key)?.last()?;
+        match self.commands.get(&token)? {
+            PendingCommand::Save(save) if !save.command.is_final() => Some((token, save.command.info().1)),
+            _ => None,
+        }
+    }
+
+    fn replace_save(&mut self, token: u64, save: PendingSave) {
+        *self.commands.get_mut(&token).expect("indexed replaceable command") = PendingCommand::Save(save);
+    }
+
+    fn append(&mut self, token: u64, command: PendingCommand) {
+        debug_assert_eq!(self.next_token(), Some(token));
+        self.latest_token = token;
+        self.restore(token, command, false);
+    }
+
+    pub(super) fn restore(&mut self, token: u64, command: PendingCommand, front: bool) {
+        let key = command.key();
+        self.save_count += usize::from(matches!(command, PendingCommand::Save(_)));
+        let inserted = self.by_key.entry(key).or_default().insert(token);
+        let previous = self.commands.insert(token, command);
+        debug_assert!(inserted && previous.is_none());
+        if front { self.fifo.push_front(token); } else { self.fifo.push_back(token); }
+    }
+
+    pub(super) fn pop_front(&mut self) -> Option<(u64, PendingCommand)> {
+        let token = self.fifo.pop_front()?;
+        let command = self.commands.remove(&token).expect("FIFO token owns a pending command");
+        let key = command.key();
+        let tokens = self.by_key.get_mut(&key).expect("pending key index");
+        let removed = tokens.remove(&token);
+        debug_assert!(removed);
+        if tokens.is_empty() { self.by_key.remove(&key); }
+        self.save_count -= usize::from(matches!(command, PendingCommand::Save(_)));
+        Some((token, command))
+    }
+
+    /// Called after pop. A partial blocked rotation may put a later token
+    /// earlier in the physical FIFO; it still cannot pass an older same key.
+    pub(super) fn has_earlier(&self, key: &PersistKey, token: u64) -> bool {
+        self.by_key.get(key).and_then(BTreeSet::first).is_some_and(|&first| first < token)
+    }
+}
+
 /// Sole orchestration owner of bounded unsent persistence commands and
 /// per-key generation metadata. Authoritative gameplay remains in state/.
 /// The configured persistence capacity bounds both this retained FIFO and
 /// the worker's accepted-command queue.
 pub(in crate::engine) struct PersistenceQueue {
     pub(super) handle: PersistHandle,
-    pub(super) pending: VecDeque<PendingCommand>,
+    pub(super) pending: IndexedPending,
     pub(super) capacity: usize,
     world: WorldStorageKey,
     chunk_generations: BTreeMap<ChunkPos, SaveGen>,
     drop_generation: Option<SaveGen>,
     pub(super) drops_dirty: bool,
-    pub(super) dirty_players: BTreeMap<PlayerId, ConnGen>,
+    pub(super) dirty_players: DirtyPlayers,
     pub(super) dirty_chunks: BTreeSet<ChunkPos>,
     pub(super) in_flight: BTreeMap<PersistKey, (SaveGen, u8)>,
     pub(super) failed: BTreeMap<PersistKey, PendingSave>,
@@ -124,13 +242,13 @@ impl PersistenceQueue {
     ) -> Self {
         Self {
             handle,
-            pending: VecDeque::new(),
+            pending: IndexedPending::default(),
             capacity,
             world,
             chunk_generations,
             drop_generation,
             drops_dirty: false,
-            dirty_players: BTreeMap::new(),
+            dirty_players: DirtyPlayers::default(),
             dirty_chunks: BTreeSet::new(),
             in_flight: BTreeMap::new(),
             failed: BTreeMap::new(),
@@ -152,7 +270,7 @@ impl PersistenceQueue {
     pub(in crate::engine) fn dirty_key_count(&self) -> usize {
         self.dirty_players.len() + self.dirty_chunks.len()
             + usize::from(self.drops_dirty()) + self.failed.len() + self.in_flight.len()
-            + self.pending.iter().filter(|item| matches!(item, PendingCommand::Save(_))).count()
+            + self.pending.save_count
     }
 
     pub(in crate::engine) fn retryable_failures(&self) -> u64 { self.retryable_failures }
@@ -160,47 +278,35 @@ impl PersistenceQueue {
     pub(in crate::engine) fn has_unsettled_player_save(&self, uuid: Uuid) -> bool {
         let key = PersistKey::Player(uuid);
         self.in_flight.contains_key(&key) || self.failed.contains_key(&key)
-            || self.pending.iter().any(|item| matches!(item, PendingCommand::Save(save) if save.command.info().0 == key))
+            || self.pending.has_save(&key)
     }
 
-    // Replace only an unsent ordinary snapshot of the same key, and never
-    // pass a load or final-save fence for that key.
-    fn replaceable(&self, key: &PersistKey) -> Option<(usize, SaveGen)> {
-        for (index, item) in self.pending.iter().enumerate().rev() {
-            if item.key() == *key {
-                return match item {
-                    PendingCommand::Save(save) if !save.command.is_final() =>
-                        Some((index, save.command.info().1)),
-                    _ => None,
-                };
-            }
-        }
-        None
-    }
-
+    // Replace only an unsent ordinary snapshot after every same-key fence.
     pub(super) fn can_queue_save(&self, key: &PersistKey) -> bool {
-        self.pending.len() < self.capacity || self.replaceable(key).is_some()
+        (self.pending.len() < self.capacity && self.pending.next_token().is_some())
+            || self.pending.replaceable(key).is_some()
     }
 
-    pub(super) fn push_save(&mut self, pending: PendingSave) {
+    pub(super) fn push_save(&mut self, pending: PendingSave) -> Result<(), PersistQueueError> {
         let (key, generation) = pending.command.info();
-        if let Some((index, previous)) = self.replaceable(&key) {
-            if previous <= generation { self.pending[index] = PendingCommand::Save(pending); }
+        if let Some((token, previous)) = self.pending.replaceable(&key) {
+            if previous <= generation { self.pending.replace_save(token, pending); }
         } else {
             debug_assert!(self.pending.len() < self.capacity);
-            self.pending.push_back(PendingCommand::Save(pending));
+            let token = self.pending.next_token().ok_or(PersistQueueError::GenerationExhausted)?;
+            self.pending.append(token, PendingCommand::Save(pending));
         }
+        Ok(())
     }
 
     /// Accept an already-owned command into the FIFO, or return exactly that
     /// command to the caller when backpressured. No input is silently lost.
     pub(in crate::engine) fn enqueue(&mut self, command: PersistCommand) -> Result<(), Box<PersistCommand>> {
-        if self.pending.len() >= self.capacity {
-            Err(Box::new(command))
-        } else {
-            self.pending.push_back(PendingCommand::from_wire(command, None, 0)?);
-            Ok(())
-        }
+        let Some(token) = self.pending.next_token().filter(|_| self.pending.len() < self.capacity) else {
+            return Err(Box::new(command));
+        };
+        self.pending.append(token, PendingCommand::from_wire(command, None, 0)?);
+        Ok(())
     }
 
     /// R319: periodic saves defer while a cursor item is present; the actual
@@ -221,7 +327,7 @@ impl PersistenceQueue {
             return Ok(false);
         }
         let snapshot = Self::player_snapshot(players, player, generation)?;
-        self.push_save(PendingSave::new(SaveCommand::Player { record: snapshot, final_save: None }));
+        self.push_save(PendingSave::new(SaveCommand::Player { record: snapshot, final_save: None }))?;
         Ok(true)
     }
 
@@ -340,8 +446,8 @@ impl PersistenceQueue {
         self.push_save(PendingSave::new(SaveCommand::Player {
             record: snapshot,
             final_save: Some(intent),
-        }));
-        self.dirty_players.remove(&session.player);
+        }))?;
+        self.dirty_players.remove(session.player);
         // Only the bounded retained FIFO has accepted this final snapshot.
         // R323 final evidence is not recorded until flush_pending really
         // submits this exact owned record to the persistence worker.
@@ -419,7 +525,7 @@ impl PersistenceQueue {
                 save_gen: generation,
                 blocks,
             }),
-        }));
+        }))?;
         self.chunk_generations.insert(chunk, generation);
         Ok(true)
     }
@@ -472,7 +578,7 @@ impl PersistenceQueue {
                 save_gen: generation,
                 drops,
             }),
-        }));
+        }))?;
         self.drop_generation = Some(generation);
         self.drops_dirty = false;
         Ok(true)

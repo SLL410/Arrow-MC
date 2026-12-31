@@ -7,7 +7,8 @@ use std::time::Duration;
 use arrow_game::types::{BlockPos, BlockStateId, ChunkPos, EntityId, EntityKey, ItemId, ItemRead, SaveGen};
 use arrow_protocol::EncodedPacket;
 use arrow_sdk::HostCommandBatch;
-use arrow_world::v5_chunk_wire::{encode_world_chunk_with_lighting, V5ChunkSnapshot};
+use arrow_world::types::{LIGHT_ARRAY_LEN, LIGHT_SECTION_COUNT, SECTION_COUNT};
+use arrow_world::v5_chunk_wire::{encode_world_chunk_with_lighting_and_light, V5ChunkSnapshot};
 use thiserror::Error;
 use rayon::{ThreadPool, ThreadPoolBuilder};
 
@@ -27,7 +28,6 @@ use crate::state::world::{BackgroundJob, BackgroundKind, BackgroundRequest, Back
 use super::{EngineState, PRIMARY_WORLD, WorldRegistry};
 use super::connections::{inbox_config, listener_config, AdmissionIds, AdmissionError};
 use super::persistence::load_startup_drops;
-use super::delivery::extract_inner_light;
 use tokio::sync::oneshot;
 
 #[derive(Debug, Error)]
@@ -522,6 +522,10 @@ impl WorldWireQueue {
         &mut self, world: &mut WorldState, cache: &mut InitialChunkFrames,
     ) -> Result<WorldWireCompletion, StartupError> {
         let mut completion = WorldWireCompletion::default();
+        // An idle or still-running worker does not own cache eviction. Drop
+        // unloaded cached bytes regardless of whether a bake completed.
+        cache.frames.retain(|&pos, _| world.chunk(pos).is_some());
+        cache.isolated.retain(|&pos, _| world.chunk(pos).is_some());
         let Some(receiver) = self.pending.as_mut() else { return Ok(completion); };
         let complete = match receiver.try_recv() {
             Ok(complete) => complete,
@@ -538,9 +542,9 @@ impl WorldWireQueue {
             if let Err(error) = adopt_bake(world, cache, job, result, &mut completion)
                 && failure.is_none() { failure = Some(error); }
         }
-        if let Some(error) = failure { return Err(error); }
         cache.frames.retain(|&pos, _| world.chunk(pos).is_some());
         cache.isolated.retain(|&pos, _| world.chunk(pos).is_some());
+        if let Some(error) = failure { return Err(error); }
         Ok(completion)
     }
 }
@@ -620,10 +624,24 @@ fn bake_job(
     }
     // R369: real cross-border bake on actual loaded neighborhood, encode
     // only the dirty target, not all supplied neighbors.
-    let frame = EncodedPacket(encode_world_chunk_with_lighting(
+    let (frame, baked) = encode_world_chunk_with_lighting_and_light(
         &input, (target.x, target.z), biome_registry, compression, block_entity_states,
-    ).map_err(BakeFailure::Encode)?);
-    let light = extract_inner_light(&frame, target, compression)
-        .map_err(|error| BakeFailure::Invariant(StartupError::ChunkWire(error.to_string())))?;
-    Ok((CachedChunkFrame { stamp, frame }, light))
+    ).map_err(BakeFailure::Encode)?;
+    let light = LightResult {
+        sky_light: inner_light(baked.sky_sections),
+        block_light: inner_light(baked.block_sections),
+    };
+    Ok((CachedChunkFrame { stamp, frame: EncodedPacket(frame) }, light))
+}
+
+/// The validated wire bake's inner 24 sections are the world's exact light.
+/// A present boxed array transfers its allocation; an absent (empty-mask)
+/// section represents 2048 zero bytes, as the original wire decoder did.
+fn inner_light(sections: [Option<Box<[u8; LIGHT_ARRAY_LEN]>>; LIGHT_SECTION_COUNT]) -> Vec<Vec<u8>> {
+    sections.into_iter().skip(1).take(SECTION_COUNT).map(|section| {
+        section.map_or_else(|| vec![0; LIGHT_ARRAY_LEN], |bytes| {
+            let bytes: Box<[u8]> = bytes;
+            bytes.into_vec()
+        })
+    }).collect()
 }

@@ -7,7 +7,7 @@ mod correction;
 mod outbound;
 
 pub(super) use initial::{inventory_content, game_mode_id, wire_pos, position_packet};
-pub(super) use chunks::{chunk_of, within_view, ChunkView, extract_inner_light};
+pub(super) use chunks::{chunk_of, within_view, ChunkView};
 pub(super) use drops::{DropVisibility, DropWireOwners};
 pub(super) use correction::MiningCorrection;
 pub(super) use outbound::{critical, DeliveryObservations};

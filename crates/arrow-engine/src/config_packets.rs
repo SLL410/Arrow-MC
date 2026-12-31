@@ -3,15 +3,15 @@
 
 use crate::{net::ConfigurationPackets, official::OfficialData};
 
-/// Full ordered registries, tags and enabled features. No known-pack elision
-/// is requested: the transport advertises an empty known-pack offer and each
-/// registry entry must carry its full official data.
+/// Full ordered registries, tags, enabled features, and the immutable
+/// official capture's pack offer. Full source data is always preserved.
 pub fn build_configuration_packets(
     official: &OfficialData,
 ) -> Result<ConfigurationPackets, String> {
-    ConfigurationPackets::new(
+    ConfigurationPackets::with_known_packs(
         official.config_registries().to_vec(),
         official.config_tags().clone(),
         official.enabled_features().clone(),
+        official.known_packs_offered().to_vec(),
     )
 }

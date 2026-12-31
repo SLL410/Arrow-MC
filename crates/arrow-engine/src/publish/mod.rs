@@ -13,7 +13,7 @@ mod movement;
 pub use block::{publish_block_ack, publish_block_destruction, publish_block_update};
 pub use chat::{publish_disguised_chat, publish_player_chat, publish_system_chat};
 pub use entity::{
-    PickupAfter, publish_drop_pickup, publish_drop_spawn, publish_drop_update, publish_entity_move,
+    PickupAfter, publish_drop_motion, publish_drop_pickup, publish_drop_spawn, publish_drop_update, publish_entity_move,
     publish_entity_relative_move, publish_entity_remove, publish_entity_spawn, publish_pickup_animation,
 };
 pub use inventory::{publish_abilities, publish_cursor_resync, publish_held_slot, publish_inventory_content, publish_inventory_slot};

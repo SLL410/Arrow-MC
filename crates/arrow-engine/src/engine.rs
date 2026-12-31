@@ -145,10 +145,11 @@ impl ArrowEngine {
             inbox_config,
         } = startup::prepare_runtime(config).await?;
 
-        let (listener, net) = match TcpServerListener::bind(
+        let (listener, net) = match TcpServerListener::bind_with_outbound_budget(
             config.bind_addr,
             listener_config,
             configuration_packets,
+            config.network.max_outbound_bytes,
         )
         .await
         {

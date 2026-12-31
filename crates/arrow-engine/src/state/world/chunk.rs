@@ -6,11 +6,11 @@ use arrow_game::item::{ComponentPatchEntry, ItemStack, SlotBox, SlotBoxError, Te
 use arrow_game::types::{BlockEntityGen, BlockStateId, ChunkPos, ChunkRev, EnchantId, LocalPos};
 use arrow_world::nbt::{TypedNbtCompound, TypedNbtList, TypedNbtValue};
 
-use super::WorldError;
+use super::{LightSection, WorldError};
 
 pub const SECTION_VOLUME: usize = 4096;
 pub const SECTION_COUNT: usize = 24;
-const LIGHT_BYTES: usize = SECTION_VOLUME / 2;
+pub(super) const LIGHT_BYTES: usize = SECTION_VOLUME / 2;
 
 /// The representation is sealed so callers cannot construct malformed
 /// palettes or packed indices. Equality remains equality of block values.
@@ -38,35 +38,27 @@ impl PartialEq for ChunkSection {
 }
 impl Eq for ChunkSection {}
 
+// MC 1.16+ word padding: an entry never spans two u64 words.
 fn packed_word_count(bits: u8) -> usize {
-    (SECTION_VOLUME * usize::from(bits)).div_ceil(u64::BITS as usize)
+    SECTION_VOLUME.div_ceil(64 / usize::from(bits))
 }
 
 fn packed_get(words: &[u64], bits: u8, index: usize) -> usize {
     let bits = usize::from(bits);
-    let offset = index * bits;
-    let word = offset / 64;
-    let shift = offset % 64;
-    let mut value = words[word] >> shift;
-    if shift + bits > 64 {
-        value |= words[word + 1] << (64 - shift);
-    }
-    (value & ((1_u64 << bits) - 1)) as usize
+    let per_word = 64 / bits;
+    let shift = (index % per_word) * bits;
+    ((words[index / per_word] >> shift) & ((1_u64 << bits) - 1)) as usize
 }
 
 fn packed_set(words: &mut [u64], bits: u8, index: usize, value: usize) {
     let bits = usize::from(bits);
-    let offset = index * bits;
-    let word = offset / 64;
-    let shift = offset % 64;
+    let per_word = 64 / bits;
+    let shift = (index % per_word) * bits;
     let mask = (1_u64 << bits) - 1;
     let value = value as u64;
     debug_assert!(value <= mask);
-    words[word] = (words[word] & !(mask << shift)) | (value << shift);
-    if shift + bits > 64 {
-        let high_mask = (1_u64 << (shift + bits - 64)) - 1;
-        words[word + 1] = (words[word + 1] & !high_mask) | (value >> (64 - shift));
-    }
+    let word = &mut words[index / per_word];
+    *word = (*word & !(mask << shift)) | (value << shift);
 }
 
 impl ChunkSection {
@@ -152,30 +144,51 @@ impl ChunkSection {
                 let mut words = vec![0; packed_word_count(1)].into_boxed_slice();
                 packed_set(&mut words, 1, index, 1);
                 self.storage = SectionStorage::Paletted { palette, bits_per_entry: 1, words };
-                return;
             }
             SectionStorage::Paletted { palette, bits_per_entry, words } => {
                 if let Some(value) = palette.iter().position(|&entry| entry == state) {
                     packed_set(words, *bits_per_entry, index, value);
                     return;
                 }
-                if palette.len() < (1_usize << *bits_per_entry) {
-                    let value = palette.len();
+                let value = palette.len();
+                let bits = *bits_per_entry;
+                if value < (1_usize << bits) {
                     palette.push(state);
-                    packed_set(words, *bits_per_entry, index, value);
+                    packed_set(words, bits, index, value);
                     return;
                 }
+                // Full bit width: count actual live indices after excluding
+                // the replaced cell. A dead entry (including a last use at
+                // index) can be safely reused without allocation or widening.
+                let mut live = [false; 256];
+                for cell in 0..SECTION_VOLUME {
+                    if cell != index { live[packed_get(words, bits, cell)] = true; }
+                }
+                if let Some(dead) = live[..value].iter().position(|&used| !used) {
+                    palette[dead] = state;
+                    packed_set(words, bits, index, dead);
+                    return;
+                }
+                if bits < 8 {
+                    let new_bits = bits + 1;
+                    let mut repacked = vec![0; packed_word_count(new_bits)].into_boxed_slice();
+                    for cell in 0..SECTION_VOLUME {
+                        let entry = if cell == index { value } else { packed_get(words, bits, cell) };
+                        packed_set(&mut repacked, new_bits, cell, entry);
+                    }
+                    palette.push(state);
+                    *bits_per_entry = new_bits;
+                    *words = repacked;
+                    return;
+                }
+                // All 256 existing states still occur outside this cell.
+                // The new distinct state requires a genuine Direct allocation.
+                self.storage = SectionStorage::Direct(Box::new(std::array::from_fn(|cell| {
+                    if cell == index { state } else { palette[packed_get(words, bits, cell)] }
+                })));
             }
-            SectionStorage::Direct(blocks) => {
-                blocks[index] = state;
-                return;
-            }
+            SectionStorage::Direct(blocks) => blocks[index] = state,
         }
-        // At capacity, compact the *actual* resulting values. A dead
-        // palette slot must not spuriously promote the bit width or Direct.
-        let mut blocks = Box::new(std::array::from_fn(|index| self.get(index)));
-        blocks[index] = state;
-        *self = Self::from_blocks(blocks);
     }
 }
 
@@ -324,9 +337,9 @@ fn block_entity_heap_payload(data: &BlockEntityData) -> usize {
         + data.container().map_or(0, slot_box_heap_payload)
 }
 
-fn light_heap_payload(sections: &[Vec<u8>], outer_capacity: usize) -> usize {
-    outer_capacity * size_of::<Vec<u8>>()
-        + sections.iter().map(Vec::capacity).sum::<usize>()
+fn light_heap_payload(sections: &[LightSection], outer_capacity: usize) -> usize {
+    outer_capacity * size_of::<LightSection>()
+        + sections.iter().map(LightSection::heap_bytes).sum::<usize>()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -373,8 +386,8 @@ pub struct Chunk {
     pub(super) sections: Box<[Arc<ChunkSection>]>,
     pub(super) block_entities: BTreeMap<LocalPos, BlockEntityData>,
     pub(super) revision: ChunkRev,
-    pub(super) sky_light: Vec<Vec<u8>>,
-    pub(super) block_light: Vec<Vec<u8>>,
+    pub(super) sky_light: Vec<LightSection>,
+    pub(super) block_light: Vec<LightSection>,
     pub(super) light_stamp: Option<LightRevisionStamp>,
     // Actual uniform biome from the routed official dimension, if provided.
     // Structural/explicit flat block fixtures do not invent a registry ID.

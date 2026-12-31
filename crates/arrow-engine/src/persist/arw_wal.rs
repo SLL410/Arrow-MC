@@ -1,7 +1,7 @@
 //! CRC-framed coupled persistence intent. Region WAL and snapshot publication
 //! are separate durable boundaries; committed intent is retained across both.
-use std::{collections::{BTreeMap, BTreeSet}, fs::{self, File, OpenOptions}, io::{Read, Write}, path::PathBuf, sync::Arc};
-use arrow_world::arw::wal::{ArchiveWalValidator, DirectorySync, RegionCoord, RegionWalWriter, StdDirectorySync, WalError, WalOp, WalSchemaBinding, WalValidation, open_region_v2, region_arw_path};
+use std::{collections::{BTreeMap, BTreeSet}, fs::{self, File, OpenOptions}, io::{Read, Write}, path::{Path, PathBuf}, sync::Arc};
+use arrow_world::arw::wal::{ArchiveWalValidator, CompactionPlan, DirectorySync, RegionCoord, RegionWalWriter, StdDirectorySync, WalError, WalOp, WalResult, WalSchemaBinding, WalValidation, open_region_v2, region_arw_path};
 use serde::{Deserialize, Serialize};
 use super::{format::{ChunkDeltaRecord, CoupledSaveOp, WorldStorageKey, check_regular_or_absent, ensure_durable_directory, io_error, read_record}, worker::{PersistError, PersistRecord}};
 
@@ -171,6 +171,34 @@ pub struct PersistWalConfig {
     pub initial_regions: BTreeMap<(WorldStorageKey, RegionCoord), PathBuf>,
 }
 
+/// Build a candidate from the writer's exact immutable active generation.
+/// The writer still independently validates semantic replay and owns cutover.
+pub trait RegionArchiveCodec: WalValidation + Send + Sync {
+    fn build_compaction(&self, region: RegionCoord, base: &Path, plan: &CompactionPlan) -> WalResult<Vec<u8>>;
+}
+
+impl RegionArchiveCodec for ArchiveWalValidator {
+    fn build_compaction(&self, region: RegionCoord, base: &Path, plan: &CompactionPlan) -> WalResult<Vec<u8>> {
+        ArchiveWalValidator::build_compaction(self, region, base, plan)
+    }
+}
+
+/// Internal codec-erased configuration, preserving the original public V1
+/// struct literal. Both adapters enter exactly the same WAL worker.
+pub(super) struct WalCodecConfig {
+    pub(super) schema: WalSchemaBinding,
+    pub(super) codec: Arc<dyn RegionArchiveCodec>,
+    pub(super) durability: Arc<dyn DirectorySync>,
+    pub(super) initial_regions: BTreeMap<(WorldStorageKey, RegionCoord), PathBuf>,
+}
+
+impl From<PersistWalConfig> for WalCodecConfig {
+    fn from(config: PersistWalConfig) -> Self {
+        Self { schema: config.schema, codec: config.validator, durability: config.durability,
+            initial_regions: config.initial_regions }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct WalIntent { schema: WalSchemaBinding, generation: u64, seq: u64 }
@@ -211,13 +239,13 @@ impl Write for BoundedPayload {
 
 pub(super) struct WalJournal {
     root: PathBuf,
-    config: Option<PersistWalConfig>,
+    config: Option<WalCodecConfig>,
     regions: BTreeMap<RegionKey, RegionWalWriter>,
     poisoned: bool,
 }
 
 impl WalJournal {
-    pub(super) fn open(root: PathBuf, config: Option<PersistWalConfig>) -> Result<Self, PersistError> {
+    pub(super) fn open(root: PathBuf, config: Option<WalCodecConfig>) -> Result<Self, PersistError> {
         let mut journal = Self { root, config, regions: BTreeMap::new(), poisoned: false };
         // Recover all configured real region writers and any outstanding intent
         // before the worker serves even a startup query. No inferred SaveGen.
@@ -247,7 +275,8 @@ impl WalJournal {
             std::collections::btree_map::Entry::Vacant(entry) => {
                 let cfg = self.config.as_ref().ok_or_else(|| invalid("WAL intent requires open_with_wal"))?;
                 ensure_durable_directory(&dir, cfg.durability.as_ref())?;
-                let (writer, _) = match open_region_v2(&dir, coord, cfg.schema, cfg.validator.clone(), cfg.durability.clone()) {
+                let validator: Arc<dyn WalValidation> = cfg.codec.clone();
+                let (writer, _) = match open_region_v2(&dir, coord, cfg.schema, validator.clone(), cfg.durability.clone()) {
                     Ok(value) => value,
                     Err(WalError::MissingManifest) => {
                         let base = cfg.initial_regions.get(entry.key()).ok_or_else(|| invalid("no real base archive for region"))?;
@@ -257,7 +286,7 @@ impl WalJournal {
                         let mut bytes = Vec::new();
                         File::open(base).and_then(|file| file.take(meta.len() + 1).read_to_end(&mut bytes)).map_err(|e| io_error(base, e))?;
                         if bytes.len() as u64 != meta.len() { return Err(invalid("initial archive changed")); }
-                        RegionWalWriter::create_v2(&dir, coord, &bytes, cfg.schema, cfg.validator.clone(), cfg.durability.clone())?
+                        RegionWalWriter::create_v2(&dir, coord, &bytes, cfg.schema, validator, cfg.durability.clone())?
                     }
                     Err(error) => return Err(error.into()),
                 };
@@ -320,7 +349,7 @@ impl WalJournal {
                 }
                 if let Some(blocks) = chunk_wal_op(record)? {
                     let coord = RegionCoord::from_chunk(record.chunk.x, record.chunk.z);
-                    let (schema, validator) = self.config.as_ref().map(|c| (c.schema, c.validator.clone())).ok_or_else(|| invalid("missing WAL config"))?;
+                    let (schema, validator) = self.config.as_ref().map(|c| (c.schema, c.codec.clone())).ok_or_else(|| invalid("missing WAL config"))?;
                     let writer = self.region(world, coord)?;
                     // All entries are unique chunks, so each block-only edit
                     // preflights against the same actual immutable cut.
@@ -467,12 +496,12 @@ impl WalJournal {
 
     pub(super) fn compact(&mut self, world: &WorldStorageKey, coord: RegionCoord) -> Result<(), PersistError> {
         self.healthy()?;
-        let validator = self.config.as_ref().map(|c| c.validator.clone()).ok_or_else(|| invalid("region compaction requires WAL config"))?;
+        let codec = self.config.as_ref().map(|c| c.codec.clone()).ok_or_else(|| invalid("region compaction requires WAL config"))?;
         let logical = region_arw_path(&self.region_dir(world), coord);
         let writer = self.region(world, coord)?;
         if writer.overlay().pending_edit_count == 0 { return Ok(()); }
         let plan = writer.begin_compaction().ok_or_else(|| invalid("region compaction plan unavailable"))?;
-        let result = validator.build_compaction(coord, writer.active_base_path(), &plan)
+        let result = codec.build_compaction(coord, writer.active_base_path(), &plan)
             .and_then(|bytes| writer.commit_compaction(&logical, &bytes, plan.snapshot_through_seq));
         match result {
             Ok(_) => Ok(()),

@@ -1,6 +1,7 @@
 //! N2 inventory boundary: exact packet decoding and lossless supported item
 //! conversion. State changes are planned and committed through the flow.
 mod ingress;
+pub mod menu;
 
 pub use ingress::{
     InventoryIngress, InventoryPublishError, ItemWireError, decode_inventory_packet,

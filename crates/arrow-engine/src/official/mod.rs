@@ -6,6 +6,7 @@
 mod block_entities;
 mod blocks;
 mod config;
+mod furnace;
 mod items;
 mod jar_reader;
 mod loader;
@@ -24,6 +25,7 @@ use loot::LootTables;
 use tags::{BlockTags, ItemTags};
 
 pub use blocks::BlockTransform;
+pub use furnace::{OfficialCookingFuel, OfficialSmeltingRecipe};
 
 use self::loader::{
     PACKETS_SHA, PacketReport, Registry, RegistryReport, SERVER_SHA, invalid, parse_json,
@@ -50,6 +52,7 @@ pub enum NameResolution<T> {
 pub struct OfficialData {
     blocks: Blocks,
     items: Items,
+    furnace: furnace::FurnaceData,
     effects: Registry,
     entities: Registry,
     block_entities: BlockEntities,

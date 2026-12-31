@@ -62,11 +62,23 @@ pub(in crate::engine) fn enqueue_actual_frames(
     metrics: &mut InboxMetrics,
     frames: &[OutboundFrame],
 ) -> EnqueueProgress {
+    enqueue_frames_transferring(io, metrics, frames, false)
+}
+
+/// A retained suffix already owns the full byte charge; its queue transfer
+/// moves the charge rather than reserving the same encoded bytes again.
+fn enqueue_frames_transferring(
+    io: &mut ConnectionIo, metrics: &mut InboxMetrics, frames: &[OutboundFrame], retained: bool,
+) -> EnqueueProgress {
     let mut progress = EnqueueProgress { consumed: 0, visual_dropped: 0, stop: None };
     for frame in frames {
-        let result = match frame {
-            OutboundFrame::Critical(packet) => io.try_send_critical(packet.clone(), metrics),
-            OutboundFrame::Visual(packet) => io.try_send_visual(packet.clone(), metrics),
+        let result = if retained {
+            io.try_send_retained(frame.packet().clone(), matches!(frame, OutboundFrame::Visual(_)), metrics)
+        } else {
+            match frame {
+                OutboundFrame::Critical(packet) => io.try_send_critical(packet.clone(), metrics),
+                OutboundFrame::Visual(packet) => io.try_send_visual(packet.clone(), metrics),
+            }
         };
         match result {
             Ok(()) => progress.consumed += 1,
@@ -157,17 +169,50 @@ impl ConnectionLifecycle {
             }
             match delivery.reason {
                 DeliveryStop::Backpressure => {
-                    let pending = self.pending_frames.entry(conn).or_default();
-                    if pending.len().checked_add(count).is_some_and(|total| total <= capacity) {
-                        observed.retained_frames += count;
-                        pending.extend(delivery.frames);
-                    } else {
-                        // Existing and new unsent frames cannot be retained.
-                        // Explicit socket close triggers the real final-save
-                        // lifecycle; no retry into a newer connection.
+                    let existing = self.pending_frames.get(&conn).map_or(0, VecDeque::len);
+                    if existing.checked_add(count).is_none_or(|total| total > capacity)
+                        || !self.endpoints.contains_key(&conn)
+                    {
                         self.closed_unsent_frames = self.closed_unsent_frames.saturating_add(count);
                         observed.closed_frames += count + self.disconnected(conn);
                         observed.closed_connections += 1;
+                        continue;
+                    }
+                    let mut retained = 0;
+                    let mut dropped = 0;
+                    let mut overflow = false;
+                    {
+                        let io = self.endpoints.get_mut(&conn).expect("actual checked endpoint");
+                        let pending = self.pending_frames.entry(conn).or_default();
+                        for frame in delivery.frames {
+                            let visual = matches!(&frame, OutboundFrame::Visual(_));
+                            if io.reserve_retained_frame(frame.packet().len(), visual) {
+                                pending.push_back(frame);
+                                retained += 1;
+                            } else if visual {
+                                // Actual byte-policy drop, accounted once by
+                                // the transport boundary metric collector.
+                                dropped += 1;
+                            } else {
+                                overflow = true;
+                                break;
+                            }
+                        }
+                    }
+                    observed.visual_drops += dropped;
+                    if overflow {
+                        // The unretained suffix closes explicitly. The
+                        // endpoint owns the charge for prior retained entries;
+                        // disconnect drops the queue and releases that charge.
+                        let unretained = count - retained - dropped;
+                        self.closed_unsent_frames = self.closed_unsent_frames.saturating_add(unretained);
+                        observed.closed_frames += unretained + self.disconnected(conn);
+                        observed.closed_connections += 1;
+                    } else {
+                        observed.retained_frames += retained;
+                        if self.pending_frames.get(&conn).is_some_and(VecDeque::is_empty) {
+                            self.pending_frames.remove(&conn);
+                        }
                     }
                 }
                 DeliveryStop::Closed | DeliveryStop::StaleConnection => {
@@ -198,7 +243,7 @@ impl ConnectionLifecycle {
                 observed.closed_connections += 1;
                 continue;
             };
-            let progress = enqueue_actual_frames(io, metrics, pending.make_contiguous());
+            let progress = enqueue_frames_transferring(io, metrics, pending.make_contiguous(), true);
             observed.queued_frames += progress.consumed - progress.visual_dropped;
             observed.visual_drops += progress.visual_dropped;
             pending.drain(..progress.consumed);

@@ -259,11 +259,14 @@ impl ConnectionLifecycle {
     /// and exact generation-fenced removal. Pending load correlation remains
     /// until the real stale disk completion arrives.
     pub(in crate::engine) fn disconnected(&mut self, conn: ConnId) -> usize {
+        // Drop the retained suffix before its exact endpoint releases the
+        // local byte charge. Listener queue and writer charges have separate
+        // RAII ownership and are never released a second time here.
+        let unsent = self.pending_frames.remove(&conn).map_or(0, |pending| pending.len());
         if let Some(io) = self.endpoints.remove(&conn) {
             self.closed_input_packets = self.closed_input_packets.saturating_add(io.pending_packets() as u64);
         }
         self.mining_acks.remove(&conn);
-        let unsent = self.pending_frames.remove(&conn).map_or(0, |pending| pending.len());
         self.closed_unsent_frames = self.closed_unsent_frames.saturating_add(unsent);
         let Some(entry) = self.entries.remove(&conn) else { return unsent };
         let session = match entry.phase {

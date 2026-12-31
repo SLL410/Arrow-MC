@@ -10,7 +10,7 @@ use std::{collections::{BTreeMap, BTreeSet}, fs, path::{Path, PathBuf}};
 use super::{
     BlockTransform, NameResolution, OfficialData, OfficialError,
     block_entities::BlockEntities, blocks::{Blocks, Transforms}, config::ConfigData, items::{Items, Material},
-    jar_reader::Jar, loot::LootTables, tags::{BlockTags, ItemTags},
+    furnace::FurnaceData, jar_reader::Jar, loot::LootTables, tags::{BlockTags, ItemTags},
 };
 
 // Exact MC 26.3 server and generated report bytes verified by project bootstrap.
@@ -171,13 +171,17 @@ impl OfficialData {
         let blocks = Blocks::load(&blocks_bytes, block_registry, &tags)?;
         let block_entities = BlockEntities::load(block_entity_types, &blocks)?;
         let items = Items::load(reports, item_registry, blocks.registry(), &tags)?;
+        let furnace = FurnaceData::load(&jar, &items, &item_tags, &blocks)?;
         let transforms = Transforms::load(&jar, &blocks, &tags)?;
         let packets = load_packets(&read_verified(&reports.join("packets.json"), PACKETS_SHA)?)?;
-        Ok(Self { blocks, items, effects, entities, block_entities, tags, item_tags, configuration, loot, packets, transforms, overworld_sea_level })
+        Ok(Self { blocks, items, furnace, effects, entities, block_entities, tags, item_tags, configuration, loot, packets, transforms, overworld_sea_level })
     }
 
     pub fn block_by_name(&self, name: &str) -> Option<BlockId> { self.blocks.id(name) }
     pub fn block_name(&self, id: BlockId) -> Option<&str> { self.blocks.name(id) }
+    pub fn block_slipperiness(&self, block: BlockId) -> Option<f64> {
+        self.blocks.slipperiness(block).map(f64::from)
+    }
 
     /// Namespace defaults to minecraft. Omitted properties retain default values.
     /// Unknown names, malformed brackets, duplicate or invalid properties fail.

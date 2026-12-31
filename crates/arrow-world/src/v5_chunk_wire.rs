@@ -172,6 +172,20 @@ pub fn encode_world_chunk_with_lighting(
     compression_threshold: Option<usize>,
     block_entity_states: &BTreeSet<u32>,
 ) -> Result<Bytes, String> {
+    encode_world_chunk_with_lighting_and_light(
+        chunks, target, biome_registry, compression_threshold, block_entity_states,
+    ).map(|(frame, _)| frame)
+}
+
+/// Encode and return the owned, validated 26-layer bake used by that exact
+/// frame. The authoritative engine consumes its 24 inner layers directly.
+pub fn encode_world_chunk_with_lighting_and_light(
+    chunks: &BTreeMap<(i32, i32), V5ChunkSnapshot>,
+    target: (i32, i32),
+    biome_registry: &BTreeMap<String, i32>,
+    compression_threshold: Option<usize>,
+    block_entity_states: &BTreeSet<u32>,
+) -> Result<(Bytes, ChunkLightData), String> {
     if !chunks.contains_key(&target) {
         return Err(format!("missing target chunk {target:?}"));
     }
@@ -185,14 +199,15 @@ pub fn encode_world_chunk_with_lighting(
     let decoded = chunks.iter().map(|(&coord, snapshot)| {
         decode_snapshot(coord, snapshot, &names, &mut validated, block_entity_states).map(|chunk| (coord, chunk))
     }).collect::<Result<_, String>>()?;
-    let lights = bake_world_lighting(&decoded);
+    let mut lights = bake_world_lighting(&decoded);
     let chunk = decoded.get(&target).ok_or_else(|| format!("missing decoded chunk {target:?}"))?;
-    let light = lights.get(&target).ok_or_else(|| format!("missing baked lighting for chunk {target:?}"))?;
-    validate_lighting(target, light)?;
+    let light = lights.remove(&target).ok_or_else(|| format!("missing baked lighting for chunk {target:?}"))?;
+    validate_lighting(target, &light)?;
     let registry = biome_registry.iter().map(|(name, &id)| (name.clone(), id)).collect();
     let heightmaps = ChunkHeightmaps::compute(chunk);
-    encode_chunk_packet(chunk, &heightmaps, light, &registry, compression_threshold)
-        .map_err(|error| format!("chunk {target:?} wire encode: {error}"))
+    let frame = encode_chunk_packet(chunk, &heightmaps, &light, &registry, compression_threshold)
+        .map_err(|error| format!("chunk {target:?} wire encode: {error}"))?;
+    Ok((frame, light))
 }
 
 #[cfg(test)]

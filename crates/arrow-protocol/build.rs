@@ -1510,6 +1510,7 @@ fn emit_registries_module(out: &mut String, registries_json: &Value) {
     emit_single_registry(out,registries_json,"particle_type","minecraft:particle_type",&[]);
     emit_single_registry(out,registries_json,"villager_type","minecraft:villager_type",&[]);
     emit_single_registry(out,registries_json,"villager_profession","minecraft:villager_profession",&[]);
+    emit_single_registry(out,registries_json,"menu","minecraft:menu",&[]);
     out.push_str("}\n\n");
 }
 

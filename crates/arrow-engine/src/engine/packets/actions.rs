@@ -279,8 +279,6 @@ impl ArrowEngine {
                         metrics: self.inbox.metrics_mut(), command_overflows: &mut self.sdk_command_overflows,
                         callback_faults: &mut self.sdk_callback_faults, unsupported_sdk_commands: &mut self.unsupported_sdk_commands };
                     player_join(&mut self.sdk, conn, player, generation, &mut owners)?;
-                    self.reconcile_visibility().map_err(engine_action_fault)?;
-                    self.publish_player_wire().map_err(engine_action_fault)?;
                 }
                 Ok(())
             }
@@ -382,12 +380,16 @@ impl ArrowEngine {
             }
             processed += 1;
         }
-        let active = self.state.players.iter().filter_map(|(id, player)| {
-            let target = player.mining_session().state.target()?;
-            let recipient = self.connections.read_directory().recipient(id)?;
-            let conn = *self.connections.active_by_player.get(&id)?;
-            Some((conn, recipient, target))
-        }).collect::<Vec<_>>();
+        let mut active = Vec::new();
+        for id in self.state.players.active_miners() {
+            let target = self.state.players.get(id).and_then(|player| player.mining_session().state.target())
+                .ok_or_else(|| EngineFault::InvariantFault("active miner index has no committed target".into()))?;
+            if let (Some(recipient), Some(&conn)) = (
+                self.connections.read_directory().recipient(id), self.connections.active_by_player.get(&id),
+            ) {
+                active.push((conn, recipient, target));
+            }
+        }
         for (conn, recipient, target) in active {
             let action_seed = self.action_sequences.next_seed(self.config.world_seed, tick, recipient.player)?;
             if let Err(fault) = self.mining_action(conn, recipient, &MiningAction::Tick(target), tick, action_seed) {

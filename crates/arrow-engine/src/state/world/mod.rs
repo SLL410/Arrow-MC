@@ -17,7 +17,7 @@ pub use stager::{ChunkTickStager, PreparedWorldAndSpatial, StagedWorldChange};
 mod background;
 mod store;
 
-pub use background::{BackgroundCompletion, BackgroundJob, BackgroundKind, BackgroundRequest, BackgroundTicket, LightSections};
+pub use background::{BackgroundCompletion, BackgroundJob, BackgroundKind, BackgroundRequest, BackgroundTicket, LightSection, LightSections};
 pub use store::{ChunkWireSnapshot, WorldIncarnationAllocator, WorldState};
 
 use arrow_game::types::BlockStateId;
@@ -28,6 +28,7 @@ use arrow_game::types::LocalPos;
 pub enum WorldError {
     InvalidBlockPosition,
     InvalidSectionCount,
+    InvalidLightData,
     UnloadedChunk,
     AlreadyLoaded,
     MissingBlockEntityDisposition,

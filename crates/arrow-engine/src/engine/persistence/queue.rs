@@ -1,0 +1,491 @@
+//! Bounded FIFO ownership, generation fences, and authoritative snapshots.
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+use arrow_game::item::{InventoryRead, SlotIndex};
+use arrow_game::types::{BlockStateId, ChunkPos, ConnGen, LocalPos, PlayerId, SaveGen};
+use uuid::Uuid;
+
+use crate::flow::{CommitExecutor, PostEventHook, PreEventHook};
+use crate::persist::{
+    ChunkDeltaRecord, DropSaveRecord, PersistCommand, PersistHandle, PersistKey, PersistMetrics,
+    PersistedDrop, PlayerSaveRecord, SavedEffect, WorldDeltaRecord, WorldStorageKey,
+    PERSIST_SCHEMA_VERSION,
+};
+use crate::state::entity::EntityStore;
+use crate::state::player::PlayerStore;
+use crate::state::shared::StoreError;
+
+use super::super::connections::{AdmissionIds, AdmittedSession};
+use super::super::ingress::{return_cursor_before_final_save, CursorReturn};
+use super::super::EngineState;
+use super::{FinalSaveError, FinalSaveFlow, PersistQueueError};
+
+/// Metadata for the exact queued final-owned player record, not acceptance
+/// evidence yet. The SaveGen and UUID must match the submitted record.
+#[derive(Clone, Copy)]
+pub(super) struct FinalSaveIntent {
+    pub(super) player: PlayerId,
+    pub(super) generation: ConnGen,
+    pub(super) uuid: Uuid,
+    pub(super) save_gen: SaveGen,
+}
+
+/// Only a load carries a bare key. Retry state and final-save evidence can
+/// belong only to an owned save, with final evidence restricted to players.
+pub(super) struct LoadCommand(pub(super) PersistKey);
+
+pub(super) enum SaveCommand {
+    Player { record: PlayerSaveRecord, final_save: Option<FinalSaveIntent> },
+    World { world: WorldStorageKey, delta: WorldDeltaRecord },
+}
+
+pub(super) struct PendingSave {
+    pub(super) command: SaveCommand,
+    pub(super) attempts: u8,
+}
+
+pub(super) enum PendingCommand {
+    Load(LoadCommand),
+    Save(PendingSave),
+}
+
+impl SaveCommand {
+    pub(super) fn info(&self) -> (PersistKey, SaveGen) {
+        match self {
+            Self::Player { record, .. } => (PersistKey::Player(record.uuid), record.save_gen),
+            Self::World { world, delta: WorldDeltaRecord::Chunk(record) } =>
+                (PersistKey::Chunk { world: world.clone(), chunk: record.chunk }, record.save_gen),
+            Self::World { world, delta: WorldDeltaRecord::Drops(record) } =>
+                (PersistKey::Drops { world: world.clone() }, record.save_gen),
+        }
+    }
+
+    fn is_final(&self) -> bool {
+        matches!(self, Self::Player { final_save: Some(_), .. })
+    }
+}
+
+impl PendingSave {
+    fn new(command: SaveCommand) -> Self {
+        Self { command, attempts: 0 }
+    }
+}
+
+impl PendingCommand {
+    pub(super) fn key(&self) -> PersistKey {
+        match self {
+            Self::Load(LoadCommand(key)) => key.clone(),
+            Self::Save(save) => save.command.info().0,
+        }
+    }
+
+    pub(super) fn save_info(&self) -> Option<(PersistKey, SaveGen)> {
+        match self {
+            Self::Load(_) => None,
+            Self::Save(save) => Some(save.command.info()),
+        }
+    }
+}
+
+/// This wrapper is created only after the actual worker queue accepts the
+/// exact final record. It is not a durable-write acknowledgement.
+pub(super) struct FinalAccepted(pub(super) FinalSaveIntent);
+
+/// Sole orchestration owner of bounded unsent persistence commands and
+/// per-key generation metadata. Authoritative gameplay remains in state/.
+/// The configured persistence capacity bounds both this retained FIFO and
+/// the worker's accepted-command queue.
+pub(in crate::engine) struct PersistenceQueue {
+    pub(super) handle: PersistHandle,
+    pub(super) pending: VecDeque<PendingCommand>,
+    pub(super) capacity: usize,
+    world: WorldStorageKey,
+    chunk_generations: BTreeMap<ChunkPos, SaveGen>,
+    drop_generation: Option<SaveGen>,
+    pub(super) drops_dirty: bool,
+    pub(super) dirty_players: BTreeMap<PlayerId, ConnGen>,
+    pub(super) dirty_chunks: BTreeSet<ChunkPos>,
+    pub(super) in_flight: BTreeMap<PersistKey, (SaveGen, u8)>,
+    pub(super) failed: BTreeMap<PersistKey, PendingSave>,
+    pub(super) retryable_failures: u64,
+    pub(super) shutdown_checkpoint: bool,
+    pub(super) latest_admission: BTreeMap<PlayerId, ConnGen>,
+    pub(super) final_accepted: BTreeMap<PlayerId, FinalAccepted>,
+}
+
+impl PersistenceQueue {
+    pub(in crate::engine) fn new(
+        handle: PersistHandle,
+        world: WorldStorageKey,
+        chunk_generations: BTreeMap<ChunkPos, SaveGen>,
+        drop_generation: Option<SaveGen>,
+        capacity: usize,
+    ) -> Self {
+        Self {
+            handle,
+            pending: VecDeque::new(),
+            capacity,
+            world,
+            chunk_generations,
+            drop_generation,
+            drops_dirty: false,
+            dirty_players: BTreeMap::new(),
+            dirty_chunks: BTreeSet::new(),
+            in_flight: BTreeMap::new(),
+            failed: BTreeMap::new(),
+            retryable_failures: 0,
+            shutdown_checkpoint: false,
+            latest_admission: BTreeMap::new(),
+            final_accepted: BTreeMap::new(),
+        }
+    }
+
+    pub(in crate::engine) fn pending_commands(&self) -> usize {
+        self.pending.len()
+    }
+
+    pub(in crate::engine) fn metrics(&self) -> PersistMetrics {
+        self.handle.metrics()
+    }
+
+    pub(in crate::engine) fn dirty_key_count(&self) -> usize {
+        self.dirty_players.len() + self.dirty_chunks.len()
+            + usize::from(self.drops_dirty()) + self.failed.len() + self.in_flight.len()
+            + self.pending.iter().filter(|item| matches!(item, PendingCommand::Save(_))).count()
+    }
+
+    pub(in crate::engine) fn retryable_failures(&self) -> u64 { self.retryable_failures }
+
+    pub(in crate::engine) fn has_unsettled_player_save(&self, uuid: Uuid) -> bool {
+        let key = PersistKey::Player(uuid);
+        self.in_flight.contains_key(&key) || self.failed.contains_key(&key)
+            || self.pending.iter().any(|item| matches!(item, PendingCommand::Save(save) if save.command.info().0 == key))
+    }
+
+    // Replace only an unsent ordinary snapshot of the same key, and never
+    // pass a load or final-save fence for that key.
+    fn replaceable(&self, key: &PersistKey) -> Option<(usize, SaveGen)> {
+        for (index, item) in self.pending.iter().enumerate().rev() {
+            if item.key() == *key {
+                return match item {
+                    PendingCommand::Save(save) if !save.command.is_final() =>
+                        Some((index, save.command.info().1)),
+                    _ => None,
+                };
+            }
+        }
+        None
+    }
+
+    pub(super) fn can_queue_save(&self, key: &PersistKey) -> bool {
+        self.pending.len() < self.capacity || self.replaceable(key).is_some()
+    }
+
+    pub(super) fn push_save(&mut self, pending: PendingSave) {
+        let (key, generation) = pending.command.info();
+        if let Some((index, previous)) = self.replaceable(&key) {
+            if previous <= generation { self.pending[index] = PendingCommand::Save(pending); }
+        } else {
+            debug_assert!(self.pending.len() < self.capacity);
+            self.pending.push_back(PendingCommand::Save(pending));
+        }
+    }
+
+    /// Accept an already-owned command into the FIFO, or return exactly that
+    /// command to the caller when backpressured. No input is silently lost.
+    pub(in crate::engine) fn enqueue(&mut self, command: PersistCommand) -> Result<(), Box<PersistCommand>> {
+        if self.pending.len() >= self.capacity {
+            Err(Box::new(command))
+        } else {
+            self.pending.push_back(PendingCommand::from_wire(command, None, 0));
+            Ok(())
+        }
+    }
+
+    /// R319: periodic saves defer while a cursor item is present; the actual
+    /// dirty marker and SaveGen remain unchanged for the next safe save.
+    pub(in crate::engine) fn queue_periodic_player_save(
+        &mut self,
+        players: &mut PlayerStore,
+        player: PlayerId,
+        generation: ConnGen,
+    ) -> Result<bool, PersistQueueError> {
+        let current = players
+            .get(player)
+            .ok_or(PersistQueueError::Store(StoreError::MissingPlayer))?;
+        if current.conn_gen() != generation {
+            return Err(PersistQueueError::Store(StoreError::StaleConnection));
+        }
+        if current.cursor_item().is_some() || !self.can_queue_save(&PersistKey::Player(current.uuid())) {
+            return Ok(false);
+        }
+        let snapshot = Self::player_snapshot(players, player, generation)?;
+        self.push_save(PendingSave::new(SaveCommand::Player { record: snapshot, final_save: None }));
+        Ok(true)
+    }
+
+    /// R323: record a real new current admission only after successful
+    /// lifecycle admission. Older acceptance metadata cannot be handed to
+    /// a newer connection generation, even if the old FIFO submits later.
+    pub(in crate::engine) fn note_admission(
+        &mut self,
+        player: PlayerId,
+        generation: ConnGen,
+    ) -> Result<(), PersistQueueError> {
+        if self.latest_admission.get(&player).is_some_and(|&old| generation <= old) {
+            return Err(PersistQueueError::FinalSaveFenceMismatch);
+        }
+        self.latest_admission.insert(player, generation);
+        self.final_accepted.remove(&player);
+        Ok(())
+    }
+
+    /// R323 option B for the actual PostCommitSink dirty-player path.
+    /// Live ownership always snapshots the current generation. A missing
+    /// owner alone is never success; only the matching latest final record's
+    /// actual worker-queue acceptance may consume the retired dirty mark.
+    pub(in crate::engine) fn mark_player_dirty(
+        &mut self,
+        players: &mut PlayerStore,
+        player: PlayerId,
+    ) -> Result<bool, PersistQueueError> {
+        if let Some(current) = players.get(player) {
+            let generation = current.conn_gen();
+            if self.latest_admission.get(&player) != Some(&generation) {
+                return Err(PersistQueueError::FinalSaveFenceMismatch);
+            }
+            self.dirty_players.insert(player, generation);
+            return Ok(true);
+        }
+        let Some(FinalAccepted(evidence)) = self.final_accepted.get(&player) else {
+            return Ok(false);
+        };
+        if self.latest_admission.get(&player) != Some(&evidence.generation) {
+            return Err(PersistQueueError::FinalSaveFenceMismatch);
+        }
+        tracing::debug!(
+            ?player,
+            generation = ?evidence.generation,
+            save_gen = ?evidence.save_gen,
+            "retired player dirty mark matched accepted final persistence command"
+        );
+        self.final_accepted.remove(&player);
+        Ok(true)
+    }
+
+    /// R319: on disconnect or shutdown, execute the actual lossless cursor
+    /// return transaction before capturing the final durable record. A full
+    /// backlog defers before mutation, and a rejection/uncertain receipt
+    /// prevents both snapshot and lifecycle removal.
+    pub(in crate::engine) fn queue_final_player_save<H: PreEventHook + PostEventHook>(
+        &mut self,
+        state: &mut EngineState,
+        session: &AdmittedSession,
+        flow: &mut FinalSaveFlow<'_, H>,
+    ) -> Result<bool, FinalSaveError> {
+        if flow.dispatcher.is_player_isolated(session.player)
+            || !self.can_queue_save(&PersistKey::Player(session.uuid))
+        {
+            return Ok(false);
+        }
+        let current = state
+            .players
+            .get(session.player)
+            .ok_or(PersistQueueError::Store(StoreError::MissingPlayer))?;
+        if current.conn_gen() != session.generation || current.uuid() != session.uuid {
+            return Err(PersistQueueError::Store(StoreError::StaleConnection).into());
+        }
+        if self.latest_admission.get(&session.player) != Some(&session.generation) {
+            return Err(PersistQueueError::FinalSaveFenceMismatch.into());
+        }
+        if current.save_gen().0 == u64::MAX {
+            return Err(PersistQueueError::GenerationExhausted.into());
+        }
+
+        let returned = {
+            let mut executor = CommitExecutor::new(
+                &mut state.world,
+                &mut state.players,
+                &mut state.entities,
+                &mut state.shared,
+                flow.dispatcher,
+            );
+            return_cursor_before_final_save(
+                &mut executor,
+                flow.official,
+                session.player,
+                session.generation,
+                flow.rng,
+                flow.hooks,
+            )?
+        };
+        if matches!(returned, CursorReturn::Returned { spawned_drops: true }) {
+            // Actual committed overflow is now authoritative world state.
+            // Keep its world save dirty until a real drop snapshot is queued.
+            self.drops_dirty = true;
+        }
+        let snapshot = Self::player_snapshot(
+            &mut state.players,
+            session.player,
+            session.generation,
+        )?;
+        let intent = FinalSaveIntent {
+            player: session.player,
+            generation: session.generation,
+            uuid: snapshot.uuid,
+            save_gen: snapshot.save_gen,
+        };
+        self.push_save(PendingSave::new(SaveCommand::Player {
+            record: snapshot,
+            final_save: Some(intent),
+        }));
+        self.dirty_players.remove(&session.player);
+        // Only the bounded retained FIFO has accepted this final snapshot.
+        // R323 final evidence is not recorded until flush_pending really
+        // submits this exact owned record to the persistence worker.
+        Ok(true)
+    }
+
+    /// Snapshot every frozen v1 field from the actual current owner.
+    /// Unknown item component bytes are retained via the actual ItemStack clone.
+    /// The caller checked bounded queue space before issuing this SaveGen.
+    fn player_snapshot(
+        players: &mut PlayerStore,
+        player: PlayerId,
+        generation: ConnGen,
+    ) -> Result<PlayerSaveRecord, PersistQueueError> {
+        let current = players
+            .get(player)
+            .ok_or(PersistQueueError::Store(StoreError::MissingPlayer))?;
+        if current.conn_gen() != generation {
+            return Err(PersistQueueError::Store(StoreError::StaleConnection));
+        }
+        if current.cursor_item().is_some() {
+            return Err(PersistQueueError::UnrepresentableCursor(player));
+        }
+        let inventory = current.inventory();
+        let slots = (0..=40)
+            .filter_map(|index| inventory.slot(SlotIndex(index)).map(|item| (index, item.clone())))
+            .collect();
+        let effects = current
+            .effects()
+            .iter()
+            .map(|effect| SavedEffect {
+                effect: effect.effect,
+                amplifier: effect.amplifier,
+                remaining_ticks: effect.remaining_ticks,
+            })
+            .collect();
+        let mut snapshot = PlayerSaveRecord {
+            schema_version: PERSIST_SCHEMA_VERSION,
+            uuid: current.uuid(),
+            save_gen: current.save_gen(),
+            pos: current.position(),
+            rot: current.rotation(),
+            gamemode: current.mode(),
+            allow_flight: current.allow_flight(),
+            flying: current.flying(),
+            held_slot: inventory.held_slot().0,
+            slots,
+            effects,
+        };
+        snapshot.save_gen = players
+            .next_save_gen(player, generation)
+            .map_err(PersistQueueError::Store)?;
+        Ok(snapshot)
+    }
+
+    /// The supplied map is the actual cumulative WorldState overlay selected
+    /// by the dirty dispatcher, not a full chunk rescan or calculated fake.
+    /// False leaves the upstream dirty marker live for a later retry.
+    pub(in crate::engine) fn queue_chunk_delta(
+        &mut self,
+        chunk: ChunkPos,
+        blocks: BTreeMap<LocalPos, BlockStateId>,
+    ) -> Result<bool, PersistQueueError> {
+        let key = PersistKey::Chunk { world: self.world.clone(), chunk };
+        if !self.can_queue_save(&key) { return Ok(false); }
+        if blocks.is_empty() {
+            return Err(PersistQueueError::MissingChunkOverlay(chunk));
+        }
+        let generation = next_generation(self.chunk_generations.get(&chunk).copied())?;
+        self.push_save(PendingSave::new(SaveCommand::World {
+            world: self.world.clone(),
+            delta: WorldDeltaRecord::Chunk(ChunkDeltaRecord {
+                schema_version: PERSIST_SCHEMA_VERSION,
+                chunk,
+                save_gen: generation,
+                blocks,
+            }),
+        }));
+        self.chunk_generations.insert(chunk, generation);
+        Ok(true)
+    }
+
+    /// The actual committed drop owner/receipt path marks the aggregate dirty.
+    pub(in crate::engine) fn mark_drops_dirty(&mut self) {
+        self.drops_dirty = true;
+    }
+
+    pub(in crate::engine) fn drops_dirty(&self) -> bool {
+        self.drops_dirty
+    }
+
+    /// The actual full ground-item snapshot (including a legitimate empty set)
+    /// fences previous saves. Do not silently discard owner affinity or signed
+    /// infinite age which the frozen schema cannot round-trip.
+    pub(in crate::engine) fn queue_drop_save(
+        &mut self,
+        entities: &EntityStore,
+        ids: &AdmissionIds,
+    ) -> Result<bool, PersistQueueError> {
+        if !self.can_queue_save(&PersistKey::Drops { world: self.world.clone() }) { return Ok(false); }
+        let mut drops = Vec::with_capacity(entities.len());
+        for record in entities.iter() {
+            let pickup_owner = record.pickup_owner.map(|player| {
+                ids.uuid_of(player).ok_or(PersistQueueError::UnrepresentableDrop(record.key))
+            }).transpose()?;
+            let (infinite_age, age_ticks) = match record.age_ticks {
+                -32768 => (true, 0),
+                age @ 0..=6000 => (false, u32::try_from(age)
+                    .map_err(|_| PersistQueueError::UnrepresentableDrop(record.key))?),
+                _ => return Err(PersistQueueError::UnrepresentableDrop(record.key)),
+            };
+            drops.push(PersistedDrop {
+                entity: record.key,
+                pos: record.pos,
+                velocity: record.velocity,
+                item: record.stack.clone(),
+                age_ticks,
+                infinite_age,
+                pickup_owner,
+                pickup_delay_ticks: u32::from(record.pickup_delay_ticks),
+            });
+        }
+        let generation = next_generation(self.drop_generation)?;
+        self.push_save(PendingSave::new(SaveCommand::World {
+            world: self.world.clone(),
+            delta: WorldDeltaRecord::Drops(DropSaveRecord {
+                schema_version: PERSIST_SCHEMA_VERSION,
+                save_gen: generation,
+                drops,
+            }),
+        }));
+        self.drop_generation = Some(generation);
+        self.drops_dirty = false;
+        Ok(true)
+    }
+
+    pub(in crate::engine) fn mark_chunk_dirty(&mut self, chunk: ChunkPos) {
+        self.dirty_chunks.insert(chunk);
+    }
+}
+
+fn next_generation(current: Option<SaveGen>) -> Result<SaveGen, PersistQueueError> {
+    current
+        .map_or(0, |generation| generation.0)
+        .checked_add(1)
+        .map(SaveGen)
+        .ok_or(PersistQueueError::GenerationExhausted)
+}

@@ -51,10 +51,10 @@ pub(super) fn run_drop_phase(
 // failure is propagated, not converted into a successful empty tick report.
 use arrow_game::change::{PublishHint, RejectCode, ResyncHint};
 use arrow_game::types::{BlockPos, BlockRead, ChunkPos, ConnGen, PlayerId};
-use crate::features::{flight::publish_current_abilities, movement::publish_committed_movement};
+use crate::features::{flight::publish_current_abilities, movement::{MovementPublishError, publish_committed_movement}};
 use crate::flow::{FlowOutcome, FlowRunner, NeighborDelivery, PostCommitSink, PublicationOrigin};
 use crate::net::InboxMetrics;
-use crate::publish::{PublishError, PublishReport};
+use crate::publish::{PublishError, PublishReport, Recipient, VISIBILITY_RADIUS};
 use crate::state::world::SpatialId;
 use arrow_protocol::ProtocolError;
 use crate::tick::{BacklogDepths, TickHooks, TickPhase, TickPhaseError, TickPhaseHook, TickTelemetry, TrafficCounters, WorkCounters};
@@ -63,6 +63,16 @@ use super::{ArrowEngine, EngineFault};
 
 
 impl ArrowEngine {
+    fn ensure_reservation_ledger(&self) -> Result<(), EngineFault> {
+        let faults = self.post_commit.reservation_faults();
+        if faults != 0 {
+            return Err(EngineFault::InvariantFault(format!(
+                "commit reservation ledger corrupted ({faults} recorded faults)"
+            )));
+        }
+        Ok(())
+    }
+
     pub(super) fn retain_report(&mut self, report: PublishReport) -> Result<(), EngineFault> {
         let result = self.connections.retain_publication(report, self.config.network.critical_cap);
         if result.indeterminate_frames > 0 {
@@ -106,7 +116,12 @@ impl ArrowEngine {
                 _ => return Err(EngineFault::InvariantFault(format!("drop phase interrupted: {error:?}"))),
             }
         }
-        for reject in observations.report.rejected_pickups { tracing::debug!(?reject, "drop pickup rejected"); }
+        for reject in observations.report.rejected_pickups {
+            if reject.code == RejectCode::InternalInvariant {
+                return Err(EngineFault::InvariantFault(reject.message));
+            }
+            tracing::debug!(?reject, "drop pickup rejected");
+        }
         Ok(())
     }
 
@@ -181,6 +196,16 @@ struct ReceiptSink<'a> {
     fault: Option<EngineFault>,
 }
 
+// A narrowed view of the actual directory recipient, used only after a
+// grouped pre-encode failure. It never substitutes a different generation.
+struct MovementRecipient(Recipient);
+
+impl RecipientRead for MovementRecipient {
+    fn recipient(&self, player: PlayerId) -> Option<Recipient> {
+        (self.0.player == player).then_some(self.0)
+    }
+}
+
 impl ReceiptSink<'_> {
     fn retain(&mut self, report: PublishReport) -> Result<(), EngineFault> {
         let observed = self.connections.retain_publication(report, self.config.network.critical_cap);
@@ -239,9 +264,45 @@ impl ReceiptSink<'_> {
                         let report = {
                             let (read, mut sink) = self.connections.publish_owners(self.metrics);
                             publish_committed_movement(*player, record.conn_gen(), record, self.state.world.spatial(), &read, &mut sink)
-                                .map_err(|e| EngineFault::InvariantFault(format!("{e:?}")))?
                         };
-                        self.retain(report)
+                        match report {
+                            Ok(report) => self.retain(report),
+                            Err(MovementPublishError::Publish(PublishError::Protocol(
+                                ProtocolError::Compression(_) | ProtocolError::FrameTooLarge { .. },
+                            ))) => {
+                                // Grouped framing fails before any enqueue. Reuse the
+                                // production movement publisher for each actual observer
+                                // only on this exceptional path, with no frame replay.
+                                let query = self.state.world.spatial().query_radius(record.position(), VISIBILITY_RADIUS)
+                                    .map_err(|error| EngineFault::InvariantFault(format!("{error:?}")))?;
+                                for entry in query.entries {
+                                    let SpatialId::Player(observer) = entry.id else { continue; };
+                                    if observer == *player { continue; }
+                                    let Some(recipient) = self.connections.read_directory().recipient(observer) else { continue; };
+                                    let result = {
+                                        let record = self.state.players.get(*player).ok_or_else(|| {
+                                            EngineFault::InvariantFault("movement subject missing from owner".into())
+                                        })?;
+                                        let (_, mut sink) = self.connections.publish_owners(self.metrics);
+                                        publish_committed_movement(*player, record.conn_gen(), record, self.state.world.spatial(),
+                                            &MovementRecipient(recipient), &mut sink)
+                                    };
+                                    match result {
+                                        Ok(report) => self.retain(report)?,
+                                        Err(error @ MovementPublishError::Publish(PublishError::Protocol(
+                                            ProtocolError::Compression(_) | ProtocolError::FrameTooLarge { .. },
+                                        ))) => {
+                                            let _ = self.connections.isolate_publication::<(), _>(recipient, Err(error));
+                                        }
+                                        Err(error) => return Err(EngineFault::InvariantFault(format!("{error:?}"))),
+                                    }
+                                }
+                                Ok(())
+                            }
+                            // Invalid authoritative pose/ID, spatial lookup or
+                            // recipient owner contract failures are not wire isolation.
+                            Err(error) => Err(EngineFault::InvariantFault(format!("{error:?}"))),
+                        }
                     }
                 }
             }
@@ -419,6 +480,9 @@ pub(super) struct RuntimePhases<'a> {
 impl TickPhaseHook for RuntimePhases<'_> {
     fn run_phase(&mut self, phase: TickPhase) -> Result<Option<u64>, TickPhaseError> {
         let result = (|| -> Result<(), EngineFault> {
+            // Check even if no transaction is attempted: isolated-footprint
+            // skips must not hide an already-corrupt reservation ledger.
+            self.engine.ensure_reservation_ledger()?;
             match phase {
                 TickPhase::LifecycleAdmission => {
                     self.dropped += self.engine.capture_lifecycle(self.tick)?;
@@ -443,7 +507,7 @@ impl TickPhaseHook for RuntimePhases<'_> {
                     self.engine.net.collect_overflow_metrics(self.engine.inbox.metrics_mut());
                 }
             }
-            Ok(())
+            self.engine.ensure_reservation_ledger()
         })();
         result.map_err(|e| TickPhaseError::new(phase, e.to_string()))?;
         // No CPU-clock sample exists; the real scheduler measures wall time.

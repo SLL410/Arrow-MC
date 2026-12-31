@@ -751,7 +751,7 @@ fn t2_ext_p1_spatial_chunk_square_by_uuid_and_isolated_footprint() {
     overlapping.require(Precondition::BlockStateIs { pos: TARGET, expected: BlockStateId::AIR });
     overlapping.push(StateOp::SetBlock { pos: TARGET, state: STONE }).unwrap();
     let FlowOutcome::Rejected(reject) = fixture.run(overlapping.build()) else { panic!("isolated footprint write was not rejected"); };
-    assert_eq!(reject.code, RejectCode::IsolatedFootprint, "{reject:?}");
+    assert_eq!(reject.code, RejectCode::InternalInvariant, "{reject:?}");
     assert_ne!(reject.code, RejectCode::ReservationFailed);
     assert_eq!(fixture.snapshot(), before, "isolated overlap must leave real state unchanged");
 }

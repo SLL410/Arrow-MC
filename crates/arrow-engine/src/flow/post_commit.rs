@@ -205,7 +205,14 @@ impl PostCommitDispatcher {
     /// Reserve actual queue capacity before applying any operation. The grant
     /// ledger lives in CommitExecutor while this owner holds queue capacity.
     pub(super) fn reserve_neighbors(&mut self, count: usize) -> Result<u64, Reject> {
-        if self.unknown_isolation() || self.reservation_faults != 0 {
+        if self.reservation_faults != 0 {
+            return Err(Reject::new(
+                RejectCode::InternalInvariant,
+                "commit reservation ledger corrupted",
+                None,
+            ));
+        }
+        if self.unknown_isolation() {
             return Err(Reject::new(
                 RejectCode::IsolatedFootprint,
                 "commit dispatcher contains an unresolved transaction",

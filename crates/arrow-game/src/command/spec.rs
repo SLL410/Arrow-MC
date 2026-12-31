@@ -61,10 +61,43 @@ pub struct CommandSpec {
     pub execute: fn(&CommandInput<'_>, &dyn CommandResolver) -> Result<PlannedTx, Reject>,
 }
 
+/// Optional text for a successfully committed or unchanged command. These
+/// messages are proposed during pure planning, not evidence of success.
+/// The owner chooses the appropriate message only after the actual outcome.
+#[derive(Debug, Default)]
+pub struct CommandFeedback {
+    pub success_message: Option<String>,
+    pub unchanged_message: Option<String>,
+}
+
+/// A move-only command transaction and its proposed normal feedback.
+pub struct CommandPlan {
+    pub tx: PlannedTx,
+    pub feedback: CommandFeedback,
+}
+
+pub(super) type FeedbackFn = fn(&CommandInput<'_>, &dyn CommandResolver, &PlannedTx) -> CommandFeedback;
+
+pub(super) struct CommandRegistration {
+    pub(super) spec: CommandSpec,
+    pub(super) feedback: Option<FeedbackFn>,
+}
+
+// Keep bare entries and all existing SPEC literals valid. A new command
+// declares its pure formatter next to its planner and registers it locally as
+// `commands! { existing, new_command => new_command::feedback }`. The formatter
+// sees the accepted input and actual plan, never mutable owners or receipts.
 macro_rules! commands {
-    ($($command:ident),+ $(,)?) => {
+    (@feedback) => { None };
+    (@feedback $formatter:path) => { Some($formatter) };
+    ($($command:ident $(=> $formatter:path)?),+ $(,)?) => {
         $(mod $command;)+
-        pub(super) const SPECS: &[super::spec::CommandSpec] = &[$($command::SPEC),+];
+        pub(super) const SPECS: &[super::spec::CommandRegistration] = &[
+            $(super::spec::CommandRegistration {
+                spec: $command::SPEC,
+                feedback: $crate::command::spec::commands!(@feedback $($formatter)?),
+            }),+
+        ];
     };
 }
 pub(super) use commands;
@@ -72,7 +105,7 @@ pub(super) use commands;
 macro_rules! command_groups {
     ($($group:ident),+ $(,)?) => {
         $(mod $group;)+
-        const GROUPS: &[&[spec::CommandSpec]] = &[$($group::SPECS),+];
+        const GROUPS: &[&[spec::CommandRegistration]] = &[$($group::SPECS),+];
     };
 }
 pub(super) use command_groups;

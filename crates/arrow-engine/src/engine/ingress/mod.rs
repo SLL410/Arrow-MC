@@ -1,0 +1,95 @@
+//! Connection lifecycle ownership and ingress submodules.
+
+mod lifecycle;
+mod play;
+
+pub(super) use play::{return_cursor_before_final_save, CursorReturn, CursorReturnError};
+
+use std::collections::{BTreeMap, VecDeque};
+use std::net::SocketAddr;
+use std::sync::Arc;
+
+use arrow_game::types::{ConnGen, PlayerId};
+use arrow_protocol::packets::config::ClientInformation;
+use tokio::sync::oneshot;
+use uuid::Uuid;
+
+use crate::net::{ConnId, ConnDeliveryCounter, ConnectionIo, LoginDecision};
+use crate::official::OfficialData;
+use crate::publish::{OutboundFrame, Recipient};
+
+use super::connections::{AdmittedSession, AdmissionIds, OfflineLoginRequest};
+use super::packets::ActionSequences;
+
+pub(super) struct PendingLogin {
+    request: OfflineLoginRequest,
+    respond: oneshot::Sender<LoginDecision>,
+}
+
+pub(super) enum LifecyclePhase {
+    Negotiating,
+    Loading(PendingLogin),
+    Admitted(AdmittedSession),
+    LoginComplete(AdmittedSession),
+    ConfigComplete {
+        session: AdmittedSession,
+        information: Option<ClientInformation>,
+        initial_teleport: Option<i32>,
+    },
+    Ready(AdmittedSession),
+    Closing,
+}
+
+impl LifecyclePhase {
+    pub(super) fn session(&self) -> Option<&AdmittedSession> {
+        match self {
+            Self::Admitted(session) | Self::LoginComplete(session) | Self::Ready(session)
+            | Self::ConfigComplete { session, .. } => Some(session),
+            _ => None,
+        }
+    }
+}
+
+pub(super) struct ConnectionEntry {
+    peer: SocketAddr,
+    pub(super) delivery: Arc<ConnDeliveryCounter>,
+    pub(super) compression: Option<usize>,
+    pub(super) phase: LifecyclePhase,
+}
+
+/// Sole owner of actual connection endpoints, active identity mapping, and
+/// pending disk-load correlation. No gameplay/player fields are duplicated.
+/// ConfigComplete is deliberately not Ready: actual initial wire publication
+/// must happen before the game ingress can service that connection.
+pub(super) struct ConnectionLifecycle {
+    pub(super) entries: BTreeMap<ConnId, ConnectionEntry>,
+    pub(super) endpoints: BTreeMap<ConnId, ConnectionIo>,
+    pub(super) active_by_player: BTreeMap<PlayerId, ConnId>,
+    pub(super) pending_frames: BTreeMap<ConnId, VecDeque<OutboundFrame>>,
+    pub(super) mining_acks: BTreeMap<ConnId, (Recipient, i32)>,
+    pub(super) block_corrections: BTreeMap<(PlayerId, ConnGen, arrow_game::types::BlockPos), arrow_game::types::BlockStateId>,
+    pub(super) chunk_views: BTreeMap<(PlayerId, ConnGen), super::delivery::ChunkView>,
+    load_by_uuid: BTreeMap<Uuid, ConnId>,
+    closing: VecDeque<AdmittedSession>,
+    closing_scheduled: BTreeMap<(PlayerId, ConnGen), u64>,
+    pub(super) ids: AdmissionIds,
+    pub(super) closed_input_packets: u64,
+    pub(super) closed_unsent_frames: usize,
+    pub(super) abnormal_disconnects: u64,
+    pub(super) unloaded_block_hints_discarded: u64,
+    pub(super) unloaded_chunk_hints_discarded: u64,
+    pub(super) chunk_encode_isolations: u64,
+    pub(super) entity_isolations: u64,
+}
+
+/// The closing owner supplies the same per-player sequence authority as
+/// packet ingress. A final-save transaction never consumes another player's
+/// RNG; build a fresh local stream for the actual session.
+struct ClosingSaveContext<'a, H> {
+    official: &'a OfficialData,
+    dispatcher: &'a mut crate::flow::PostCommitDispatcher,
+    hooks: &'a mut H,
+    action_sequences: &'a mut ActionSequences,
+    world_seed: i64,
+    tick: u64,
+}

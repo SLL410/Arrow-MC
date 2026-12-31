@@ -1,18 +1,26 @@
 //! Hierarchical, single-source registration of the N2 command plans.
 mod spec;
-pub use spec::{CommandDrop, CommandInput, CommandResolver, CommandSpec};
+pub use spec::{CommandDrop, CommandFeedback, CommandInput, CommandPlan, CommandResolver, CommandSpec};
 use crate::change::{PlannedTx, Reject, RejectCode};
 use crate::types::PlayerId;
 use spec::command_groups;
 
 command_groups! { player, world }
 
-pub fn command_specs() -> impl Iterator<Item = &'static CommandSpec> {
+fn registrations() -> impl Iterator<Item = &'static spec::CommandRegistration> {
     GROUPS.iter().flat_map(|group| group.iter())
 }
 
+pub fn command_specs() -> impl Iterator<Item = &'static CommandSpec> {
+    registrations().map(|entry| &entry.spec)
+}
+
+fn lookup_registration(name: &str) -> Option<&'static spec::CommandRegistration> {
+    registrations().find(|entry| entry.spec.name == name || entry.spec.aliases.contains(&name))
+}
+
 pub fn lookup(name: &str) -> Option<&'static CommandSpec> {
-    command_specs().find(|spec| spec.name == name || spec.aliases.contains(&name))
+    lookup_registration(name).map(|entry| &entry.spec)
 }
 
 pub fn help<'a>(
@@ -28,16 +36,31 @@ pub fn dispatch(
     line: &str,
     resolver: &dyn CommandResolver,
 ) -> Result<PlannedTx, Reject> {
+    dispatch_with_feedback(issuer, line, resolver).map(|plan| plan.tx)
+}
+
+/// Use the same registry and permission check for planning and feedback.
+/// A command's optional pure formatter runs only after planning succeeds.
+pub fn dispatch_with_feedback(
+    issuer: Option<PlayerId>,
+    line: &str,
+    resolver: &dyn CommandResolver,
+) -> Result<CommandPlan, Reject> {
     let line = line.trim();
     let mut tokens = line.strip_prefix('/').unwrap_or(line).split_whitespace();
-    let spec = tokens.next().and_then(lookup).ok_or_else(|| {
+    let entry = tokens.next().and_then(lookup_registration).ok_or_else(|| {
         Reject::new(RejectCode::InvalidInput, "Unknown or missing command", None)
     })?;
-    if !resolver.has_permission(issuer, spec.permission) {
+    if !resolver.has_permission(issuer, entry.spec.permission) {
         return Err(Reject::new(RejectCode::PermissionDenied, "Command permission denied", None));
     }
     let args: Vec<_> = tokens.collect();
-    (spec.execute)(&CommandInput { issuer, args: &args }, resolver)
+    let input = CommandInput { issuer, args: &args };
+    let tx = (entry.spec.execute)(&input, resolver)?;
+    let feedback = entry.feedback.map_or_else(CommandFeedback::default, |format| {
+        format(&input, resolver, &tx)
+    });
+    Ok(CommandPlan { tx, feedback })
 }
 
 #[cfg(test)]

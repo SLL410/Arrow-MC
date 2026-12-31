@@ -36,7 +36,7 @@ use crate::flow::{CommitExecutor, FlowOutcome, FlowRunner, PostCommitDispatcher,
 use crate::publish::{publish_system_chat, PublishError, PublishReport, PublishSink, Recipient};
 use crate::state::{entity::EntityStore, player::PlayerStore, shared::SharedStore, world::WorldState};
 use arrow_game::change::{PlannedTx, Reject, RejectCode, StateOp};
-use arrow_game::command::dispatch;
+use arrow_game::command::{CommandFeedback, CommandPlan, dispatch_with_feedback};
 use arrow_game::types::BlockPos;
 use arrow_protocol::state::ProtocolState;
 use crate::features::mining::MiningTables;
@@ -50,10 +50,11 @@ fn publish_feedback(
     sink: &mut impl PublishSink,
     recipient: &Recipient,
     outcome: &FlowOutcome,
+    feedback: CommandFeedback,
 ) -> Result<PublishReport, PublishError> {
     let message = match outcome {
-        FlowOutcome::Applied(_) => "Command completed".to_owned(),
-        FlowOutcome::Unchanged(_) => "No state changed".to_owned(),
+        FlowOutcome::Applied(_) => feedback.success_message.unwrap_or_else(|| "Command completed".to_owned()),
+        FlowOutcome::Unchanged(_) => feedback.unchanged_message.unwrap_or_else(|| "No state changed".to_owned()),
         FlowOutcome::Scheduled(_) => "Command scheduled; not yet applied".to_owned(),
         FlowOutcome::Rejected(reject) => format!("Command rejected: {}", reject.message),
         FlowOutcome::Indeterminate(_) => "Command outcome indeterminate; not retrying".to_owned(),
@@ -205,12 +206,12 @@ impl<'a> CommandIngress<'a> {
                 command_seed,
             );
             // The immutable resolver borrow ends before the exclusive flow.
-            line.and_then(|line| dispatch(issuer, line, &resolver))
+            line.and_then(|line| dispatch_with_feedback(issuer, line, &resolver))
         };
         // N2 has no block-entity owner or unloaded destination authority.
         // Validate the typed plan before pre-events, reservations or writes.
         let plan = plan.and_then(|plan| {
-            for op in plan.operations() {
+            for op in plan.tx.operations() {
                 match op {
                     StateOp::SetBlock { state, .. } if arrow_world::mutable::block_entity_type_for_state(state.0).is_some() =>
                         return Err(Reject::new(RejectCode::InvalidInput, "unsupported block entity block state in N2", None)),
@@ -234,13 +235,17 @@ impl<'a> CommandIngress<'a> {
         // or issuer. Among the six N2 commands only teleport plans a
         // SetPlayerPosition; aliases follow the same typed operation.
         let plans_teleport = plan.as_ref().is_ok_and(|plan| {
-            plan.operations().iter().any(|op| matches!(op, StateOp::SetPlayerPosition { .. }))
+            plan.tx.operations().iter().any(|op| matches!(op, StateOp::SetPlayerPosition { .. }))
         });
+        let (plan, proposed_feedback) = match plan {
+            Ok(CommandPlan { tx, feedback }) => (Ok(tx), feedback),
+            Err(reject) => (Err(reject), CommandFeedback::default()),
+        };
         let outcome = owners.run(plan, hooks);
         let emits_teleport = plans_teleport
             && matches!(&outcome, FlowOutcome::Applied(_) | FlowOutcome::Unchanged(_));
         let feedback = recipient.as_ref().filter(|_| current)
-            .map(|recipient| publish_feedback(sink, recipient, &outcome));
+            .map(|recipient| publish_feedback(sink, recipient, &outcome, proposed_feedback));
         CommandOutcome { outcome, feedback, emits_teleport }
     }
 }

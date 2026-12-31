@@ -253,6 +253,7 @@ pub enum RejectCode {
     StalePrecondition,
     ReservationFailed,
     IsolatedFootprint,
+    InternalInvariant,
     BackendRejected,
     RuleViolation,
     PermissionDenied,

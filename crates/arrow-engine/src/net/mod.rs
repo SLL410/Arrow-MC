@@ -11,7 +11,7 @@ pub use inbox::{
     InboxScheduler, OverloadAction,
 };
 pub use listener::{
-    ConnectionIo, DisconnectReason, LifecycleEvent, ListenerConfig,
+    ConnDeliveryCounter, ConnectionIo, DisconnectReason, LifecycleEvent, ListenerConfig,
     LoginDecision, NetHandle, OutboundError, TcpServerListener,
 };
 pub use phase::ConnPhase;

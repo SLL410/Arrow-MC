@@ -18,7 +18,7 @@ pub use input::{
     ClickedFace, DigCancelInput, DigFinishInput, DigStartInput, DigTickInput, MiningActor,
     MiningHarvestInput, MiningSpeedInput, ToolTransformInput,
 };
-pub use plan::{advance_progress, plan_break, plan_cancel, plan_start};
+pub use plan::{advance_progress, block_drop_position, plan_break, plan_cancel, plan_start, plan_start_metered};
 pub use progress::{destroy_progress, destroy_speed, progress_at_tick, within_reach};
 pub use state::{MiningSession, MiningState};
 pub use tool_transform::{plan_tool_transform, ResolvedTransform, TransformRead};

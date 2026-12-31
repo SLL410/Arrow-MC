@@ -46,7 +46,7 @@ fn execute(input: &CommandInput<'_>, resolver: &dyn CommandResolver) -> Result<P
     plan.push(StateOp::SetBlock { pos, state })?;
     if matches!(mode, Mode::Destroy) && !is_air {
         for drop in resolver.destroyed_block_drops(pos, old)? {
-            plan.push(StateOp::SpawnItemDrop { position: drop.position, velocity: drop.velocity, item: drop.item, pickup_delay_ticks: drop.pickup_delay_ticks })?;
+            plan.push(StateOp::SpawnItemDrop { position: drop.position, velocity: drop.velocity, item: drop.item, pickup_delay_ticks: drop.pickup_delay_ticks, pickup_owner: None })?;
         }
     }
     plan.packet_hint(PublishHint::Resync(ResyncHint::Block(pos)));

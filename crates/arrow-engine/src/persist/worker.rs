@@ -3,18 +3,19 @@
 use std::{
     collections::{BTreeMap, btree_map::Entry},
     fs::{self, File, OpenOptions},
+    num::NonZeroU64,
     path::{Path, PathBuf},
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
 
 use arrow_game::types::{ChunkPos, SaveGen};
-use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TryRecvError, TrySendError, bounded};
-use serde::{Serialize, de::DeserializeOwned};
+use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TryRecvError, TrySendError, bounded, never, select};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use thiserror::Error;
 use uuid::Uuid;
 
-use super::format::{ChunkDeltaRecord, DropSaveRecord, PlayerSaveRecord, WorldDeltaRecord, WorldStorageKey};
+use super::format::{ChunkDeltaRecord, DropSaveRecord, PERSIST_SCHEMA_VERSION, PlayerSaveRecord, WorldDeltaRecord, WorldStorageKey};
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum PersistKey {
@@ -151,11 +152,18 @@ pub struct ShutdownReport {
     pub events: Vec<PersistEvent>,
 }
 
+enum StartupRequest {
+    AllocateIncarnation(Sender<Result<NonZeroU64, PersistError>>),
+    ListChunkDeltas(Sender<Result<Vec<ChunkDeltaRecord>, PersistError>>),
+}
+
 /// Sole producer/consumer handle for an exclusively owned storage root.
+/// Startup queries wait for the sole disk worker before any tick submission.
 /// No disk operations or blocking channel operations on the tick-side methods.
 /// A full queue returns the exact command; the game owner retains pending work.
 pub struct PersistHandle {
     commands: Option<Sender<PersistCommand>>,
+    startup: Option<Sender<StartupRequest>>,
     events: Receiver<PersistEvent>,
     worker: Option<JoinHandle<()>>,
     metrics: PersistMetrics,
@@ -172,18 +180,46 @@ impl PersistHandle {
         let root = root.into();
         let (commands, inbox) = bounded(capacity);
         let (outbox, events) = bounded(capacity);
+        let (startup, startup_inbox) = bounded(1);
         let worker = thread::Builder::new()
             .name("arrow-persist".into())
-            .spawn(move || run_worker(root, inbox, outbox))
+            .spawn(move || run_worker(root, inbox, outbox, startup_inbox))
             .map_err(PersistError::ThreadStart)?;
         Ok(Self {
             commands: Some(commands),
+            startup: Some(startup),
             events,
             worker: Some(worker),
             metrics: PersistMetrics::default(),
             drain_events: Vec::new(),
             failed_saves: BTreeMap::new(),
         })
+    }
+
+    /// Startup only: allocate the next durable world incarnation before
+    /// admission. The persistence worker seals the on-disk counter first.
+    pub fn load_and_bump_world_incarnation(&self) -> Result<NonZeroU64, PersistError> {
+        self.startup_request(StartupRequest::AllocateIncarnation)
+    }
+
+    /// Startup only: restore all committed N2 primary-overworld chunk overlays
+    /// in numeric (x,z) order. The persisted directory is the existing
+    /// worlds/<hex world key>/chunks path; other dimensions are not flattened
+    /// into a record type that carries no world identity.
+    pub fn list_chunk_deltas(&self) -> Result<Vec<ChunkDeltaRecord>, PersistError> {
+        self.startup_request(StartupRequest::ListChunkDeltas)
+    }
+
+    fn startup_request<T>(&self, request: impl FnOnce(Sender<Result<T, PersistError>>) -> StartupRequest) -> Result<T, PersistError> {
+        if self.metrics.accepted != 0 || self.commands.is_none() {
+            return Err(PersistError::InvalidRecord("persistence startup queries require an open handle before tick commands".into()));
+        }
+        let sender = self.startup.as_ref().ok_or(PersistError::WorkerDisconnected)?;
+        let (reply, receiver) = bounded(1);
+        // R2 boundary: only startup waits for a private owned reply, not the
+        // tick-side completion queue. There can be no accepted tick commands.
+        sender.send(request(reply)).map_err(|_| PersistError::WorkerDisconnected)?;
+        receiver.recv().map_err(|_| PersistError::WorkerDisconnected)?
     }
 
     /// Never waits for the worker. No command is silently dropped on overflow.
@@ -239,6 +275,7 @@ impl PersistHandle {
         }
         let deadline = Instant::now().checked_add(timeout).ok_or(PersistError::DrainTimeout)?;
         drop(self.commands.take());
+        drop(self.startup.take());
         loop {
             match self.events.recv_deadline(deadline) {
                 Ok(event) => {
@@ -307,16 +344,32 @@ struct DiskWorker {
     generations: BTreeMap<PersistKey, GenerationState>,
 }
 
-fn run_worker(root: PathBuf, commands: Receiver<PersistCommand>, events: Sender<PersistEvent>) {
+fn run_worker(root: PathBuf, commands: Receiver<PersistCommand>, events: Sender<PersistEvent>, mut startup: Receiver<StartupRequest>) {
     let mut worker = DiskWorker { root, generations: BTreeMap::new() };
-    for command in commands {
-        let event = worker.execute(command);
-        // R2 boundary: owned snapshot exchange with bounded completion backpressure.
-        // Only this background thread can wait for a full completion queue.
-        if events.send(event).is_err() {
-            // Abnormal owner drop: still process all accepted writes, but no
-            // acknowledged shutdown is possible.
-            tracing::error!("persistence completion recipient disconnected; outcome unacknowledged");
+    loop {
+        select! {
+            recv(commands) -> command => {
+                let Ok(command) = command else { break };
+                let event = worker.execute(command);
+                // R2 boundary: owned snapshot exchange with bounded completion backpressure.
+                // Only this background thread can wait for a full completion queue.
+                if events.send(event).is_err() {
+                    // Abnormal owner drop: still process all accepted writes, but no
+                    // acknowledged shutdown is possible.
+                    tracing::error!("persistence completion recipient disconnected; outcome unacknowledged");
+                }
+            },
+            recv(startup) -> request => match request {
+                Ok(StartupRequest::AllocateIncarnation(reply)) => {
+                    let _ = reply.send(allocate_world_incarnation(&worker.root));
+                }
+                Ok(StartupRequest::ListChunkDeltas(reply)) => {
+                    let _ = reply.send(list_primary_chunk_deltas(&worker.root));
+                }
+                // Disable the closed private channel; the normal shutdown
+                // path must still finish every accepted FIFO command.
+                Err(_) => startup = never(),
+            }
         }
     }
 }
@@ -376,6 +429,95 @@ impl DiskWorker {
         state.durable = Some(generation);
         Ok(PersistEvent::Saved { key, generation })
     }
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct WorldIncarnationRecord {
+    schema_version: u32,
+    world_incarnation: NonZeroU64,
+}
+
+/// Reject nonregular committed/temp paths before following or overwriting
+/// them. A regular leftover temporary file never represents an acknowledged
+/// incarnation: it may be replaced by the next atomic write.
+fn check_regular_or_absent(path: &Path) -> Result<(), PersistError> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_file() => Ok(()),
+        Ok(_) => Err(PersistError::InvalidRecord(format!("nonregular persistence path {}", path.display()))),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(io_error(path, error)),
+    }
+}
+
+fn allocate_world_incarnation(root: &Path) -> Result<NonZeroU64, PersistError> {
+    ensure_directory(root)?;
+    // A stable lock inode (not the renamed counter inode) fences simultaneous
+    // allocations as well as the single-worker/exclusive-root contract.
+    let lock_path = root.join("world_incarnation.lock");
+    check_regular_or_absent(&lock_path)?;
+    let lock = OpenOptions::new().create(true).truncate(false).read(true).write(true)
+        .open(&lock_path).map_err(|source| io_error(&lock_path, source))?;
+    lock.lock().map_err(|source| io_error(&lock_path, source))?;
+    let path = root.join("world_incarnation.json");
+    check_regular_or_absent(&path)?;
+    check_regular_or_absent(&path.with_extension("json.tmp"))?;
+    let next = match read_json::<WorldIncarnationRecord>(&path)? {
+        None => NonZeroU64::MIN,
+        Some(previous) => {
+            if previous.schema_version != PERSIST_SCHEMA_VERSION {
+                return Err(PersistError::UnsupportedSchema(previous.schema_version));
+            }
+            previous.world_incarnation.checked_add(1).ok_or_else(|| {
+                PersistError::InvalidRecord("world incarnation exhausted".into())
+            })?
+        }
+    };
+    // Existing atomic writer syncs temp file, renames, and syncs the parent
+    // directory on Unix before returning. Hold the lock through that boundary.
+    write_json(&path, &WorldIncarnationRecord {
+        schema_version: PERSIST_SCHEMA_VERSION, world_incarnation: next,
+    })?;
+    Ok(next)
+}
+
+fn list_primary_chunk_deltas(root: &Path) -> Result<Vec<ChunkDeltaRecord>, PersistError> {
+    let world = WorldStorageKey::new("minecraft:overworld")?;
+    let directory = root.join("worlds").join(world.directory_name()).join("chunks");
+    match fs::symlink_metadata(&directory) {
+        Ok(metadata) if metadata.is_dir() => {},
+        Ok(_) => return Err(PersistError::InvalidRecord(format!("non-directory chunk storage {}", directory.display()))),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(io_error(&directory, error)),
+    }
+    let entries = fs::read_dir(&directory).map_err(|source| io_error(&directory, source))?;
+    let mut chunks = BTreeMap::new();
+    for entry in entries {
+        let entry = entry.map_err(|source| io_error(&directory, source))?;
+        let path = entry.path();
+        // Only committed .json files are records; .json.tmp is never a receipt.
+        if path.extension().and_then(|ext| ext.to_str()) != Some("json") { continue; }
+        let file_type = entry.file_type().map_err(|source| io_error(&path, source))?;
+        if !file_type.is_file() {
+            return Err(PersistError::InvalidRecord(format!("nonregular chunk snapshot {}", path.display())));
+        }
+        let malformed = || PersistError::InvalidRecord(format!("invalid chunk snapshot filename {}", path.display()));
+        let stem = path.file_stem().and_then(|stem| stem.to_str()).ok_or_else(malformed)?;
+        let (x,z) = stem.split_once('_').ok_or_else(malformed)?;
+        let chunk = ChunkPos {
+            x: x.parse().map_err(|_| malformed())?,
+            z: z.parse().map_err(|_| malformed())?,
+        };
+        let key = PersistKey::Chunk { world: world.clone(), chunk };
+        if path != key.path(root) { return Err(malformed()); }
+        let Some(PersistRecord::Chunk(record)) = read_record(root, &key)? else {
+            return Err(PersistError::InvalidRecord(format!("chunk snapshot disappeared {}", path.display())));
+        };
+        if chunks.insert(chunk, record).is_some() {
+            return Err(PersistError::InvalidRecord("duplicate chunk snapshot position".into()));
+        }
+    }
+    Ok(chunks.into_values().collect())
 }
 
 fn read_record(root: &Path, key: &PersistKey) -> Result<Option<PersistRecord>, PersistError> {

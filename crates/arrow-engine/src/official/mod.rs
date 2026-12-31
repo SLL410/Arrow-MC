@@ -1,9 +1,10 @@
-//! OfficialData@v1: immutable, single-owner startup asset loader (R4/R5).
+//! OfficialData@v3: immutable, single-owner startup asset loader (R4/R5).
 //!
 //! Only this directory reads official data. The startup owner constructs one
 //! value and lends pure read views to game rules. No runtime disk reads or
 //! fallback registry IDs are performed.
 mod blocks;
+mod config;
 mod items;
 mod jar_reader;
 mod loot;
@@ -11,8 +12,10 @@ mod tags;
 #[cfg(test)]
 mod tests;
 
-use arrow_game::types::{BlockId, BlockStateId, EntityTypeId, ItemId, ItemRead, MobEffectId, ToolInfo, ToolKind, ToolTier};
+use arrow_game::types::{BlockId, BlockStateId, EnchantId, EntityTypeId, ItemId, ItemRead, MobEffectId, ToolInfo, ToolKind, ToolTier};
+use arrow_protocol::packets::config::{KnownPack, RegistryData, UpdateEnabledFeatures, UpdateTags};
 use blocks::{Blocks, Transforms};
+use config::ConfigData;
 pub use blocks::BlockTransform;
 use items::{Items, Material};
 use jar_reader::Jar;
@@ -21,7 +24,7 @@ use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{collections::{BTreeMap, BTreeSet}, fs, path::{Path, PathBuf}};
-use tags::BlockTags;
+use tags::{BlockTags, ItemTags};
 
 // Exact MC 26.3 server and generated report bytes verified by project bootstrap.
 const SERVER_SHA: &str = "d052f14d7a173734fba553711e5b570162e2f2a313267ee31a21b975a679be64";
@@ -53,6 +56,21 @@ fn read_verified(path: &Path, expected: &str) -> Result<Vec<u8>, OfficialError> 
     let bytes = read_file(path)?;
     validate_hash(&path.display().to_string(), &bytes, expected)?;
     Ok(bytes)
+}
+
+/// An explicit capture override never silently falls back on failure. An
+/// absent repo-root asset may use the build checkout's protected asset.
+fn capture_path(root: &Path) -> Result<PathBuf, OfficialError> {
+    if let Some(path) = std::env::var_os("ARROW_OFFICIAL_CONFIG_CAPTURE") {
+        return Ok(PathBuf::from(path));
+    }
+    const RELATIVE_PATH: &str = "abi/official_26_3_config_capture.json.gz";
+    let candidate = root.join(RELATIVE_PATH);
+    if candidate.try_exists().map_err(|source| OfficialError::Read { path: candidate.clone(), source })? {
+        Ok(candidate)
+    } else {
+        Ok(Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").join(RELATIVE_PATH))
+    }
 }
 
 fn parse_json<T: DeserializeOwned>(name: &str, bytes: &[u8]) -> Result<T, OfficialError> {
@@ -136,6 +154,8 @@ pub struct OfficialData {
     effects: Registry,
     entities: Registry,
     tags: BlockTags,
+    item_tags: ItemTags,
+    configuration: ConfigData,
     loot: LootTables,
     packets: PacketReport,
     transforms: Transforms,
@@ -145,18 +165,19 @@ impl OfficialData {
     /// Load an explicit generated directory (server.jar and reports/).
     pub fn load(generated_dir: impl AsRef<Path>) -> Result<Self, OfficialError> {
         let generated = generated_dir.as_ref();
-        Self::load_paths(generated, &generated.join("reports"))
+        Self::load_paths(generated, &generated.join("reports"), generated.parent().unwrap_or_else(|| Path::new(".")))
     }
 
     /// Resolve a single startup asset location. Explicit paths never silently
     /// fall back on failure; ARROW_REPORTS_DIR overrides the report directory.
     pub fn load_from_env_or_root(root: impl AsRef<Path>) -> Result<Self, OfficialError> {
-        let generated = std::env::var_os("ARROW_OFFICIAL_GENERATED").map_or_else(|| root.as_ref().join("generated"), PathBuf::from);
+        let root = root.as_ref();
+        let generated = std::env::var_os("ARROW_OFFICIAL_GENERATED").map_or_else(|| root.join("generated"), PathBuf::from);
         let reports = std::env::var_os("ARROW_REPORTS_DIR").map_or_else(|| generated.join("reports"), PathBuf::from);
-        Self::load_paths(&generated, &reports)
+        Self::load_paths(&generated, &reports, root)
     }
 
-    fn load_paths(generated: &Path, reports: &Path) -> Result<Self, OfficialError> {
+    fn load_paths(generated: &Path, reports: &Path, root: &Path) -> Result<Self, OfficialError> {
         let outer_bytes = read_verified(&generated.join("server.jar"), SERVER_SHA)?;
         let outer = Jar::parse(&outer_bytes)?;
         let inner_bytes = outer.read("META-INF/versions/26.3/server-26.3.jar", 96 * 1024 * 1024)?;
@@ -165,6 +186,7 @@ impl OfficialData {
 
         let registry_bytes = read_verified(&reports.join("registries.json"), REGISTRIES_SHA)?;
         let mut registries: BTreeMap<String, RegistryReport> = parse_json("registries.json", &registry_bytes)?;
+        let configuration = ConfigData::load(&capture_path(root)?, &jar, &registries)?;
         let block_registry = Registry::load("minecraft:block", &mut registries)?;
         let item_registry = Registry::load("minecraft:item", &mut registries)?;
         let effects = Registry::load("minecraft:mob_effect", &mut registries)?;
@@ -173,13 +195,20 @@ impl OfficialData {
             return Err(invalid("official effect/entity IDs exceed newtype range"));
         }
         let tags = BlockTags::load(&jar, &block_registry)?;
+        let item_tags = ItemTags::load(&jar, &item_registry)?;
+        let wire_tags = &configuration.tags.registries;
+        if !wire_tags.iter().find(|r| r.registry_id.as_str() == "minecraft:block").is_some_and(|r| tags.matches_wire(r))
+            || !wire_tags.iter().find(|r| r.registry_id.as_str() == "minecraft:item").is_some_and(|r| item_tags.matches_wire(r))
+        {
+            return Err(invalid("official JAR and configuration wire block/item tags differ"));
+        }
         let loot = LootTables::load(&jar, &block_registry)?;
         let blocks_bytes = read_verified(&reports.join("blocks.json"), BLOCKS_SHA)?;
         let blocks = Blocks::load(&blocks_bytes, block_registry, &tags)?;
         let items = Items::load(reports, item_registry, blocks.registry(), &tags)?;
         let transforms = Transforms::load(&jar, &blocks, &tags)?;
         let packets = load_packets(&read_verified(&reports.join("packets.json"), PACKETS_SHA)?)?;
-        Ok(Self { blocks, items, effects, entities, tags, loot, packets, transforms })
+        Ok(Self { blocks, items, effects, entities, tags, item_tags, configuration, loot, packets, transforms })
     }
 
     pub fn block_by_name(&self, name: &str) -> Option<BlockId> { self.blocks.id(name) }
@@ -229,6 +258,46 @@ impl OfficialData {
     pub fn resolve_entity(&self, name: &str) -> NameResolution<EntityTypeId> { resolved(name, self.entity_by_name(name)) }
 
     pub fn tag_contains(&self, tag: &str, block: BlockId) -> bool { self.tags.contains(tag, block.0) }
+
+    /// Exact official 26.3 nonzero-XP set. Unknown IDs return false; an
+    /// admission caller must separately validate block_name before mining.
+    pub fn block_drops_experience(&self, block: BlockId) -> bool {
+        self.blocks.drops_experience(block)
+    }
+
+    /// A known item and known tag return actual membership. Unknown item or
+    /// tag returns None, not a guessed absence.
+    pub fn item_tag_contains(&self, tag: &str, item: ItemId) -> Option<bool> {
+        self.items.name(item)?;
+        self.item_tags.contains(tag, item.0)
+    }
+
+    /// The complete ordered official RegistryData packets (all entry data
+    /// present). Entry index is the dynamic protocol ID; no guessed elision.
+    pub fn config_registries(&self) -> &[RegistryData] { &self.configuration.registries }
+    pub fn config_tags(&self) -> &UpdateTags { &self.configuration.tags }
+    pub fn enabled_features(&self) -> &UpdateEnabledFeatures { &self.configuration.features }
+    pub fn known_packs_offered(&self) -> &[KnownPack] { &self.configuration.known_packs }
+
+    /// Original payload bytes excluding the packet ID/framing, exactly in
+    /// config_registries order. Full empty-known-pack payloads are never elided.
+    pub fn config_registry_wire_payloads(&self) -> &[Vec<u8>] { &self.configuration.registry_payloads }
+    pub fn config_tags_wire_payloads(&self) -> &[Vec<u8>] { &self.configuration.tags_payloads }
+    pub fn enabled_features_wire_payload(&self) -> &[u8] { &self.configuration.features_payload }
+
+    pub fn biome_id(&self, name: &str) -> Option<u32> {
+        self.configuration.entry_id("minecraft:worldgen/biome", name)
+    }
+    pub fn biome_by_name(&self, name: &str) -> Option<i32> {
+        self.biome_id(name).and_then(|id| i32::try_from(id).ok())
+    }
+    pub fn biome_registry_size(&self) -> usize { self.configuration.registry_size("minecraft:worldgen/biome") }
+    pub fn dimension_type_by_name(&self, name: &str) -> Option<i32> {
+        self.configuration.entry_id("minecraft:dimension_type", name).and_then(|id| i32::try_from(id).ok())
+    }
+    pub fn enchantment_by_name(&self, name: &str) -> Option<EnchantId> {
+        self.configuration.entry_id("minecraft:enchantment", name).and_then(|id| u16::try_from(id).ok()).map(EnchantId)
+    }
 
     pub fn block_loot(&self, block: BlockId) -> Option<&Value> {
         self.loot.get(block.0)

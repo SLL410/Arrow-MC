@@ -24,6 +24,7 @@ pub enum Precondition {
     DropStackIs { entity: EntityKey, expected: ItemStack },
     MiningSessionIs { player: PlayerId, expected_epoch: u64 },
     PlayerAbilitiesAre { player: PlayerId, mode: GameMode, allow_flight: bool },
+    PlayerCursorIs { player: PlayerId, expected: Option<ItemStack> },
 }
 
 impl Precondition {
@@ -32,7 +33,7 @@ impl Precondition {
             Self::BlockStateIs { pos, .. } | Self::BlockEntityGenIs { pos, .. } => footprint.record_block(*pos),
             Self::InventoryRevIs { player, .. } | Self::ToolEpochIs { player, .. }
             | Self::ConnGenIs { player, .. } | Self::MiningSessionIs { player, .. }
-            | Self::PlayerAbilitiesAre { player, .. } => footprint.record_player(*player),
+            | Self::PlayerAbilitiesAre { player, .. } | Self::PlayerCursorIs { player, .. } => footprint.record_player(*player),
             Self::EntityAlive { entity } | Self::DropStackIs { entity, .. } => footprint.record_entity(entity.id),
         }
     }
@@ -42,11 +43,14 @@ impl Precondition {
 pub enum StateOp {
     SetBlock { pos: BlockPos, state: BlockStateId },
     SetPlayerSlot { player: PlayerId, slot: SlotIndex, item: Option<ItemStack> },
+    SelectPlayerHotbar { player: PlayerId, slot: u8 },
+    SetPlayerCursor { player: PlayerId, item: Option<ItemStack> },
     DamagePlayerHeldTool { player: PlayerId, delta: u32, max_damage: u32 },
     GivePlayerItem { player: PlayerId, item: ItemStack, max_stack: u16 },
     ClearPlayerInventory { player: PlayerId },
     SpawnItemDrop {
         position: Vec3d, velocity: Vec3d, item: ItemStack, pickup_delay_ticks: u32,
+        pickup_owner: Option<PlayerId>,
     },
     DespawnEntity { entity: EntityKey },
     SetPlayerPosition {
@@ -56,7 +60,8 @@ pub enum StateOp {
     SetPlayerFlight { player: PlayerId, allow_flight: bool, flying: bool },
     ApplyMobEffect { player: PlayerId, effect: MobEffectId, amplifier: u8, duration_ticks: u32 },
     RemoveMobEffect { player: PlayerId, effect: Option<MobEffectId> },
-    SetDropStack { entity: EntityKey, item: ItemStack, pickup_delay_ticks: Option<u16>, age_ticks: Option<u32> },
+    SetDropStack { entity: EntityKey, item: ItemStack, pickup_delay_ticks: Option<u16>, age_ticks: Option<i32> },
+    TickDropTimers { entity: EntityKey, age_ticks: i32, pickup_delay_ticks: u16 },
     BeginMining {
         player: PlayerId, target: BlockPos, expected_state: BlockStateId, start_tick: u64,
         held_slot: SlotIndex, tool_epoch: u64, progress: f32,
@@ -78,11 +83,13 @@ impl StateOp {
             | Self::GivePlayerItem { player, .. } | Self::ClearPlayerInventory { player }
             | Self::SetPlayerPosition { player, .. } | Self::SetPlayerGameMode { player, .. }
             | Self::SetPlayerFlight { player, .. } | Self::ApplyMobEffect { player, .. }
-            | Self::RemoveMobEffect { player, .. } => footprint.contains_player(*player),
+            | Self::RemoveMobEffect { player, .. } | Self::SelectPlayerHotbar { player, .. }
+            | Self::SetPlayerCursor { player, .. } => footprint.contains_player(*player),
             Self::SpawnItemDrop { position, .. } => {
                 chunk_at(*position).is_ok_and(|chunk| footprint.contains_chunk(chunk))
             }
-            Self::DespawnEntity { entity } | Self::SetDropStack { entity, .. } => {
+            Self::DespawnEntity { entity } | Self::SetDropStack { entity, .. }
+            | Self::TickDropTimers { entity, .. } => {
                 footprint.contains_entity(entity.id)
             }
             Self::BeginMining { player, target, .. } => {
@@ -109,8 +116,26 @@ impl StateOp {
                 work.dirty_players.insert(*player);
                 work.packet_hints.push(PublishHint::Resync(ResyncHint::PlayerInventory(*player)));
             }
-            Self::SpawnItemDrop { position, velocity, item, .. } => {
+            Self::SelectPlayerHotbar { player, slot } => {
+                if *slot >= 9 {
+                    return Err(Reject::new(RejectCode::InvalidInput, "hotbar slot outside 0..9", Some(ResyncHint::PlayerInventory(*player))));
+                }
+                footprint.record_player(*player);
+                work.dirty_players.insert(*player);
+                work.packet_hints.push(PublishHint::Resync(ResyncHint::PlayerInventory(*player)));
+            }
+            Self::SetPlayerCursor { player, item } => {
+                if item.as_ref().is_some_and(|stack| stack.count == 0) {
+                    return Err(Reject::new(RejectCode::InvalidInput, "empty carried stack must be None", Some(ResyncHint::PlayerInventory(*player))));
+                }
+                footprint.record_player(*player);
+                work.dirty_players.insert(*player);
+                work.packet_hints.push(PublishHint::Resync(ResyncHint::PlayerInventory(*player)));
+            }
+            Self::SpawnItemDrop { position, velocity, item, pickup_delay_ticks, .. } => {
                 let chunk = chunk_at(*position)?;
+                let delay = u16::try_from(*pickup_delay_ticks).map_err(|_| invalid_drop_timer())?;
+                check_pickup_delay(delay)?;
                 if !velocity.is_finite() || item.count == 0 {
                     return Err(Reject::new(RejectCode::InvalidInput, "invalid drop velocity or empty stack", None));
                 }
@@ -141,12 +166,25 @@ impl StateOp {
                 work.dirty_players.insert(*player);
                 // Effect packets are feature-provided publish hints, not ability packets.
             }
-            Self::SetDropStack { entity, item, .. } => {
+            Self::SetDropStack { entity, item, pickup_delay_ticks, age_ticks } => {
                 if item.count == 0 {
                     return Err(Reject::new(RejectCode::InvalidInput, "empty drop must be despawned", None));
                 }
+                if let Some(age) = age_ticks {
+                    check_drop_age(*age)?;
+                }
+                if let Some(delay) = pickup_delay_ticks {
+                    check_pickup_delay(*delay)?;
+                }
                 footprint.record_entity(entity.id);
                 work.packet_hints.push(PublishHint::Entity(*entity));
+            }
+            Self::TickDropTimers { entity, age_ticks, pickup_delay_ticks } => {
+                check_drop_age(*age_ticks)?;
+                check_pickup_delay(*pickup_delay_ticks)?;
+                footprint.record_entity(entity.id);
+                // Timer-only mutations are not visible entity packets. The
+                // real owner resolves the affected persisted chunk on commit.
             }
             Self::BeginMining { player, target, progress, .. } => {
                 check_progress(*progress)?;
@@ -162,6 +200,24 @@ impl StateOp {
         }
         Ok(())
     }
+}
+
+fn invalid_drop_timer() -> Reject {
+    Reject::new(RejectCode::InvalidInput, "invalid signed drop age or pickup delay", None)
+}
+
+fn check_drop_age(age_ticks: i32) -> Result<(), Reject> {
+    if age_ticks != -32768 && !(0..=6000).contains(&age_ticks) {
+        return Err(invalid_drop_timer());
+    }
+    Ok(())
+}
+
+fn check_pickup_delay(pickup_delay_ticks: u16) -> Result<(), Reject> {
+    if pickup_delay_ticks > 32767 {
+        return Err(invalid_drop_timer());
+    }
+    Ok(())
 }
 
 fn check_progress(progress: f32) -> Result<(), Reject> {

@@ -1,0 +1,345 @@
+use super::FlowReadView;
+use crate::state::player::PlayerStore;
+use arrow_game::change::{CommitReceipt, PostEventSpec, Precondition, PreparedTx, PublishHint, Reject, RejectCode, ResyncHint, StateOp};
+use arrow_game::types::{BlockPos, ChunkPos, ConnGen, Footprint, PlayerId};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+/// Post-event attempts are terminal. An adapter may report a definite
+/// non-invocation (e.g. no subscriber), or an uncertain invocation, but flow
+/// never repeats a post-event after the receipt was consumed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PostEventDelivery {
+    Invoked,
+    NotInvoked,
+    Indeterminate,
+}
+
+pub trait PostEventHook {
+    fn post_event(&mut self, event: &PostEventSpec, view: FlowReadView<'_>) -> PostEventDelivery;
+}
+
+#[derive(Debug)]
+pub struct PostEventInvocation {
+    pub event: PostEventSpec,
+    pub delivery: PostEventDelivery,
+}
+
+#[derive(Debug, Default)]
+pub struct PostEventReport {
+    pub invocations: Vec<PostEventInvocation>,
+}
+
+/// A neighbor callback only remains pending when definitively not invoked.
+/// Accepted or uncertain invocations are never attempted again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NeighborDelivery {
+    Accepted,
+    NotInvoked,
+    Indeterminate,
+}
+
+/// Generic publication reason; feature adapters decide packet semantics,
+/// not the transaction execution pipeline.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum PublicationOrigin {
+    Committed,
+    Rejected,
+}
+
+/// Actual downstream acceptance. A false dirty/hint result retains the
+/// corresponding work for retry. Publish hints are resolved against CURRENT
+/// authoritative state, never a cached packet from an earlier commit.
+pub trait PostCommitSink {
+    fn neighbor(&mut self, pos: BlockPos) -> NeighborDelivery;
+    fn mark_chunk_dirty(&mut self, chunk: ChunkPos) -> bool;
+    fn mark_player_dirty(&mut self, player: PlayerId) -> bool;
+    fn publish_current(
+        &mut self,
+        origin: PublicationOrigin,
+        conn_gen: Option<ConnGen>,
+        hint: &PublishHint,
+    ) -> bool;
+}
+
+#[derive(Debug, Default)]
+pub struct DispatchReport {
+    pub accepted_neighbors: usize,
+    pub uncertain_neighbors: Vec<BlockPos>,
+    pub accepted_dirty_chunks: usize,
+    pub accepted_dirty_players: usize,
+    pub accepted_packets: usize,
+}
+
+/// Actual plan evidence for a quarantined install. This contains the narrow
+/// declared operations/preconditions, not copies of authoritative game state.
+#[derive(Debug)]
+pub struct IsolatedCommit {
+    pub footprint: Footprint,
+    pub operations: Vec<StateOp>,
+    pub preconditions: Vec<Precondition>,
+    pub reserved_neighbors: usize,
+}
+
+/// Persistent, single tick-owner recovery queues. Neighbor admission is
+/// reserved before mutation; dirty marks and packet resync requests can retry
+/// independently; post events are invoked synchronously once per receipt.
+pub struct PostCommitDispatcher {
+    neighbor_capacity: usize,
+    reserved_neighbors: usize,
+    neighbors: VecDeque<BlockPos>,
+    dirty_chunks: BTreeSet<ChunkPos>,
+    dirty_players: BTreeSet<PlayerId>,
+    packet_hints: BTreeMap<(PublicationOrigin, PublishHint), Option<ConnGen>>,
+    next_ticket: u64,
+    uncertain_neighbors: u64,
+    reservation_faults: u64,
+    stale_player_hints: u64,
+    isolated_transactions: BTreeSet<u64>,
+    isolated_plans: BTreeMap<u64, IsolatedCommit>,
+}
+
+impl PostCommitDispatcher {
+    pub fn new(neighbor_capacity: usize) -> Self {
+        Self {
+            neighbor_capacity,
+            reserved_neighbors: 0,
+            neighbors: VecDeque::new(),
+            dirty_chunks: BTreeSet::new(),
+            dirty_players: BTreeSet::new(),
+            packet_hints: BTreeMap::new(),
+            next_ticket: 1,
+            uncertain_neighbors: 0,
+            reservation_faults: 0,
+            stale_player_hints: 0,
+            isolated_transactions: BTreeSet::new(),
+            isolated_plans: BTreeMap::new(),
+        }
+    }
+
+    pub fn pending_neighbors(&self) -> usize {
+        self.neighbors.len()
+    }
+
+    pub fn pending_dirty_chunks(&self) -> usize {
+        self.dirty_chunks.len()
+    }
+
+    pub fn pending_dirty_players(&self) -> usize {
+        self.dirty_players.len()
+    }
+
+    pub fn pending_packet_hints(&self) -> usize {
+        self.packet_hints.len()
+    }
+
+    pub fn uncertain_neighbors(&self) -> u64 {
+        self.uncertain_neighbors
+    }
+
+    pub fn reservation_faults(&self) -> u64 {
+        self.reservation_faults
+    }
+
+    pub fn isolated_transactions(&self) -> &BTreeSet<u64> {
+        &self.isolated_transactions
+    }
+
+    pub fn isolated_plan(&self, ticket: u64) -> Option<&IsolatedCommit> {
+        self.isolated_plans.get(&ticket)
+    }
+
+    /// Reserve actual queue capacity before applying any operation. The grant
+    /// ledger lives in CommitExecutor while this owner holds queue capacity.
+    pub(super) fn reserve_neighbors(&mut self, count: usize) -> Result<u64, Reject> {
+        if !self.isolated_transactions.is_empty() || self.reservation_faults != 0 {
+            return Err(Reject::new(
+                RejectCode::ReservationFailed,
+                "commit dispatcher contains an unresolved transaction",
+                None,
+            ));
+        }
+        let reserved = self.reserved_neighbors.checked_add(count).ok_or_else(|| {
+            Reject::new(RejectCode::ReservationFailed, "neighbor reservation overflow", None)
+        })?;
+        if self.neighbors.len().checked_add(reserved).is_none_or(|n| n > self.neighbor_capacity) {
+            return Err(Reject::new(
+                RejectCode::ReservationFailed,
+                "neighbor capacity exhausted",
+                None,
+            ));
+        }
+        let next = self.next_ticket.checked_add(1).ok_or_else(|| {
+            Reject::new(RejectCode::ReservationFailed, "reservation ticket exhausted", None)
+        })?;
+        self.neighbors.try_reserve(reserved).map_err(|error| {
+            Reject::new(RejectCode::ReservationFailed, error.to_string(), None)
+        })?;
+        let ticket = self.next_ticket;
+        self.next_ticket = next;
+        self.reserved_neighbors = reserved;
+        Ok(ticket)
+    }
+
+    pub(super) fn release_neighbors(&mut self, count: usize) {
+        match self.reserved_neighbors.checked_sub(count) {
+            Some(remaining) => self.reserved_neighbors = remaining,
+            None => {
+                // Do not disguise an inconsistent grant as capacity success.
+                self.reservation_faults = self.reservation_faults.saturating_add(1);
+            }
+        }
+    }
+
+    pub(super) fn record_reservation_fault(&mut self) {
+        self.reservation_faults = self.reservation_faults.saturating_add(1);
+    }
+
+    pub(super) fn isolate(&mut self, ticket: u64) {
+        self.isolated_transactions.insert(ticket);
+    }
+
+    pub(super) fn isolate_transaction(&mut self, ticket: u64, tx: &PreparedTx) {
+        self.isolate(ticket);
+        self.isolated_plans.insert(ticket, IsolatedCommit {
+            footprint: tx.footprint().clone(),
+            operations: tx.operations().to_vec(),
+            preconditions: tx.preconditions().to_vec(),
+            reserved_neighbors: tx.reservations().request().neighbor_slots,
+        });
+    }
+
+    pub fn stale_player_hints(&self) -> u64 {
+        self.stale_player_hints
+    }
+
+    /// The connection lifecycle owner MUST evict before disconnect or re-admit.
+    /// The downstream publisher must validate the passed generation as well.
+    pub fn evict_player(&mut self, player: PlayerId) -> usize {
+        let before = self.packet_hints.len();
+        self.packet_hints.retain(|(_, hint), _| Self::hint_player(hint) != Some(player));
+        let evicted = before - self.packet_hints.len();
+        self.stale_player_hints = self.stale_player_hints.saturating_add(evicted as u64);
+        evicted
+    }
+
+    fn hint_player(hint: &PublishHint) -> Option<PlayerId> {
+        match hint {
+            PublishHint::Resync(
+                ResyncHint::PlayerPosition(player)
+                | ResyncHint::PlayerInventory(player)
+                | ResyncHint::PlayerAbilities(player),
+            ) => Some(*player),
+            _ => None,
+        }
+    }
+
+    fn queue_hint(&mut self, origin: PublicationOrigin, hint: PublishHint, players: &PlayerStore) {
+        // Flatten batches before generation-binding; a batch may contain
+        // corrections for different connections and different generations.
+        let mut pending = vec![hint];
+        while let Some(hint) = pending.pop() {
+            if let PublishHint::Resync(ResyncHint::Batch(hints)) = hint {
+                pending.extend(hints.into_iter().rev().map(PublishHint::Resync));
+                continue;
+            }
+            let conn_gen = match Self::hint_player(&hint) {
+                Some(player) => match players.get(player) {
+                    Some(record) => Some(record.conn_gen()),
+                    None => {
+                        self.stale_player_hints = self.stale_player_hints.saturating_add(1);
+                        continue;
+                    }
+                },
+                None => None,
+            };
+            self.packet_hints.insert((origin, hint), conn_gen);
+        }
+    }
+
+    pub(super) fn queue_resync(&mut self, hint: ResyncHint, players: &PlayerStore) {
+        self.queue_hint(PublicationOrigin::Rejected, PublishHint::Resync(hint), players);
+    }
+
+    pub(super) fn accept_receipt<H: PostEventHook>(
+        &mut self,
+        receipt: CommitReceipt,
+        reserved_neighbors: usize,
+        hooks: &mut H,
+        view: FlowReadView<'_>,
+    ) -> PostEventReport {
+        let work = receipt.into_post_commit();
+        if work.neighbor_updates.len() != reserved_neighbors {
+            // An internal invariant fault is explicit. Retain every committed
+            // neighbor; new reservations see the real queue pressure and fail
+            // instead of silently dropping work.
+            self.reservation_faults = self.reservation_faults.saturating_add(1);
+        }
+        self.release_neighbors(reserved_neighbors);
+        self.neighbors.extend(work.neighbor_updates);
+        self.dirty_chunks.extend(work.dirty_chunks);
+        self.dirty_players.extend(work.dirty_players);
+        for hint in work.packet_hints {
+            self.queue_hint(PublicationOrigin::Committed, hint, view.players);
+        }
+        let mut report = PostEventReport::default();
+        for event in work.post_events {
+            let delivery = hooks.post_event(&event, view);
+            report.invocations.push(PostEventInvocation { event, delivery });
+        }
+        report
+    }
+
+    /// Deliver independently; dirty or packet backpressure cannot prevent the
+    /// unrelated neighbor phase or force a second invocation of a post event.
+    pub fn dispatch(
+        &mut self,
+        sink: &mut impl PostCommitSink,
+        neighbor_budget: usize,
+    ) -> DispatchReport {
+        let mut report = DispatchReport::default();
+        for _ in 0..neighbor_budget {
+            let Some(pos) = self.neighbors.front().copied() else {
+                break;
+            };
+            match sink.neighbor(pos) {
+                NeighborDelivery::Accepted => {
+                    let consumed = self.neighbors.pop_front().expect("front was observed");
+                    debug_assert_eq!(consumed, pos);
+                    report.accepted_neighbors += 1;
+                }
+                NeighborDelivery::NotInvoked => break,
+                NeighborDelivery::Indeterminate => {
+                    let consumed = self.neighbors.pop_front().expect("front was observed");
+                    debug_assert_eq!(consumed, pos);
+                    self.uncertain_neighbors = self.uncertain_neighbors.saturating_add(1);
+                    report.uncertain_neighbors.push(pos);
+                }
+            }
+        }
+        self.dirty_chunks.retain(|chunk| {
+            if sink.mark_chunk_dirty(*chunk) {
+                report.accepted_dirty_chunks += 1;
+                false
+            } else {
+                true
+            }
+        });
+        self.dirty_players.retain(|player| {
+            if sink.mark_player_dirty(*player) {
+                report.accepted_dirty_players += 1;
+                false
+            } else {
+                true
+            }
+        });
+        self.packet_hints.retain(|(origin, hint), conn_gen| {
+            if sink.publish_current(*origin, *conn_gen, hint) {
+                report.accepted_packets += 1;
+                false
+            } else {
+                true
+            }
+        });
+        report
+    }
+}

@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use crate::item::ItemStack;
-use crate::types::{EntityGen, EntityId, EntityKey, Vec3d};
+use crate::types::{EntityGen, EntityId, EntityKey, PlayerId, Vec3d};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct MemoryDrop {
@@ -12,7 +12,8 @@ pub struct MemoryDrop {
     pub position: Vec3d,
     pub velocity: Vec3d,
     pub pickup_delay_ticks: u32,
-    pub age_ticks: u32,
+    pub age_ticks: i32,
+    pub pickup_owner: Option<PlayerId>,
 }
 
 #[derive(Default)]
@@ -34,6 +35,8 @@ impl MemoryEntityStore {
         if drop.item.count == 0
             || !drop.position.is_finite()
             || !drop.velocity.is_finite()
+            || (drop.age_ticks != -32768 && !(0..=6000).contains(&drop.age_ticks))
+            || drop.pickup_delay_ticks > 32767
             || self.drops.contains_key(&id)
             || self.retired.get(&id).is_some_and(|old| drop.entity.r#gen <= *old)
         {

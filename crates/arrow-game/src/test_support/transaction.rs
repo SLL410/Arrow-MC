@@ -8,7 +8,7 @@ use crate::change::{
     Precondition, PreconditionVerifier, PreparedTx, Reject, RejectCode, ReservationRequest,
     Reservations, ResyncHint, StateOp, TransactionBackend,
 };
-use crate::item::{InventoryContractStore, InventoryRead};
+use crate::item::{InventoryContractStore, InventoryRead, SlotIndex};
 use crate::types::{
     BlockPos, BlockRead, BlockStateId, ChunkPos, CountingBlockRead, EntityGen, EntityId, EntityKey,
     Footprint, GameMode, PlayerId,
@@ -112,6 +112,16 @@ impl MemoryTxRunner {
                     stage_player(&self.players, &mut players, *player)?.inventory
                         .set_slot(*slot, item.clone()).map_err(inventory_reject)?;
                 }
+                StateOp::SelectPlayerHotbar { player, slot } => {
+                    stage_player(&self.players, &mut players, *player)?.inventory
+                        .select_hotbar(SlotIndex(*slot)).map_err(inventory_reject)?;
+                }
+                StateOp::SetPlayerCursor { player, item } => {
+                    if item.as_ref().is_some_and(|stack| stack.count == 0) {
+                        return Err(backend_reject("empty carried stack must be None"));
+                    }
+                    stage_player(&self.players, &mut players, *player)?.cursor_item = item.clone();
+                }
                 StateOp::DamagePlayerHeldTool { player, delta, max_damage } => {
                     stage_player(&self.players, &mut players, *player)?.inventory
                         .damage_held_tool(*delta, *max_damage).map_err(inventory_reject)?;
@@ -127,7 +137,7 @@ impl MemoryTxRunner {
                     stage_player(&self.players, &mut players, *player)?.inventory
                         .clear().map_err(inventory_reject)?;
                 }
-                StateOp::SpawnItemDrop { position, velocity, item, pickup_delay_ticks } => {
+                StateOp::SpawnItemDrop { position, velocity, item, pickup_delay_ticks, pickup_owner } => {
                     if !position.is_finite() || !velocity.is_finite() || item.count == 0 {
                         return Err(backend_reject("invalid drop record"));
                     }
@@ -143,6 +153,7 @@ impl MemoryTxRunner {
                         velocity: *velocity,
                         pickup_delay_ticks: *pickup_delay_ticks,
                         age_ticks: 0,
+                        pickup_owner: *pickup_owner,
                     }));
                 }
                 StateOp::DespawnEntity { entity } => {
@@ -162,6 +173,11 @@ impl MemoryTxRunner {
                     if let Some(age) = age_ticks {
                         drop.age_ticks = *age;
                     }
+                }
+                StateOp::TickDropTimers { entity, age_ticks, pickup_delay_ticks } => {
+                    let drop = stage_drop(&self.entities, &mut drops, *entity)?;
+                    drop.age_ticks = *age_ticks;
+                    drop.pickup_delay_ticks = u32::from(*pickup_delay_ticks);
                 }
                 StateOp::SetPlayerPosition { player, position, rotation, on_ground } => {
                     if !position.is_finite() || !rotation.yaw.is_finite() || !rotation.pitch.is_finite() {
@@ -252,7 +268,19 @@ impl MemoryTxRunner {
             let old = self.entities.live_drop(*id);
             let old_chunk = old.map(drop_chunk).transpose()?;
             if let (Some(old), Some(chunk)) = (old, old_chunk) {
-                actual.record_entity_change(old.entity, chunk);
+                let timer_only = update.as_ref().is_some_and(|new|
+                    old.entity == new.entity && old.item == new.item
+                    && old.position == new.position && old.velocity == new.velocity
+                    && old.pickup_owner == new.pickup_owner);
+                if timer_only {
+                    // Persist actual timer changes without a spurious entity
+                    // packet for metadata the client does not observe.
+                    actual.footprint.record_entity(old.entity.id);
+                    actual.footprint.record_chunk(chunk);
+                    actual.dirty_chunks.insert(chunk);
+                } else {
+                    actual.record_entity_change(old.entity, chunk);
+                }
             }
             if let Some(new) = update {
                 let chunk = drop_chunk(new)?;
@@ -293,6 +321,8 @@ impl PreconditionVerifier for MemoryTxRunner {
                 .is_some_and(|state| state.mining_epoch == *expected_epoch),
             Precondition::PlayerAbilitiesAre { player, mode, allow_flight } => self.players.get(*player)
                 .is_some_and(|state| state.mode == *mode && state.allow_flight == *allow_flight),
+            Precondition::PlayerCursorIs { player, expected } => self.players.get(*player)
+                .is_some_and(|state| state.cursor_item.as_ref() == expected.as_ref()),
         }
     }
 }

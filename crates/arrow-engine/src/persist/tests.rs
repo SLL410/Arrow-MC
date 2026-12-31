@@ -263,3 +263,117 @@ fn shutdown_drains_all_pending_writes_with_bounded_full_completion_queue() {
     assert!(matches!(events.next(), Some(PersistEvent::Loaded { record: None, .. })));
     assert!(events.next().is_none());
 }
+
+#[test]
+fn persist_world_incarnation_is_monotonic_across_restarts() {
+    let storage = TestStorage::new();
+    let counter = storage.0.join("world_incarnation.json");
+    let temp = counter.with_extension("json.tmp");
+    for expected in 1..=3u64 {
+        let mut handle = storage.start(4);
+        assert_eq!(handle.load_and_bump_world_incarnation().unwrap().get(), expected);
+        let durable: serde_json::Value = serde_json::from_slice(&fs::read(&counter).unwrap()).unwrap();
+        assert_eq!(durable, json!({"schema_version": PERSIST_SCHEMA_VERSION, "world_incarnation": expected}));
+        assert!(!temp.exists());
+        let report = handle.shutdown_and_drain(SHUTDOWN_TIMEOUT).unwrap();
+        assert_eq!(report.metrics.accepted, 0);
+        assert!(report.events.is_empty());
+        drop(handle);
+    }
+
+    // An interrupted, unacknowledged temp snapshot must not be mistaken for
+    // a committed allocation. The existing durable counter still determines next.
+    fs::write(&temp, b"interrupted temp").unwrap();
+    let mut restarted = storage.start(4);
+    assert_eq!(restarted.load_and_bump_world_incarnation().unwrap().get(), 4);
+    assert!(!temp.exists());
+    restarted.shutdown_and_drain(SHUTDOWN_TIMEOUT).unwrap();
+    drop(restarted);
+
+    // Corrupt/zero/unknown schema/overflow records must fail without replacing
+    // the committed bytes or resetting to the initial incarnation.
+    let bad = [
+        b"{".to_vec(),
+        serde_json::to_vec(&json!({"schema_version": PERSIST_SCHEMA_VERSION, "world_incarnation": 0})).unwrap(),
+        serde_json::to_vec(&json!({"schema_version": PERSIST_SCHEMA_VERSION + 1, "world_incarnation": 4})).unwrap(),
+        serde_json::to_vec(&json!({"schema_version": PERSIST_SCHEMA_VERSION, "world_incarnation": u64::MAX})).unwrap(),
+    ];
+    for invalid in bad {
+        fs::write(&counter, &invalid).unwrap();
+        let mut handle = storage.start(4);
+        assert!(handle.load_and_bump_world_incarnation().is_err());
+        assert_eq!(fs::read(&counter).unwrap(), invalid);
+        assert!(!temp.exists());
+        handle.shutdown_and_drain(SHUTDOWN_TIMEOUT).unwrap();
+    }
+}
+
+#[test]
+fn persist_list_chunk_deltas_returns_all_saved_overlays_deterministically() {
+    let storage = TestStorage::new();
+    let world = WorldStorageKey::new("minecraft:overworld").unwrap();
+    let other_world = WorldStorageKey::new("minecraft:the_nether").unwrap();
+    let mut handle = storage.start(8);
+    assert!(handle.list_chunk_deltas().unwrap().is_empty());
+
+    // Deliberately submit nonlexicographic coordinates and unique overlays
+    // through the real normal worker save path.
+    let coordinates = [(10,0), (2,10), (-3,9), (2,-5)];
+    let mut expected = Vec::new();
+    for (index, (x,z)) in coordinates.into_iter().enumerate() {
+        let record = ChunkDeltaRecord {
+            schema_version: PERSIST_SCHEMA_VERSION,
+            chunk: ChunkPos { x, z },
+            save_gen: SaveGen(u64::try_from(index).unwrap()+1),
+            blocks: BTreeMap::from([
+                (LocalPos { x: 1, y: 64, z: 3 }, BlockStateId(u32::try_from(index).unwrap()+1)),
+                (LocalPos { x: 15, y: -64, z: 0 }, BlockStateId::AIR),
+            ]),
+        };
+        handle.try_submit(PersistCommand::SaveWorld {
+            world: world.clone(), delta: WorldDeltaRecord::Chunk(record.clone()),
+        }).unwrap();
+        expected.push(record);
+    }
+    // The N2 primary-world records carry no world identity, so other-world
+    // overlays must not be flattened into the primary restore list.
+    let mut other = expected[0].clone();
+    other.blocks.clear();
+    handle.try_submit(PersistCommand::SaveWorld {
+        world: other_world, delta: WorldDeltaRecord::Chunk(other),
+    }).unwrap();
+    assert!(handle.list_chunk_deltas().is_err());
+    let written = handle.shutdown_and_drain(SHUTDOWN_TIMEOUT).unwrap();
+    assert_eq!(written.metrics.written, 5);
+    drop(handle);
+
+    let directory = storage.0.join("worlds").join(world.directory_name()).join("chunks");
+    fs::write(directory.join("99_99.json.tmp"), b"uncommitted").unwrap();
+    expected.sort_by_key(|record| record.chunk);
+    let mut restored = storage.start(4);
+    assert_eq!(restored.list_chunk_deltas().unwrap(), expected);
+    assert_eq!(restored.list_chunk_deltas().unwrap(), expected);
+    assert_eq!(restored.shutdown_and_drain(SHUTDOWN_TIMEOUT).unwrap().metrics.accepted, 0);
+    drop(restored);
+
+    // Every committed .json is validated; corrupt content, inconsistent
+    // filename/record position and a noncanonical alias must all fail closed.
+    let bad_cases = [
+        ("1_1.json", b"{".to_vec()),
+        ("99_99.json", serde_json::to_vec(&expected[0]).unwrap()),
+        ("02_-5.json", serde_json::to_vec(&expected[1]).unwrap()),
+        ("malformed.json", serde_json::to_vec(&expected[0]).unwrap()),
+    ];
+    for (name, bytes) in bad_cases {
+        let path = directory.join(name);
+        fs::write(&path, &bytes).unwrap();
+        let mut rejected = storage.start(4);
+        assert!(rejected.list_chunk_deltas().is_err(), "{name}");
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        rejected.shutdown_and_drain(SHUTDOWN_TIMEOUT).unwrap();
+        fs::remove_file(path).unwrap();
+    }
+    let mut clean = storage.start(4);
+    assert_eq!(clean.list_chunk_deltas().unwrap(), expected);
+    clean.shutdown_and_drain(SHUTDOWN_TIMEOUT).unwrap();
+}

@@ -63,10 +63,12 @@ pub struct ChunkSnapshot {
     pub(super) revision: ChunkRev,
     pub(super) sections: Box<[Arc<ChunkSection>]>,
     block_entities: BTreeMap<LocalPos, BlockEntityData>,
+    uniform_biome_registry_id: Option<u32>,
 }
 
 impl ChunkSnapshot {
     pub fn revision(&self) -> ChunkRev { self.revision }
+    pub fn uniform_biome_registry_id(&self) -> Option<u32> { self.uniform_biome_registry_id }
     pub fn section_count(&self) -> usize { self.sections.len() }
     pub fn section(&self, index: usize) -> Option<&ChunkSection> {
         self.sections.get(index).map(Arc::as_ref)
@@ -84,6 +86,9 @@ pub struct Chunk {
     pub(super) sky_light: Vec<Vec<u8>>,
     pub(super) block_light: Vec<Vec<u8>>,
     pub(super) light_stamp: Option<LightRevisionStamp>,
+    // Actual uniform biome from the routed official dimension, if provided.
+    // Structural/explicit flat block fixtures do not invent a registry ID.
+    pub(super) uniform_biome_registry_id: Option<u32>,
 }
 
 impl Chunk {
@@ -104,6 +109,7 @@ impl Chunk {
             sky_light: Vec::new(),
             block_light: Vec::new(),
             light_stamp: None,
+            uniform_biome_registry_id: None,
         })
     }
 
@@ -117,11 +123,16 @@ impl Chunk {
             sky_light: Vec::new(),
             block_light: Vec::new(),
             light_stamp: None,
+            uniform_biome_registry_id: None,
         }
     }
 
     pub fn revision(&self) -> ChunkRev {
         self.revision
+    }
+
+    pub fn uniform_biome_registry_id(&self) -> Option<u32> {
+        self.uniform_biome_registry_id
     }
 
     pub fn block_state(&self, pos: LocalPos) -> Option<BlockStateId> {
@@ -143,6 +154,7 @@ impl Chunk {
             revision: self.revision,
             sections: self.sections.clone(),
             block_entities: self.block_entities.clone(),
+            uniform_biome_registry_id: self.uniform_biome_registry_id,
         }
     }
 }

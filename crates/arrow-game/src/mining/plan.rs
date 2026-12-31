@@ -9,7 +9,7 @@ use crate::change::{
 };
 use crate::drops::block_drop_velocity;
 use crate::item::SlotIndex;
-use crate::types::{BlockPos, BlockStateId, DeterministicRng, GameMode, Vec3d};
+use crate::types::{BlockPos, BlockRead, BlockStateId, CountingBlockRead, DeterministicRng, GameMode, Vec3d};
 
 fn reject(target: BlockPos, code: RejectCode, message: &str) -> Reject {
     Reject::new(code, message, Some(ResyncHint::Block(target)))
@@ -88,6 +88,26 @@ fn clear_session(
     builder.push(StateOp::ClearMining { player: actor.player })?;
     builder.packet_hint(PublishHint::Resync(ResyncHint::Block(target)));
     Ok(builder.build())
+}
+
+/// Resolve the actual target through the metered world reader and then use
+/// the normal START planner. The resolver supplies official block/tool facts
+/// and the actor observation for the state returned by that lookup.
+pub fn plan_start_metered<B: BlockRead + ?Sized>(
+    reader: &mut CountingBlockRead<'_, B>,
+    target: BlockPos,
+    session: MiningSession,
+    resolve: impl FnOnce(BlockStateId) -> Result<(DigStartInput, MiningHarvestInput), Reject>,
+    loot: &(impl LootRead + ?Sized),
+    rng: DeterministicRng,
+) -> Result<PlannedTx, Reject> {
+    let state = reader.block_state(target)
+        .ok_or_else(|| reject(target, RejectCode::RuleViolation, "mining target unavailable"))?;
+    let (input, harvest) = resolve(state)?;
+    if input.target != target || input.block_state != state {
+        return Err(reject(target, RejectCode::InvalidInput, "resolved mining target or state differs from lookup"));
+    }
+    plan_start(input, session, harvest, loot, rng)
 }
 
 /// START either makes one real break plan (creative or instant survival), or
@@ -201,7 +221,7 @@ pub fn plan_break(
 /// Pinned 26.3 Block.popResource offsets the block center by three independent
 /// random values in [-0.25,0.25), then lowers Y by half the item height.
 /// EntityTypes ITEM builder sized(0.25,0.25) at offsets 3335-3341.
-fn block_drop_position(target: BlockPos, rng: &mut DeterministicRng) -> Vec3d {
+pub fn block_drop_position(target: BlockPos, rng: &mut DeterministicRng) -> Vec3d {
     let mut offset = || ((rng.next_u64() >> 11) as f64) * (0.5 / 9_007_199_254_740_992.0) - 0.25;
     Vec3d {
         x: f64::from(target.x) + 0.5 + offset(),
@@ -250,7 +270,7 @@ fn finish_break(
         for item in drops {
             let position = block_drop_position(target, &mut rng);
             let velocity = block_drop_velocity(&mut rng);
-            builder.push_drop(StateOp::SpawnItemDrop { position, velocity, item, pickup_delay_ticks: 10 })?;
+            builder.push_drop(StateOp::SpawnItemDrop { position, velocity, item, pickup_delay_ticks: 10, pickup_owner: None })?;
         }
     }
     Ok(builder.build())

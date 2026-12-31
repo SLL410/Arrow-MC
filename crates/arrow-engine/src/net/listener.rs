@@ -1,17 +1,22 @@
 use super::codec::{ConfigurationPackets, PacketCodec, PreparedConfiguration, negotiate, transport_error, write_frame};
+use super::phase::TeleportIds;
 use super::{ConnId, ConnPhase, InboundPacket, InboxMetrics};
 use arrow_game::types::{ConnGen, PlayerId};
 use arrow_protocol::packets::config::ClientInformation;
+use arrow_protocol::packets::play::SystemChat;
 use arrow_protocol::packets::status::StatusPayload;
 use arrow_protocol::{ClientboundPacket, EncodedPacket, PacketFramer, ProtocolResult};
+use bytes::BytesMut;
 use crossbeam_channel::{Receiver, Sender, TryRecvError, TrySendError, bounded, unbounded};
 use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
-// R2 boundary: accepted socket tasks and the tick thread share only arrival-clock
-// and admission-overflow counters, not mutable game/player/world state.
-use std::sync::atomic::{AtomicU64, Ordering};
+// R2 boundary: socket tasks publish an immutable Play identity and transport
+// counters to the tick thread; no mutable game/player/world state is shared.
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
+use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream, ToSocketAddrs};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 use tokio::task::JoinSet;
@@ -128,6 +133,83 @@ enum FrameClass {
     Visual,
 }
 
+#[derive(Clone, Copy)]
+struct DeliveryIdentity {
+    conn: ConnId,
+    player: PlayerId,
+    generation: ConnGen,
+}
+
+/// Read-only view of this socket's successfully written and flushed Play
+/// frames, bound to the authoritative identity from completed negotiation.
+/// None means not in Play, disconnected, or a different connection/generation.
+pub struct ConnDeliveryCounter {
+    identity: OnceLock<DeliveryIdentity>,
+    active: AtomicBool,
+    packets: AtomicU64,
+    system_chat: AtomicU64,
+}
+
+impl ConnDeliveryCounter {
+    fn new() -> Self {
+        Self {
+            identity: OnceLock::new(),
+            active: AtomicBool::new(false),
+            packets: AtomicU64::new(0),
+            system_chat: AtomicU64::new(0),
+        }
+    }
+
+    fn begin_play(&self, conn: ConnId, player: PlayerId, generation: ConnGen) -> bool {
+        if self.identity.set(DeliveryIdentity { conn, player, generation }).is_err() {
+            return false;
+        }
+        self.active.store(true, Ordering::Release);
+        true
+    }
+
+    fn close(&self) {
+        self.active.store(false, Ordering::Release);
+    }
+
+    fn active_identity(&self) -> Option<DeliveryIdentity> {
+        if !self.active.load(Ordering::Acquire) {
+            return None;
+        }
+        self.identity.get().copied()
+    }
+
+    /// All flushed Play frames, including both critical and visual frames.
+    pub fn flushed_packet_count(&self, conn: ConnId, generation: ConnGen) -> Option<u64> {
+        let identity = self.active_identity()?;
+        (identity.conn == conn && identity.generation == generation)
+            .then(|| self.packets.load(Ordering::Acquire))
+    }
+
+    /// Exact SdkHost ConnDeliveryRead signature: the count is available only
+    /// for the live PlayerId/ConnGen bound to this actual socket.
+    pub fn flushed_system_chat_count(&self, player: PlayerId, generation: ConnGen) -> Option<u64> {
+        let identity = self.active_identity()?;
+        (identity.player == player && identity.generation == generation)
+            .then(|| self.system_chat.load(Ordering::Acquire))
+    }
+
+    /// Private single-writer receipt. Called only after successful write_all
+    /// and flush, never on enqueue, visual drop, or failure.
+    fn record_flushed(&self, packet_id: i32) -> Result<(), DisconnectReason> {
+        let increment = |counter: &AtomicU64| {
+            counter.try_update(Ordering::Release, Ordering::Relaxed, |count| count.checked_add(1))
+                .map(|_| ())
+                .map_err(|_| DisconnectReason::Transport("delivery counter exhausted".into()))
+        };
+        increment(&self.packets)?;
+        if packet_id == SystemChat::PACKET_ID {
+            increment(&self.system_chat)?;
+        }
+        Ok(())
+    }
+}
+
 /// Tick-owned connection endpoint (not Clone, so one ordered outbound producer).
 pub struct ConnectionIo {
     packets: Receiver<InboundPacket>,
@@ -137,10 +219,33 @@ pub struct ConnectionIo {
     // outstanding length is bounded by the sum of the two frame queue capacities.
     order: mpsc::UnboundedSender<FrameClass>,
     compression: Option<usize>,
+    teleports: TeleportIds,
+    delivery: Arc<ConnDeliveryCounter>,
     _admission: Arc<OwnedSemaphorePermit>,
 }
 
 impl ConnectionIo {
+    /// Allocate the latest pending correction ID. None means i32 exhaustion;
+    /// the owner must disconnect rather than reuse an ID.
+    pub fn next_teleport_id(&mut self) -> Option<i32> {
+        self.teleports.next()
+    }
+
+    pub fn pending_teleport_id(&self) -> Option<i32> {
+        self.teleports.pending()
+    }
+
+    /// Consume precisely the current pending ACK from this live socket.
+    /// Older, duplicate, foreign or closed-connection ACKs cannot clear it.
+    pub fn confirm_teleport_ack(&mut self, conn: ConnId, id: i32) -> bool {
+        self.delivery.active_identity().is_some_and(|identity| identity.conn == conn)
+            && self.teleports.confirm(id)
+    }
+
+    pub fn delivery_counter(&self) -> &ConnDeliveryCounter {
+        &self.delivery
+    }
+
     /// Drain only when the scheduler has room. A full socket input channel
     /// explicitly disconnects the flooder; accepted earlier packets remain here.
     pub fn try_recv_packet(&self) -> Result<InboundPacket, TryRecvError> {
@@ -193,6 +298,19 @@ pub(super) struct SocketQueues {
     critical: Receiver<EncodedPacket>,
     visual: Receiver<EncodedPacket>,
     order: mpsc::UnboundedReceiver<FrameClass>,
+    delivery: Arc<ConnDeliveryCounter>,
+}
+
+impl SocketQueues {
+    pub(super) fn begin_play(&self, conn: ConnId, player: PlayerId, generation: ConnGen) -> bool {
+        self.delivery.begin_play(conn, player, generation)
+    }
+
+    pub(super) async fn write_play(
+        &mut self, writer: &mut (impl tokio::io::AsyncWrite + Unpin), compression: Option<usize>,
+    ) -> DisconnectReason {
+        write_play(writer, &mut self.order, &self.critical, &self.visual, &self.delivery, compression).await
+    }
 }
 
 pub(super) fn connection_channels(config: &ListenerConfig, admission: Arc<OwnedSemaphorePermit>) -> (ConnectionIo, SocketQueues) {
@@ -200,9 +318,13 @@ pub(super) fn connection_channels(config: &ListenerConfig, admission: Arc<OwnedS
     let (critical, critical_rx) = bounded(config.critical_capacity);
     let (visual, visual_rx) = bounded(config.visual_capacity);
     let (order, order_rx) = mpsc::unbounded_channel();
+    let delivery = Arc::new(ConnDeliveryCounter::new());
     (
-        ConnectionIo { packets, critical, visual, order, compression: config.compression_threshold, _admission: admission },
-        SocketQueues { packets: packet_tx, critical: critical_rx, visual: visual_rx, order: order_rx },
+        ConnectionIo {
+            packets, critical, visual, order, compression: config.compression_threshold,
+            teleports: TeleportIds::default(), delivery: Arc::clone(&delivery), _admission: admission,
+        },
+        SocketQueues { packets: packet_tx, critical: critical_rx, visual: visual_rx, order: order_rx, delivery },
     )
 }
 
@@ -315,6 +437,7 @@ impl SocketTask {
                 &self.config, &self.configuration, &self.counters,
             ) => result,
         };
+        self.queues.delivery.close();
         // Unbounded independent control channel: no packet saturation can
         // suppress disconnect. If the owner is gone, there is no recipient.
         if self.events.send(LifecycleEvent::Disconnected { conn: self.conn, reason }).is_err() {
@@ -346,13 +469,17 @@ async fn session(
     if phase == ConnPhase::Closed {
         return DisconnectReason::StatusComplete;
     }
-    if !matches!(phase, ConnPhase::Play { .. }) {
+    let ConnPhase::Play { player_id, conn_gen } = phase else {
         return DisconnectReason::Protocol("negotiation did not reach play".into());
+    };
+    if !queues.begin_play(conn, player_id, conn_gen) {
+        return DisconnectReason::Protocol("socket Play identity already bound".into());
     }
     let (mut reader, mut writer) = socket.split();
+    let packets = queues.packets.clone();
     tokio::select! {
-        reason = read_play(&mut reader, &mut codec, &queues.packets, counters) => reason,
-        reason = write_play(&mut writer, &mut queues.order, &queues.critical, &queues.visual) => reason,
+        reason = read_play(&mut reader, &mut codec, &packets, counters) => reason,
+        reason = queues.write_play(&mut writer, config.compression_threshold) => reason,
     }
 }
 
@@ -386,7 +513,11 @@ async fn write_play(
     order: &mut mpsc::UnboundedReceiver<FrameClass>,
     critical: &Receiver<EncodedPacket>,
     visual: &Receiver<EncodedPacket>,
+    delivery: &ConnDeliveryCounter,
+    compression: Option<usize>,
 ) -> DisconnectReason {
+    let mut framer = PacketFramer::new();
+    framer.set_compression_threshold(compression);
     while let Some(class) = order.recv().await {
         // Notification is sent only after frame enqueue, so no blocking receive.
         let frame = match class {
@@ -397,7 +528,22 @@ async fn write_play(
             Ok(frame) => frame,
             Err(error) => return DisconnectReason::Transport(format!("outbound ordering invariant: {error}")),
         };
+        // W5 shares pre-encoded wire frames and does not carry packet IDs.
+        // Use the existing negotiated framer to classify the exact bytes on
+        // this socket task, not on the tick thread or via a guessed tag.
+        let mut wire = BytesMut::from(frame.as_bytes());
+        let packet_id = match framer.try_decode_frame(&mut wire) {
+            Ok(Some(packet)) if wire.is_empty() => packet.id,
+            Ok(_) => return DisconnectReason::Protocol("expected exactly one outbound frame".into()),
+            Err(error) => return DisconnectReason::Protocol(error.to_string()),
+        };
         if let Err(reason) = write_frame(writer, &frame).await {
+            return reason;
+        }
+        if let Err(error) = writer.flush().await {
+            return transport_error(error);
+        }
+        if let Err(reason) = delivery.record_flushed(packet_id) {
             return reason;
         }
     }

@@ -430,3 +430,34 @@ fn axe_hoe_shovel_right_click_transforms_plan_atomically() {
     assert_eq!(runner.world.block_state(TARGET), Some(DIRT));
     assert_eq!(held_damage(&runner, P1), 0);
 }
+
+#[test]
+fn mining_plan_works_with_counting_block_read() {
+    use super::plan_start_metered;
+    use crate::types::CountingBlockRead;
+
+    let rules = ShowcaseRules::new();
+    let mut runner = fixture();
+    let actor = actor(&runner, P1);
+    let session = session(&runner, P1);
+    let mut reader = CountingBlockRead::new(&runner.world);
+    let plan = plan_start_metered(
+        &mut reader, TARGET, session,
+        |state| {
+            assert_eq!(state, STONE);
+            Ok((DigStartInput {
+                actor, target: TARGET, block_state: state,
+                block_is_air: rules.is_air(state), tick: 100,
+                speed: stone_with_diamond_pickaxe(), may_break: true,
+            }, harvest()))
+        },
+        &rules, seed(),
+    ).expect("metered production start");
+    assert_eq!(reader.lookups(), 1);
+    assert!(matches!(runner.run(plan, PreEventDecision::Continue), CommitOutcome::Applied(_)));
+    let active = runner.players.get(P1).expect("player")
+        .mining_session.as_ref().expect("actual mining session");
+    assert_eq!(active.target, TARGET);
+    assert_eq!(active.expected_state, STONE);
+    near(active.progress, 8.0 / 1.5 / 30.0);
+}

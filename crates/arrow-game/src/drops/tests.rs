@@ -123,7 +123,7 @@ fn partial_pickup_preserves_inventory_and_drop_counts() {
     assert!(runner.players.insert(player_id, player).is_none());
     assert!(runner.entities.insert_drop(MemoryDrop {
         entity: drop.entity, item: drop.stack.clone(), position: drop.position,
-        velocity: drop.velocity, pickup_delay_ticks: 0, age_ticks: u32::from(drop.age),
+        velocity: drop.velocity, pickup_delay_ticks: 0, age_ticks: i32::from(drop.age), pickup_owner: None,
     }));
     let live = runner.entities.drop(drop.entity).unwrap();
     let input = DropEntitySnapshot {
@@ -178,7 +178,7 @@ fn concurrent_drop_pickups_reject_stale_plan_and_conserve_items() {
     original.pickup_delay = 0;
     assert!(runner.entities.insert_drop(MemoryDrop {
         entity: original.entity, item: original.stack, position: original.position,
-        velocity: original.velocity, pickup_delay_ticks: 0, age_ticks: 12,
+        velocity: original.velocity, pickup_delay_ticks: 0, age_ticks: 12, pickup_owner: None,
     }));
     let read_drop = |runner: &MemoryTxRunner| {
         let live = runner.entities.drop(key(9)).unwrap();

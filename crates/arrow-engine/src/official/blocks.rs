@@ -7,6 +7,16 @@ use super::tags::BlockTags;
 
 type Properties = BTreeMap<String, String>;
 
+// Exact nonzero-XP block registrations verified against MC 26.3 Blocks.class
+// (R-209, pinned server JAR). Resolve names to real BlockIds at startup; no
+// numeric constants or ore-suffix heuristics. N2 refuses these breaks.
+const XP_BLOCK_NAMES: [&str; 18] = [
+    "coal_ore", "deepslate_coal_ore", "diamond_ore", "deepslate_diamond_ore",
+    "emerald_ore", "deepslate_emerald_ore", "lapis_ore", "deepslate_lapis_ore",
+    "nether_gold_ore", "nether_quartz_ore", "redstone_ore", "deepslate_redstone_ore",
+    "spawner", "sculk", "sculk_catalyst", "sculk_sensor", "calibrated_sculk_sensor", "sculk_shrieker",
+];
+
 #[derive(serde::Deserialize)]
 struct ReportBlock {
     #[serde(default)]
@@ -38,12 +48,19 @@ struct StateEntry {
 
 pub(super) struct Blocks {
     registry: Registry,
+    xp_blocks: BTreeSet<BlockId>,
     blocks: Vec<BlockEntry>,
     states: Vec<StateEntry>,
 }
 
 impl Blocks {
     pub(super) fn load(bytes: &[u8], registry: Registry, tags: &BlockTags) -> Result<Self, OfficialError> {
+        let xp_blocks = XP_BLOCK_NAMES.into_iter().map(|name| {
+            registry.id(name).map(BlockId).ok_or_else(|| invalid(format!("missing official XP block {name}")))
+        }).collect::<Result<BTreeSet<_>, _>>()?;
+        if xp_blocks.len() != XP_BLOCK_NAMES.len() {
+            return Err(invalid("duplicate official XP block ID"));
+        }
         let mut report: BTreeMap<String, ReportBlock> = parse_json("blocks.json", bytes)?;
         if report.len() != registry.len() {
             return Err(invalid("block report/registry count mismatch"));
@@ -104,11 +121,14 @@ impl Blocks {
             return Err(invalid("non-dense or duplicate official block states"));
         }
         let states = all_states.into_values().collect();
-        Ok(Self { registry, blocks, states })
+        Ok(Self { registry, xp_blocks, blocks, states })
     }
 
     pub(super) fn id(&self, name: &str) -> Option<BlockId> { self.registry.id(name).map(BlockId) }
     pub(super) fn name(&self, block: BlockId) -> Option<&str> { self.registry.name(block.0) }
+    pub(super) fn drops_experience(&self, block: BlockId) -> bool {
+        self.name(block).is_some() && self.xp_blocks.contains(&block)
+    }
     pub(super) fn default_state(&self, block: BlockId) -> Option<BlockStateId> { Some(self.blocks.get(block.0 as usize)?.default_state) }
     pub(super) fn state_for(&self, block: BlockId, properties: &Properties) -> Option<BlockStateId> {
         self.blocks.get(block.0 as usize)?.states.get(properties).copied()

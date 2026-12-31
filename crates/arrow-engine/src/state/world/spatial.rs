@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use arrow_game::types::{EntityKey, PlayerId, Vec3d};
 
 const CELL_SIZE: f64 = 16.0;
+type BucketKey = (i32, i32);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum SpatialId {
@@ -50,6 +51,14 @@ impl Ord for SpatialEntry {
     }
 }
 
+/// Canonical spatial owner edit, shared by player/entity transaction stages.
+#[derive(Clone, Copy, Debug)]
+pub enum SpatialChange {
+    Insert(SpatialEntry),
+    Remove(SpatialEntry),
+    Relocate { from: SpatialEntry, to: Vec3d },
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SpatialError {
     InvalidPosition,
@@ -66,10 +75,12 @@ pub struct SpatialQuery {
 }
 
 /// Derived spatial index. The owning entity/player supplies its old position
-/// on relocation/removal; no secondary authoritative id->position table.
+/// on relocation/removal. The locator stores only bucket addresses, never
+/// a second authoritative position; both derived index parts install together.
 #[derive(Debug, Default)]
 pub struct SpatialCellGrid {
-    cells: BTreeMap<(i32, i32), BTreeSet<SpatialEntry>>,
+    cells: BTreeMap<BucketKey, BTreeSet<SpatialEntry>>,
+    locations: BTreeMap<SpatialId, BucketKey>,
 }
 
 impl SpatialCellGrid {
@@ -85,7 +96,7 @@ impl SpatialCellGrid {
         Ok(cell as i32)
     }
 
-    fn cell(pos: Vec3d) -> Result<(i32, i32), SpatialError> {
+    fn cell(pos: Vec3d) -> Result<BucketKey, SpatialError> {
         if !pos.is_finite() {
             return Err(SpatialError::InvalidPosition);
         }
@@ -95,15 +106,21 @@ impl SpatialCellGrid {
     /// Called by the state owner when a previously unindexed entity joins.
     pub fn insert(&mut self, entry: SpatialEntry) -> Result<(), SpatialError> {
         let key = Self::cell(entry.position)?;
-        if self.cells.entry(key).or_default().insert(entry) {
-            Ok(())
-        } else {
-            Err(SpatialError::AlreadyIndexed)
+        if self.locations.contains_key(&entry.id) {
+            return Err(SpatialError::AlreadyIndexed);
         }
+        if !self.cells.entry(key).or_default().insert(entry) {
+            return Err(SpatialError::AlreadyIndexed);
+        }
+        self.locations.insert(entry.id, key);
+        Ok(())
     }
 
     pub fn remove(&mut self, entry: SpatialEntry) -> Result<(), SpatialError> {
         let key = Self::cell(entry.position)?;
+        if self.locations.get(&entry.id) != Some(&key) {
+            return Err(SpatialError::MissingOrStaleEntry);
+        }
         let Some(bucket) = self.cells.get_mut(&key) else {
             return Err(SpatialError::MissingOrStaleEntry);
         };
@@ -111,26 +128,39 @@ impl SpatialCellGrid {
             return Err(SpatialError::MissingOrStaleEntry);
         }
         bucket.remove(&entry);
+        self.locations.remove(&entry.id);
         if bucket.is_empty() {
             self.cells.remove(&key);
         }
         Ok(())
     }
 
-    /// Reindex an authoritative move. All fallible checks precede mutation.
+    /// Reindex an authoritative move. Stage the two touched buckets so a
+    /// destination rejection never consumes the original entry.
     pub fn relocate(&mut self, from: SpatialEntry, to: Vec3d) -> Result<(), SpatialError> {
-        let old_key = Self::cell(from.position)?;
-        let new_key = Self::cell(to)?;
-        if !self.cells.get(&old_key).and_then(|b| b.get(&from))
-            .is_some_and(|stored| stored.position == from.position)
-        {
-            return Err(SpatialError::MissingOrStaleEntry);
+        self.prepare_changes(&[SpatialChange::Relocate { from, to }])?.install(self);
+        Ok(())
+    }
+
+    /// Preflight all edits in supplied order on copied touched buckets and
+    /// sparse locator changes. No unrelated bucket or index entry is cloned.
+    pub(super) fn prepare_changes(
+        &self,
+        changes: &[SpatialChange],
+    ) -> Result<PreparedSpatial, SpatialError> {
+        let mut staged = PreparedSpatial::default();
+        for &change in changes {
+            match change {
+                SpatialChange::Insert(entry) => staged.insert(self, entry)?,
+                SpatialChange::Remove(entry) => staged.remove(self, entry)?,
+                SpatialChange::Relocate { from, to } => {
+                    Self::cell(to)?;
+                    staged.remove(self, from)?;
+                    staged.insert(self, SpatialEntry { id: from.id, position: to })?;
+                }
+            }
         }
-        if old_key != new_key && self.cells.get(&new_key).is_some_and(|b| b.contains(&from)) {
-            return Err(SpatialError::AlreadyIndexed);
-        }
-        self.remove(from)?;
-        self.insert(SpatialEntry { id: from.id, position: to })
+        Ok(staged)
     }
 
     /// Exact three-dimensional distance. Only relevant horizontal buckets are
@@ -170,6 +200,68 @@ impl SpatialCellGrid {
         }
         radix_order(&mut result.entries);
         Ok(result)
+    }
+}
+
+/// Move-only prepared index changes. It owns only buckets actually touched
+/// by a validated batch plus the corresponding derived locator entries.
+#[derive(Default)]
+pub(super) struct PreparedSpatial {
+    buckets: BTreeMap<BucketKey, BTreeSet<SpatialEntry>>,
+    locations: BTreeMap<SpatialId, Option<BucketKey>>,
+}
+
+impl PreparedSpatial {
+    fn location(&self, grid: &SpatialCellGrid, id: SpatialId) -> Option<BucketKey> {
+        match self.locations.get(&id) {
+            Some(value) => *value,
+            None => grid.locations.get(&id).copied(),
+        }
+    }
+
+    fn bucket<'a>(&'a mut self, grid: &SpatialCellGrid, key: BucketKey) -> &'a mut BTreeSet<SpatialEntry> {
+        self.buckets.entry(key).or_insert_with(|| grid.cells.get(&key).cloned().unwrap_or_default())
+    }
+
+    fn insert(&mut self, grid: &SpatialCellGrid, entry: SpatialEntry) -> Result<(), SpatialError> {
+        let key = SpatialCellGrid::cell(entry.position)?;
+        if self.location(grid, entry.id).is_some() || !self.bucket(grid, key).insert(entry) {
+            return Err(SpatialError::AlreadyIndexed);
+        }
+        self.locations.insert(entry.id, Some(key));
+        Ok(())
+    }
+
+    fn remove(&mut self, grid: &SpatialCellGrid, entry: SpatialEntry) -> Result<(), SpatialError> {
+        let key = SpatialCellGrid::cell(entry.position)?;
+        if self.location(grid, entry.id) != Some(key) {
+            return Err(SpatialError::MissingOrStaleEntry);
+        }
+        let bucket = self.bucket(grid, key);
+        if !bucket.get(&entry).is_some_and(|stored| stored.position == entry.position) {
+            return Err(SpatialError::MissingOrStaleEntry);
+        }
+        bucket.remove(&entry);
+        self.locations.insert(entry.id, None);
+        Ok(())
+    }
+
+    /// The world owner holds its unique mutable borrow from preflight until
+    /// installation; no fallible checks or fresh game decisions are made here.
+    pub(super) fn install(self, grid: &mut SpatialCellGrid) {
+        for (key, bucket) in self.buckets {
+            if bucket.is_empty() {
+                grid.cells.remove(&key);
+            } else {
+                grid.cells.insert(key, bucket);
+            }
+        }
+        for (id, location) in self.locations {
+            match location {
+                Some(key) => { grid.locations.insert(id, key); }
+                None => { grid.locations.remove(&id); }
+            }
+        }
     }
 }
 

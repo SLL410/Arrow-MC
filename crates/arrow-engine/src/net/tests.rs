@@ -123,3 +123,136 @@ fn deterministic_execution_order_independent_of_registration_order() {
     let ids: Vec<Vec<_>> = a.iter().map(|packets| packets.iter().map(|(id, _)| id.0).collect()).collect();
     assert_eq!(ids, [vec![1, 2], vec![3, 1], vec![2, 3], vec![1, 2], vec![3]]);
 }
+
+#[test]
+fn net_v3_teleport_id_monotonic_and_ack_matching() {
+    use arrow_game::types::{ConnGen, PlayerId};
+    use arrow_protocol::packets::play::{AcceptTeleportation, PlayerPosition, PlayerPositionFlags};
+
+    let config = ListenerConfig {
+        max_connections: 2, packet_capacity: 2, critical_capacity: 2, visual_capacity: 1,
+        negotiation_timeout: Duration::from_secs(1), compression_threshold: None, offline_login: true,
+    };
+    let admission = Arc::new(Semaphore::new(2));
+    let (mut endpoint, socket) = connection_channels(
+        &config, Arc::new(Arc::clone(&admission).try_acquire_owned().unwrap()),
+    );
+    let conn = ConnId(10);
+    assert!(socket.begin_play(conn, PlayerId(21), ConnGen(3)));
+    assert!(!socket.begin_play(ConnId(11), PlayerId(21), ConnGen(4)));
+    assert_eq!(endpoint.pending_teleport_id(), None);
+    let first = endpoint.next_teleport_id().unwrap();
+    let correction = PlayerPosition {
+        teleport_id: first, position: DVec3::new(1.0, 64.0, 2.0),
+        delta_movement: DVec3::ZERO, yaw: 0.0, pitch: 0.0, flags: PlayerPositionFlags::empty(),
+    };
+    assert!(!endpoint.encode_play(&correction).unwrap().is_empty());
+    let second = endpoint.next_teleport_id().unwrap();
+    assert_eq!(first.checked_add(1), Some(second));
+    assert_eq!(endpoint.pending_teleport_id(), Some(second));
+    assert!(!endpoint.confirm_teleport_ack(conn, first));
+    assert!(!endpoint.confirm_teleport_ack(ConnId(11), second));
+    let ack = AcceptTeleportation { teleport_id: second, position: correction.position, yaw: 0.0, pitch: 0.0 };
+    let mut body = BytesMut::new();
+    ack.encode(&mut body).unwrap();
+    let mut reader = PacketReader::new(&body);
+    let decoded = AcceptTeleportation::decode(&mut reader).unwrap();
+    assert!(reader.is_empty());
+    assert!(endpoint.confirm_teleport_ack(conn, decoded.teleport_id));
+    assert_eq!(endpoint.pending_teleport_id(), None);
+    assert!(!endpoint.confirm_teleport_ack(conn, decoded.teleport_id));
+    assert_eq!(endpoint.next_teleport_id(), second.checked_add(1));
+
+    let (mut other, other_socket) = connection_channels(
+        &config, Arc::new(admission.try_acquire_owned().unwrap()),
+    );
+    assert!(other_socket.begin_play(ConnId(11), PlayerId(21), ConnGen(4)));
+    assert_eq!(other.next_teleport_id(), Some(first));
+    assert!(!other.confirm_teleport_ack(conn, first));
+    assert!(other.confirm_teleport_ack(ConnId(11), first));
+}
+
+#[tokio::test]
+async fn net_v3_conn_delivery_counter_tracks_flushed_outbound() {
+    use arrow_game::types::{ConnGen, PlayerId};
+    use arrow_protocol::packets::play::SystemChat;
+    use arrow_protocol::packets::play_ext::BlockDestruction;
+    use arrow_protocol::{NbtTag, PacketFramer};
+    use tokio::io::AsyncReadExt;
+    use tokio::net::{TcpListener, TcpStream};
+
+    for compression_threshold in [None, Some(1)] {
+        let config = ListenerConfig {
+            max_connections: 1, packet_capacity: 1, critical_capacity: 1, visual_capacity: 1,
+            negotiation_timeout: Duration::from_secs(1), compression_threshold, offline_login: true,
+        };
+        let permit = Arc::new(Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap());
+        let (mut endpoint, mut socket) = connection_channels(&config, permit);
+        let conn = ConnId(1);
+        let player = PlayerId(7);
+        let generation = ConnGen(3);
+        assert_eq!(endpoint.delivery_counter().flushed_system_chat_count(player, generation), None);
+        assert!(socket.begin_play(conn, player, generation));
+        let chat = endpoint.encode_play(&SystemChat { content: NbtTag::String("hello".into()), overlay: false }).unwrap();
+        let visual = endpoint.encode_play(&BlockDestruction {
+            breaker_entity_id: 4, pos: BlockPos::new(1, 64, 2), stage: 3,
+        }).unwrap();
+        let mut metrics = InboxMetrics::default();
+        endpoint.try_send_critical(chat.clone(), &mut metrics).unwrap();
+        endpoint.try_send_visual(visual.clone(), &mut metrics).unwrap();
+        let retry = match endpoint.try_send_critical(chat.clone(), &mut metrics) {
+            Err(OutboundError::CriticalFull(frame)) => frame,
+            other => panic!("expected retained critical frame, got {other:?}"),
+        };
+        assert_eq!(retry, chat);
+        assert!(matches!(endpoint.try_send_visual(visual.clone(), &mut metrics), Err(OutboundError::VisualDropped)));
+        assert_eq!(metrics.critical_overflows, 1);
+        assert_eq!(metrics.visual_drops, 1);
+        // Admission and queuing have not yet delivered any packet.
+        assert_eq!(endpoint.delivery_counter().flushed_packet_count(conn, generation), Some(0));
+        assert_eq!(endpoint.delivery_counter().flushed_system_chat_count(player, generation), Some(0));
+        assert_eq!(endpoint.delivery_counter().flushed_packet_count(ConnId(2), generation), None);
+        assert_eq!(endpoint.delivery_counter().flushed_system_chat_count(player, ConnGen(4)), None);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let (mut server, _) = listener.accept().await.unwrap();
+        let writer = tokio::spawn(async move { socket.write_play(&mut server, compression_threshold).await });
+        let mut received = vec![0; chat.len() + visual.len()];
+        tokio::time::timeout(Duration::from_secs(2), client.read_exact(&mut received)).await.unwrap().unwrap();
+        assert_eq!(&received[..chat.len()], chat.as_bytes());
+        assert_eq!(&received[chat.len()..], visual.as_bytes());
+        let mut framer = PacketFramer::new();
+        framer.set_compression_threshold(compression_threshold);
+        let mut frames = BytesMut::from(received.as_slice());
+        assert_eq!(framer.try_decode_frame(&mut frames).unwrap().unwrap().id, <SystemChat as arrow_protocol::ClientboundPacket>::PACKET_ID);
+        assert_eq!(framer.try_decode_frame(&mut frames).unwrap().unwrap().id, <BlockDestruction as arrow_protocol::ClientboundPacket>::PACKET_ID);
+        assert!(frames.is_empty());
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while endpoint.delivery_counter().flushed_system_chat_count(player, generation) != Some(1)
+                || endpoint.delivery_counter().flushed_packet_count(conn, generation) != Some(2)
+            {
+                tokio::task::yield_now().await;
+            }
+        }).await.unwrap();
+
+        endpoint.try_send_critical(retry, &mut metrics).unwrap();
+        let mut retried = vec![0; chat.len()];
+        tokio::time::timeout(Duration::from_secs(2), client.read_exact(&mut retried)).await.unwrap().unwrap();
+        assert_eq!(retried, chat.as_bytes());
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while endpoint.delivery_counter().flushed_system_chat_count(player, generation) != Some(2)
+                || endpoint.delivery_counter().flushed_packet_count(conn, generation) != Some(3)
+            {
+                tokio::task::yield_now().await;
+            }
+        }).await.unwrap();
+
+        // A malformed frame yields an explicit protocol failure, no receipt.
+        endpoint.try_send_critical(arrow_protocol::EncodedPacket::default(), &mut metrics).unwrap();
+        let reason = tokio::time::timeout(Duration::from_secs(2), writer).await.unwrap().unwrap();
+        assert!(matches!(reason, DisconnectReason::Protocol(_)));
+        assert_eq!(endpoint.delivery_counter().flushed_packet_count(conn, generation), Some(3));
+        assert_eq!(endpoint.delivery_counter().flushed_system_chat_count(player, generation), Some(2));
+    }
+}

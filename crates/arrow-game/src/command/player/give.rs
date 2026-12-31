@@ -57,10 +57,9 @@ fn execute(input: &CommandInput<'_>, resolver: &dyn CommandResolver) -> Result<P
             if drop.item != stack || drop.pickup_delay_ticks != 0 {
                 return Err(rule("Invalid give overflow drop"));
             }
-            // Wave 1 preserves the actual overflow stack and zero pickup delay.
-            // The official target UUID affinity is deferred to the approved Wave 2
-            // optional pickup_owner field (R-077); never fabricate ownership here.
-            plan.push(StateOp::SpawnItemDrop { position: drop.position, velocity: drop.velocity, item: stack, pickup_delay_ticks: 0 })?;
+            // D-007 preserves the actual overflow stack and zero pickup delay,
+            // while explicitly associating it with the resolved target player.
+            plan.push(StateOp::SpawnItemDrop { position: drop.position, velocity: drop.velocity, item: stack, pickup_delay_ticks: 0, pickup_owner: Some(player) })?;
         }
     }
     plan.packet_hint(PublishHint::Resync(ResyncHint::PlayerInventory(player)));

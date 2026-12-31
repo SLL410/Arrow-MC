@@ -1,14 +1,16 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use arrow_game::types::{BlockPos, BlockStateId, ChunkPos, LocalPos};
+use arrow_game::change::CommitMint;
+use arrow_game::types::{BlockPos, BlockStateId, ChunkPos, ChunkRev, LocalPos, WorldRev};
 
-use super::{BlockEntityData, ChunkSection, WorldError, WorldState};
+use super::spatial::PreparedSpatial;
+use super::{BlockEntityData, ChunkSection, SpatialChange, WorldError, WorldState};
 
 #[derive(Debug)]
 struct StagedSection {
     value: ChunkSection,
-    changed: BTreeSet<usize>,
+    changed: BTreeSet<LocalPos>,
 }
 
 /// Work actually applied by the low-level state owner. This is NOT a
@@ -26,12 +28,13 @@ pub struct ChunkTickStager<'a> {
     world: &'a mut WorldState,
     sections: BTreeMap<(ChunkPos, usize), StagedSection>,
     entities: BTreeMap<(ChunkPos, LocalPos), Option<BlockEntityData>>,
+    spatial_changes: Vec<SpatialChange>,
     failure: Option<WorldError>,
 }
 
 impl<'a> ChunkTickStager<'a> {
     pub(super) fn new(world: &'a mut WorldState) -> Self {
-        Self { world, sections: BTreeMap::new(), entities: BTreeMap::new(), failure: None }
+        Self { world, sections: BTreeMap::new(), entities: BTreeMap::new(), spatial_changes: Vec::new(), failure: None }
     }
 
     fn fail<T>(&mut self, error: WorldError) -> Result<T, WorldError> {
@@ -60,15 +63,15 @@ impl<'a> ChunkTickStager<'a> {
         if let Some(staged) = self.sections.get_mut(&key) {
             staged.value.set(index, state);
             if state == original_state {
-                staged.changed.remove(&index);
+                staged.changed.remove(&local);
             } else {
-                staged.changed.insert(index);
+                staged.changed.insert(local);
             }
         } else if state != original_state {
             let mut value = original.as_ref().clone();
             self.world.metrics.sections_cloned_tick += 1;
             value.set(index, state);
-            self.sections.insert(key, StagedSection { value, changed: BTreeSet::from([index]) });
+            self.sections.insert(key, StagedSection { value, changed: BTreeSet::from([local]) });
         }
         Ok(())
     }
@@ -98,6 +101,16 @@ impl<'a> ChunkTickStager<'a> {
         Ok(())
     }
 
+    /// Append a narrow owner-provided index edit. The entire ordered batch
+    /// is checked on touched buckets during prepare, not on live index state.
+    pub fn stage_spatial_change(&mut self, change: SpatialChange) -> Result<(), WorldError> {
+        if let Some(error) = self.failure {
+            return Err(error);
+        }
+        self.spatial_changes.push(change);
+        Ok(())
+    }
+
     /// Fail closed if the planner did not declare the disposition of a BE at
     /// a block whose state changes. This avoids inferring BE type from IDs.
     fn check_block_entities(&self) -> Result<(), WorldError> {
@@ -105,7 +118,7 @@ impl<'a> ChunkTickStager<'a> {
             let chunk = &self.world.chunks[chunk_pos];
             for local in chunk.block_entities.keys() {
                 if local.section_index() == Some(*section)
-                    && local.section_block_index().is_some_and(|i| staged.changed.contains(&i))
+                    && staged.changed.contains(local)
                     && !self.entities.contains_key(&(*chunk_pos, *local))
                 {
                     return Err(WorldError::MissingBlockEntityDisposition);
@@ -115,56 +128,102 @@ impl<'a> ChunkTickStager<'a> {
         Ok(())
     }
 
-    /// Commit the staged section replacements and BE changes together. All
-    /// checks occur before replacing any Arc; an earlier staging error poisons
-    /// this batch. Publishing and receipt issuance are external responsibilities.
-    pub fn commit(self) -> Result<StagedWorldChange, WorldError> {
+    /// Check all touched block/BE/revision/index preimages and build
+    /// move-only replacements before any live game state installation.
+    pub fn prepare(self) -> Result<PreparedWorldAndSpatial<'a>, WorldError> {
         if let Some(error) = self.failure {
             return Err(error);
         }
         self.check_block_entities()?;
-        let mut change = StagedWorldChange::default();
-        let mut touched = BTreeSet::new();
-        for ((chunk_pos, _), staged) in &self.sections {
-            if !staged.changed.is_empty() { touched.insert(*chunk_pos); }
-        }
-        for ((chunk_pos, local), desired) in &self.entities {
-            if self.world.chunks[chunk_pos].block_entities.get(local) != desired.as_ref() {
-                touched.insert(*chunk_pos);
-            }
-        }
-        let increments = u64::try_from(touched.len()).map_err(|_| WorldError::RevisionExhausted)?;
-        self.world.revision.0.checked_add(increments).ok_or(WorldError::RevisionExhausted)?;
+        let spatial = self.world.spatial.prepare_changes(&self.spatial_changes)
+            .map_err(WorldError::Spatial)?;
 
+        let mut touched = BTreeSet::new();
+        let mut change = StagedWorldChange::default();
+        let mut sections = BTreeMap::new();
+        let mut overlay: BTreeMap<ChunkPos, BTreeMap<LocalPos, BlockStateId>> = BTreeMap::new();
         for ((chunk_pos, section), staged) in self.sections {
             if staged.changed.is_empty() {
                 continue;
             }
-            let chunk = self.world.chunks.get_mut(&chunk_pos).expect("validated staged chunk");
-            chunk.sections[section] = Arc::new(staged.value);
+            let updates = overlay.entry(chunk_pos).or_default();
+            for local in &staged.changed {
+                let index = local.section_block_index().ok_or(WorldError::InvalidBlockPosition)?;
+                updates.insert(*local, staged.value.blocks()[index]);
+            }
             change.blocks_changed += staged.changed.len();
+            touched.insert(chunk_pos);
+            sections.insert((chunk_pos, section), Arc::new(staged.value));
+        }
+        let mut entities = BTreeMap::new();
+        for ((chunk_pos, local), desired) in self.entities {
+            if self.world.chunks[&chunk_pos].block_entities.get(&local) != desired.as_ref() {
+                change.block_entities_changed += 1;
+                touched.insert(chunk_pos);
+                entities.insert((chunk_pos,local),desired);
+            }
         }
 
-        for ((chunk_pos, local), desired) in self.entities {
-            let chunk = self.world.chunks.get_mut(&chunk_pos).expect("validated staged chunk");
-            if chunk.block_entities.get(&local) == desired.as_ref() {
-                continue;
-            }
+        let mut world_revision = self.world.revision.0;
+        let mut revisions = BTreeMap::new();
+        for chunk_pos in touched {
+            world_revision = world_revision.checked_add(1).ok_or(WorldError::RevisionExhausted)?;
+            revisions.insert(chunk_pos,ChunkRev(world_revision));
+        }
+        change.chunks_changed = revisions.len();
+        Ok(PreparedWorldAndSpatial {
+            world: self.world,
+            sections,
+            entities,
+            overlay,
+            revisions,
+            world_revision: WorldRev(world_revision),
+            spatial,
+            change,
+        })
+    }
+}
+
+/// A validated, move-only set of touched-section/entity/index replacements.
+/// The exclusive world borrow is retained until commit or drop. Only the
+/// real change transaction executor can supply a CommitMint.
+pub struct PreparedWorldAndSpatial<'a> {
+    world: &'a mut WorldState,
+    sections: BTreeMap<(ChunkPos,usize),Arc<ChunkSection>>,
+    entities: BTreeMap<(ChunkPos,LocalPos),Option<BlockEntityData>>,
+    overlay: BTreeMap<ChunkPos,BTreeMap<LocalPos,BlockStateId>>,
+    revisions: BTreeMap<ChunkPos,ChunkRev>,
+    world_revision: WorldRev,
+    spatial: PreparedSpatial,
+    change: StagedWorldChange,
+}
+
+impl PreparedWorldAndSpatial<'_> {
+    /// No fallible validation or decisions remain; the sealed capability
+    /// authorizes installing this particular prepared state.
+    pub fn commit(self, _mint: &CommitMint) -> StagedWorldChange {
+        for ((pos, section), value) in self.sections {
+            let chunk = self.world.chunks.get_mut(&pos).expect("prepared loaded chunk");
+            chunk.sections[section] = value;
+        }
+        for ((pos, local), desired) in self.entities {
+            let chunk = self.world.chunks.get_mut(&pos).expect("prepared loaded chunk");
             match desired {
-                Some(data) => { chunk.block_entities.insert(local, data); }
+                Some(data) => { chunk.block_entities.insert(local,data); }
                 None => { chunk.block_entities.remove(&local); }
             }
-            change.block_entities_changed += 1;
         }
-
-        for &chunk_pos in &touched {
-            let revision = self.world.advance_revision();
-            let chunk = self.world.chunks.get_mut(&chunk_pos).expect("validated touched chunk");
-            chunk.revision = revision;
+        for (pos, updates) in self.overlay {
+            self.world.dirty_overlay.entry(pos).or_default().extend(updates);
         }
-        change.chunks_changed = touched.len();
-        self.world.metrics.blocks_changed_tick += change.blocks_changed;
+        for (pos, rev) in self.revisions {
+            self.world.chunks.get_mut(&pos).expect("prepared loaded chunk").revision = rev;
+        }
+        self.world.revision = self.world_revision;
+        self.spatial.install(&mut self.world.spatial);
+        self.world.metrics.blocks_changed_tick += self.change.blocks_changed;
+        self.world.finish_startup_restore();
         self.world.refresh_pending();
-        Ok(change)
+        self.change
     }
 }

@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::item::SlotIndex;
+use crate::item::{ItemStack, SlotIndex};
 use crate::movement::{MovementRead, WALKING_MAX_STEP_SQUARED};
 use crate::types::{
     BlockPos, BlockStateId, ConnGen, GameMode, MobEffectId, PlayerId, PlayerRead, Rotation, Vec3d,
@@ -31,6 +31,7 @@ pub struct MemoryPlayer {
     pub on_ground: bool,
     pub max_single_step_squared: f64,
     pub inventory: MemoryInventory,
+    pub cursor_item: Option<ItemStack>,
     pub effects: BTreeMap<MobEffectId, (u8, u32)>,
     pub mining_epoch: u64,
     pub mining_session: Option<MemoryMiningSession>,
@@ -54,6 +55,7 @@ impl MemoryPlayer {
             on_ground: false,
             max_single_step_squared: WALKING_MAX_STEP_SQUARED,
             inventory: MemoryInventory::new(),
+            cursor_item: None,
             effects: BTreeMap::new(),
             mining_epoch: 0,
             mining_session: None,
@@ -71,6 +73,7 @@ impl MemoryPlayer {
             on_ground: self.on_ground,
             max_single_step_squared: self.max_single_step_squared,
             inventory: self.inventory.stage_copy(),
+            cursor_item: self.cursor_item.clone(),
             effects: self.effects.clone(),
             mining_epoch: self.mining_epoch,
             mining_session: self.mining_session,
@@ -87,6 +90,7 @@ impl MemoryPlayer {
             && self.on_ground == other.on_ground
             && self.max_single_step_squared.to_bits() == other.max_single_step_squared.to_bits()
             && self.inventory.same_state(&other.inventory)
+            && self.cursor_item == other.cursor_item
             && self.effects == other.effects
             && self.mining_epoch == other.mining_epoch
             && self.mining_session == other.mining_session

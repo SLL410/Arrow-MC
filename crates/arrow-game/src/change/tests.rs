@@ -40,7 +40,8 @@ impl PreconditionVerifier for BlockBackend {
             Precondition::BlockEntityGenIs { .. } | Precondition::InventoryRevIs { .. }
             | Precondition::ToolEpochIs { .. } | Precondition::ConnGenIs { .. }
             | Precondition::EntityAlive { .. } | Precondition::DropStackIs { .. }
-            | Precondition::MiningSessionIs { .. } | Precondition::PlayerAbilitiesAre { .. } => false,
+            | Precondition::MiningSessionIs { .. } | Precondition::PlayerAbilitiesAre { .. }
+            | Precondition::PlayerCursorIs { .. } => false,
         }
     }
 }
@@ -82,7 +83,8 @@ impl TransactionBackend for BlockBackend {
                 | StateOp::SetPlayerFlight { .. } | StateOp::ApplyMobEffect { .. }
                 | StateOp::RemoveMobEffect { .. } | StateOp::SetDropStack { .. }
                 | StateOp::BeginMining { .. } | StateOp::UpdateMiningProgress { .. }
-                | StateOp::ClearMining { .. } => {
+                | StateOp::ClearMining { .. } | StateOp::SelectPlayerHotbar { .. }
+                | StateOp::SetPlayerCursor { .. } | StateOp::TickDropTimers { .. } => {
                     return BackendOutcome::Rejected(Reject::new(RejectCode::BackendRejected, "not a block transaction", None));
                 }
             }
@@ -228,7 +230,7 @@ fn footprint_completeness() {
     b.push(StateOp::RemoveMobEffect { player: PLAYER, effect: None }).expect("effect removal");
     b.push_drop(StateOp::SpawnItemDrop {
         position, velocity: Vec3d { x: 0.0, y: 0.0, z: 0.0 },
-        item: ItemStack::new(ItemId(5), 1), pickup_delay_ticks: 10,
+        item: ItemStack::new(ItemId(5), 1), pickup_delay_ticks: 10, pickup_owner: None,
     }).expect("drop");
     b.pre_event(PreEventSpec { name: "before-drop".into() });
     let planned = b.build();
@@ -270,4 +272,125 @@ fn footprint_completeness() {
     assert!(actual.footprint.contains_chunk(resolved_chunk));
     assert!(actual.dirty_chunks.contains(&resolved_chunk));
     assert_eq!(actual.packet_hints, vec![PublishHint::Entity(entity)]);
+}
+
+#[test]
+fn change_tx_v3_hotbar_cursor_and_drop_timers_footprint_and_preconditions() {
+    use crate::item::InventoryRead;
+    use crate::test_support::{MemoryPlayer, MemoryTxRunner};
+    use crate::types::GameMode;
+
+    let mut runner = MemoryTxRunner::default();
+    let conn = ConnGen(30);
+    assert!(runner.players.insert(PLAYER, MemoryPlayer::new(
+        conn,
+        Vec3d::new(0.0, 64.0, 0.0),
+        Rotation { yaw: 0.0, pitch: 0.0 },
+        GameMode::Survival,
+        false,
+    )).is_none());
+    let original = &runner.players.get(PLAYER).expect("admitted player").inventory;
+    let rev = original.revision();
+    let epoch = original.tool_swap_epoch();
+    let selected = original.held_slot();
+    assert_eq!(selected, SlotIndex(0));
+
+    let position = Vec3d::new(-17.0, 64.0, 1.0);
+    let chunk = BlockPos { x: -17, y: 64, z: 1 }.chunk_pos();
+    let dropped = ItemStack::new(ItemId(5), 2);
+    let mut spawn = PlannedTxBuilder::new(MutationCause::Command);
+    spawn.push(StateOp::SpawnItemDrop {
+        position,
+        velocity: Vec3d::new(0.0, 0.0, 0.0),
+        item: dropped.clone(),
+        pickup_delay_ticks: 32767,
+        pickup_owner: Some(PLAYER),
+    }).expect("valid owned drop");
+    let spawn = spawn.build();
+    assert!(spawn.footprint().contains_chunk(chunk));
+    let CommitOutcome::Applied(receipt) = runner.run(spawn, PreEventDecision::Continue) else {
+        panic!("owned drop must actually spawn");
+    };
+    let entity = runner.entities.drops().next().expect("allocated drop").entity;
+    assert!(receipt.footprint().contains_entity(entity.id));
+    let live = runner.entities.drop(entity).expect("allocated live drop");
+    assert_eq!(live.pickup_owner, Some(PLAYER));
+    assert_eq!(live.pickup_delay_ticks, 32767);
+    assert_eq!(live.age_ticks, 0);
+
+    let cursor = ItemStack::new(ItemId(7), 1);
+    let mut builder = PlannedTxBuilder::new(MutationCause::PlayerAction);
+    builder.resync(ResyncHint::PlayerInventory(PLAYER));
+    builder.require(Precondition::ConnGenIs { player: PLAYER, expected: conn });
+    builder.require(Precondition::ToolEpochIs { player: PLAYER, slot: selected, expected: epoch });
+    builder.require(Precondition::PlayerCursorIs { player: PLAYER, expected: None });
+    builder.require(Precondition::EntityAlive { entity });
+    builder.require(Precondition::DropStackIs { entity, expected: dropped.clone() });
+    builder.push(StateOp::SelectPlayerHotbar { player: PLAYER, slot: 8 }).expect("hotbar");
+    builder.push(StateOp::SetPlayerCursor { player: PLAYER, item: Some(cursor.clone()) }).expect("cursor");
+    builder.push(StateOp::TickDropTimers {
+        entity, age_ticks: -32768, pickup_delay_ticks: 32767,
+    }).expect("exact infinite timer sentinels");
+    let plan = builder.build();
+    assert!(plan.footprint().contains_player(PLAYER));
+    assert!(plan.footprint().contains_entity(entity.id));
+    assert!(plan.operations().iter().all(|op| op.fits_footprint(plan.footprint())));
+    assert!(plan.operations().iter().all(|op| !op.fits_footprint(&Footprint::new())));
+    let CommitOutcome::Applied(receipt) = runner.run(plan, PreEventDecision::Continue) else {
+        panic!("actual hotbar, cursor and timers must commit together");
+    };
+    let live_player = runner.players.get(PLAYER).expect("player");
+    assert_eq!(live_player.inventory.held_slot(), SlotIndex(8));
+    assert_eq!(live_player.inventory.tool_swap_epoch(), epoch + 1);
+    // Hotbar selection and cursor state are independent of slot contents.
+    assert_eq!(live_player.inventory.revision(), rev);
+    assert_eq!(live_player.cursor_item.as_ref(), Some(&cursor));
+    let live = runner.entities.drop(entity).expect("drop");
+    assert_eq!(live.age_ticks, -32768);
+    assert_eq!(live.pickup_delay_ticks, 32767);
+    assert_eq!(live.pickup_owner, Some(PLAYER));
+    let work = receipt.into_post_commit();
+    assert!(work.dirty_chunks.contains(&chunk));
+    assert!(!work.packet_hints.contains(&PublishHint::Entity(entity)),
+        "timer-only updates must not fabricate a visual entity change");
+
+    let mut stale = PlannedTxBuilder::new(MutationCause::PlayerAction);
+    stale.resync(ResyncHint::PlayerInventory(PLAYER));
+    stale.require(Precondition::PlayerCursorIs { player: PLAYER, expected: None });
+    stale.push(StateOp::SelectPlayerHotbar { player: PLAYER, slot: 0 }).expect("valid slot");
+    stale.push(StateOp::SetPlayerCursor { player: PLAYER, item: None }).expect("clear cursor");
+    let result = runner.run(stale.build(), PreEventDecision::Continue);
+    assert!(matches!(result, CommitOutcome::Rejected(ref r) if r.code == RejectCode::StalePrecondition
+        && r.resync == Some(ResyncHint::PlayerInventory(PLAYER))));
+    let current = runner.players.get(PLAYER).expect("player");
+    assert_eq!(current.cursor_item.as_ref(), Some(&cursor));
+    assert_eq!(current.inventory.held_slot(), SlotIndex(8));
+    assert_eq!(current.inventory.revision(), rev);
+
+    // Optional timer updates retain the signed infinite age and pickup owner.
+    let mut restack = PlannedTxBuilder::new(MutationCause::Tick);
+    restack.require(Precondition::EntityAlive { entity });
+    restack.require(Precondition::DropStackIs { entity, expected: dropped.clone() });
+    let mut remainder = dropped;
+    remainder.count = 1;
+    restack.push(StateOp::SetDropStack {
+        entity, item: remainder.clone(), pickup_delay_ticks: Some(0), age_ticks: None,
+    }).expect("valid drop stack update");
+    assert!(matches!(runner.run(restack.build(), PreEventDecision::Continue), CommitOutcome::Applied(_)));
+    let updated = runner.entities.drop(entity).expect("same entity");
+    assert_eq!(updated.item, remainder);
+    assert_eq!(updated.age_ticks, -32768);
+    assert_eq!(updated.pickup_delay_ticks, 0);
+    assert_eq!(updated.pickup_owner, Some(PLAYER));
+
+    let mut invalid = PlannedTxBuilder::new(MutationCause::PlayerAction);
+    assert_eq!(invalid.push(StateOp::SelectPlayerHotbar { player: PLAYER, slot: 9 })
+        .expect_err("out-of-range hotbar").code, RejectCode::InvalidInput);
+    assert_eq!(invalid.push(StateOp::TickDropTimers { entity, age_ticks: -1, pickup_delay_ticks: 0 })
+        .expect_err("invalid age sentinel").code, RejectCode::InvalidInput);
+    assert_eq!(invalid.push(StateOp::TickDropTimers { entity, age_ticks: 1, pickup_delay_ticks: 32768 })
+        .expect_err("invalid pickup delay").code, RejectCode::InvalidInput);
+    let rejected = invalid.build();
+    assert!(rejected.operations().is_empty());
+    assert!(rejected.footprint().is_empty());
 }

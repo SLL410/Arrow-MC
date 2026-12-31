@@ -1,0 +1,312 @@
+use super::{FlowReadView, PostCommitDispatcher, PostEventHook, PostEventReport, PreparedWorldSpatialCommit, WorldSpatialStage};
+use crate::state::entity::EntityStore;
+use crate::state::player::PlayerStore;
+use crate::state::shared::SharedStore;
+use crate::state::world::WorldState;
+use arrow_game::change::{
+    ActualCommitWork, BackendOutcome, CommitMint, CommitReceipt, Precondition, PreconditionVerifier, Reject, RejectCode, ReservationRequest,
+    PreparedTx, Reservations, ResyncHint, StateOp, TransactionBackend,
+};
+use arrow_game::item::InventoryRead;
+use arrow_game::types::{BlockPos, BlockRead, ChunkPos, Vec3d};
+use std::panic::{catch_unwind, AssertUnwindSafe};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GrantState {
+    Reserved,
+    Applied,
+    Indeterminate,
+}
+
+#[derive(Debug)]
+struct Grant {
+    ticket: u64,
+    request: ReservationRequest,
+    state: GrantState,
+}
+
+/// The engine's native transaction gateway. It borrows the sole live owners
+/// for a synchronous pipeline, not an Engine or duplicate state authority.
+pub struct CommitExecutor<'a> {
+    world: &'a mut WorldState,
+    players: &'a mut PlayerStore,
+    entities: &'a mut EntityStore,
+    shared: &'a mut SharedStore,
+    dispatcher: &'a mut PostCommitDispatcher,
+    active: Option<Grant>,
+    applied_neighbors: Option<(u64, usize)>,
+}
+
+impl<'a> CommitExecutor<'a> {
+    pub fn new(
+        world: &'a mut WorldState,
+        players: &'a mut PlayerStore,
+        entities: &'a mut EntityStore,
+        shared: &'a mut SharedStore,
+        dispatcher: &'a mut PostCommitDispatcher,
+    ) -> Self {
+        Self {
+            world,
+            players,
+            entities,
+            shared,
+            dispatcher,
+            active: None,
+            applied_neighbors: None,
+        }
+    }
+
+    pub fn world(&self) -> &WorldState { self.world }
+    pub fn players(&self) -> &PlayerStore { self.players }
+    pub fn entities(&self) -> &EntityStore { self.entities }
+    pub fn shared(&self) -> &SharedStore { self.shared }
+    pub fn read(&self) -> FlowReadView<'_> {
+        FlowReadView { world: self.world, players: self.players, entities: self.entities, shared: self.shared }
+    }
+
+    pub(super) fn queue_resync(&mut self, hint: ResyncHint) {
+        self.dispatcher.queue_resync(hint, self.players);
+    }
+
+    pub(super) fn accept_receipt<H: PostEventHook>(
+        &mut self,
+        receipt: CommitReceipt,
+        hooks: &mut H,
+    ) -> PostEventReport {
+        // Only the just-committed real grant can supply these pre-reserved
+        // slots. A mismatch is explicitly recorded by the dispatcher.
+        let reserved = match self.applied_neighbors.take() {
+            Some((_, count)) => count,
+            None => {
+                self.dispatcher.record_reservation_fault();
+                0
+            }
+        };
+        let view = FlowReadView { world: self.world, players: self.players, entities: self.entities, shared: self.shared };
+        self.dispatcher.accept_receipt(receipt, reserved, hooks, view)
+    }
+
+
+}
+
+impl Drop for CommitExecutor<'_> {
+    fn drop(&mut self) {
+        if let Some(grant) = self.active.take() {
+            match grant.state {
+                GrantState::Reserved => self.dispatcher.release_neighbors(grant.request.neighbor_slots),
+                GrantState::Applied => {
+                    self.dispatcher.isolate(grant.ticket);
+                    self.dispatcher.record_reservation_fault();
+                }
+                GrantState::Indeterminate => {}
+            }
+        }
+        if let Some((ticket, _)) = self.applied_neighbors {
+            // A real receipt is still outstanding; keep its capacity isolated.
+            self.dispatcher.isolate(ticket);
+            self.dispatcher.record_reservation_fault();
+        }
+    }
+}
+
+impl PreconditionVerifier for CommitExecutor<'_> {
+    fn matches(&self, precondition: &Precondition) -> bool {
+        match precondition {
+            Precondition::BlockStateIs { pos, expected } => {
+                self.world.block_state(*pos) == Some(*expected)
+            }
+            Precondition::BlockEntityGenIs { pos, expected } => self
+                .world
+                .chunk(pos.chunk_pos())
+                .and_then(|chunk| chunk.block_entities().get(&pos.local_pos()?))
+                .is_some_and(|data| data.r#gen == *expected),
+            Precondition::InventoryRevIs { player, expected } => self
+                .players
+                .get(*player)
+                .is_some_and(|record| record.inventory().revision() == *expected),
+            Precondition::PlayerCursorIs { player, expected } => self
+                .players
+                .get(*player)
+                .is_some_and(|record| record.cursor_item() == expected.as_ref()),
+            Precondition::ToolEpochIs { player, slot, expected } => self
+                .players
+                .get(*player)
+                .is_some_and(|record| {
+                    record.inventory().held_slot() == *slot
+                        && record.inventory().tool_swap_epoch() == *expected
+                }),
+            Precondition::ConnGenIs { player, expected } => self
+                .players
+                .get(*player)
+                .is_some_and(|record| record.conn_gen() == *expected),
+            Precondition::EntityAlive { entity } => self.entities.is_alive(*entity),
+            Precondition::DropStackIs { entity, expected } => self
+                .entities
+                .get(*entity)
+                .is_some_and(|record| record.stack == *expected),
+            Precondition::MiningSessionIs { player, expected_epoch } => self
+                .players
+                .get(*player)
+                .is_some_and(|record| record.mining_session().epoch == *expected_epoch),
+            Precondition::PlayerAbilitiesAre { player, mode, allow_flight } => self
+                .players
+                .get(*player)
+                .is_some_and(|record| {
+                    record.mode() == *mode && record.allow_flight() == *allow_flight
+                }),
+        }
+    }
+}
+
+fn backend_reject(error: impl std::fmt::Debug) -> Reject {
+    Reject::new(RejectCode::BackendRejected, format!("{error:?}"), None)
+}
+
+fn owner_chunk(pos: Vec3d) -> Result<ChunkPos, Reject> {
+    let (x, z) = (pos.x.floor(), pos.z.floor());
+    if !pos.is_finite() || x < f64::from(i32::MIN) || x > f64::from(i32::MAX)
+        || z < f64::from(i32::MIN) || z > f64::from(i32::MAX) {
+        return Err(Reject::new(RejectCode::InvalidInput, "drop owner chunk out of range", None));
+    }
+    Ok(BlockPos { x: x as i32, y: 0, z: z as i32 }.chunk_pos())
+}
+
+impl TransactionBackend for CommitExecutor<'_> {
+    fn reserve(&mut self, request: ReservationRequest) -> Result<Reservations, Reject> {
+        if self.active.is_some() || self.applied_neighbors.is_some() {
+            return Err(Reject::new(
+                RejectCode::ReservationFailed,
+                "previous grant or receipt still owned by executor",
+                None,
+            ));
+        }
+        self.entities.can_reserve_drops(request.drop_slots).map_err(|error| {
+            Reject::new(RejectCode::ReservationFailed, format!("{error:?}"), None)
+        })?;
+        // The single tick owner is exclusively borrowed from here through
+        // prepared application; no other allocator can spend these entity IDs.
+        let ticket = self.dispatcher.reserve_neighbors(request.neighbor_slots)?;
+        self.active = Some(Grant { ticket, request, state: GrantState::Reserved });
+        Ok(Reservations::new(request, ticket))
+    }
+
+    fn release(&mut self, reservations: Reservations) {
+        if !self.active.as_ref().is_some_and(|grant| {
+            grant.ticket == reservations.ticket() && grant.request == reservations.request()
+        }) {
+            // An unrecognized or forged grant must not release real capacity.
+            return;
+        }
+        let Some(grant) = self.active.take() else {
+            return;
+        };
+        match grant.state {
+            GrantState::Reserved => self.dispatcher.release_neighbors(grant.request.neighbor_slots),
+            GrantState::Applied => {
+                // Ownership passes to the sealed receipt for immediate
+                // transfer into the dispatcher. Never free it prematurely.
+                self.applied_neighbors = Some((grant.ticket, grant.request.neighbor_slots));
+            }
+            GrantState::Indeterminate => {} // Isolated grant remains held for reconciliation.
+        }
+    }
+
+    fn apply(&mut self, tx: &PreparedTx, mint: &CommitMint) -> BackendOutcome {
+        let Some(grant) = self.active.as_mut() else {
+            return BackendOutcome::Rejected(backend_reject("no active reservation"));
+        };
+        if grant.ticket != tx.reservations().ticket() || grant.request != tx.reservations().request()
+            || grant.state != GrantState::Reserved {
+            return BackendOutcome::Rejected(backend_reject("stale or mismatched reservation"));
+        }
+
+        // Every fallible operation below is against an owner's private touched
+        // staging buffer. Dropping any candidate before installation leaves
+        // all live owner values unchanged.
+        let mut world = self.world.stage_tick();
+        let mut players = self.players.stage();
+        let mut entities = self.entities.stage();
+        let mut actual = ActualCommitWork::default();
+
+        let stage_result = (|| -> Result<_, Reject> {
+            for op in tx.operations() {
+                match op {
+                    StateOp::SetBlock { pos, state } => {
+                        WorldSpatialStage::set_block(&mut world, *pos, *state).map_err(backend_reject)?;
+                    }
+                    StateOp::SpawnItemDrop { position, velocity, item, pickup_delay_ticks, pickup_owner } => {
+                        let chunk = owner_chunk(*position)?;
+                        let delay = u16::try_from(*pickup_delay_ticks).map_err(backend_reject)?;
+                        let key = entities.spawn_drop(*position, *velocity, item.clone(), delay, *pickup_owner)
+                            .map_err(backend_reject)?;
+                        actual.record_entity_change(key, chunk);
+                    }
+                    StateOp::DespawnEntity { entity } => {
+                        let removed = entities.despawn(*entity).map_err(backend_reject)?;
+                        actual.record_entity_change(*entity, owner_chunk(removed.pos)?);
+                    }
+                    StateOp::SetDropStack { entity, item, pickup_delay_ticks, age_ticks } => {
+                        let record = entities.get(*entity).ok_or_else(|| backend_reject("missing drop"))?;
+                        let chunk = owner_chunk(record.pos)?;
+                        if entities.set_drop_stack(*entity, item.clone(), *pickup_delay_ticks, *age_ticks)
+                            .map_err(backend_reject)? {
+                            actual.record_entity_change(*entity, chunk);
+                        }
+                    }
+                    StateOp::TickDropTimers { entity, age_ticks, pickup_delay_ticks } => {
+                        let record = entities.get(*entity).ok_or_else(|| backend_reject("missing drop"))?;
+                        let chunk = owner_chunk(record.pos)?;
+                        if entities.tick_drop_timers(*entity, *age_ticks, *pickup_delay_ticks)
+                            .map_err(backend_reject)? {
+                            // Timer-only changes are durable, not visual entity updates.
+                            actual.footprint.record_entity(entity.id);
+                            actual.footprint.record_chunk(chunk);
+                            actual.dirty_chunks.insert(chunk);
+                        }
+                    }
+                    StateOp::SetPlayerSlot { .. } | StateOp::DamagePlayerHeldTool { .. }
+                    | StateOp::SelectPlayerHotbar { .. } | StateOp::SetPlayerCursor { .. }
+                    | StateOp::GivePlayerItem { .. } | StateOp::ClearPlayerInventory { .. }
+                    | StateOp::SetPlayerPosition { .. } | StateOp::SetPlayerGameMode { .. }
+                    | StateOp::SetPlayerFlight { .. } | StateOp::ApplyMobEffect { .. }
+                    | StateOp::RemoveMobEffect { .. } | StateOp::BeginMining { .. }
+                    | StateOp::UpdateMiningProgress { .. } | StateOp::ClearMining { .. } => {
+                        players.apply(op, tx.cause()).map_err(backend_reject)?;
+                    }
+                }
+            }
+            for edit in players.spatial_changes().into_iter().chain(entities.spatial_changes()) {
+                WorldSpatialStage::stage_spatial_change(&mut world, edit).map_err(backend_reject)?;
+            }
+            WorldSpatialStage::prepare(world).map_err(backend_reject)
+        })();
+        let prepared_world = match stage_result {
+            Ok(prepared) => prepared,
+            Err(reject) => return BackendOutcome::Rejected(reject),
+        };
+        let owners_changed = players.has_changes() || entities.has_changes();
+        // All normal errors have already been resolved. Only the move-only
+        // prepared owner stages and actual mint may install the changes.
+        // An unexpected owner panic during installation is NOT retryable.
+        let installed = catch_unwind(AssertUnwindSafe(|| {
+            let world_change = PreparedWorldSpatialCommit::commit(prepared_world, mint);
+            players.commit(mint);
+            entities.commit(mint);
+            world_change
+        }));
+        let world_change = match installed {
+            Ok(change) => change,
+            Err(_) => {
+                grant.state = GrantState::Indeterminate;
+                self.dispatcher.isolate_transaction(grant.ticket, tx);
+                return BackendOutcome::Indeterminate(grant.ticket);
+            }
+        };
+        if owners_changed || world_change.blocks_changed != 0 || world_change.block_entities_changed != 0 {
+            grant.state = GrantState::Applied;
+            BackendOutcome::Applied(actual)
+        } else {
+            BackendOutcome::Unchanged
+        }
+    }
+}

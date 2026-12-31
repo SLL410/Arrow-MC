@@ -1,6 +1,6 @@
 //! Startup preparation before any connection can be admitted.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -130,7 +130,7 @@ pub(super) async fn prepare_startup_world(
         // only those entries, preserving every other durable overlay.
         let before = record.blocks.len();
         record.blocks.retain(|local, state| {
-            let supported = arrow_world::mutable::block_entity_type_for_state(state.0).is_none();
+            let supported = !official.block_requires_block_entity(*state);
             if !supported {
                 tracing::warn!(chunk = ?record.chunk, ?local, ?state, "quarantined unsupported N2 persisted block entity state");
             }
@@ -282,7 +282,8 @@ impl InitialChunkFrames {
         }
         // The same single bounded pool serves boot and subsequent ticks;
         // nested Rayon work inside the real baker stays within that pool.
-        let results = queue.pool.install(move || bake_jobs(jobs, &biome_registry, compression));
+        let block_entity_states = Arc::clone(&queue.block_entity_states);
+        let results = queue.pool.install(move || bake_jobs(jobs, &biome_registry, compression, &block_entity_states));
         let mut completion = WorldWireCompletion::default();
         let mut failure = None;
         for (job, result) in results {
@@ -305,12 +306,6 @@ impl InitialChunkFrames {
         (world.light_stamp(pos) == Some(cached.stamp)).then_some(&cached.frame)
     }
 
-    pub(super) fn current_positions<'a>(
-        &'a self, world: &'a WorldState, compression: Option<usize>,
-    ) -> impl Iterator<Item = ChunkPos> + 'a {
-        self.frames.keys().copied().filter(move |&pos|
-            self.frame_if_current(world, pos, compression).is_some())
-    }
 }
 
 /// All resources which must be prepared before binding a listener. This
@@ -345,7 +340,7 @@ pub(super) async fn prepare_runtime(config: EngineConfig) -> Result<PreparedRunt
         .map_err(|error| StartupError::FeatureData(format!("{error:?}")))?;
     let listener_config = listener_config(&config);
     let inbox_config = inbox_config(&config);
-    let world_bakes = WorldWireQueue::new()?;
+    let world_bakes = WorldWireQueue::new(&official)?;
     let mut persist = PersistHandle::start(&config.world_path, config.runtime.persist_cap)?;
     let deadline = Duration::from_millis(config.runtime.stop_timeout_ms);
     let mut restored = match prepare_startup_world(&config, &official, &mut persist).await {
@@ -454,15 +449,30 @@ pub(super) struct WorldWireCompletion {
 /// actual Lighting ticket and immutable COW neighborhood snapshots.
 pub(super) struct WorldWireQueue {
     pool: ThreadPool,
+    block_entity_states: Arc<BTreeSet<u32>>,
     pending: Option<oneshot::Receiver<BakeCompletion>>,
 }
 
 impl WorldWireQueue {
-    fn new() -> Result<Self, StartupError> {
+    fn new(official: &OfficialData) -> Result<Self, StartupError> {
+        // One immutable projection of the verified OfficialData owner for
+        // all startup/background wire jobs; no per-job registry scans.
+        let count = u32::try_from(official.state_count())
+            .map_err(|_| StartupError::ChunkWire("official block state count exceeds u32".into()))?;
+        let mut block_entity_states = BTreeSet::new();
+        for id in 0..count {
+            let state = BlockStateId(id);
+            if official.block_id(state).is_none() {
+                return Err(StartupError::ChunkWire(format!("missing official block state ID {id}")));
+            }
+            if official.block_requires_block_entity(state) {
+                block_entity_states.insert(id);
+            }
+        }
         let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(4);
         let pool = ThreadPoolBuilder::new().num_threads(threads).build()
             .map_err(|error| StartupError::ChunkWire(format!("bounded chunk worker pool: {error}")))?;
-        Ok(Self { pool, pending: None })
+        Ok(Self { pool, block_entity_states: Arc::new(block_entity_states), pending: None })
     }
 
     pub(super) fn pending(&self) -> bool { self.pending.is_some() }
@@ -499,8 +509,9 @@ impl WorldWireQueue {
         }
         if jobs.is_empty() { return Ok(()); }
         let (send, receive) = oneshot::channel();
+        let block_entity_states = Arc::clone(&self.block_entity_states);
         self.pool.spawn(move || {
-            let results = bake_jobs(jobs, &biome_registry, compression);
+            let results = bake_jobs(jobs, &biome_registry, compression, &block_entity_states);
             let _ = send.send(BakeCompletion { results });
         });
         self.pending = Some(receive);
@@ -536,9 +547,10 @@ impl WorldWireQueue {
 
 fn bake_jobs(
     jobs: Vec<BackgroundJob>, biome_registry: &BTreeMap<String,i32>, compression: Option<usize>,
+    block_entity_states: &BTreeSet<u32>,
 ) -> Vec<(BackgroundJob, BakeResult)> {
     jobs.into_iter().map(|job| {
-        let result = bake_job(&job, biome_registry, compression);
+        let result = bake_job(&job, biome_registry, compression, block_entity_states);
         (job, result)
     }).collect()
 }
@@ -587,6 +599,7 @@ fn adopt_bake(
 
 fn bake_job(
     job: &BackgroundJob, biome_registry: &BTreeMap<String,i32>, compression: Option<usize>,
+    block_entity_states: &BTreeSet<u32>,
 ) -> BakeResult {
     let target = job.ticket().chunk();
     let stamp = job.ticket().light_stamp().ok_or_else(||
@@ -608,7 +621,7 @@ fn bake_job(
     // R369: real cross-border bake on actual loaded neighborhood, encode
     // only the dirty target, not all supplied neighbors.
     let frame = EncodedPacket(encode_world_chunk_with_lighting(
-        &input, (target.x, target.z), biome_registry, compression,
+        &input, (target.x, target.z), biome_registry, compression, block_entity_states,
     ).map_err(BakeFailure::Encode)?);
     let light = extract_inner_light(&frame, target, compression)
         .map_err(|error| BakeFailure::Invariant(StartupError::ChunkWire(error.to_string())))?;

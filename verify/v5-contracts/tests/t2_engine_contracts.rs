@@ -47,6 +47,7 @@ const DROP_POS: Vec3d = Vec3d { x: 1.5, y: 64.0, z: 1.5 };
 const ROTATION: Rotation = Rotation { yaw: 25.0, pitch: -10.0 };
 
 struct EngineFixture {
+    official: OfficialData,
     world: WorldState,
     players: PlayerStore,
     entities: EntityStore,
@@ -72,15 +73,16 @@ impl EngineFixture {
         ).unwrap();
         players.admit(PLAYER, player, world.spatial_mut()).unwrap();
         Self {
+            official: seal_official(),
             world, players, entities, shared: SharedStore::new(),
             dispatcher: PostCommitDispatcher::new(32),
         }
     }
 
     fn executor(&mut self) -> CommitExecutor<'_> {
-        CommitExecutor::new(
+        CommitExecutor::new_with_official(
             &mut self.world, &mut self.players, &mut self.entities,
-            &mut self.shared, &mut self.dispatcher,
+            &mut self.shared, &mut self.dispatcher, &self.official,
         )
     }
 
@@ -631,7 +633,7 @@ fn seal_rejected_command(fixture: &mut EngineFixture, official: &OfficialData, c
 fn t2_p0a_unsupported_block_entity_setblock_rejected_at_command_and_commit() {
     let official = seal_official();
     let chest = official.block_state_by_name("minecraft:chest").unwrap();
-    assert!(arrow_world::mutable::block_entity_type_for_state(chest.0).is_some());
+    assert!(official.block_requires_block_entity(chest));
     let mut fixture = EngineFixture::new();
     fixture.shared = SharedStore::with_config(BTreeMap::new(), [PLAYER]);
     let before = fixture.snapshot();

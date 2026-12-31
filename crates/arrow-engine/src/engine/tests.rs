@@ -241,8 +241,8 @@ impl Wire {
 
 fn apply(engine: &mut ArrowEngine, plan: Result<PlannedTx, Reject>) -> FlowOutcome {
     let mut hooks = EventFreeHooks::default();
-    let mut executor = CommitExecutor::new(&mut engine.state.world, &mut engine.state.players,
-        &mut engine.state.entities, &mut engine.state.shared, &mut engine.post_commit);
+    let mut executor = CommitExecutor::new_with_official(&mut engine.state.world, &mut engine.state.players,
+        &mut engine.state.entities, &mut engine.state.shared, &mut engine.post_commit, &engine.official);
     let outcome = FlowRunner::run(&mut executor, plan, &mut hooks);
     assert!(hooks.into_fault().is_none());
     outcome

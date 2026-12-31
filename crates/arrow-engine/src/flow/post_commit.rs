@@ -1,6 +1,7 @@
 use super::FlowReadView;
 use crate::state::player::PlayerStore;
 use arrow_game::change::{CommitReceipt, PostEventSpec, Precondition, PreparedTx, PublishHint, Reject, RejectCode, ResyncHint, StateOp};
+use arrow_game::neighbor::{NeighborEnqueueError, NeighborKind, NeighborPumpConfig, NeighborQueue, NeighborUpdate};
 use arrow_game::types::{BlockPos, ChunkPos, ConnGen, EntityKey, Footprint, PlayerId};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -54,6 +55,9 @@ pub enum PublicationOrigin {
 /// authoritative state, never a cached packet from an earlier commit.
 pub trait PostCommitSink {
     fn neighbor(&mut self, pos: BlockPos) -> NeighborDelivery;
+    fn neighbor_update(&mut self, update: NeighborUpdate) -> NeighborDelivery {
+        self.neighbor(update.target)
+    }
     fn mark_chunk_dirty(&mut self, chunk: ChunkPos) -> bool;
     fn mark_player_dirty(&mut self, player: PlayerId) -> bool;
     fn publish_current(
@@ -68,6 +72,7 @@ pub trait PostCommitSink {
 pub struct DispatchReport {
     pub accepted_neighbors: usize,
     pub discarded_neighbors: usize,
+    pub depth_capped_neighbors: usize,
     pub uncertain_neighbors: Vec<BlockPos>,
     pub accepted_dirty_chunks: usize,
     pub accepted_dirty_players: usize,
@@ -99,7 +104,10 @@ pub(super) struct OwnerDirtyScope {
 pub struct PostCommitDispatcher {
     neighbor_capacity: usize,
     reserved_neighbors: usize,
-    neighbors: VecDeque<BlockPos>,
+    neighbors: VecDeque<NeighborUpdate>,
+    neighbor_config: NeighborPumpConfig,
+    carried_over_neighbors: usize,
+    depth_capped_neighbors: u64,
     dirty_chunks: BTreeSet<ChunkPos>,
     dirty_players: BTreeSet<PlayerId>,
     packet_hints: BTreeMap<(PublicationOrigin, PublishHint), Option<ConnGen>>,
@@ -117,6 +125,12 @@ impl PostCommitDispatcher {
             neighbor_capacity,
             reserved_neighbors: 0,
             neighbors: VecDeque::new(),
+            neighbor_config: NeighborPumpConfig {
+                max_queue_capacity: neighbor_capacity,
+                ..NeighborPumpConfig::default()
+            },
+            carried_over_neighbors: 0,
+            depth_capped_neighbors: 0,
             dirty_chunks: BTreeSet::new(),
             dirty_players: BTreeSet::new(),
             packet_hints: BTreeMap::new(),
@@ -131,6 +145,31 @@ impl PostCommitDispatcher {
 
     pub fn pending_neighbors(&self) -> usize {
         self.neighbors.len()
+    }
+
+    /// Remaining work after the last pump, not a cumulative retry count.
+    pub fn carried_over_neighbors(&self) -> usize {
+        self.carried_over_neighbors
+    }
+
+    pub fn depth_capped_neighbors(&self) -> u64 {
+        self.depth_capped_neighbors
+    }
+
+    pub fn enqueue_neighbor_update(&mut self, update: NeighborUpdate) -> Result<(), NeighborEnqueueError> {
+        self.enqueue_neighbor_updates(&[update])
+    }
+
+    /// Atomic explicit admission. A full or capped cascade batch is refused
+    /// without appending any subset or consuming already-reserved slots.
+    pub fn enqueue_neighbor_updates(&mut self, updates: &[NeighborUpdate]) -> Result<(), NeighborEnqueueError> {
+        if self.reservation_faults != 0 || self.unknown_isolation() {
+            return Err(NeighborEnqueueError::ReservationFault);
+        }
+        NeighborQueue::enqueue_bounded(
+            &mut self.neighbors, self.reserved_neighbors, &self.neighbor_config,
+            updates, &mut self.depth_capped_neighbors,
+        )
     }
 
     pub fn pending_dirty_chunks(&self) -> usize {
@@ -343,7 +382,11 @@ impl PostCommitDispatcher {
             self.reservation_faults = self.reservation_faults.saturating_add(1);
         }
         self.release_neighbors(reserved_neighbors);
-        self.neighbors.extend(work.neighbor_updates);
+        // Legacy receipt entries are source work (one per changed block),
+        // not pre-expanded callbacks. Preserve the grant's exact job count.
+        self.neighbors.extend(work.neighbor_updates.into_iter().map(|pos| NeighborUpdate {
+            source: pos, target: pos, kind: NeighborKind::BlockChanged, depth: 0,
+        }));
         self.dirty_chunks.extend(work.dirty_chunks);
         self.dirty_players.extend(work.dirty_players);
         for hint in work.packet_hints {
@@ -364,31 +407,57 @@ impl PostCommitDispatcher {
         sink: &mut impl PostCommitSink,
         neighbor_budget: usize,
     ) -> DispatchReport {
+        self.dispatch_with_config(sink, &NeighborPumpConfig {
+            max_updates_per_tick: neighbor_budget,
+            max_queue_capacity: self.neighbor_capacity,
+            ..NeighborPumpConfig::default()
+        })
+    }
+
+    pub fn dispatch_with_config(
+        &mut self,
+        sink: &mut impl PostCommitSink,
+        config: &NeighborPumpConfig,
+    ) -> DispatchReport {
+        // The caller's cap governs later explicit admissions; the constructor
+        // remains the upper bound for the actual commit reservation owner.
+        self.neighbor_config = NeighborPumpConfig {
+            max_queue_capacity: config.max_queue_capacity.min(self.neighbor_capacity),
+            ..*config
+        };
         let mut report = DispatchReport::default();
-        for _ in 0..neighbor_budget {
-            let Some(pos) = self.neighbors.front().copied() else {
+        for _ in 0..config.max_updates_per_tick {
+            let Some(update) = self.neighbors.front().copied() else {
                 break;
             };
-            match sink.neighbor(pos) {
+            if update.depth > config.max_depth {
+                let consumed = self.neighbors.pop_front().expect("front was observed");
+                debug_assert_eq!(consumed, update);
+                self.depth_capped_neighbors = self.depth_capped_neighbors.saturating_add(1);
+                report.depth_capped_neighbors += 1;
+                continue;
+            }
+            match sink.neighbor_update(update) {
                 NeighborDelivery::Accepted => {
                     let consumed = self.neighbors.pop_front().expect("front was observed");
-                    debug_assert_eq!(consumed, pos);
+                    debug_assert_eq!(consumed, update);
                     report.accepted_neighbors += 1;
                 }
                 NeighborDelivery::DiscardedNoRule => {
                     let consumed = self.neighbors.pop_front().expect("front was observed");
-                    debug_assert_eq!(consumed, pos);
+                    debug_assert_eq!(consumed, update);
                     report.discarded_neighbors += 1;
                 }
                 NeighborDelivery::NotInvoked => break,
                 NeighborDelivery::Indeterminate => {
                     let consumed = self.neighbors.pop_front().expect("front was observed");
-                    debug_assert_eq!(consumed, pos);
+                    debug_assert_eq!(consumed, update);
                     self.uncertain_neighbors = self.uncertain_neighbors.saturating_add(1);
-                    report.uncertain_neighbors.push(pos);
+                    report.uncertain_neighbors.push(update.target);
                 }
             }
         }
+        self.carried_over_neighbors = self.neighbors.len();
         let unknown = self.unknown_isolation();
         let isolated = &self.isolated_plans;
         self.dirty_chunks.retain(|chunk| {

@@ -40,7 +40,7 @@ impl PostEventHook for NoDeclaredEvents {
     }
 }
 
-fn edit_one_section(world: &mut WorldState, states: &[BlockStateId]) {
+fn edit_one_section(world: &mut WorldState, states: &[BlockStateId], official: &OfficialData) {
     let mut players = PlayerStore::new();
     let mut entities = EntityStore::new(EntityId(1));
     let mut shared = SharedStore::new();
@@ -58,7 +58,7 @@ fn edit_one_section(world: &mut WorldState, states: &[BlockStateId]) {
         plan.push(StateOp::SetBlock { pos, state }).expect("valid block operation");
     }
     world.begin_tick();
-    let mut executor = CommitExecutor::new(world, &mut players, &mut entities, &mut shared, &mut dispatcher);
+    let mut executor = CommitExecutor::new_with_official(world, &mut players, &mut entities, &mut shared, &mut dispatcher, official);
     let FlowOutcome::Applied(applied) = FlowRunner::run(&mut executor, Ok(plan.build()), &mut NoDeclaredEvents)
         else { panic!("actual owner must commit all section edits") };
     assert_eq!(applied.footprint().blocks().len(), states.len());
@@ -111,12 +111,12 @@ fn t2_chunk_compaction_shared_air_and_palette_threshold() {
     let states: Vec<_> = (0..u32::try_from(official.state_count()).unwrap())
         .map(BlockStateId)
         .filter(|id| *id != air && official.block_state_properties(*id).is_some()
-            && arrow_world::mutable::block_entity_type_for_state(id.0).is_none())
+            && !official.block_requires_block_entity(*id))
         .take(755).collect();
     assert_eq!(states.len(), 755);
 
     // Air + 255 unique states is exactly the local-palette boundary.
-    edit_one_section(&mut world, &states[..255]);
+    edit_one_section(&mut world, &states[..255], &official);
     let palette = world.chunk(center).unwrap().section(0).unwrap();
     assert_eq!(palette.is_uniform(), None);
     assert_eq!(palette.palette_len(), 256);
@@ -134,7 +134,7 @@ fn t2_chunk_compaction_shared_air_and_palette_threshold() {
         BackgroundRequest::Started(job) => job,
         other => panic!("expected retained palette snapshot: {other:?}"),
     };
-    edit_one_section(&mut world, &states[255..]);
+    edit_one_section(&mut world, &states[255..], &official);
     let chunk = world.chunk(center).unwrap();
     let direct = chunk.section(0).unwrap();
     assert_eq!(direct.is_uniform(), None);

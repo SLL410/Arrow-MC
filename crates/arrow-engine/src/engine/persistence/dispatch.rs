@@ -16,15 +16,16 @@ impl PendingCommand {
     /// The existing PersistHandle returns the exact rejected command on Full
     /// or Closed, so this conversion restores that ownership without cloning.
     /// Final intent belongs only to SavePlayer at this wire boundary.
-    pub(super) fn from_wire(command: PersistCommand, final_save: Option<FinalSaveIntent>, attempts: u8) -> Self {
+    pub(super) fn from_wire(command: PersistCommand, final_save: Option<FinalSaveIntent>, attempts: u8) -> Result<Self, Box<PersistCommand>> {
         match command {
-            PersistCommand::Load(key) => Self::Load(LoadCommand(key)),
-            PersistCommand::SavePlayer(record) => Self::Save(PendingSave {
+            PersistCommand::Load(key) => Ok(Self::Load(LoadCommand(key))),
+            PersistCommand::SavePlayer(record) => Ok(Self::Save(PendingSave {
                 command: SaveCommand::Player { record, final_save }, attempts,
-            }),
-            PersistCommand::SaveWorld { world, delta } => Self::Save(PendingSave {
+            })),
+            PersistCommand::SaveWorld { world, delta } => Ok(Self::Save(PendingSave {
                 command: SaveCommand::World { world, delta }, attempts,
-            }),
+            })),
+            unsupported @ (PersistCommand::SaveCoupled { .. } | PersistCommand::CompactRegionWal { .. }) => Err(Box::new(unsupported)),
         }
     }
 
@@ -45,15 +46,20 @@ impl SaveCommand {
     /// Only failed saves become retry owners; load failures are still routed
     /// to the connection owner. A retry retains the exact worker snapshot,
     /// but does not recreate a final acceptance intent.
-    fn clone_failed(command: &PersistCommand) -> Option<Self> {
+    fn clone_failed(command: &PersistCommand) -> Result<Option<Self>, PersistQueueError> {
         match command {
-            PersistCommand::Load(_) => None,
+            PersistCommand::Load(_) => Ok(None),
             PersistCommand::SavePlayer(record) =>
-                Some(Self::Player { record: record.clone(), final_save: None }),
+                Ok(Some(Self::Player { record: record.clone(), final_save: None })),
             PersistCommand::SaveWorld { world, delta } =>
-                Some(Self::World { world: world.clone(), delta: delta.clone() }),
+                Ok(Some(Self::World { world: world.clone(), delta: delta.clone() })),
+            PersistCommand::SaveCoupled { .. } | PersistCommand::CompactRegionWal { .. } => Err(unsupported_persistence()),
         }
     }
+}
+
+fn unsupported_persistence() -> PersistQueueError {
+    PersistError::InvalidRecord("new WAL command/event outside existing engine persistence queue".into()).into()
 }
 
 impl PersistenceQueue {
@@ -124,11 +130,12 @@ impl PersistenceQueue {
             PersistEvent::Saved { key, generation } | PersistEvent::Stale { key, generation, .. } =>
                 (key.clone(), *generation, None),
             PersistEvent::Failed { command, error } => {
-                let Some(save) = SaveCommand::clone_failed(command) else { return Ok(false); };
+                let Some(save) = SaveCommand::clone_failed(command)? else { return Ok(false); };
                 let (key, generation) = save.info();
                 (key, generation, Some((save, error)))
             }
             PersistEvent::Loaded { .. } => return Ok(false),
+            PersistEvent::CoupledSaved { .. } | PersistEvent::RegionWalCompacted { .. } => return Err(unsupported_persistence()),
         };
         let (expected, attempts) = self.in_flight.remove(&key)
             .ok_or(PersistQueueError::FinalSaveFenceMismatch)?;
@@ -207,11 +214,11 @@ impl PersistenceQueue {
                     }
                 }
                 Err(SubmitError::Full(command)) => {
-                    self.pending.push_front(PendingCommand::from_wire(*command, final_save, attempts));
+                    self.pending.push_front(PendingCommand::from_wire(*command, final_save, attempts).map_err(|_| unsupported_persistence())?);
                     break;
                 }
                 Err(SubmitError::Closed(command)) => {
-                    self.pending.push_front(PendingCommand::from_wire(*command, final_save, attempts));
+                    self.pending.push_front(PendingCommand::from_wire(*command, final_save, attempts).map_err(|_| unsupported_persistence())?);
                     return Err(PersistQueueError::Closed);
                 }
             }

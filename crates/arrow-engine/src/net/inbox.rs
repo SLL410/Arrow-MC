@@ -89,6 +89,12 @@ pub struct InboxScheduler {
     inboxes: BTreeMap<ConnId, ConnectionInbox>,
     // Start strictly after this ID; missing/disconnected cursor IDs are valid.
     cursor: Option<ConnId>,
+    // Sorted IDs are maintained only on register/remove. The next starting
+    // index is derived from the cursor, including when its ID has departed.
+    ids: Vec<ConnId>,
+    next_start: usize,
+    waits: Vec<u64>,
+    queued_packets: usize,
     metrics: InboxMetrics,
 }
 
@@ -96,7 +102,17 @@ impl InboxScheduler {
     pub fn new(config: InboxConfig) -> Self {
         assert!(config.capacity_per_connection > 0 && config.max_per_conn_per_tick > 0 && config.max_global_per_tick > 0,
             "network inbox budgets must be positive");
-        Self { config, inboxes: BTreeMap::new(), cursor: None, metrics: InboxMetrics::default() }
+        Self {
+            config, inboxes: BTreeMap::new(), cursor: None, ids: Vec::new(),
+            next_start: 0, waits: Vec::new(), queued_packets: 0, metrics: InboxMetrics::default(),
+        }
+    }
+
+    // Lifecycle changes may insert before the cursor or remove its ID.
+    // Keep the original strict successor + wrap rule in either case.
+    fn refresh_start(&mut self) {
+        self.next_start = self.cursor.map_or(0, |cursor| self.ids.partition_point(|&id| id <= cursor));
+        if self.next_start == self.ids.len() { self.next_start = 0; }
     }
 
     /// Registers an empty inbox, without replacing one containing packets.
@@ -105,6 +121,9 @@ impl InboxScheduler {
         match self.inboxes.entry(id) {
             Entry::Vacant(entry) => {
                 entry.insert(ConnectionInbox::new(self.config.capacity_per_connection));
+                let index = self.ids.partition_point(|&existing| existing < id);
+                self.ids.insert(index, id);
+                self.refresh_start();
                 true
             }
             Entry::Occupied(_) => false,
@@ -113,7 +132,12 @@ impl InboxScheduler {
 
     /// Hands pending input back to the owner for explicit disposition on disconnect.
     pub fn remove(&mut self, id: ConnId) -> Option<ConnectionInbox> {
-        self.inboxes.remove(&id)
+        let inbox = self.inboxes.remove(&id)?;
+        self.queued_packets -= inbox.len();
+        let index = self.ids.binary_search(&id).expect("id from inbox map");
+        self.ids.remove(index);
+        self.refresh_start();
+        Some(inbox)
     }
 
     pub fn remaining_capacity(&self, id: ConnId) -> Option<usize> {
@@ -130,7 +154,10 @@ impl InboxScheduler {
             return Err(EnqueueFailure::UnknownConnection(packet));
         };
         match inbox.try_push(packet) {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                self.queued_packets += 1;
+                Ok(())
+            }
             Err(packet) => {
                 match action {
                     OverloadAction::DeferToNextTick => self.metrics.deferred_count += 1,
@@ -145,19 +172,21 @@ impl InboxScheduler {
     /// Returns actual packets to the tick dispatcher in deterministic execution
     /// order. Each connection's FIFO is preserved across successive ticks.
     pub fn drain_tick(&mut self, tick: u64) -> Vec<(ConnId, InboundPacket)> {
-        let mut ids: Vec<_> = self.inboxes.keys().copied().collect();
-        if let Some(cursor) = self.cursor {
-            let start = ids.partition_point(|id| *id <= cursor);
-            if start < ids.len() {
-                ids.rotate_left(start);
-            }
+        self.waits.clear();
+        let start = self.next_start;
+        if self.queued_packets == 0 {
+            // Exactly the full traversal's cursor advance, even when no
+            // packets are visited; lifetime max and deferred count stay put.
+            self.cursor = self.ids.get(start).copied();
+            self.next_start = if start + 1 < self.ids.len() { start + 1 } else { 0 };
+            self.metrics.p99_wait_ticks = 0;
+            return Vec::new();
         }
         let mut drained = Vec::new();
-        let mut waits = Vec::new();
-        let first = ids.first().copied();
+        let first = self.ids.get(start).copied();
         let mut last = None;
         let mut visited = 0;
-        for id in ids.iter().copied() {
+        for id in self.ids[start..].iter().chain(&self.ids[..start]).copied() {
             if drained.len() >= self.config.max_global_per_tick {
                 break;
             }
@@ -169,25 +198,29 @@ impl InboxScheduler {
                 let Some(packet) = inbox.pop() else { break };
                 let wait = tick.saturating_sub(packet.arrival_tick);
                 self.metrics.max_wait_ticks = self.metrics.max_wait_ticks.max(wait);
-                waits.push(wait);
+                self.waits.push(wait);
+                self.queued_packets -= 1;
                 drained.push((id, packet));
             }
         }
         // A full traversal advances the next starting point by one. A truncated
         // traversal advances past the last considered connection.
-        self.cursor = if visited == ids.len() { first } else { last.or(self.cursor) };
-        self.metrics.deferred_count += self.inboxes.values().map(|inbox| inbox.len() as u64).sum::<u64>();
+        self.cursor = if visited == self.ids.len() { first } else { last.or(self.cursor) };
+        self.next_start = (start + if visited == self.ids.len() { 1 } else { visited }) % self.ids.len();
+        self.metrics.deferred_count += self.queued_packets as u64;
         // Also measure the age of the oldest outstanding packet in every FIFO.
-        for inbox in self.inboxes.values() {
-            if let Some(oldest) = inbox.packets.front() {
-                self.metrics.max_wait_ticks = self.metrics.max_wait_ticks.max(tick.saturating_sub(oldest.arrival_tick));
+        if self.queued_packets != 0 {
+            for inbox in self.inboxes.values() {
+                if let Some(oldest) = inbox.packets.front() {
+                    self.metrics.max_wait_ticks = self.metrics.max_wait_ticks.max(tick.saturating_sub(oldest.arrival_tick));
+                }
             }
         }
-        waits.sort_unstable();
-        self.metrics.p99_wait_ticks = if waits.is_empty() {
+        self.waits.sort_unstable();
+        self.metrics.p99_wait_ticks = if self.waits.is_empty() {
             0
         } else {
-            waits[(waits.len() * 99).div_ceil(100) - 1]
+            self.waits[(self.waits.len() * 99).div_ceil(100) - 1]
         };
         drained
     }

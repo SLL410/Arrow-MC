@@ -78,12 +78,13 @@ pub(super) struct PacketOwners<'a> {
 
 impl PacketOwners<'_> {
     pub(super) fn executor(&mut self) -> CommitExecutor<'_> {
-        CommitExecutor::new(
+        CommitExecutor::new_with_official(
             &mut self.state.world,
             &mut self.state.players,
             &mut self.state.entities,
             &mut self.state.shared,
             self.dispatcher,
+            self.official,
         )
     }
 }

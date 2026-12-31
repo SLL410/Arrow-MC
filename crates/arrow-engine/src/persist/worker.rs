@@ -1,21 +1,21 @@
 //! Single background writer; tick-side handles only exchange owned snapshots.
 
 use std::{
-    collections::{BTreeMap, btree_map::Entry},
-    fs::{self, File, OpenOptions},
+    collections::{BTreeMap, BTreeSet, btree_map::Entry},
     num::NonZeroU64,
-    path::{Path, PathBuf},
+    path::PathBuf,
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
 
 use arrow_game::types::{ChunkPos, SaveGen};
+use arrow_world::arw::wal::{RegionCoord, WalError};
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TryRecvError, TrySendError, bounded, never, select};
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use thiserror::Error;
 use uuid::Uuid;
 
-use super::format::{ChunkDeltaRecord, DropSaveRecord, PERSIST_SCHEMA_VERSION, PlayerSaveRecord, WorldDeltaRecord, WorldStorageKey};
+use super::arw_wal::{PersistWalConfig, WalJournal};
+use super::format::{ChunkDeltaRecord, CoupledSaveOp, DropSaveRecord, PlayerSaveRecord, WorldDeltaRecord, WorldStorageKey, allocate_world_incarnation, list_primary_chunk_deltas, read_record, write_json};
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum PersistKey {
@@ -24,33 +24,19 @@ pub enum PersistKey {
     Drops { world: WorldStorageKey },
 }
 
-impl PersistKey {
-    fn path(&self, root: &Path) -> PathBuf {
-        match self {
-            Self::Player(uuid) => root.join("players").join(format!("{uuid}.json")),
-            Self::Chunk { world, chunk } => root
-                .join("worlds")
-                .join(world.directory_name())
-                .join("chunks")
-                .join(format!("{}_{}.json", chunk.x, chunk.z)),
-            Self::Drops { world } => root
-                .join("worlds")
-                .join(world.directory_name())
-                .join("drops.json"),
-        }
-    }
-}
 
 #[derive(Debug)]
 pub enum PersistCommand {
     SavePlayer(PlayerSaveRecord),
     SaveWorld { world: WorldStorageKey, delta: WorldDeltaRecord },
     Load(PersistKey),
+    SaveCoupled { tx_id: u64, ops: Vec<CoupledSaveOp> },
+    CompactRegionWal { world: WorldStorageKey, region: RegionCoord },
 }
 
 impl PersistCommand {
     fn is_save(&self) -> bool {
-        !matches!(self, Self::Load(_))
+        !matches!(self, Self::Load(_) | Self::CompactRegionWal { .. })
     }
 
     fn save_info(&self) -> Option<(PersistKey, SaveGen)> {
@@ -64,7 +50,7 @@ impl PersistCommand {
                 PersistKey::Drops { world: world.clone() },
                 record.save_gen,
             )),
-            Self::Load(_) => None,
+            Self::Load(_) | Self::SaveCoupled { .. } | Self::CompactRegionWal { .. } => None,
         }
     }
 }
@@ -77,7 +63,7 @@ pub enum PersistRecord {
 }
 
 impl PersistRecord {
-    fn generation(&self) -> SaveGen {
+    pub(super) fn generation(&self) -> SaveGen {
         match self {
             Self::Player(r) => r.save_gen,
             Self::Chunk(r) => r.save_gen,
@@ -91,6 +77,8 @@ pub enum PersistEvent {
     Saved { key: PersistKey, generation: SaveGen },
     Stale { key: PersistKey, generation: SaveGen, newest_seen: SaveGen },
     Loaded { key: PersistKey, record: Option<PersistRecord> },
+    CoupledSaved { tx_id: u64, generations: Vec<(PersistKey, SaveGen)> },
+    RegionWalCompacted { world: WorldStorageKey, region: RegionCoord },
     /// Failed commands retain their snapshot so the owner can explicitly retry.
     Failed { command: PersistCommand, error: PersistError },
 }
@@ -105,6 +93,10 @@ pub enum PersistError {
     UnsupportedSchema(u32),
     #[error("invalid persistence record: {0}")]
     InvalidRecord(String),
+    #[error(transparent)]
+    Wal(#[from] WalError),
+    #[error("coupled journal outcome uncertain; reopen before further operations")]
+    JournalUncertain,
     #[error("persistence queue capacity must be positive")]
     InvalidCapacity,
     #[error("could not start persistence thread: {0}")]
@@ -169,22 +161,35 @@ pub struct PersistHandle {
     metrics: PersistMetrics,
     drain_events: Vec<PersistEvent>,
     failed_saves: BTreeMap<PersistKey, SaveGen>,
+    failed_compactions: BTreeSet<(WorldStorageKey, RegionCoord)>,
 }
 
 impl PersistHandle {
     /// Start at server startup. The caller supplies an exclusive save root.
     pub fn start(root: impl Into<PathBuf>, capacity: usize) -> Result<Self, PersistError> {
+        Self::start_inner(root.into(), capacity, None)
+    }
+    pub fn open(root: impl Into<PathBuf>, capacity: usize) -> Result<Self, PersistError> { Self::start(root, capacity) }
+    pub fn open_with_wal(root: impl Into<PathBuf>, capacity: usize, config: PersistWalConfig) -> Result<Self, PersistError> {
+        Self::start_inner(root.into(), capacity, Some(config))
+    }
+    fn start_inner(root: PathBuf, capacity: usize, config: Option<PersistWalConfig>) -> Result<Self, PersistError> {
         if capacity == 0 {
             return Err(PersistError::InvalidCapacity);
         }
-        let root = root.into();
         let (commands, inbox) = bounded(capacity);
         let (outbox, events) = bounded(capacity);
         let (startup, startup_inbox) = bounded(1);
+        let (ready, recovery) = bounded(1);
         let worker = thread::Builder::new()
             .name("arrow-persist".into())
-            .spawn(move || run_worker(root, inbox, outbox, startup_inbox))
+            .spawn(move || run_worker(root, config, inbox, outbox, startup_inbox, ready))
             .map_err(PersistError::ThreadStart)?;
+        match recovery.recv() {
+            Ok(Ok(())) => {},
+            Ok(Err(error)) => { worker.join().map_err(|_| PersistError::WorkerPanicked)?; return Err(error); }
+            Err(_) => { worker.join().map_err(|_| PersistError::WorkerPanicked)?; return Err(PersistError::WorkerDisconnected); }
+        }
         Ok(Self {
             commands: Some(commands),
             startup: Some(startup),
@@ -193,6 +198,7 @@ impl PersistHandle {
             metrics: PersistMetrics::default(),
             drain_events: Vec::new(),
             failed_saves: BTreeMap::new(),
+            failed_compactions: BTreeSet::new(),
         })
     }
 
@@ -295,7 +301,7 @@ impl PersistHandle {
             metrics: self.metrics,
             events: std::mem::take(&mut self.drain_events),
         };
-        if report.metrics.unresolved_failed_saves != 0
+        if report.metrics.unresolved_failed_saves != 0 || !self.failed_compactions.is_empty()
             || report.events.iter().any(|event| matches!(event, PersistEvent::Failed { .. }))
         {
             return Err(PersistError::ShutdownFailed(Box::new(report)));
@@ -319,9 +325,19 @@ impl PersistHandle {
                 self.metrics.stale += 1;
             }
             PersistEvent::Loaded { .. } => self.metrics.loaded += 1,
+            PersistEvent::CoupledSaved { generations, .. } => {
+                self.metrics.pending_saves -= 1;
+                self.metrics.written += 1;
+                for (key, generation) in generations {
+                    if self.failed_saves.get(key).is_some_and(|failed| generation >= failed) { self.failed_saves.remove(key); }
+                }
+            }
+            PersistEvent::RegionWalCompacted { world, region } => { self.failed_compactions.remove(&(world.clone(), *region)); }
             PersistEvent::Failed { command, .. } => {
-                if let Some((key, generation)) = command.save_info() {
-                    self.metrics.pending_saves -= 1;
+                if command.is_save() { self.metrics.pending_saves -= 1; }
+                if let PersistCommand::CompactRegionWal { world, region } = command { self.failed_compactions.insert((world.clone(), *region)); }
+                let infos = match command { PersistCommand::SaveCoupled { ops, .. } => ops.iter().map(CoupledSaveOp::info).collect(), _ => command.save_info().into_iter().collect::<Vec<_>>() };
+                for (key, generation) in infos {
                     self.failed_saves.entry(key).and_modify(|old| *old = (*old).max(generation)).or_insert(generation);
                 }
                 self.metrics.failed += 1;
@@ -342,10 +358,16 @@ struct GenerationState {
 struct DiskWorker {
     root: PathBuf,
     generations: BTreeMap<PersistKey, GenerationState>,
+    journal: WalJournal,
 }
 
-fn run_worker(root: PathBuf, commands: Receiver<PersistCommand>, events: Sender<PersistEvent>, mut startup: Receiver<StartupRequest>) {
-    let mut worker = DiskWorker { root, generations: BTreeMap::new() };
+fn run_worker(root: PathBuf, config: Option<PersistWalConfig>, commands: Receiver<PersistCommand>, events: Sender<PersistEvent>, mut startup: Receiver<StartupRequest>, ready: Sender<Result<(), PersistError>>) {
+    let journal = match WalJournal::open(root.clone(), config) {
+        Ok(journal) => journal,
+        Err(error) => { let _ = ready.send(Err(error)); return; }
+    };
+    if ready.send(Ok(())).is_err() { return; }
+    let mut worker = DiskWorker { root, generations: BTreeMap::new(), journal };
     loop {
         select! {
             recv(commands) -> command => {
@@ -361,10 +383,10 @@ fn run_worker(root: PathBuf, commands: Receiver<PersistCommand>, events: Sender<
             },
             recv(startup) -> request => match request {
                 Ok(StartupRequest::AllocateIncarnation(reply)) => {
-                    let _ = reply.send(allocate_world_incarnation(&worker.root));
+                    let _ = reply.send(worker.journal.healthy().and_then(|()| allocate_world_incarnation(&worker.root)));
                 }
                 Ok(StartupRequest::ListChunkDeltas(reply)) => {
-                    let _ = reply.send(list_primary_chunk_deltas(&worker.root));
+                    let _ = reply.send(worker.journal.healthy().and_then(|()| list_primary_chunk_deltas(&worker.root)));
                 }
                 // Disable the closed private channel; the normal shutdown
                 // path must still finish every accepted FIFO command.
@@ -376,11 +398,14 @@ fn run_worker(root: PathBuf, commands: Receiver<PersistCommand>, events: Sender<
 
 impl DiskWorker {
     fn execute(&mut self, command: PersistCommand) -> PersistEvent {
-        let result = match &command {
+        let result = self.journal.healthy().and_then(|()| match &command {
             PersistCommand::Load(key) => read_record(&self.root, key)
                 .map(|record| PersistEvent::Loaded { key: key.clone(), record }),
             PersistCommand::SavePlayer(_) | PersistCommand::SaveWorld { .. } => self.save(&command),
-        };
+            PersistCommand::SaveCoupled { tx_id, ops } => self.save_coupled(*tx_id, ops),
+            PersistCommand::CompactRegionWal { world, region } => self.journal.compact(world, *region)
+                .map(|()| PersistEvent::RegionWalCompacted { world: world.clone(), region: *region }),
+        });
         match result {
             Ok(event) => event,
             Err(error) => PersistEvent::Failed { command, error },
@@ -414,200 +439,35 @@ impl DiskWorker {
                 record.validate()?;
                 write_json(&path, record)?;
             }
-            PersistCommand::SaveWorld { delta: WorldDeltaRecord::Chunk(record), .. } => {
+            PersistCommand::SaveWorld { world, delta: WorldDeltaRecord::Chunk(record) } => {
                 record.validate()?;
-                write_json(&path, record)?;
+                if self.journal.wal_enabled() {
+                    self.journal.save(0, &[CoupledSaveOp::Chunk { world: world.clone(), record: record.clone() }])?;
+                } else { write_json(&path, record)?; }
             }
             PersistCommand::SaveWorld { delta: WorldDeltaRecord::Drops(record), .. } => {
                 record.validate()?;
                 write_json(&path, record)?;
             }
-            PersistCommand::Load(_) => {
-                return Err(PersistError::InvalidRecord("load command is not a save".into()));
+            PersistCommand::Load(_) | PersistCommand::SaveCoupled { .. } | PersistCommand::CompactRegionWal { .. } => {
+                return Err(PersistError::InvalidRecord("not a single-key save".into()));
             }
         }
         state.durable = Some(generation);
         Ok(PersistEvent::Saved { key, generation })
     }
-}
 
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct WorldIncarnationRecord {
-    schema_version: u32,
-    world_incarnation: NonZeroU64,
-}
-
-/// Reject nonregular committed/temp paths before following or overwriting
-/// them. A regular leftover temporary file never represents an acknowledged
-/// incarnation: it may be replaced by the next atomic write.
-fn check_regular_or_absent(path: &Path) -> Result<(), PersistError> {
-    match fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.is_file() => Ok(()),
-        Ok(_) => Err(PersistError::InvalidRecord(format!("nonregular persistence path {}", path.display()))),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(io_error(path, error)),
-    }
-}
-
-fn allocate_world_incarnation(root: &Path) -> Result<NonZeroU64, PersistError> {
-    ensure_directory(root)?;
-    // A stable lock inode (not the renamed counter inode) fences simultaneous
-    // allocations as well as the single-worker/exclusive-root contract.
-    let lock_path = root.join("world_incarnation.lock");
-    check_regular_or_absent(&lock_path)?;
-    let lock = OpenOptions::new().create(true).truncate(false).read(true).write(true)
-        .open(&lock_path).map_err(|source| io_error(&lock_path, source))?;
-    lock.lock().map_err(|source| io_error(&lock_path, source))?;
-    let path = root.join("world_incarnation.json");
-    check_regular_or_absent(&path)?;
-    check_regular_or_absent(&path.with_extension("json.tmp"))?;
-    let next = match read_json::<WorldIncarnationRecord>(&path)? {
-        None => NonZeroU64::MIN,
-        Some(previous) => {
-            if previous.schema_version != PERSIST_SCHEMA_VERSION {
-                return Err(PersistError::UnsupportedSchema(previous.schema_version));
+    fn save_coupled(&mut self, tx_id: u64, ops: &[CoupledSaveOp]) -> Result<PersistEvent, PersistError> {
+        let generations: Vec<_> = ops.iter().map(CoupledSaveOp::info).collect();
+        for (key, generation) in &generations {
+            if self.generations.get(key).and_then(|state| state.newest_seen).is_some_and(|seen| *generation < seen) {
+                return Err(PersistError::InvalidRecord("stale coupled generation fence".into()));
             }
-            previous.world_incarnation.checked_add(1).ok_or_else(|| {
-                PersistError::InvalidRecord("world incarnation exhausted".into())
-            })?
         }
-    };
-    // Existing atomic writer syncs temp file, renames, and syncs the parent
-    // directory on Unix before returning. Hold the lock through that boundary.
-    write_json(&path, &WorldIncarnationRecord {
-        schema_version: PERSIST_SCHEMA_VERSION, world_incarnation: next,
-    })?;
-    Ok(next)
-}
-
-fn list_primary_chunk_deltas(root: &Path) -> Result<Vec<ChunkDeltaRecord>, PersistError> {
-    let world = WorldStorageKey::new("minecraft:overworld")?;
-    let directory = root.join("worlds").join(world.directory_name()).join("chunks");
-    match fs::symlink_metadata(&directory) {
-        Ok(metadata) if metadata.is_dir() => {},
-        Ok(_) => return Err(PersistError::InvalidRecord(format!("non-directory chunk storage {}", directory.display()))),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(error) => return Err(io_error(&directory, error)),
-    }
-    let entries = fs::read_dir(&directory).map_err(|source| io_error(&directory, source))?;
-    let mut chunks = BTreeMap::new();
-    for entry in entries {
-        let entry = entry.map_err(|source| io_error(&directory, source))?;
-        let path = entry.path();
-        // Only committed .json files are records; .json.tmp is never a receipt.
-        if path.extension().and_then(|ext| ext.to_str()) != Some("json") { continue; }
-        let file_type = entry.file_type().map_err(|source| io_error(&path, source))?;
-        if !file_type.is_file() {
-            return Err(PersistError::InvalidRecord(format!("nonregular chunk snapshot {}", path.display())));
+        self.journal.save(tx_id, ops)?;
+        for (key, generation) in &generations {
+            self.generations.insert(key.clone(), GenerationState { newest_seen: Some(*generation), durable: Some(*generation) });
         }
-        let malformed = || PersistError::InvalidRecord(format!("invalid chunk snapshot filename {}", path.display()));
-        let stem = path.file_stem().and_then(|stem| stem.to_str()).ok_or_else(malformed)?;
-        let (x,z) = stem.split_once('_').ok_or_else(malformed)?;
-        let chunk = ChunkPos {
-            x: x.parse().map_err(|_| malformed())?,
-            z: z.parse().map_err(|_| malformed())?,
-        };
-        let key = PersistKey::Chunk { world: world.clone(), chunk };
-        if path != key.path(root) { return Err(malformed()); }
-        let Some(PersistRecord::Chunk(record)) = read_record(root, &key)? else {
-            return Err(PersistError::InvalidRecord(format!("chunk snapshot disappeared {}", path.display())));
-        };
-        if chunks.insert(chunk, record).is_some() {
-            return Err(PersistError::InvalidRecord("duplicate chunk snapshot position".into()));
-        }
+        Ok(PersistEvent::CoupledSaved { tx_id, generations })
     }
-    Ok(chunks.into_values().collect())
-}
-
-fn read_record(root: &Path, key: &PersistKey) -> Result<Option<PersistRecord>, PersistError> {
-    let path = key.path(root);
-    match key {
-        PersistKey::Player(uuid) => {
-            let Some(record) = read_json::<PlayerSaveRecord>(&path)? else { return Ok(None) };
-            record.validate()?;
-            if record.uuid != *uuid {
-                return Err(PersistError::InvalidRecord("player snapshot UUID mismatch".into()));
-            }
-            Ok(Some(PersistRecord::Player(record)))
-        }
-        PersistKey::Chunk { chunk, .. } => {
-            let Some(record) = read_json::<ChunkDeltaRecord>(&path)? else { return Ok(None) };
-            record.validate()?;
-            if record.chunk != *chunk {
-                return Err(PersistError::InvalidRecord("chunk snapshot position mismatch".into()));
-            }
-            Ok(Some(PersistRecord::Chunk(record)))
-        }
-        PersistKey::Drops { .. } => {
-            let Some(record) = read_json::<DropSaveRecord>(&path)? else { return Ok(None) };
-            record.validate()?;
-            Ok(Some(PersistRecord::Drops(record)))
-        }
-    }
-}
-
-fn io_error(path: &Path, source: std::io::Error) -> PersistError {
-    PersistError::Io { path: path.to_owned(), source }
-}
-
-fn json_error(path: &Path, source: serde_json::Error) -> PersistError {
-    PersistError::Json { path: path.to_owned(), source }
-}
-
-fn read_json<T: DeserializeOwned>(path: &Path) -> Result<Option<T>, PersistError> {
-    let file = match File::open(path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(io_error(path, error)),
-    };
-    serde_json::from_reader(std::io::BufReader::new(file))
-        .map(Some)
-        .map_err(|source| json_error(path, source))
-}
-
-fn write_json<T: Serialize>(path: &Path, record: &T) -> Result<(), PersistError> {
-    let parent = path.parent().ok_or_else(|| {
-        PersistError::InvalidRecord("save path has no parent directory".into())
-    })?;
-    ensure_directory(parent)?;
-    let temp = path.with_extension("json.tmp");
-    let file = OpenOptions::new()
-        .create(true)
-        .truncate(true)
-        .write(true)
-        .open(&temp)
-        .map_err(|source| io_error(&temp, source))?;
-    let mut writer = std::io::BufWriter::new(file);
-    serde_json::to_writer(&mut writer, record).map_err(|source| json_error(&temp, source))?;
-    std::io::Write::flush(&mut writer).map_err(|source| io_error(&temp, source))?;
-    writer.get_ref().sync_all().map_err(|source| io_error(&temp, source))?;
-    drop(writer);
-    fs::rename(&temp, path).map_err(|source| io_error(path, source))?;
-    // Linux directory fsync seals the rename. A failure is surfaced, never
-    // acknowledged as durable (even if the new bytes happened to be installed).
-    #[cfg(unix)]
-    File::open(parent)
-        .and_then(|directory| directory.sync_all())
-        .map_err(|source| io_error(parent, source))?;
-    Ok(())
-}
-
-/// Newly created directory entries must also be durable, not just the file rename.
-fn ensure_directory(path: &Path) -> Result<(), PersistError> {
-    if path.is_dir() {
-        return Ok(());
-    }
-    if let Some(parent) = path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
-        ensure_directory(parent)?;
-    }
-    fs::create_dir(path).map_err(|source| io_error(path, source))?;
-    #[cfg(unix)]
-    if let Some(parent) = path.parent() {
-        let parent = if parent.as_os_str().is_empty() { Path::new(".") } else { parent };
-        File::open(parent)
-            .and_then(|directory| directory.sync_all())
-            .map_err(|source| io_error(parent, source))?;
-    }
-    Ok(())
 }

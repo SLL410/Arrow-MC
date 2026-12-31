@@ -586,7 +586,7 @@ mod tests{
         assert!(AnonymousCompound::new_checked(&[10,7,0,1,b'a',0x7f,0xff,0xff,0xff,0]).is_err());
         assert!(AnonymousCompound::new_checked(&[10,8,0,1,b'a',0,1,0,0]).is_err());
         let mut deep=vec![10];for _ in 0..MAX_DEPTH+1{deep.extend_from_slice(&[10,0,0]);}
-        deep.extend(std::iter::repeat(0).take(MAX_DEPTH+2));assert!(AnonymousCompound::new_checked(&deep).is_err());
+        deep.extend(std::iter::repeat_n(0, MAX_DEPTH+2));assert!(AnonymousCompound::new_checked(&deep).is_err());
     }
     #[test]fn generated_ids(){
         assert_eq!(RecipeBookAddS2C::PACKET_ID,75);assert_eq!(RecipeBookRemoveS2C::PACKET_ID,76);

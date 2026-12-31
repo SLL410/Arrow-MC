@@ -109,14 +109,18 @@ impl Owners {
         id
     }
 
-    fn apply(&mut self, plan: PlannedTx) -> FlowApplied {
-        let mut executor = CommitExecutor::new(
-            &mut self.world,
-            &mut self.players,
-            &mut self.entities,
-            &mut self.shared,
-            &mut self.dispatcher,
-        );
+    fn apply(&mut self, plan: PlannedTx, official: Option<&OfficialData>) -> FlowApplied {
+        let mut executor = if let Some(official) = official {
+            CommitExecutor::new_with_official(
+                &mut self.world, &mut self.players, &mut self.entities,
+                &mut self.shared, &mut self.dispatcher, official,
+            )
+        } else {
+            CommitExecutor::new(
+                &mut self.world, &mut self.players, &mut self.entities,
+                &mut self.shared, &mut self.dispatcher,
+            )
+        };
         let result = FlowRunner::run(&mut executor, Ok(plan), &mut NoDeclaredEvents);
         match result {
             FlowOutcome::Applied(applied) => {
@@ -197,7 +201,7 @@ fn observe_movement(population: u32, grouped: bool) -> (usize, usize) {
             &owners.players,
         )
         .expect("real movement planner");
-        let applied = owners.apply(plan);
+        let applied = owners.apply(plan, None);
         assert!(applied.footprint().contains_player(id));
         let current = owners.players.get(id).expect("committed mover");
         assert_eq!(current.position(), target);
@@ -282,14 +286,14 @@ fn section_pos(index: usize) -> BlockPos {
     }
 }
 
-fn apply_blocks(owners: &mut Owners, positions: &[BlockPos], state: BlockStateId) {
+fn apply_blocks(owners: &mut Owners, positions: &[BlockPos], state: BlockStateId, official: &OfficialData) {
     let mut plan = PlannedTxBuilder::new(MutationCause::Tick);
     for &pos in positions {
         let expected = owners.world.block_state(pos).expect("loaded preimage");
         plan.require(Precondition::BlockStateIs { pos, expected });
         plan.push(StateOp::SetBlock { pos, state }).expect("valid staged edit");
     }
-    let applied = owners.apply(plan.build());
+    let applied = owners.apply(plan.build(), Some(official));
     assert_eq!(applied.footprint().blocks().len(), positions.len());
     for &pos in positions {
         assert!(applied.footprint().contains_block(pos));
@@ -329,7 +333,7 @@ fn n1_cow_chunk_stager_1000_edits_at_most_one_clone_per_section() {
         };
         let positions: Vec<_> = (0..edit_count).map(section_pos).collect();
         owners.world.begin_tick();
-        apply_blocks(&mut owners, &positions, stone);
+        apply_blocks(&mut owners, &positions, stone, &official);
         let world = &mut owners.world;
         assert_eq!(world.metrics().sections_cloned_tick, 4);
         assert_eq!(world.metrics().blocks_changed_tick, edit_count);
@@ -372,7 +376,7 @@ fn n1_cow_chunk_stager_1000_edits_at_most_one_clone_per_section() {
         let center_revision = world.chunk(center).expect("center loaded").revision();
         let neighbor = BlockPos { x: 16, y: -64, z: 16 };
         world.begin_tick();
-        apply_blocks(&mut owners, &[neighbor], stone);
+        apply_blocks(&mut owners, &[neighbor], stone, &official);
         let world = &mut owners.world;
         assert_eq!(world.metrics().blocks_changed_tick, 1);
         assert_eq!(world.chunk(center).expect("center still loaded").revision(), center_revision);
@@ -596,7 +600,7 @@ fn n2_counting_block_read_linear_scaling_10_100_1000() {
         assert_eq!(lookups, plans.len(), "real nonzero target reads for every planned START");
         let mut committed = 0;
         for (player, target, plan) in plans {
-            let applied = owners.apply(plan);
+            let applied = owners.apply(plan, None);
             assert!(applied.footprint().contains_player(player));
             assert!(applied.footprint().contains_block(target));
             let record = owners.players.get(player).expect("committed actor");

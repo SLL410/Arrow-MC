@@ -5,7 +5,7 @@
 use aes::Aes128;
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use cipher::{BlockDecryptMut, BlockEncryptMut, KeyIvInit};
-use flate2::Compression;
+use flate2::{Compression, Decompress, FlushDecompress, Status};
 use flate2::read::ZlibDecoder;
 use flate2::write::ZlibEncoder;
 use std::io::{Read, Write};
@@ -233,9 +233,73 @@ impl<C: Compressor> PacketFramer<C> {
         packet: &P,
         out: &mut BytesMut,
     ) -> ProtocolResult<()> {
-        let mut payload = BytesMut::new();
-        packet.encode(&mut payload)?;
-        self.encode_raw(P::PACKET_ID, &payload, out)
+        let start = out.len();
+        let id_len = varint_len(P::PACKET_ID);
+        let compression_header = usize::from(self.compression_threshold.is_some());
+        // The outer length is VarInt21. Reserve its maximum space, the
+        // optional zero DataLength, and the packet ID in the same allocation.
+        let header_reserve = 3 + compression_header + id_len;
+        let body_reserve = self.compression_threshold.unwrap_or(64).clamp(64, 256);
+        out.reserve(header_reserve + body_reserve);
+        out.resize(start + header_reserve, 0);
+        // Encoders must see a logically empty body, not frame headers or
+        // earlier appended packets (some enforce limits using buf.len()).
+        let mut payload = out.split_off(start + header_reserve);
+        let result = packet.encode(&mut payload).and_then(|()| {
+            self.finish_encoded_packet(P::PACKET_ID, payload, out, start, header_reserve)
+        });
+        if result.is_err() {
+            out.truncate(start);
+        }
+        result
+    }
+
+    fn finish_encoded_packet(
+        &self,
+        packet_id: i32,
+        payload: BytesMut,
+        out: &mut BytesMut,
+        start: usize,
+        header_reserve: usize,
+    ) -> ProtocolResult<()> {
+        let max_frame = self.max_frame_len.min(MAX_VARINT21_FRAME_LEN);
+        if packet_id < 0 {
+            return Err(ProtocolError::InvalidDiscriminant { kind: "packet_id", value: packet_id });
+        }
+        let uncompressed_len = varint_len(packet_id).checked_add(payload.len())
+            .ok_or(ProtocolError::FrameTooLarge { len: usize::MAX, max: max_frame })?;
+        if self.compression_threshold.is_some_and(|threshold| uncompressed_len >= threshold) {
+            // Keep the existing compressed encoder, limits and exact bytes.
+            out.truncate(start);
+            return self.encode_raw(packet_id, &payload, out);
+        }
+
+        let compression_header = usize::from(self.compression_threshold.is_some());
+        let frame_len = uncompressed_len.checked_add(compression_header)
+            .ok_or(ProtocolError::FrameTooLarge { len: usize::MAX, max: max_frame })?;
+        if frame_len > max_frame {
+            return Err(ProtocolError::FrameTooLarge { len: frame_len, max: max_frame });
+        }
+        let (length_bytes, length_len) = encode_varint_stack(frame_len as i32);
+        let (id_bytes, id_len) = encode_varint_stack(packet_id);
+        let header_len = length_len + compression_header + id_len;
+        let unused = header_reserve - header_len;
+        // Discard unused headroom without moving the encoded body. On an
+        // append only earlier bytes move; a standalone frame moves none.
+        if unused != 0 {
+            out.copy_within(..start, unused);
+            out.advance(unused);
+        }
+        out[start..start + length_len].copy_from_slice(&length_bytes[..length_len]);
+        if compression_header != 0 {
+            out[start + length_len] = 0;
+        }
+        let id_at = start + length_len + compression_header;
+        out[id_at..id_at + id_len].copy_from_slice(&id_bytes[..id_len]);
+        // Contiguous split views rejoin without copying the body. BytesMut
+        // safely falls back to copying only if the body outgrew its allocation.
+        out.unsplit(payload);
+        Ok(())
     }
 
     /// Encodes and frames a typed `ClientboundPacket` into a standalone shareable `EncodedPacket`.
@@ -365,6 +429,64 @@ impl<C: Compressor> PacketFramer<C> {
         Ok(())
     }
 
+    /// Validates a **trusted outbound** single-frame envelope and returns its
+    /// leading packet ID without copying the body. The compressed path inflates
+    /// only the ID prefix, not the rest of the payload or its trailing checksum;
+    /// this is not full zlib validation. Use `try_decode_frame` for inbound or
+    /// other untrusted bytes.
+    pub fn peek_packet_id(&self, frame: &[u8]) -> ProtocolResult<i32> {
+        let Some((raw_len, header_len)) = peek_varint(frame)? else {
+            if frame.len() >= 3 {
+                return Err(ProtocolError::VarIntTooLong);
+            }
+            return Err(ProtocolError::UnexpectedEof { needed: 1, remaining: 0 });
+        };
+        if raw_len < 0 {
+            return Err(ProtocolError::NegativeLength(raw_len));
+        }
+        let frame_len = raw_len as usize;
+        let max_frame = self.max_frame_len.min(MAX_VARINT21_FRAME_LEN);
+        if frame_len > max_frame {
+            return Err(ProtocolError::FrameTooLarge { len: frame_len, max: max_frame });
+        }
+        if header_len > 3 {
+            return Err(ProtocolError::VarIntTooLong);
+        }
+        let remaining = &frame[header_len..];
+        if remaining.len() < frame_len {
+            return Err(ProtocolError::UnexpectedEof { needed: frame_len, remaining: remaining.len() });
+        }
+        let (mut body, trailing) = remaining.split_at(frame_len);
+        let packet_id = match self.compression_threshold {
+            None => read_varint(&mut body)?,
+            Some(threshold) => {
+                let raw_data_len = read_varint(&mut body)?;
+                if raw_data_len < 0 {
+                    return Err(ProtocolError::NegativeLength(raw_data_len));
+                }
+                let data_len = raw_data_len as usize;
+                if data_len == 0 {
+                    read_varint(&mut body)?
+                } else {
+                    if data_len < threshold {
+                        return Err(ProtocolError::CompressedBelowThreshold { len: data_len, threshold });
+                    }
+                    if data_len > self.max_uncompressed_len {
+                        return Err(ProtocolError::FrameTooLarge { len: data_len, max: self.max_uncompressed_len });
+                    }
+                    peek_compressed_packet_id(body, data_len)?
+                }
+            }
+        };
+        if packet_id < 0 {
+            return Err(ProtocolError::InvalidDiscriminant { kind: "packet_id", value: packet_id });
+        }
+        if !trailing.is_empty() {
+            return Err(ProtocolError::TrailingBytes { packet_id, remaining: trailing.len() });
+        }
+        Ok(packet_id)
+    }
+
     /// Attempts to decode the next complete frame from a streaming receive buffer.
     ///
     /// Returns:
@@ -441,6 +563,38 @@ impl<C: Compressor> PacketFramer<C> {
                 }
             }
         }
+    }
+}
+
+fn peek_compressed_packet_id(input: &[u8], data_len: usize) -> ProtocolResult<i32> {
+    let mut decoder = Decompress::new(true);
+    let mut prefix = [0u8; 16];
+    // Request at most five bytes from the inflater: the largest packet ID.
+    // Also do not read beyond the declared uncompressed length.
+    let limit = data_len.min(5);
+    let mut consumed = 0;
+    let mut written = 0;
+    loop {
+        let status = decoder.decompress(&input[consumed..], &mut prefix[written..limit], FlushDecompress::None)
+            .map_err(|error| ProtocolError::Compression(error.to_string()))?;
+        let next_consumed = decoder.total_in() as usize;
+        let next_written = decoder.total_out() as usize;
+        if status == Status::StreamEnd && next_written != data_len {
+            return Err(ProtocolError::Compression(format!(
+                "decompressed size mismatch: expected {data_len}, got {next_written}"
+            )));
+        }
+        if let Some((id, _)) = peek_varint(&prefix[..next_written])? {
+            return Ok(id);
+        }
+        if next_written == limit || status == Status::StreamEnd
+            || (next_consumed == consumed && next_written == written)
+        {
+            // Incomplete ID, exhausted input, or no forward progress.
+            return Err(ProtocolError::UnexpectedEof { needed: 1, remaining: 0 });
+        }
+        consumed = next_consumed;
+        written = next_written;
     }
 }
 

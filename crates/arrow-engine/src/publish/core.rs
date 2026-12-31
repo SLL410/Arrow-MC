@@ -1,5 +1,6 @@
 //! Shared deterministic framing, enqueue accounting and pending delivery retry.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use arrow_protocol::{ClientboundPacket, EncodedPacket, PacketFramer, ProtocolState};
@@ -43,15 +44,37 @@ pub(super) fn publish_grouped(
     recipients: &[Recipient],
     mut encode: impl FnMut(&PacketFramer) -> Result<Vec<OutboundFrame>, PublishError>,
 ) -> Result<PublishReport, PublishError> {
-    let mut ordered = recipients.to_vec();
-    ordered.sort_unstable_by_key(|recipient| recipient.player);
-    for pair in ordered.windows(2) {
-        if pair[0].player == pair[1].player {
-            return Err(PublishError::DuplicateRecipient(pair[0].player));
+    let ordered: Cow<'_, [Recipient]> = if recipients.windows(2).all(|pair| pair[0].player < pair[1].player) {
+        Cow::Borrowed(recipients)
+    } else {
+        let mut sorted = recipients.to_vec();
+        sorted.sort_unstable_by_key(|recipient| recipient.player);
+        for pair in sorted.windows(2) {
+            if pair[0].player == pair[1].player {
+                return Err(PublishError::DuplicateRecipient(pair[0].player));
+            }
         }
+        Cow::Owned(sorted)
+    };
+    let ordered = ordered.as_ref();
+    let Some(first) = ordered.first() else { return Ok(PublishReport::default()); };
+    if ordered.iter().all(|recipient| recipient.compression_threshold == first.compression_threshold) {
+        if first.protocol_state != ProtocolState::Play { return Err(PublishError::WrongPhase); }
+        let mut framer = PacketFramer::new();
+        framer.set_compression_threshold(first.compression_threshold);
+        let frames = encode(&framer)?;
+        // Preserve the old error precedence: the first profile is encoded
+        // before later phase checks, but no recipient is enqueued until all
+        // recipients have passed validation.
+        if ordered[1..].iter().any(|recipient| recipient.protocol_state != ProtocolState::Play) {
+            return Err(PublishError::WrongPhase);
+        }
+        let mut report = PublishReport::default();
+        for &recipient in ordered { enqueue(sink, recipient, &frames, &mut report); }
+        return Ok(report);
     }
     let mut encoded = BTreeMap::new();
-    for recipient in &ordered {
+    for recipient in ordered {
         if recipient.protocol_state != ProtocolState::Play {
             return Err(PublishError::WrongPhase);
         }
@@ -63,7 +86,7 @@ pub(super) fn publish_grouped(
         }
     }
     let mut report = PublishReport::default();
-    for recipient in ordered {
+    for &recipient in ordered {
         let key = (recipient.compression_threshold, recipient.protocol_state.as_report_key());
         let frames = &encoded[&key];
         enqueue(sink, recipient, frames, &mut report);

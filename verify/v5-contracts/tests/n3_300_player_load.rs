@@ -9,7 +9,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File, OpenOptions},
-    io::Read,
+    io::{self, Read, Seek, SeekFrom, Write},
     net::SocketAddr,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
@@ -40,6 +40,7 @@ const SPAWN: DVec3 = DVec3::new(0.5, 65.0, 0.5);
 const MAX_PLAYERS: usize = 300;
 const JOIN_TIMEOUT: Duration = Duration::from_secs(40);
 const CHILD_TIMEOUT: Duration = Duration::from_secs(30);
+const FAILURE_LOG_TAIL_BYTES: u64 = 32 * 1024;
 const POLL: Duration = Duration::from_millis(50);
 const MOVE_PERIOD: Duration = Duration::from_secs(1);
 const QUIET_DRAIN: Duration = Duration::from_millis(500);
@@ -86,10 +87,33 @@ impl Scratch {
     }
     fn world(&self) -> PathBuf { self.0.join("world") }
 }
+fn failure_log_tail(path: &Path) -> io::Result<(u64, Vec<u8>)> {
+    let mut file = File::open(path)?;
+    let start = file.metadata()?.len().saturating_sub(FAILURE_LOG_TAIL_BYTES);
+    file.seek(SeekFrom::Start(start))?;
+    let mut tail = Vec::new();
+    file.take(FAILURE_LOG_TAIL_BYTES).read_to_end(&mut tail)?;
+    Ok((start, tail))
+}
+
 impl Drop for Scratch {
     fn drop(&mut self) {
+        // LiveEngine is declared after this scratch owner and is reaped
+        // before this runs, including bot task errors propagated as panics.
+        // Print physical log bytes before removing the isolated directory.
+        if std::thread::panicking() {
+            let mut stderr = io::stderr().lock();
+            for name in ["engine.out", "engine.err"] {
+                match failure_log_tail(&self.0.join(name)) {
+                    Ok((omitted, tail)) => {
+                        let _ = writeln!(stderr, "ARROW_LOAD_FAILURE_DIAGNOSTICS {name} (omitted prefix {omitted} bytes):\n{}", String::from_utf8_lossy(&tail));
+                    }
+                    Err(error) => { let _ = writeln!(stderr, "ARROW_LOAD_FAILURE_DIAGNOSTICS {name} unavailable: {error}"); }
+                }
+            }
+        }
         if let Err(error) = fs::remove_dir_all(&self.0) {
-            eprintln!("load scratch cleanup: {error}");
+            let _ = writeln!(io::stderr().lock(), "load scratch cleanup: {error}");
         }
     }
 }
@@ -131,13 +155,47 @@ struct LiveEngine {
     child: Child,
     stdout: PathBuf,
     stderr: PathBuf,
+    shutdown_requested: bool,
 }
 impl Drop for LiveEngine {
     fn drop(&mut self) {
-        // Failure cleanup only: signal and reap this exact owned child.
-        if self.child.try_wait().ok().flatten().is_none() {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
+        let failed = std::thread::panicking();
+        let running = match self.child.try_wait() {
+            Ok(Some(status)) => {
+                if failed { let _ = writeln!(io::stderr().lock(), "ARROW_LOAD_FAILURE_CLEANUP child already reaped: {status}"); }
+                return;
+            }
+            Ok(None) => true,
+            Err(error) => {
+                if failed { let _ = writeln!(io::stderr().lock(), "ARROW_LOAD_FAILURE_CLEANUP status unavailable: {error}"); }
+                false
+            }
+        };
+        // Failure cleanup only. On a bot/parent panic, allow the actual
+        // engine to drain and emit its fault receipt if still alive.
+        // Never send a second SIGINT after stop() already requested it.
+        if running && failed && !self.shutdown_requested {
+            let pid = self.child.id().to_string();
+            if Command::new("/bin/kill").args(["-s", "INT", &pid]).status().is_ok_and(|s| s.success()) {
+                let deadline = Instant::now() + CHILD_TIMEOUT;
+                while Instant::now() < deadline {
+                    match self.child.try_wait() {
+                        Ok(Some(status)) => {
+                            let _ = writeln!(io::stderr().lock(), "ARROW_LOAD_FAILURE_CLEANUP child reaped: {status}");
+                            return;
+                        }
+                        Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+                        Err(_) => break,
+                    }
+                }
+            }
+        }
+        // Only this owned child; no process-group/name kill. Ensure its
+        // log files can be read before Scratch removes them.
+        let kill = self.child.kill();
+        let wait = self.child.wait();
+        if failed {
+            let _ = writeln!(io::stderr().lock(), "ARROW_LOAD_FAILURE_CLEANUP forced child reap: kill={kill:?}, wait={wait:?}");
         }
     }
 }
@@ -168,7 +226,7 @@ impl LiveEngine {
             .env("ARROW_LOAD_PLAYERS", players.to_string())
             .stdin(Stdio::null()).stdout(create(&stdout)).stderr(create(&stderr))
             .spawn().expect("spawn actual isolated engine child");
-        let mut live = Self { child, stdout, stderr };
+        let mut live = Self { child, stdout, stderr, shutdown_requested: false };
         let deadline = Instant::now() + CHILD_TIMEOUT;
         loop {
             assert!(live.child.try_wait().unwrap().is_none(), "child exited before readiness: {}", live.diagnostics());
@@ -199,6 +257,7 @@ impl LiveEngine {
         let pid = self.child.id().to_string();
         assert!(Command::new("/bin/kill").args(["-s", "INT", &pid]).status()
             .expect("SIGINT to exact owned child").success());
+        self.shutdown_requested = true;
         let deadline = Instant::now() + CHILD_TIMEOUT;
         let status = loop {
             if let Some(status) = self.child.try_wait().unwrap() { break status; }

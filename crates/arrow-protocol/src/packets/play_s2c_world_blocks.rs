@@ -875,9 +875,9 @@ mod tests{
     fn biome_rules()->PaletteRules{PaletteRules{cells:64,min_indirect:1,max_indirect:3,global_bits:7}}
     #[test]fn palette_fixed_words_no_length_prefix(){
         let r=biome_rules();let p=PalettedPayload::Indirect{bits:1,palette:vec![1,2],words:vec![0xaaaa_aaaa_aaaa_aaaa]};
-        let mut b=BytesMut::new();p.write(&mut PacketWriter::new(&mut b),r,&|id|id>=0&&id<100).unwrap();
+        let mut b=BytesMut::new();p.write(&mut PacketWriter::new(&mut b),r,&|id|(0..100).contains(&id)).unwrap();
         assert_eq!(&b[..],&[1,2,1,2,0xaa,0xaa,0xaa,0xaa,0xaa,0xaa,0xaa,0xaa]);
-        assert_eq!(PalettedPayload::read(&mut reader(&b),r,&|id|id>=0&&id<100).unwrap(),p);
+        assert_eq!(PalettedPayload::read(&mut reader(&b),r,&|id|(0..100).contains(&id)).unwrap(),p);
         let g=PalettedPayload::Global{bits:7,words:vec![0;8]};
         b.clear();g.write(&mut PacketWriter::new(&mut b),r,&|id|id==0).unwrap();assert_eq!(b.len(),65);
         assert_eq!(PalettedPayload::read(&mut reader(&b),r,&|id|id==0).unwrap(),g);

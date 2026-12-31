@@ -745,7 +745,7 @@ mod tests{
     #[test]fn set_game_rule_binding(){
         let codec=Protocol263WorldVehicleCodecs::default();
         let entry=b"\x18minecraft:keep_inventory\x04true".to_vec();
-        let p=ServerboundSetGameRule::new_checked(&[entry.clone()],&codec).unwrap();
+        let p=ServerboundSetGameRule::new_checked(std::slice::from_ref(&entry),&codec).unwrap();
         let mut wire=BytesMut::new();p.encode_body(&mut wire).unwrap();
         assert_eq!(&wire[..],[vec![1],entry].concat().as_slice());
         assert_eq!(assert_exact::<ServerboundSetGameRule>(&wire).entries().len(),1);

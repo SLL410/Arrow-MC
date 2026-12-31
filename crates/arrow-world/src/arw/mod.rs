@@ -11,3 +11,4 @@ pub mod migrate;
 pub mod runtime_bridge;
 pub mod section_codec;
 pub mod wal;
+pub mod v2;

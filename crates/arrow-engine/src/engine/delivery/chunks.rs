@@ -6,6 +6,7 @@ use arrow_protocol::PacketFramer;
 use arrow_protocol::packets::play::{ChunkBatchFinished, ChunkBatchStart, SetChunkCacheCenter};
 use crate::config::EngineConfig;
 use crate::net::InboxMetrics;
+use crate::state::world::WorldState;
 use crate::publish::{OutboundFrame, RecipientRead};
 use super::{WireError, critical};
 use super::super::{EngineState, startup::InitialChunkFrames, ingress::ConnectionLifecycle};
@@ -26,6 +27,29 @@ pub(in crate::engine) fn within_view(center: ChunkPos, pos: ChunkPos, distance: 
         && center.z.abs_diff(pos.z) <= u32::from(distance)
 }
 
+fn view_area(distance: u8) -> usize {
+    let side = usize::from(distance) * 2 + 1;
+    side * side
+}
+
+/// Bound per-viewer work by the smaller of the loaded catalog and the view
+/// square. Both branches retain the owner's deterministic (x, z) order.
+fn desired_positions<'a>(
+    world: &'a WorldState, loaded: &'a [ChunkPos], center: ChunkPos, distance: u8,
+) -> impl Iterator<Item = ChunkPos> + 'a {
+    let use_catalog = loaded.len() <= view_area(distance);
+    let sparse = if use_catalog { loaded } else { &[] };
+    let square = (!use_catalog).then(|| {
+        let d = i32::from(distance);
+        (center.x.saturating_sub(d)..=center.x.saturating_add(d)).flat_map(move |x| {
+            (center.z.saturating_sub(d)..=center.z.saturating_add(d))
+                .map(move |z| ChunkPos { x, z })
+        })
+    });
+    sparse.iter().copied().filter(move |pos| within_view(center, *pos, distance))
+        .chain(square.into_iter().flatten().filter(move |pos| world.chunk(*pos).is_some()))
+}
+
 impl ConnectionLifecycle {
     pub(in crate::engine) fn publish_current_chunks(
         &mut self, config: &EngineConfig, state: &EngineState, cache: &InitialChunkFrames,
@@ -35,7 +59,9 @@ impl ConnectionLifecycle {
         let viewers = state.players.iter().filter_map(|(id, record)|
             self.read_directory().recipient(id).map(|r| (r, record.position()))).collect::<Vec<_>>();
         let updated = updated.iter().copied().collect::<BTreeSet<_>>();
-        let loaded = state.world.loaded_chunk_positions();
+        // A full unchanged view can be proved from direct owner lookups.
+        // Otherwise share a single lazy catalog, not one scan per viewer.
+        let mut loaded = None;
         for (recipient, pos) in viewers {
             let key = (recipient.player, recipient.conn_gen);
             let center = match chunk_of(pos) {
@@ -48,7 +74,6 @@ impl ConnectionLifecycle {
                     continue;
                 }
             };
-            let desired = loaded.iter().copied().filter(|chunk| within_view(center, *chunk, config.view_distance)).collect::<BTreeSet<_>>();
             let Some(previous) = self.chunk_views.get(&key) else {
                 if let Some(&conn) = self.active_by_player.get(&recipient.player) {
                     tracing::warn!(?conn, "ready connection has no actual initial chunk view");
@@ -56,6 +81,34 @@ impl ConnectionLifecycle {
                 }
                 continue;
             };
+            let unchanged_center = previous.center == center && updated.is_empty();
+            if unchanged_center && previous.visible.len() == view_area(config.view_distance)
+                && previous.visible.iter().all(|&pos| within_view(center, pos, config.view_distance)
+                    && state.world.chunk(pos).is_some())
+            {
+                // Every coordinate in the square is already visible and still
+                // loaded; there cannot be any unseen loaded coordinate here.
+                continue;
+            }
+            let loaded = loaded.get_or_insert_with(|| state.world.loaded_chunk_positions());
+            if unchanged_center {
+                // Count actual retained members, not just catalog cardinality.
+                // An unseen loaded chunk without a current bake is not yet an
+                // addition, but a newly available frame must take the slow path.
+                let mut retained = 0;
+                let no_additions = desired_positions(&state.world, loaded, center, config.view_distance)
+                    .all(|pos| {
+                        if previous.visible.contains(&pos) {
+                            retained += 1;
+                            true
+                        } else {
+                            cache.frame_if_current(&state.world, pos, recipient.compression_threshold).is_none()
+                        }
+                    });
+                if no_additions && retained == previous.visible.len() { continue; }
+            }
+            let desired = desired_positions(&state.world, loaded, center, config.view_distance)
+                .collect::<BTreeSet<_>>();
             let mut visible = previous.visible.intersection(&desired).copied().collect::<BTreeSet<_>>();
             let additions = desired.iter().filter(|&&pos| {
                 (!previous.visible.contains(&pos) || updated.contains(&pos))

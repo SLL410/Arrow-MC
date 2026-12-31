@@ -1,6 +1,6 @@
 //! Versioned snapshots at the persistence boundary. No live game-state owner.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{collections::{BTreeMap, BTreeSet}, fs::{self, File, OpenOptions}, num::NonZeroU64, path::{Path, PathBuf}};
 
 use arrow_game::{
     item::ItemStack,
@@ -9,10 +9,11 @@ use arrow_game::{
         Vec3d,
     },
 };
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer, de::DeserializeOwned};
+use arrow_world::arw::wal::DirectorySync;
 use uuid::Uuid;
 
-use super::worker::PersistError;
+use super::worker::{PersistError, PersistKey, PersistRecord};
 
 /// Version of the storage schema, independent of the snapshot generation.
 pub const PERSIST_SCHEMA_VERSION: u32 = 1;
@@ -38,6 +39,17 @@ impl WorldStorageKey {
 
     pub(super) fn directory_name(&self) -> String {
         hex::encode(self.0.as_bytes())
+    }
+}
+
+impl Serialize for WorldStorageKey {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0.serialize(serializer)
+    }
+}
+impl<'de> Deserialize<'de> for WorldStorageKey {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Self::new(String::deserialize(deserializer)?).map_err(serde::de::Error::custom)
     }
 }
 
@@ -148,11 +160,52 @@ impl DropSaveRecord {
 }
 
 /// A world save snapshot. Chunk and ground-item writes have separate keys and
-/// generations; atomicity spanning them belongs to the future WAL, not this file.
+/// generations; atomicity spanning them requires the explicit coupled journal.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum WorldDeltaRecord {
     Chunk(ChunkDeltaRecord),
     Drops(DropSaveRecord),
+}
+
+/// One full generation-fenced target snapshot in an atomic coupled save.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum CoupledSaveOp {
+    Player(PlayerSaveRecord),
+    Chunk { world: WorldStorageKey, record: ChunkDeltaRecord },
+    Drops { world: WorldStorageKey, record: DropSaveRecord },
+}
+
+impl CoupledSaveOp {
+    pub(super) fn info(&self) -> (PersistKey, SaveGen) {
+        match self {
+            Self::Player(r) => (PersistKey::Player(r.uuid), r.save_gen),
+            Self::Chunk { world, record } => (PersistKey::Chunk { world: world.clone(), chunk: record.chunk }, record.save_gen),
+            Self::Drops { world, record } => (PersistKey::Drops { world: world.clone() }, record.save_gen),
+        }
+    }
+    pub(super) fn validate(&self) -> Result<(), PersistError> {
+        match self { Self::Player(r) => r.validate(), Self::Chunk { record, .. } => record.validate(), Self::Drops { record, .. } => record.validate() }
+    }
+    /// Canonical serialization, not floating point PartialEq (e.g. -0.0).
+    pub(super) fn matches(&self, disk: &PersistRecord) -> Result<bool, PersistError> {
+        let compare = |a: Result<Vec<u8>, serde_json::Error>, b: Result<Vec<u8>, serde_json::Error>| {
+            Ok(a.map_err(|e| invalid(&e.to_string()))? == b.map_err(|e| invalid(&e.to_string()))?)
+        };
+        match (self, disk) {
+            (Self::Player(a), PersistRecord::Player(b)) => compare(serde_json::to_vec(a), serde_json::to_vec(b)),
+            (Self::Chunk { record: a, .. }, PersistRecord::Chunk(b)) => compare(serde_json::to_vec(a), serde_json::to_vec(b)),
+            (Self::Drops { record: a, .. }, PersistRecord::Drops(b)) => compare(serde_json::to_vec(a), serde_json::to_vec(b)),
+            _ => Ok(false),
+        }
+    }
+    pub(super) fn write_durable(&self, root: &Path, sync: &dyn DirectorySync) -> Result<(), PersistError> {
+        let path = self.info().0.path(root);
+        match self {
+            Self::Player(record) => write_json_with(&path, record, Some(sync)),
+            Self::Chunk { record, .. } => write_json_with(&path, record, Some(sync)),
+            Self::Drops { record, .. } => write_json_with(&path, record, Some(sync)),
+        }
+    }
 }
 
 fn validate_version(version: u32) -> Result<(), PersistError> {
@@ -193,4 +246,233 @@ mod block_entries {
         }
         Ok(blocks)
     }
+}
+
+impl PersistKey {
+    pub(super) fn path(&self, root: &Path) -> PathBuf {
+        match self {
+            Self::Player(uuid) => root.join("players").join(format!("{uuid}.json")),
+            Self::Chunk { world, chunk } => root
+                .join("worlds")
+                .join(world.directory_name())
+                .join("chunks")
+                .join(format!("{}_{}.json", chunk.x, chunk.z)),
+            Self::Drops { world } => root
+                .join("worlds")
+                .join(world.directory_name())
+                .join("drops.json"),
+        }
+    }
+}
+
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct WorldIncarnationRecord {
+    schema_version: u32,
+    world_incarnation: NonZeroU64,
+}
+
+/// Reject nonregular committed/temp paths before following or overwriting
+/// them. A regular leftover temporary file never represents an acknowledged
+/// incarnation: it may be replaced by the next atomic write.
+pub(super) fn check_regular_or_absent(path: &Path) -> Result<(), PersistError> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_file() => Ok(()),
+        Ok(_) => Err(PersistError::InvalidRecord(format!("nonregular persistence path {}", path.display()))),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(io_error(path, error)),
+    }
+}
+
+pub(super) fn allocate_world_incarnation(root: &Path) -> Result<NonZeroU64, PersistError> {
+    ensure_directory(root)?;
+    // A stable lock inode (not the renamed counter inode) fences simultaneous
+    // allocations as well as the single-worker/exclusive-root contract.
+    let lock_path = root.join("world_incarnation.lock");
+    check_regular_or_absent(&lock_path)?;
+    let lock = OpenOptions::new().create(true).truncate(false).read(true).write(true)
+        .open(&lock_path).map_err(|source| io_error(&lock_path, source))?;
+    lock.lock().map_err(|source| io_error(&lock_path, source))?;
+    let path = root.join("world_incarnation.json");
+    check_regular_or_absent(&path)?;
+    check_regular_or_absent(&path.with_extension("json.tmp"))?;
+    let next = match read_json::<WorldIncarnationRecord>(&path)? {
+        None => NonZeroU64::MIN,
+        Some(previous) => {
+            if previous.schema_version != PERSIST_SCHEMA_VERSION {
+                return Err(PersistError::UnsupportedSchema(previous.schema_version));
+            }
+            previous.world_incarnation.checked_add(1).ok_or_else(|| {
+                PersistError::InvalidRecord("world incarnation exhausted".into())
+            })?
+        }
+    };
+    // Existing atomic writer syncs temp file, renames, and syncs the parent
+    // directory on Unix before returning. Hold the lock through that boundary.
+    write_json(&path, &WorldIncarnationRecord {
+        schema_version: PERSIST_SCHEMA_VERSION, world_incarnation: next,
+    })?;
+    Ok(next)
+}
+
+pub(super) fn list_primary_chunk_deltas(root: &Path) -> Result<Vec<ChunkDeltaRecord>, PersistError> {
+    let world = WorldStorageKey::new("minecraft:overworld")?;
+    let directory = root.join("worlds").join(world.directory_name()).join("chunks");
+    match fs::symlink_metadata(&directory) {
+        Ok(metadata) if metadata.is_dir() => {},
+        Ok(_) => return Err(PersistError::InvalidRecord(format!("non-directory chunk storage {}", directory.display()))),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(io_error(&directory, error)),
+    }
+    let entries = fs::read_dir(&directory).map_err(|source| io_error(&directory, source))?;
+    let mut chunks = BTreeMap::new();
+    for entry in entries {
+        let entry = entry.map_err(|source| io_error(&directory, source))?;
+        let path = entry.path();
+        // Only committed .json files are records; .json.tmp is never a receipt.
+        if path.extension().and_then(|ext| ext.to_str()) != Some("json") { continue; }
+        let file_type = entry.file_type().map_err(|source| io_error(&path, source))?;
+        if !file_type.is_file() {
+            return Err(PersistError::InvalidRecord(format!("nonregular chunk snapshot {}", path.display())));
+        }
+        let malformed = || PersistError::InvalidRecord(format!("invalid chunk snapshot filename {}", path.display()));
+        let stem = path.file_stem().and_then(|stem| stem.to_str()).ok_or_else(malformed)?;
+        let (x,z) = stem.split_once('_').ok_or_else(malformed)?;
+        let chunk = ChunkPos {
+            x: x.parse().map_err(|_| malformed())?,
+            z: z.parse().map_err(|_| malformed())?,
+        };
+        let key = PersistKey::Chunk { world: world.clone(), chunk };
+        if path != key.path(root) { return Err(malformed()); }
+        let Some(PersistRecord::Chunk(record)) = read_record(root, &key)? else {
+            return Err(PersistError::InvalidRecord(format!("chunk snapshot disappeared {}", path.display())));
+        };
+        if chunks.insert(chunk, record).is_some() {
+            return Err(PersistError::InvalidRecord("duplicate chunk snapshot position".into()));
+        }
+    }
+    Ok(chunks.into_values().collect())
+}
+
+pub(super) fn read_record(root: &Path, key: &PersistKey) -> Result<Option<PersistRecord>, PersistError> {
+    let path = key.path(root);
+    match key {
+        PersistKey::Player(uuid) => {
+            let Some(record) = read_json::<PlayerSaveRecord>(&path)? else { return Ok(None) };
+            record.validate()?;
+            if record.uuid != *uuid {
+                return Err(PersistError::InvalidRecord("player snapshot UUID mismatch".into()));
+            }
+            Ok(Some(PersistRecord::Player(record)))
+        }
+        PersistKey::Chunk { chunk, .. } => {
+            let Some(record) = read_json::<ChunkDeltaRecord>(&path)? else { return Ok(None) };
+            record.validate()?;
+            if record.chunk != *chunk {
+                return Err(PersistError::InvalidRecord("chunk snapshot position mismatch".into()));
+            }
+            Ok(Some(PersistRecord::Chunk(record)))
+        }
+        PersistKey::Drops { .. } => {
+            let Some(record) = read_json::<DropSaveRecord>(&path)? else { return Ok(None) };
+            record.validate()?;
+            Ok(Some(PersistRecord::Drops(record)))
+        }
+    }
+}
+
+pub(super) fn io_error(path: &Path, source: std::io::Error) -> PersistError {
+    PersistError::Io { path: path.to_owned(), source }
+}
+
+fn json_error(path: &Path, source: serde_json::Error) -> PersistError {
+    PersistError::Json { path: path.to_owned(), source }
+}
+
+fn read_json<T: DeserializeOwned>(path: &Path) -> Result<Option<T>, PersistError> {
+    let file = match File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(io_error(path, error)),
+    };
+    serde_json::from_reader(std::io::BufReader::new(file))
+        .map(Some)
+        .map_err(|source| json_error(path, source))
+}
+
+pub(super) fn write_json<T: Serialize>(path: &Path, record: &T) -> Result<(), PersistError> {
+    write_json_with(path, record, None)
+}
+fn write_json_with<T: Serialize>(path: &Path, record: &T, strict: Option<&dyn DirectorySync>) -> Result<(), PersistError> {
+    let parent = path.parent().ok_or_else(|| {
+        PersistError::InvalidRecord("save path has no parent directory".into())
+    })?;
+    let temp = path.with_extension("json.tmp");
+    if let Some(sync) = strict {
+        ensure_durable_directory(parent, sync)?;
+        check_regular_or_absent(path)?;
+        check_regular_or_absent(&temp)?;
+    } else {
+        ensure_directory(parent)?;
+    }
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .open(&temp)
+        .map_err(|source| io_error(&temp, source))?;
+    let mut writer = std::io::BufWriter::new(file);
+    serde_json::to_writer(&mut writer, record).map_err(|source| json_error(&temp, source))?;
+    std::io::Write::flush(&mut writer).map_err(|source| io_error(&temp, source))?;
+    writer.get_ref().sync_all().map_err(|source| io_error(&temp, source))?;
+    drop(writer);
+    fs::rename(&temp, path).map_err(|source| io_error(path, source))?;
+    // Linux directory fsync seals the rename. A failure is surfaced, never
+    // acknowledged as durable (even if the new bytes happened to be installed).
+    if let Some(sync) = strict {
+        sync.sync_dir(parent).map_err(PersistError::Wal)?;
+    } else {
+        #[cfg(unix)]
+        File::open(parent).and_then(|directory| directory.sync_all()).map_err(|source| io_error(parent, source))?;
+    }
+    Ok(())
+}
+
+pub(super) fn ensure_durable_directory(path: &Path, sync: &dyn DirectorySync) -> Result<(), PersistError> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_dir() => {
+            if let Some(parent) = path.parent() {
+                sync.sync_dir(if parent.as_os_str().is_empty() { Path::new(".") } else { parent })?;
+            }
+            return sync.sync_dir(path).map_err(PersistError::Wal);
+        }
+        Ok(_) => return Err(invalid("non-directory durable persistence path")),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {},
+        Err(error) => return Err(io_error(path, error)),
+    }
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    ensure_durable_directory(parent, sync)?;
+    fs::create_dir(path).map_err(|e| io_error(path, e))?;
+    sync.sync_dir(parent).map_err(PersistError::Wal)?;
+    sync.sync_dir(path).map_err(PersistError::Wal)
+}
+
+/// Newly created directory entries must also be durable, not just the file rename.
+fn ensure_directory(path: &Path) -> Result<(), PersistError> {
+    if path.is_dir() {
+        return Ok(());
+    }
+    if let Some(parent) = path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
+        ensure_directory(parent)?;
+    }
+    fs::create_dir(path).map_err(|source| io_error(path, source))?;
+    #[cfg(unix)]
+    if let Some(parent) = path.parent() {
+        let parent = if parent.as_os_str().is_empty() { Path::new(".") } else { parent };
+        File::open(parent)
+            .and_then(|directory| directory.sync_all())
+            .map_err(|source| io_error(parent, source))?;
+    }
+    Ok(())
 }

@@ -239,7 +239,7 @@ fn dropped_or_failed_stager_preserves_blocks_and_revisions() {
     assert_eq!(world.revision(), rev);
 
     let pos = section_pos(0);
-    let data = BlockEntityData { kind: "test:storage".into(), r#gen: BlockEntityGen(1), nbt: Default::default() };
+    let data = BlockEntityData::new("test:storage".into(), BlockEntityGen(1), Default::default());
     let change=TestWorldCommitBackend::run(&mut world,vec![StateOp::SetBlock {pos,state:BlockStateId(44)}],
         BTreeMap::from([(pos,Some(data.clone()))]),None);
     assert_eq!(change.block_entities_changed,1);

@@ -84,8 +84,8 @@ impl Default for NetworkLimits {
             per_conn_inbox: 64,
             max_per_conn_tick: 16,
             max_global_tick: 2048,
-            critical_cap: 256,
-            visual_cap: 64,
+            critical_cap: 2048,
+            visual_cap: 512,
             negotiation_timeout_ms: 15000,
             compression_threshold: Some(256),
         }

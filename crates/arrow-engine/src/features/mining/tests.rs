@@ -182,7 +182,8 @@ fn mining_adapter_official_v3_facts_and_xp_reject() {
 // R328: isolated T2 scenario, not a live registry, socket, authentication or
 // environment fact provider. Only the test primary scope ID (0) is assigned;
 // generation is allocated by the actual world owner.
-struct MiningFixture {
+struct MiningFixture<'official> {
+    official: &'official OfficialData,
     world: WorldState,
     players: PlayerStore,
     entities: EntityStore,
@@ -220,9 +221,9 @@ impl PluginEntry for BreakListener {
     }
 }
 
-impl MiningFixture {
+impl<'official> MiningFixture<'official> {
     fn new(
-        official: &OfficialData,
+        official: &'official OfficialData,
         allocator: &mut WorldIncarnationAllocator,
         drop_rule: bool,
         pre_action: Option<EventAction>,
@@ -264,7 +265,7 @@ impl MiningFixture {
             [],
         );
         Self {
-            world, players, entities, shared, dispatcher: PostCommitDispatcher::new(64),
+            official, world, players, entities, shared, dispatcher: PostCommitDispatcher::new(64),
             host, player, conn, world_ref,
         }
     }
@@ -281,9 +282,9 @@ impl MiningFixture {
     }
 
     fn run(&mut self, plan: Result<PlannedTx, Reject>, payload: Option<&HostEvent>) -> MiningFlowDispatch {
-        let mut executor = CommitExecutor::new(
+        let mut executor = CommitExecutor::new_with_official(
             &mut self.world, &mut self.players, &mut self.entities, &mut self.shared,
-            &mut self.dispatcher,
+            &mut self.dispatcher, self.official,
         );
         // In-process fixture has no flushed socket delivery counter.
         let delivery = |_: PlayerId, _: ConnGen| -> Option<u64> { None };

@@ -1,5 +1,6 @@
 use super::{FlowReadView, PostCommitDispatcher, PostEventHook, PostEventReport, PreparedWorldSpatialCommit, WorldSpatialStage};
 use super::post_commit::OwnerDirtyScope;
+use crate::official::OfficialData;
 use crate::state::entity::EntityStore;
 use crate::state::player::PlayerStore;
 use crate::state::shared::SharedStore;
@@ -36,11 +37,14 @@ pub struct CommitExecutor<'a> {
     entities: &'a mut EntityStore,
     shared: &'a mut SharedStore,
     dispatcher: &'a mut PostCommitDispatcher,
+    official: Option<&'a OfficialData>,
     active: Option<Grant>,
     applied_neighbors: Option<(u64, usize, OwnerDirtyScope)>,
 }
 
 impl<'a> CommitExecutor<'a> {
+    /// Non-block executor for callers which cannot issue any SetBlock op.
+    /// Block writes fail closed without an explicit official lookup.
     pub fn new(
         world: &'a mut WorldState,
         players: &'a mut PlayerStore,
@@ -54,9 +58,24 @@ impl<'a> CommitExecutor<'a> {
             entities,
             shared,
             dispatcher,
+            official: None,
             active: None,
             applied_neighbors: None,
         }
+    }
+
+    /// Production gateway: borrow the existing immutable startup owner.
+    pub fn new_with_official(
+        world: &'a mut WorldState,
+        players: &'a mut PlayerStore,
+        entities: &'a mut EntityStore,
+        shared: &'a mut SharedStore,
+        dispatcher: &'a mut PostCommitDispatcher,
+        official: &'a OfficialData,
+    ) -> Self {
+        let mut executor = Self::new(world, players, entities, shared, dispatcher);
+        executor.official = Some(official);
+        executor
     }
 
     pub fn world(&self) -> &WorldState { self.world }
@@ -253,6 +272,7 @@ impl TransactionBackend for CommitExecutor<'_> {
         // Every fallible operation below is against an owner's private touched
         // staging buffer. Dropping any candidate before installation leaves
         // all live owner values unchanged.
+        let official = self.official;
         let mut world = self.world.stage_tick();
         let mut players = self.players.stage();
         let mut entities = self.entities.stage();
@@ -263,7 +283,10 @@ impl TransactionBackend for CommitExecutor<'_> {
             for op in tx.operations() {
                 match op {
                     StateOp::SetBlock { pos, state } => {
-                        if arrow_world::mutable::block_entity_type_for_state(state.0).is_some() {
+                        let official = official.ok_or_else(|| Reject::new(
+                            RejectCode::InvalidInput, "official block entity lookup required for block writes", None,
+                        ))?;
+                        if official.block_requires_block_entity(*state) {
                             return Err(Reject::new(RejectCode::InvalidInput, "unsupported block entity block state in N2", None));
                         }
                         WorldSpatialStage::set_block(&mut world, *pos, *state).map_err(backend_reject)?;

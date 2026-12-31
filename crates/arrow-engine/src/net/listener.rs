@@ -198,15 +198,15 @@ impl ConnDeliveryCounter {
 
     /// Private single-writer receipt. Called only after successful write_all
     /// and flush, never on enqueue, visual drop, or failure.
-    fn record_flushed(&self, packet_id: i32) -> Result<(), DisconnectReason> {
-        let increment = |counter: &AtomicU64| {
-            counter.try_update(Ordering::Release, Ordering::Relaxed, |count| count.checked_add(1))
+    fn record_flushed_batch(&self, packets: u64, system_chat: u64) -> Result<(), DisconnectReason> {
+        let increment = |counter: &AtomicU64, delta| {
+            counter.try_update(Ordering::Release, Ordering::Relaxed, |count| count.checked_add(delta))
                 .map(|_| ())
                 .map_err(|_| DisconnectReason::Transport("delivery counter exhausted".into()))
         };
-        increment(&self.packets)?;
-        if packet_id == SystemChat::PACKET_ID {
-            increment(&self.system_chat)?;
+        increment(&self.packets, packets)?;
+        if system_chat != 0 {
+            increment(&self.system_chat, system_chat)?;
         }
         Ok(())
     }
@@ -298,6 +298,23 @@ impl ConnectionIo {
     }
 }
 
+// A staged frame has already been dequeued and checked. Keep its transport
+// origin so a later gameplay frame cannot overtake it and a ready KeepAlive
+// still takes priority over a staged gameplay frame at the next batch.
+struct WriterFrame {
+    frame: EncodedPacket,
+    packet_id: i32,
+    keepalive: bool,
+}
+
+impl WriterFrame {
+    fn keepalive(framer: &PacketFramer, id: i64) -> Result<Self, DisconnectReason> {
+        let frame = framer.encode_to_encoded(&PlayKeepAliveS2C { id })
+            .map_err(|error| DisconnectReason::Protocol(error.to_string()))?;
+        Ok(Self { frame, packet_id: PlayKeepAliveS2C::PACKET_ID, keepalive: true })
+    }
+}
+
 pub(super) struct SocketQueues {
     pub(super) packets: Sender<InboundPacket>,
     critical: Receiver<EncodedPacket>,
@@ -338,6 +355,18 @@ impl SocketQueues {
         self.write_play_with_keepalive(writer, compression, &mut keepalives, KeepAliveConfig::default().write_timeout).await
     }
 
+    fn ordered_writer_frame(&self, framer: &PacketFramer, class: FrameClass) -> Result<WriterFrame, DisconnectReason> {
+        let frame = match class {
+            FrameClass::Critical => self.critical.try_recv(),
+            FrameClass::Visual => self.visual.try_recv(),
+        }.map_err(|error| DisconnectReason::Transport(format!("outbound ordering invariant: {error}")))?;
+        // W5 passes encoded bytes, not packet IDs. Peek the actual wire prefix
+        // produced by the outbound encoders for the flushed delivery counter.
+        let packet_id = framer.peek_packet_id(frame.as_bytes())
+            .map_err(|error| DisconnectReason::Protocol(error.to_string()))?;
+        Ok(WriterFrame { frame, packet_id, keepalive: false })
+    }
+
     async fn write_play_with_keepalive(
         &mut self,
         writer: &mut (impl tokio::io::AsyncWrite + Unpin),
@@ -345,53 +374,106 @@ impl SocketQueues {
         keepalives: &mut mpsc::Receiver<i64>,
         write_timeout: Duration,
     ) -> DisconnectReason {
+        const BATCH_BYTES: usize = 64 * 1024;
+        const BATCH_PACKETS: u64 = 256;
         let mut framer = PacketFramer::new();
         framer.set_compression_threshold(compression);
+        let mut write_buf = BytesMut::with_capacity(BATCH_BYTES);
+        let mut pending: Option<WriterFrame> = None;
         loop {
-            let (frame, packet_id) = tokio::select! {
-                // A congested gameplay queue must not starve transport control.
-                // Normal critical/visual frames retain their original FIFO order.
-                biased;
-                id = keepalives.recv() => {
-                    let Some(id) = id else { return DisconnectReason::OwnerClosed };
-                    let frame = match framer.encode_to_encoded(&PlayKeepAliveS2C { id }) {
-                        Ok(frame) => frame,
-                        Err(error) => return DisconnectReason::Protocol(error.to_string()),
-                    };
-                    (frame, PlayKeepAliveS2C::PACKET_ID)
+            let first = if let Some(staged) = pending.take() {
+                if staged.keepalive {
+                    Ok(staged)
+                } else {
+                    match keepalives.try_recv() {
+                        Ok(id) => {
+                            pending = Some(staged);
+                            WriterFrame::keepalive(&framer, id)
+                        }
+                        Err(mpsc::error::TryRecvError::Empty) => Ok(staged),
+                        Err(mpsc::error::TryRecvError::Disconnected) => Err(DisconnectReason::OwnerClosed),
+                    }
                 }
-                class = self.order.recv() => {
-                    let Some(class) = class else { return DisconnectReason::OwnerClosed };
-                    let frame = match class {
-                        FrameClass::Critical => self.critical.try_recv(),
-                        FrameClass::Visual => self.visual.try_recv(),
-                    };
-                    let frame = match frame {
-                        Ok(frame) => frame,
-                        Err(error) => return DisconnectReason::Transport(format!("outbound ordering invariant: {error}")),
-                    };
-                    // W5 passes encoded bytes, not packet IDs. Decode the real
-                    // wire frame for the flushed delivery counter.
-                    let mut wire = BytesMut::from(frame.as_bytes());
-                    let packet_id = match framer.try_decode_frame(&mut wire) {
-                        Ok(Some(packet)) if wire.is_empty() => packet.id,
-                        Ok(_) => return DisconnectReason::Protocol("expected exactly one outbound frame".into()),
-                        Err(error) => return DisconnectReason::Protocol(error.to_string()),
-                    };
-                    (frame, packet_id)
+            } else {
+                tokio::select! {
+                    // A congested gameplay queue must not starve transport control.
+                    // Normal critical/visual frames retain their original FIFO order.
+                    biased;
+                    id = keepalives.recv() => {
+                        match id {
+                            Some(id) => WriterFrame::keepalive(&framer, id),
+                            None => Err(DisconnectReason::OwnerClosed),
+                        }
+                    }
+                    class = self.order.recv() => {
+                        match class {
+                            Some(class) => self.ordered_writer_frame(&framer, class),
+                            None => Err(DisconnectReason::OwnerClosed),
+                        }
+                    }
                 }
             };
+            let first = match first {
+                Ok(frame) => frame,
+                Err(reason) => return reason,
+            };
+            let mut batch_packets = 1;
+            let mut batch_system_chat = u64::from(first.packet_id == SystemChat::PACKET_ID);
+            let mut terminal = None;
+            // A single valid large frame is sent directly, never growing the
+            // reusable coalescing buffer beyond its fixed byte budget.
+            let direct = first.frame.len() > BATCH_BYTES;
+            if !direct {
+                write_buf.extend_from_slice(first.frame.as_bytes());
+                // If a ready KeepAlive preempted an already staged gameplay
+                // frame, flush it before resuming that frame. No second stage.
+                while pending.is_none() && write_buf.len() < BATCH_BYTES && batch_packets < BATCH_PACKETS {
+                    let next = match keepalives.try_recv() {
+                        Ok(id) => WriterFrame::keepalive(&framer, id),
+                        Err(mpsc::error::TryRecvError::Disconnected) => Err(DisconnectReason::OwnerClosed),
+                        Err(mpsc::error::TryRecvError::Empty) => match self.order.try_recv() {
+                            Ok(class) => self.ordered_writer_frame(&framer, class),
+                            Err(mpsc::error::TryRecvError::Disconnected) => Err(DisconnectReason::OwnerClosed),
+                            Err(mpsc::error::TryRecvError::Empty) => break,
+                        },
+                    };
+                    let next = match next {
+                        Ok(frame) => frame,
+                        Err(reason) => {
+                            // Earlier valid frames must retain their flush and
+                            // receipt before the later fault closes this socket.
+                            terminal = Some(reason);
+                            break;
+                        }
+                    };
+                    if next.frame.len() > BATCH_BYTES - write_buf.len() {
+                        pending = Some(next);
+                        break;
+                    }
+                    write_buf.extend_from_slice(next.frame.as_bytes());
+                    batch_packets += 1;
+                    batch_system_chat += u64::from(next.packet_id == SystemChat::PACKET_ID);
+                }
+            }
             // R2 boundary: bound the entire write_all + flush. A timeout can
             // leave a partial frame, so terminate this socket, never replay it.
             match tokio::time::timeout(write_timeout, async {
-                write_frame(writer, &frame).await?;
+                if direct {
+                    write_frame(writer, &first.frame).await?;
+                } else {
+                    writer.write_all(&write_buf).await.map_err(transport_error)?;
+                }
                 writer.flush().await.map_err(transport_error)
             }).await {
                 Ok(Ok(())) => {}
                 Ok(Err(reason)) => return reason,
                 Err(_) => return DisconnectReason::Timeout("write timeout".into()),
             }
-            if let Err(reason) = self.delivery.record_flushed(packet_id) {
+            write_buf.clear();
+            if let Err(reason) = self.delivery.record_flushed_batch(batch_packets, batch_system_chat) {
+                return reason;
+            }
+            if let Some(reason) = terminal {
                 return reason;
             }
         }

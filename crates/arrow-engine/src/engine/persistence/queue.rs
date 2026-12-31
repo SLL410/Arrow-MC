@@ -198,7 +198,7 @@ impl PersistenceQueue {
         if self.pending.len() >= self.capacity {
             Err(Box::new(command))
         } else {
-            self.pending.push_back(PendingCommand::from_wire(command, None, 0));
+            self.pending.push_back(PendingCommand::from_wire(command, None, 0)?);
             Ok(())
         }
     }
@@ -304,12 +304,13 @@ impl PersistenceQueue {
         }
 
         let returned = {
-            let mut executor = CommitExecutor::new(
+            let mut executor = CommitExecutor::new_with_official(
                 &mut state.world,
                 &mut state.players,
                 &mut state.entities,
                 &mut state.shared,
                 flow.dispatcher,
+                flow.official,
             );
             return_cursor_before_final_save(
                 &mut executor,

@@ -7,7 +7,7 @@ use std::sync::Arc;
 use arrow_game::types::{BlockPos, BlockRead, BlockStateId, ChunkPos, ChunkRev, ItemRead, LocalPos, WorldRev};
 
 use super::{
-    BackgroundKind, Chunk, ChunkMetrics, ChunkSection, ChunkTickStager, SpatialCellGrid,
+    BackgroundKind, BlockEntityData, Chunk, ChunkMetrics, ChunkSection, ChunkTickStager, SpatialCellGrid,
     WorldError, SECTION_COUNT, SECTION_VOLUME,
     background::InFlight,
 };
@@ -307,6 +307,11 @@ impl WorldState {
     }
 
     pub fn chunk(&self, pos: ChunkPos) -> Option<&Chunk> { self.chunks.get(&pos) }
+
+    /// Authoritative read; no block entity is invented for an unloaded chunk.
+    pub fn block_entity(&self, pos: BlockPos) -> Option<&BlockEntityData> {
+        self.chunk(pos.chunk_pos())?.block_entities().get(&pos.local_pos()?)
+    }
 
     /// Deterministic catalog of the currently loaded authoritative chunks.
     pub fn loaded_chunk_positions(&self) -> Vec<ChunkPos> {

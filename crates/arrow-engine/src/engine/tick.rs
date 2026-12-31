@@ -33,12 +33,13 @@ pub(super) fn run_drop_phase(
     sink: &mut impl PublishSink,
 ) -> DropPhaseObservations {
     let mut hooks = EventFreeHooks::default();
-    let mut executor = CommitExecutor::new(
+    let mut executor = CommitExecutor::new_with_official(
         &mut state.world,
         &mut state.players,
         &mut state.entities,
         &mut state.shared,
         dispatcher,
+        official,
     );
     let report = run_drop_tick(&mut executor, official, &mut hooks, recipients, sink);
     if report.has_structural_mutations() {
@@ -147,8 +148,8 @@ impl ArrowEngine {
             if self.post_commit.is_footprint_isolated(plan.footprint()) { continue; }
             let mut hooks = EventFreeHooks::default();
             let result = {
-                let mut executor = CommitExecutor::new(&mut self.state.world, &mut self.state.players,
-                    &mut self.state.entities, &mut self.state.shared, &mut self.post_commit);
+                let mut executor = CommitExecutor::new_with_official(&mut self.state.world, &mut self.state.players,
+                    &mut self.state.entities, &mut self.state.shared, &mut self.post_commit, &self.official);
                 FlowRunner::run(&mut executor, Ok(plan), &mut hooks)
             };
             if let Some(fault) = hooks.into_fault() { return Err(EngineFault::InvariantFault(fault)); }

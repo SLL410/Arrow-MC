@@ -12,21 +12,6 @@ pub enum SpatialId {
     Entity(EntityKey),
 }
 
-impl SpatialId {
-    // Numeric, fixed-length key: discriminant, id, generation, big endian.
-    fn sort_key(self) -> [u8; 13] {
-        let (kind, id, generation) = match self {
-            Self::Player(id) => (0, id.0, 0),
-            Self::Entity(key) => (1, key.id.0, key.r#gen.0),
-        };
-        let mut bytes = [0; 13];
-        bytes[0] = kind;
-        bytes[1..9].copy_from_slice(&id.to_be_bytes());
-        bytes[9..].copy_from_slice(&generation.to_be_bytes());
-        bytes
-    }
-}
-
 /// An index entry, not the authoritative entity/player position.
 #[derive(Clone, Copy, Debug)]
 pub struct SpatialEntry {
@@ -135,15 +120,15 @@ impl SpatialCellGrid {
         Ok(())
     }
 
-    /// Reindex an authoritative move. Stage the two touched buckets so a
+    /// Reindex an authoritative move. Stage only the affected entries so a
     /// destination rejection never consumes the original entry.
     pub fn relocate(&mut self, from: SpatialEntry, to: Vec3d) -> Result<(), SpatialError> {
         self.prepare_changes(&[SpatialChange::Relocate { from, to }])?.install(self);
         Ok(())
     }
 
-    /// Preflight all edits in supplied order on copied touched buckets and
-    /// sparse locator changes. No unrelated bucket or index entry is cloned.
+    /// Preflight all edits in supplied order against the live index and the
+    /// sparse entry/locator overlay. No bucket or untouched entry is copied.
     pub(super) fn prepare_changes(
         &self,
         changes: &[SpatialChange],
@@ -186,14 +171,17 @@ impl SpatialCellGrid {
             let Some(after) = x.checked_add(1) else { break; };
             next_x = after;
         }
-        radix_order(&mut result.entries);
+        if result.visited_buckets > 1 {
+            result.entries.sort_unstable_by_key(|entry| entry.id);
+        }
         result
     }
 
     /// Exact three-dimensional distance. Only relevant horizontal buckets are
     /// visited; ordering is by typed ID and generation, not insertion order.
     /// Cost: O(c log b + k), c=populated x columns in the radius bounds,
-    /// b=populated buckets, k=local candidate entries. For fixed Minecraft
+    /// b=populated buckets, k=local candidate entries; multiple visited
+    /// buckets add O(m log m) for m matches. For fixed Minecraft
     /// visibility/pickup radii, c is bounded independently of global entities.
     pub fn query_radius(&self, center: Vec3d, radius: f64) -> Result<SpatialQuery, SpatialError> {
         if !radius.is_finite() || radius < 0.0 {
@@ -225,16 +213,25 @@ impl SpatialCellGrid {
             let Some(after) = x.checked_add(1) else { break; };
             next_x = after;
         }
-        radix_order(&mut result.entries);
+        if result.visited_buckets > 1 {
+            result.entries.sort_unstable_by_key(|entry| entry.id);
+        }
         Ok(result)
     }
 }
 
-/// Move-only prepared index changes. It owns only buckets actually touched
-/// by a validated batch plus the corresponding derived locator entries.
+/// Final sparse postimage for one ID in one touched bucket. A removed
+/// entry retains the validated preimage as an ID-keyed removal probe.
+enum EntryDelta {
+    Present(SpatialEntry),
+    Removed(SpatialEntry),
+}
+
+/// Move-only prepared index changes. It owns only touched (bucket, ID)
+/// deltas and derived locator changes, never a copy of a populated tree.
 #[derive(Default)]
 pub(super) struct PreparedSpatial {
-    buckets: BTreeMap<BucketKey, BTreeSet<SpatialEntry>>,
+    entries: BTreeMap<(BucketKey, SpatialId), EntryDelta>,
     locations: BTreeMap<SpatialId, Option<BucketKey>>,
 }
 
@@ -246,15 +243,22 @@ impl PreparedSpatial {
         }
     }
 
-    fn bucket<'a>(&'a mut self, grid: &SpatialCellGrid, key: BucketKey) -> &'a mut BTreeSet<SpatialEntry> {
-        self.buckets.entry(key).or_insert_with(|| grid.cells.get(&key).cloned().unwrap_or_default())
+    /// View the latest staged value first, including explicit staged absence.
+    /// BTreeSet lookup uses exactly the original ID-only Ord/Eq semantics.
+    fn entry(&self, grid: &SpatialCellGrid, key: BucketKey, entry: SpatialEntry) -> Option<SpatialEntry> {
+        match self.entries.get(&(key, entry.id)) {
+            Some(EntryDelta::Present(staged)) => Some(*staged),
+            Some(EntryDelta::Removed(_)) => None,
+            None => grid.cells.get(&key).and_then(|bucket| bucket.get(&entry).copied()),
+        }
     }
 
     fn insert(&mut self, grid: &SpatialCellGrid, entry: SpatialEntry) -> Result<(), SpatialError> {
         let key = SpatialCellGrid::cell(entry.position)?;
-        if self.location(grid, entry.id).is_some() || !self.bucket(grid, key).insert(entry) {
+        if self.location(grid, entry.id).is_some() || self.entry(grid, key, entry).is_some() {
             return Err(SpatialError::AlreadyIndexed);
         }
+        self.entries.insert((key, entry.id), EntryDelta::Present(entry));
         self.locations.insert(entry.id, Some(key));
         Ok(())
     }
@@ -264,23 +268,31 @@ impl PreparedSpatial {
         if self.location(grid, entry.id) != Some(key) {
             return Err(SpatialError::MissingOrStaleEntry);
         }
-        let bucket = self.bucket(grid, key);
-        if !bucket.get(&entry).is_some_and(|stored| stored.position == entry.position) {
+        if !self.entry(grid, key, entry).is_some_and(|stored| stored.position == entry.position) {
             return Err(SpatialError::MissingOrStaleEntry);
         }
-        bucket.remove(&entry);
+        self.entries.insert((key, entry.id), EntryDelta::Removed(entry));
         self.locations.insert(entry.id, None);
         Ok(())
     }
 
     /// The world owner holds its unique mutable borrow from preflight until
-    /// installation; no fallible checks or fresh game decisions are made here.
+    /// installation. The already-validated final entry deltas are installed
+    /// directly, without fallible checks or fresh game decisions.
     pub(super) fn install(self, grid: &mut SpatialCellGrid) {
-        for (key, bucket) in self.buckets {
-            if bucket.is_empty() {
-                grid.cells.remove(&key);
-            } else {
-                grid.cells.insert(key, bucket);
+        for ((key, _), delta) in self.entries {
+            match delta {
+                EntryDelta::Present(entry) => {
+                    // Ord/Eq compare only ID. replace (not insert) installs
+                    // the exact updated position even for a same-cell move.
+                    grid.cells.entry(key).or_default().replace(entry);
+                }
+                EntryDelta::Removed(entry) => {
+                    if let Some(bucket) = grid.cells.get_mut(&key) {
+                        bucket.remove(&entry);
+                        if bucket.is_empty() { grid.cells.remove(&key); }
+                    }
+                }
             }
         }
         for (id, location) in self.locations {
@@ -289,32 +301,5 @@ impl PreparedSpatial {
                 None => { grid.locations.remove(&id); }
             }
         }
-    }
-}
-
-/// Stable least-significant-byte radix sort. Fixed-width IDs avoid O(k log k)
-/// comparison sorting after collecting the local candidates.
-fn radix_order(entries: &mut [SpatialEntry]) {
-    if entries.len() < 2 {
-        return;
-    }
-    let mut scratch = entries.to_vec();
-    for byte in (0..13).rev() {
-        let mut offsets = [0usize; 256];
-        for entry in entries.iter() {
-            offsets[usize::from(entry.id.sort_key()[byte])] += 1;
-        }
-        let mut position = 0;
-        for offset in &mut offsets {
-            let count = *offset;
-            *offset = position;
-            position += count;
-        }
-        for entry in entries.iter() {
-            let offset = &mut offsets[usize::from(entry.id.sort_key()[byte])];
-            scratch[*offset] = *entry;
-            *offset += 1;
-        }
-        entries.copy_from_slice(&scratch);
     }
 }

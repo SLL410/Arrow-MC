@@ -81,13 +81,15 @@ impl CommandOwners<'_> {
         &mut self,
         plan: Result<PlannedTx, Reject>,
         hooks: &mut H,
+        official: &OfficialData,
     ) -> FlowOutcome {
-        let mut executor = CommitExecutor::new(
+        let mut executor = CommitExecutor::new_with_official(
             &mut *self.world,
             &mut *self.players,
             &mut *self.entities,
             &mut *self.shared,
             &mut *self.dispatcher,
+            official,
         );
         FlowRunner::run(&mut executor, plan, hooks)
     }
@@ -213,7 +215,7 @@ impl<'a> CommandIngress<'a> {
         let plan = plan.and_then(|plan| {
             for op in plan.tx.operations() {
                 match op {
-                    StateOp::SetBlock { state, .. } if arrow_world::mutable::block_entity_type_for_state(state.0).is_some() =>
+                    StateOp::SetBlock { state, .. } if self.official.block_requires_block_entity(*state) =>
                         return Err(Reject::new(RejectCode::InvalidInput, "unsupported block entity block state in N2", None)),
                     StateOp::SetPlayerPosition { position, .. } => {
                         let x = position.x.floor();
@@ -241,7 +243,7 @@ impl<'a> CommandIngress<'a> {
             Ok(CommandPlan { tx, feedback }) => (Ok(tx), feedback),
             Err(reject) => (Err(reject), CommandFeedback::default()),
         };
-        let outcome = owners.run(plan, hooks);
+        let outcome = owners.run(plan, hooks, self.official);
         let emits_teleport = plans_teleport
             && matches!(&outcome, FlowOutcome::Applied(_) | FlowOutcome::Unchanged(_));
         let feedback = recipient.as_ref().filter(|_| current)

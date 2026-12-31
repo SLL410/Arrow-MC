@@ -237,7 +237,9 @@ fn commit_block(
     plan.require(Precondition::BlockStateIs { pos, expected });
     plan.push(StateOp::SetBlock { pos, state }).expect("real block plan");
     let mut dispatcher = PostCommitDispatcher::new(64);
-    let mut executor = CommitExecutor::new(world, players, entities, shared, &mut dispatcher);
+    let official = OfficialData::load_from_env_or_root(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))
+        .expect("actual pinned official block entity lookup");
+    let mut executor = CommitExecutor::new_with_official(world, players, entities, shared, &mut dispatcher, &official);
     let outcome = FlowRunner::run(&mut executor, Ok(plan.build()), &mut NoUnexpectedEvents);
     assert!(matches!(&outcome, FlowOutcome::Applied(_)), "actual block commit: {outcome:?}");
 }
@@ -657,8 +659,8 @@ async fn t2_p0a_persisted_unsupported_block_entity_quarantined_and_engine_reboot
     let official = OfficialData::load(&generated).expect("pinned official MC 26.3 assets");
     let chest = official.block_state_by_name("minecraft:chest").unwrap();
     let dirt = official.block_state_by_name("minecraft:dirt").unwrap();
-    assert!(arrow_world::mutable::block_entity_type_for_state(chest.0).is_some());
-    assert!(arrow_world::mutable::block_entity_type_for_state(dirt.0).is_none());
+    assert!(official.block_requires_block_entity(chest));
+    assert!(!official.block_requires_block_entity(dirt));
     let dirt_pos = BlockPos::new(1, 70, 1).local_pos().unwrap();
     let chest_pos = BlockPos::new(2, 70, 1).local_pos().unwrap();
     let record = ChunkDeltaRecord {
@@ -737,7 +739,7 @@ async fn t2_p0b_real_engine_rejects_chest_and_unloaded_tp_then_shuts_down_cleanl
 
     // Real independent owners for the public CommandIngress contract.
     let chest = official.block_state_by_name("minecraft:chest").unwrap();
-    assert!(arrow_world::mutable::block_entity_type_for_state(chest.0).is_some());
+    assert!(official.block_requires_block_entity(chest));
     let stone = official.block_state_by_name("minecraft:stone").unwrap();
     let mut world = WorldState::new(4);
     world.seed_flat_chunk(CHUNK, &[(135, stone)]).unwrap();

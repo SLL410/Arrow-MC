@@ -11,6 +11,7 @@ pub mod types;
 pub mod item;
 pub mod container;
 pub mod change;
+pub mod neighbor;
 pub mod movement;
 pub mod flight;
 pub mod drops;

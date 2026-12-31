@@ -1,4 +1,5 @@
 use super::*;
+use crate::official::OfficialData;
 use crate::state::{
     entity::EntityStore,
     player::{PlayerRecord, PlayerStore},
@@ -28,6 +29,7 @@ fn point(x: f64, y: f64, z: f64) -> Vec3d {
 /// The actual owners, real derived spatial index and real transaction executor.
 /// No fake TransactionBackend, manual receipt, or production-path bypass.
 struct Fixture {
+    official: OfficialData,
     world: WorldState,
     players: PlayerStore,
     entities: EntityStore,
@@ -48,13 +50,15 @@ impl Fixture {
             point(0.5, 64.0, 0.5), Rotation { yaw: 0.0, pitch: 0.0 }, CONN,
         ).expect("valid player");
         players.admit(PLAYER, record, world.spatial_mut()).expect("real admission");
-        Self { world, players, entities, shared: SharedStore::new(), dispatcher: PostCommitDispatcher::new(16) }
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let official = OfficialData::load_from_env_or_root(root).expect("actual official MC 26.3 assets");
+        Self { official, world, players, entities, shared: SharedStore::new(), dispatcher: PostCommitDispatcher::new(16) }
     }
 
     fn executor(&mut self) -> CommitExecutor<'_> {
-        CommitExecutor::new(
+        CommitExecutor::new_with_official(
             &mut self.world, &mut self.players, &mut self.entities,
-            &mut self.shared, &mut self.dispatcher,
+            &mut self.shared, &mut self.dispatcher, &self.official,
         )
     }
 }

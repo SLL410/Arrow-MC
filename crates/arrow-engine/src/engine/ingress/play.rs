@@ -226,6 +226,9 @@ impl ArrowEngine {
         }
         for fault in faults { self.dispose_action_fault(fault)?; }
         self.inputs.extend(self.inbox.drain_tick(tick));
+        // Still account for any staged FIFO from a previous tick even when
+        // the scheduler delivered nothing new.
+        if self.inputs.is_empty() { return Ok(dropped); }
         // A connection may have an exact pending mining correction. Keep its
         // FIFO in the bounded staging queue; one stalled socket cannot grow
         // without limit or block unrelated connections.

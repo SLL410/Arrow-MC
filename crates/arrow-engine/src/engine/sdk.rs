@@ -9,6 +9,7 @@ use crate::config::EngineConfig;
 use crate::features::chat::{ChatInput, ChatOutcome, handle_chat};
 use crate::flow::{CommitExecutor, FlowOutcome, FlowRunner, PostCommitDispatcher};
 use crate::net::{ConnId, InboxMetrics};
+use crate::official::OfficialData;
 use crate::publish::{Recipient, RecipientRead, publish_system_chat};
 use crate::sdk::{PlayerSnapshotSource, SdkDispatch, SdkHost};
 use super::fault::{ActionFault, EngineFault, IsolationScope};
@@ -18,6 +19,7 @@ use super::EngineState;
 
 pub(super) struct SdkOwners<'a> {
     pub(super) config: &'a EngineConfig,
+    pub(super) official: &'a OfficialData,
     pub(super) state: &'a mut EngineState,
     pub(super) connections: &'a mut ConnectionLifecycle,
     pub(super) dispatcher: &'a mut PostCommitDispatcher,
@@ -136,9 +138,9 @@ pub(super) fn execute_batch(plugin: &str, batch: HostCommandBatch, owners: &mut 
                 }
                 let mut hooks = EventFreeHooks::default();
                 let outcome = {
-                    let mut executor = CommitExecutor::new(
+                    let mut executor = CommitExecutor::new_with_official(
                         &mut owners.state.world, &mut owners.state.players,
-                        &mut owners.state.entities, &mut owners.state.shared, owners.dispatcher,
+                        &mut owners.state.entities, &mut owners.state.shared, owners.dispatcher, owners.official,
                     );
                     FlowRunner::run(&mut executor, Ok(plan.build()), &mut hooks)
                 };
@@ -285,7 +287,7 @@ impl super::ArrowEngine {
     pub fn unsupported_sdk_commands(&self) -> u64 { self.unsupported_sdk_commands }
 
     pub(super) fn sdk_owners(&mut self) -> SdkOwners<'_> {
-        SdkOwners { config: &self.config, state: &mut self.state,
+        SdkOwners { config: &self.config, official: &self.official, state: &mut self.state,
             connections: &mut self.connections, dispatcher: &mut self.post_commit,
             metrics: self.inbox.metrics_mut(), command_overflows: &mut self.sdk_command_overflows, callback_faults: &mut self.sdk_callback_faults, unsupported_sdk_commands: &mut self.unsupported_sdk_commands }
     }

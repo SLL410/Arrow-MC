@@ -16,7 +16,6 @@ use crate::block_props::try_block_meta;
 use crate::heightmap::ChunkHeightmaps;
 use crate::light::{ChunkLightData, bake_world_lighting};
 use crate::map::encode_chunk_packet;
-use crate::mutable::block_entity_type_for_state;
 use crate::types::{LIGHT_SECTION_COUNT, SECTION_COUNT, SECTION_VOLUME};
 
 /// Current authoritative blocks, ordered from world Y=-64 to 319, and one
@@ -48,7 +47,9 @@ fn biome_names(registry: &BTreeMap<String, i32>) -> Result<BTreeMap<i32, &str>, 
     Ok(by_id)
 }
 
-fn validate_block_state(state: u32, validated: &mut BTreeSet<u32>) -> Result<(), String> {
+fn validate_block_state(
+    state: u32, validated: &mut BTreeSet<u32>, block_entity_states: &BTreeSet<u32>,
+) -> Result<(), String> {
     if validated.contains(&state) {
         return Ok(());
     }
@@ -57,7 +58,7 @@ fn validate_block_state(state: u32, validated: &mut BTreeSet<u32>) -> Result<(),
     }
     // A state requiring a known block entity cannot safely be emitted with
     // an empty entity table even if the supplied owner flag was inconsistent.
-    if block_entity_type_for_state(state).is_some() {
+    if block_entity_states.contains(&state) {
         return Err(format!("unsupported block entity for block state ID {state}"));
     }
     validated.insert(state);
@@ -69,6 +70,7 @@ fn decode_snapshot(
     snapshot: &V5ChunkSnapshot,
     names: &BTreeMap<i32, &str>,
     validated: &mut BTreeSet<u32>,
+    block_entity_states: &BTreeSet<u32>,
 ) -> Result<DecodedChunk, String> {
     if snapshot.has_unsupported_block_entities {
         return Err(format!("chunk {coord:?} has unsupported block entities"));
@@ -83,11 +85,11 @@ fn decode_snapshot(
         let invalid = |error| format!("chunk {coord:?}, section {index}: {error}");
         let first = states[0];
         let blocks = if states.iter().all(|&state| state == first) {
-            validate_block_state(first, validated).map_err(invalid)?;
+            validate_block_state(first, validated, block_entity_states).map_err(invalid)?;
             DecodedBlockSection::Uniform(first)
         } else {
             for &state in states {
-                validate_block_state(state, validated).map_err(invalid)?;
+                validate_block_state(state, validated, block_entity_states).map_err(invalid)?;
             }
             DecodedBlockSection::Dense(Box::new(*states))
         };
@@ -126,10 +128,12 @@ fn validate_lighting(coord: (i32, i32), light: &ChunkLightData) -> Result<(), St
 
 /// Bake all supplied loaded snapshots together and encode each actual chunk.
 /// The biome_registry is the complete authoritative ordered name-to-ID map.
+/// block_entity_states is the complete state-ID set supplied by OfficialData.
 pub fn encode_world_chunks_with_lighting(
     chunks: &BTreeMap<(i32, i32), V5ChunkSnapshot>,
     biome_registry: &BTreeMap<String, i32>,
     compression_threshold: Option<usize>,
+    block_entity_states: &BTreeSet<u32>,
 ) -> Result<BTreeMap<(i32, i32), Bytes>, String> {
     if compression_threshold.is_some_and(|value| i32::try_from(value).is_err()) {
         return Err("compression threshold outside negotiated protocol i32 range".into());
@@ -138,7 +142,7 @@ pub fn encode_world_chunks_with_lighting(
     let mut validated = BTreeSet::new();
     let mut decoded = HashMap::with_capacity(chunks.len());
     for (&coord, snapshot) in chunks {
-        decoded.insert(coord, decode_snapshot(coord, snapshot, &names, &mut validated)?);
+        decoded.insert(coord, decode_snapshot(coord, snapshot, &names, &mut validated, block_entity_states)?);
     }
     // Legacy world-only HashMaps are confined beneath this boundary. The
     // actual baker propagates across every loaded neighbor; no missing chunk
@@ -160,11 +164,13 @@ pub fn encode_world_chunks_with_lighting(
 
 /// Bake the supplied loaded neighborhood with the same cross-border light
 /// propagation, but compute heightmaps and encode a frame for one target only.
+/// Uses the same complete authoritative block_entity_states set.
 pub fn encode_world_chunk_with_lighting(
     chunks: &BTreeMap<(i32, i32), V5ChunkSnapshot>,
     target: (i32, i32),
     biome_registry: &BTreeMap<String, i32>,
     compression_threshold: Option<usize>,
+    block_entity_states: &BTreeSet<u32>,
 ) -> Result<Bytes, String> {
     if !chunks.contains_key(&target) {
         return Err(format!("missing target chunk {target:?}"));
@@ -177,7 +183,7 @@ pub fn encode_world_chunk_with_lighting(
     // Validate every loaded neighbor and feed them all into the same real
     // baker, including cross-border light sources outside the target itself.
     let decoded = chunks.iter().map(|(&coord, snapshot)| {
-        decode_snapshot(coord, snapshot, &names, &mut validated).map(|chunk| (coord, chunk))
+        decode_snapshot(coord, snapshot, &names, &mut validated, block_entity_states).map(|chunk| (coord, chunk))
     }).collect::<Result<_, String>>()?;
     let lights = bake_world_lighting(&decoded);
     let chunk = decoded.get(&target).ok_or_else(|| format!("missing decoded chunk {target:?}"))?;
@@ -223,6 +229,17 @@ mod tests {
             .find(|registry| registry["registry"] == "minecraft:worldgen/biome").unwrap();
         biomes["entries"].as_array().unwrap().iter().enumerate()
             .map(|(index, entry)| (entry.as_str().unwrap().to_owned(), i32::try_from(index).unwrap()))
+            .collect()
+    }
+
+    // The world crate cannot depend on arrow-engine. This test-only input
+    // covers the official BE relation exercised here (all chest states), not a
+    // production registry. The actual 26.3 chest registration is audited in
+    // OfficialBlockEntities@v1; the integration contracts use OfficialData.
+    fn captured_test_be_states() -> BTreeSet<u32> {
+        use arrow_protocol::generated::blocks::{BLOCK_STATE_COUNT, block_name_for_state};
+        (0..u32::try_from(BLOCK_STATE_COUNT).unwrap())
+            .filter(|&state| block_name_for_state(i32::try_from(state).unwrap()) == Some("minecraft:chest"))
             .collect()
     }
 
@@ -330,6 +347,7 @@ mod tests {
     #[test]
     fn v5_chunk_wire_bakes_cross_border_lighting_and_encodes_deterministically() {
         let registry = captured_biomes();
+        let block_entity_states = captured_test_be_states();
         let plains = registry["minecraft:plains"];
         let forest = registry["minecraft:forest"];
         assert_ne!(plains, forest);
@@ -350,9 +368,9 @@ mod tests {
         // Same authoritative input, independently allocated internal baker
         // maps and reversed input insertion; framed bytes must be identical.
         let compression = Some(256);
-        let encoded = encode_world_chunks_with_lighting(&snapshots, &registry, compression).unwrap();
+        let encoded = encode_world_chunks_with_lighting(&snapshots, &registry, compression, &block_entity_states).unwrap();
         let reversed: BTreeMap<_, _> = snapshots.iter().rev().map(|(&coord, snapshot)| (coord, snapshot.clone())).collect();
-        let repeated = encode_world_chunks_with_lighting(&reversed, &registry, compression).unwrap();
+        let repeated = encode_world_chunks_with_lighting(&reversed, &registry, compression, &block_entity_states).unwrap();
         assert_eq!(encoded, repeated);
         assert_eq!(encoded.keys().copied().collect::<Vec<_>>(), snapshots.keys().copied().collect::<Vec<_>>());
         assert_eq!(encoded.len(), 9);
@@ -375,38 +393,39 @@ mod tests {
         assert_eq!(read_nibble(&eastern.sky[&0], 0), 15);
         assert_eq!(read_nibble(&eastern.sky[&(LIGHT_SECTION_COUNT-1)], 0), 15);
         // Negotiated compression changes framing, not the actual chunk data.
-        let uncompressed = encode_world_chunks_with_lighting(&snapshots, &registry, None).unwrap();
+        let uncompressed = encode_world_chunks_with_lighting(&snapshots, &registry, None, &block_entity_states).unwrap();
         assert_eq!(decode_witness(&uncompressed[&(1,0)], None, (1,0)).payload, eastern.payload);
     }
 
     #[test]
     fn v5_chunk_wire_rejects_negative_biome_and_unsupported_block_entities() {
         let registry = captured_biomes();
+        let block_entity_states = captured_test_be_states();
         let plains = registry["minecraft:plains"];
         let mut chunks = BTreeMap::from([((0,0), empty_snapshot(-1))]);
-        let negative = encode_world_chunks_with_lighting(&chunks, &registry, None).unwrap_err();
+        let negative = encode_world_chunks_with_lighting(&chunks, &registry, None, &block_entity_states).unwrap_err();
         assert!(negative.contains("unknown or negative biome ID -1"));
         let unknown = i32::try_from(registry.len()).unwrap();
         chunks.get_mut(&(0,0)).unwrap().biome_registry_id = unknown;
-        assert!(encode_world_chunks_with_lighting(&chunks, &registry, None).unwrap_err().contains("unknown or negative biome"));
+        assert!(encode_world_chunks_with_lighting(&chunks, &registry, None, &block_entity_states).unwrap_err().contains("unknown or negative biome"));
         let snapshot = chunks.get_mut(&(0,0)).unwrap();
         snapshot.biome_registry_id = plains;
         snapshot.has_unsupported_block_entities = true;
-        assert!(encode_world_chunks_with_lighting(&chunks, &registry, None).unwrap_err().contains("unsupported block entities"));
+        assert!(encode_world_chunks_with_lighting(&chunks, &registry, None, &block_entity_states).unwrap_err().contains("unsupported block entities"));
         let snapshot = chunks.get_mut(&(0,0)).unwrap();
         snapshot.has_unsupported_block_entities = false;
         let last = snapshot.sections.pop().unwrap();
-        assert!(encode_world_chunks_with_lighting(&chunks, &registry, None).unwrap_err().contains("block sections"));
+        assert!(encode_world_chunks_with_lighting(&chunks, &registry, None, &block_entity_states).unwrap_err().contains("block sections"));
         let snapshot = chunks.get_mut(&(0,0)).unwrap();
         snapshot.sections.push(last);
         snapshot.sections[0][0] = u32::MAX;
-        assert!(encode_world_chunks_with_lighting(&chunks, &registry, None).unwrap_err().contains("unknown official block state"));
+        assert!(encode_world_chunks_with_lighting(&chunks, &registry, None, &block_entity_states).unwrap_err().contains("unknown official block state"));
         let chest = resolve_block_state_id("minecraft:chest", &[]).unwrap();
         chunks.get_mut(&(0,0)).unwrap().sections[0][0] = chest;
-        assert!(encode_world_chunks_with_lighting(&chunks, &registry, None).unwrap_err().contains("unsupported block entity"));
+        assert!(encode_world_chunks_with_lighting(&chunks, &registry, None, &block_entity_states).unwrap_err().contains("unsupported block entity"));
         // A missing/corrupt registry cannot accidentally activate the
         // legacy encoder's plains/zero fallback.
         let incomplete = BTreeMap::from([("minecraft:plains".to_owned(), plains)]);
-        assert!(encode_world_chunks_with_lighting(&chunks, &incomplete, None).unwrap_err().contains("incomplete biome registry"));
+        assert!(encode_world_chunks_with_lighting(&chunks, &incomplete, None, &block_entity_states).unwrap_err().contains("incomplete biome registry"));
     }
 }

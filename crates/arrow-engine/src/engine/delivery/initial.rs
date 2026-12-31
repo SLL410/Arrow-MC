@@ -1,7 +1,9 @@
 //! Initial Play frames from actual current player and per-chunk owners.
 
+use std::collections::BTreeSet;
+
 use arrow_game::item::{InventoryRead, SlotIndex};
-use arrow_game::types::{ConnGen, GameMode, PlayerId, Vec3d};
+use arrow_game::types::{ChunkPos, ConnGen, GameMode, PlayerId, Vec3d};
 use arrow_protocol::{Identifier, PacketFramer, ProtocolState};
 use arrow_protocol::packets::{
     inventory::{ContainerSetContent, ItemStack as WireItemStack, SetHeldSlot},
@@ -16,7 +18,7 @@ use crate::net::{ConnId, InboxMetrics};
 use crate::official::OfficialData;
 use crate::publish::{OutboundFrame, PendingDelivery, PublishReport, Recipient};
 use crate::state::player::PlayerRecord;
-use super::{WireError, ChunkView, chunk_of, within_view, critical, DeliveryObservations};
+use super::{WireError, ChunkView, chunk_of, critical, DeliveryObservations};
 use super::outbound::enqueue_actual_frames;
 use super::super::{EngineState, PRIMARY_WORLD};
 use super::super::startup::InitialChunkFrames;
@@ -84,6 +86,15 @@ struct InitialFrameContext<'a> {
     compression: Option<usize>,
     teleport_id: i32,
     content: &'a ContainerSetContent,
+    hashed_seed: &'a mut Option<i64>,
+}
+
+/// Shared immutable configuration and a local, lazily computed seed hash
+/// for this one login delivery batch. No process-global or cross-tick state.
+struct InitialPlayBatch<'a> {
+    config: &'a EngineConfig,
+    official: &'a OfficialData,
+    hashed_seed: Option<i64>,
 }
 
 fn initial_frames(
@@ -93,14 +104,21 @@ fn initial_frames(
     chunks: &InitialChunkFrames,
     current: &PlayerRecord,
     context: InitialFrameContext<'_>,
-) -> Result<Vec<OutboundFrame>, WireError> {
-    let InitialFrameContext { compression, teleport_id, content } = context;
+) -> Result<(Vec<OutboundFrame>, BTreeSet<ChunkPos>), WireError> {
+    let InitialFrameContext { compression, teleport_id, content, hashed_seed } = context;
     let dimension = Identifier::parse(PRIMARY_WORLD)?;
     let dimension_type = official.dimension_type_by_name(PRIMARY_WORLD)
         .ok_or(WireError::Unavailable("official overworld dimension type"))?;
-    let digest = Sha256::digest(config.world_seed.to_le_bytes());
-    let hashed_seed = i64::from_le_bytes(digest[..8].try_into()
-        .map_err(|_| WireError::Unavailable("seed digest width"))?);
+    let hashed_seed = match *hashed_seed {
+        Some(seed) => seed,
+        None => {
+            let digest = Sha256::digest(config.world_seed.to_le_bytes());
+            let seed = i64::from_le_bytes(digest[..8].try_into()
+                .map_err(|_| WireError::Unavailable("seed digest width"))?);
+            *hashed_seed = Some(seed);
+            seed
+        }
+    };
     let view = i32::from(config.view_distance);
     let login = PlayLogin {
         entity_id: i32::try_from(current.entity_id().0)
@@ -139,19 +157,25 @@ fn initial_frames(
     critical(&framer, &mut frames, &GameEvent::start_waiting_for_chunks())?;
     critical(&framer, &mut frames, &ChunkBatchStart)?;
     let mut size = 0_i32;
-    for pos in chunks.current_positions(&state.world, compression) {
-        if within_view(center, pos, config.view_distance) {
-            let packet = chunks.frame_if_current(&state.world, pos, compression)
-                .ok_or(WireError::Unavailable("current initial chunk frame"))?;
-            frames.push(OutboundFrame::Critical(packet.clone()));
-            size = size.checked_add(1).ok_or(WireError::Unavailable("chunk batch size overflow"))?;
+    let mut visible = BTreeSet::new();
+    // ChunkPos derives Ord over (x,z); the saturated inclusive square is
+    // exactly within_view's abs_diff bound, including i32 extrema. The
+    // immutable cache/world/profile is shared by frame and membership lookup.
+    for x in center.x.saturating_sub(view)..=center.x.saturating_add(view) {
+        for z in center.z.saturating_sub(view)..=center.z.saturating_add(view) {
+            let pos = ChunkPos { x, z };
+            if let Some(packet) = chunks.frame_if_current(&state.world, pos, compression) {
+                frames.push(OutboundFrame::Critical(packet.clone()));
+                size = size.checked_add(1).ok_or(WireError::Unavailable("chunk batch size overflow"))?;
+                visible.insert(pos);
+            }
         }
     }
     critical(&framer, &mut frames, &ChunkBatchFinished { batch_size: size })?;
     // The client cannot acknowledge the actual teleport until it has
     // received all earlier ordered critical initial frames.
     critical(&framer, &mut frames, &position_packet(current, teleport_id))?;
-    Ok(frames)
+    Ok((frames, visible))
 }
 
 #[derive(Default)]
@@ -173,8 +197,9 @@ impl ConnectionLifecycle {
             matches!(entry.phase, LifecyclePhase::ConfigComplete { initial_teleport: None, .. }).then_some(conn)
         }).collect::<Vec<_>>();
         let mut delivery = InitialPlayDelivery::default();
+        let mut batch = InitialPlayBatch { config, official, hashed_seed: None };
         for conn in ids {
-            match self.send_one_initial_play(conn, config, official, state, chunks, metrics) {
+            match self.send_one_initial_play(conn, &mut batch, state, chunks, metrics) {
                 Ok(Some(report)) => delivery.reports.push(report),
                 Ok(None) => {}
                 Err(error) => delivery.faults.push((conn, error)),
@@ -186,12 +211,13 @@ impl ConnectionLifecycle {
     fn send_one_initial_play(
         &mut self,
         conn: ConnId,
-        config: &EngineConfig,
-        official: &OfficialData,
+        batch: &mut InitialPlayBatch<'_>,
         state: &EngineState,
         chunks: &InitialChunkFrames,
         metrics: &mut InboxMetrics,
     ) -> Result<Option<DeliveryObservations>, WireError> {
+        let config = batch.config;
+        let official = batch.official;
         let entry = self.entries.get_mut(&conn).ok_or(WireError::Unavailable("initial connection"))?;
         let LifecyclePhase::ConfigComplete { session, initial_teleport, information } = &mut entry.phase else {
             return Err(WireError::Unavailable("initial connection phase"));
@@ -216,9 +242,9 @@ impl ConnectionLifecycle {
         let content = inventory_content(player, official)?;
         let io = self.endpoints.get_mut(&conn).ok_or(WireError::Unavailable("initial socket"))?;
         let teleport = io.next_teleport_id().ok_or(WireError::Unavailable("teleport ID exhausted"))?;
-        let frames = initial_frames(config, official, state, chunks, player, InitialFrameContext { compression: entry.compression, teleport_id: teleport, content: &content })?;
-        let visible = chunks.current_positions(&state.world, entry.compression)
-            .filter(|pos| within_view(center, *pos, config.view_distance)).collect();
+        let (frames, visible) = initial_frames(config, official, state, chunks, player, InitialFrameContext {
+            compression: entry.compression, teleport_id: teleport, content: &content, hashed_seed: &mut batch.hashed_seed,
+        })?;
         let recipient = Recipient {
             player: session.player, conn_gen: session.generation,
             compression_threshold: entry.compression, protocol_state: ProtocolState::Play,

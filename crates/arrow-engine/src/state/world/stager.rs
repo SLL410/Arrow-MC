@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use arrow_game::change::CommitMint;
+use arrow_game::item::ItemStack;
 use arrow_game::types::{BlockPos, BlockStateId, ChunkPos, ChunkRev, LocalPos, WorldRev};
 
 use super::spatial::PreparedSpatial;
@@ -103,6 +104,62 @@ impl<'a> ChunkTickStager<'a> {
         }
         self.entities.insert((chunk_pos, local), data);
         Ok(())
+    }
+
+    /// Read the staged disposition first, including a staged removal.
+    pub fn block_entity(&self, pos: BlockPos) -> Option<&BlockEntityData> {
+        let local = pos.local_pos()?;
+        match self.entities.get(&(pos.chunk_pos(), local)) {
+            Some(desired) => desired.as_ref(),
+            None => self.world.block_entity(pos),
+        }
+    }
+
+    /// Apply an exact container preimage-approved slot edit to the candidate
+    /// BE only. Dropping or failing this stage never changes live contents,
+    /// generation, or revision. The existing prepare path marks real BE
+    /// differences as touched chunks, not synthetic terrain edits.
+    pub fn set_container_slot(
+        &mut self, pos: BlockPos, slot: usize, item: Option<ItemStack>,
+    ) -> Result<bool, WorldError> {
+        if let Some(error) = self.failure {
+            return Err(error);
+        }
+        let Some(local) = pos.local_pos() else {
+            return self.fail(WorldError::InvalidBlockPosition);
+        };
+        let chunk_pos = pos.chunk_pos();
+        if !self.world.chunks.contains_key(&chunk_pos) {
+            return self.fail(WorldError::UnloadedChunk);
+        }
+        let key = (chunk_pos, local);
+        if let Some(desired) = self.entities.get_mut(&key) {
+            let result = match desired.as_mut() {
+                Some(data) => data.set_container_slot(slot, item),
+                None => Err(WorldError::MissingBlockEntity),
+            };
+            return match result {
+                Ok(changed) => Ok(changed),
+                Err(error) => self.fail(error),
+            };
+        }
+        let Some(current) = self.world.block_entity(pos) else {
+            return self.fail(WorldError::MissingBlockEntity);
+        };
+        match current.container_slot_would_change(slot, item.as_ref()) {
+            Ok(false) => return Ok(false),
+            Ok(true) => {}
+            Err(error) => return self.fail(error),
+        }
+        let mut data = current.clone();
+        match data.set_container_slot(slot, item) {
+            Ok(true) => {
+                self.entities.insert(key, Some(data));
+                Ok(true)
+            }
+            Ok(false) => Ok(false),
+            Err(error) => self.fail(error),
+        }
     }
 
     /// Append a narrow owner-provided index edit. The entire ordered batch

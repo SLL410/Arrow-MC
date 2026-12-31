@@ -146,7 +146,7 @@ impl ArrowEngine {
             return Err(ActionFault::input("waiting for teleport acknowledgement"));
         }
         let action_seed = self.next_action_seed(recipient.player, tick)?;
-        let mut owners = SdkOwners { config: &self.config, state: &mut self.state,
+        let mut owners = SdkOwners { config: &self.config, official: &self.official, state: &mut self.state,
             connections: &mut self.connections, dispatcher: &mut self.post_commit,
             metrics: self.inbox.metrics_mut(), command_overflows: &mut self.sdk_command_overflows,
             callback_faults: &mut self.sdk_callback_faults, unsupported_sdk_commands: &mut self.unsupported_sdk_commands };

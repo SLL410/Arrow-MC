@@ -431,7 +431,7 @@ async fn t2_n3_booted_engine_rejects_chest_and_unloaded_teleport() {
     let dirt = official.block_state_by_name("minecraft:dirt").unwrap();
     let stone = official.block_state_by_name("minecraft:stone").unwrap();
     let chest = official.block_state_by_name("minecraft:chest").unwrap();
-    assert!(arrow_world::mutable::block_entity_type_for_state(chest.0).is_some());
+    assert!(official.block_requires_block_entity(chest));
     let (live, address) = LiveEngine::start(&storage, CASE).await;
     let mut peer = Peer::connect(address, NAME).await;
     assert_eq!(join(&mut peer).await.0, DVec3::new(0.5, 65.0, 0.5));
@@ -628,8 +628,8 @@ async fn t2_n3_single_chunk_quarantine_healthy_neighbor_persists() {
     let air = official.block_state_by_name("minecraft:air").unwrap();
     let dirt = official.block_state_by_name("minecraft:dirt").unwrap();
     let stone = official.block_state_by_name("minecraft:stone").unwrap();
-    assert!(arrow_world::mutable::block_entity_type_for_state(chest.0).is_some());
-    assert!(arrow_world::mutable::block_entity_type_for_state(dirt.0).is_none());
+    assert!(official.block_requires_block_entity(chest));
+    assert!(!official.block_requires_block_entity(dirt));
     // y=200 is above the base courtyard; the unsupported chest must not
     // be installed into this real chunk when its saved overlay is loaded.
     let bad = BlockPos::new(2, 200, 2);

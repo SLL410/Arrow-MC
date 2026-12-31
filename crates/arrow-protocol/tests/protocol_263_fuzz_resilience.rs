@@ -629,7 +629,7 @@ mod tests {
             msg.push(0);
         }
         msg.extend_from_slice(&bit_len.to_be_bytes());
-        for chunk in msg.chunks_exact(64) {
+        for chunk in msg.as_chunks::<64>().0 {
             let mut w = [0u32; 64];
             for (i, slot) in w.iter_mut().take(16).enumerate() {
                 *slot = u32::from_be_bytes([
@@ -1891,25 +1891,24 @@ mod tests {
                 return Ok(direct);
             }
             let dot_git = repo_root.join(".git");
-            if dot_git.is_file() {
-                if let Ok(text) = fs::read_to_string(&dot_git) {
-                    if let Some(raw) = text.trim().strip_prefix("gitdir:") {
-                        let raw_path = PathBuf::from(raw.trim());
-                        let gitdir = if raw_path.is_absolute() {
-                            raw_path
-                        } else {
-                            repo_root.join(raw_path)
-                        };
-                        if let Some(main_root) = gitdir
-                            .parent()
-                            .and_then(|p| p.parent())
-                            .and_then(|p| p.parent())
-                        {
-                            let candidate = main_root.join("generated/reports/packets.json");
-                            if candidate.is_file() {
-                                return Ok(candidate);
-                            }
-                        }
+            if dot_git.is_file()
+                && let Ok(text) = fs::read_to_string(&dot_git)
+                && let Some(raw) = text.trim().strip_prefix("gitdir:")
+            {
+                let raw_path = PathBuf::from(raw.trim());
+                let gitdir = if raw_path.is_absolute() {
+                    raw_path
+                } else {
+                    repo_root.join(raw_path)
+                };
+                if let Some(main_root) = gitdir
+                    .parent()
+                    .and_then(|p| p.parent())
+                    .and_then(|p| p.parent())
+                {
+                    let candidate = main_root.join("generated/reports/packets.json");
+                    if candidate.is_file() {
+                        return Ok(candidate);
                     }
                 }
             }

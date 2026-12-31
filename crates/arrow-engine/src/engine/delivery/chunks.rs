@@ -7,7 +7,7 @@ use arrow_protocol::packets::play::{ChunkBatchFinished, ChunkBatchStart, SetChun
 use crate::config::EngineConfig;
 use crate::net::InboxMetrics;
 use crate::state::world::WorldState;
-use crate::publish::{OutboundFrame, RecipientRead};
+use crate::publish::{OutboundFrame, Recipient, RecipientRead};
 use super::{WireError, critical};
 use super::super::{EngineState, startup::InitialChunkFrames, ingress::ConnectionLifecycle};
 
@@ -50,14 +50,39 @@ fn desired_positions<'a>(
         .chain(square.into_iter().flatten().filter(move |pos| world.chunk(*pos).is_some()))
 }
 
+const DEFAULT_CHUNKS_PER_TICK: f32 = 2.0;
+const MAX_CHUNKS_PER_TICK: f32 = 64.0;
+/// One delivery pass per world tick. After 20 without feedback fall back
+/// to at most two outer chunks per pass, not a fabricated acknowledgement.
+const ACK_FALLBACK_TICKS: u8 = 20;
+
+fn spiral_key(center: ChunkPos, pos: ChunkPos) -> (u32, u128, i32, i32) {
+    let dx = center.x.abs_diff(pos.x);
+    let dz = center.z.abs_diff(pos.z);
+    let squared = u128::from(dx).pow(2) + u128::from(dz).pow(2);
+    (dx.max(dz), squared, pos.x, pos.z)
+}
+
 impl ConnectionLifecycle {
+    /// Transport feedback for the exact current generation; the caller
+    /// also checks the live player owner. A malformed request grants no credit.
+    pub(in crate::engine) fn receive_chunk_batch(&mut self, recipient: Recipient, chunks_per_tick: f32) {
+        if !chunks_per_tick.is_finite() || chunks_per_tick <= 0.0 { return; }
+        if let Some(view) = self.chunk_views.get_mut(&(recipient.player, recipient.conn_gen)) {
+            view.chunks_per_tick = chunks_per_tick.clamp(1.0, MAX_CHUNKS_PER_TICK);
+            view.awaiting_batch_ack = false;
+            view.waiting_ticks = 0;
+        }
+    }
+
     pub(in crate::engine) fn publish_current_chunks(
         &mut self, config: &EngineConfig, state: &EngineState, cache: &InitialChunkFrames,
         metrics: &mut InboxMetrics, updated: &[ChunkPos],
     ) -> Result<(), WireError> {
         use arrow_protocol::packets::play::ForgetLevelChunk;
         let viewers = state.players.iter().filter_map(|(id, record)|
-            self.read_directory().recipient(id).map(|r| (r, record.position()))).collect::<Vec<_>>();
+            self.read_directory().recipient(id).filter(|r| r.conn_gen == record.conn_gen())
+                .map(|r| (r, record.position()))).collect::<Vec<_>>();
         let updated = updated.iter().copied().collect::<BTreeSet<_>>();
         // A full unchanged view can be proved from direct owner lookups.
         // Otherwise share a single lazy catalog, not one scan per viewer.
@@ -74,13 +99,15 @@ impl ConnectionLifecycle {
                     continue;
                 }
             };
-            let Some(previous) = self.chunk_views.get(&key) else {
+            let Some(previous) = self.chunk_views.get_mut(&key) else {
                 if let Some(&conn) = self.active_by_player.get(&recipient.player) {
                     tracing::warn!(?conn, "ready connection has no actual initial chunk view");
                     self.disconnected(conn);
                 }
                 continue;
             };
+            previous.advance_wait();
+            let outer_cap = previous.outer_batch_cap();
             let unchanged_center = previous.center == center && updated.is_empty();
             if unchanged_center && previous.visible.len() == view_area(config.view_distance)
                 && previous.visible.iter().all(|&pos| within_view(center, pos, config.view_distance)
@@ -101,6 +128,10 @@ impl ConnectionLifecycle {
                         if previous.visible.contains(&pos) {
                             retained += 1;
                             true
+                        } else if outer_cap == 0 && !within_view(center, pos, 1) {
+                            // Intentionally deferred outer member; keep it
+                            // eligible when real feedback or fallback permits.
+                            true
                         } else {
                             cache.frame_if_current(&state.world, pos, recipient.compression_threshold).is_none()
                         }
@@ -110,10 +141,37 @@ impl ConnectionLifecycle {
             let desired = desired_positions(&state.world, loaded, center, config.view_distance)
                 .collect::<BTreeSet<_>>();
             let mut visible = previous.visible.intersection(&desired).copied().collect::<BTreeSet<_>>();
-            let additions = desired.iter().filter(|&&pos| {
-                (!previous.visible.contains(&pos) || updated.contains(&pos))
-                    && cache.frame_if_current(&state.world, pos, recipient.compression_threshold).is_some()
+            let mut additions = desired.iter().filter(|&&pos| {
+                let eligible = if previous.visible.contains(&pos) {
+                    updated.contains(&pos)
+                } else {
+                    within_view(center, pos, 1) || outer_cap != 0
+                };
+                eligible && cache.frame_if_current(&state.world, pos, recipient.compression_threshold).is_some()
             }).copied().collect::<Vec<_>>();
+            if config.view_distance > 1 {
+                // Preserve existing updated-only (x,z) order, then stream
+                // new members by the exact center-out ring/distance order.
+                additions.sort_unstable_by_key(|&pos| {
+                    if previous.visible.contains(&pos) {
+                        (0, 0, 0, pos.x, pos.z)
+                    } else {
+                        let (ring, squared, x, z) = spiral_key(center, pos);
+                        (1, ring, squared, x, z)
+                    }
+                });
+                let mut remaining = outer_cap;
+                additions.retain(|pos| {
+                    if previous.visible.contains(pos) || within_view(center, *pos, 1) {
+                        true
+                    } else if remaining != 0 {
+                        remaining -= 1;
+                        true
+                    } else {
+                        false
+                    }
+                });
+            }
             if previous.center == center && previous.visible == visible && additions.is_empty() { continue; }
             let built = (|| -> Result<Vec<OutboundFrame>, WireError> {
                 let mut framer = PacketFramer::new();
@@ -148,10 +206,11 @@ impl ConnectionLifecycle {
                 // a transport issue; it still fails closed.
                 Err(error) => return Err(error),
             };
+            let next = previous.after_publication(center, visible, !additions.is_empty());
             let observed = self.publish_critical_frames(recipient, frames, metrics, config.network.critical_cap);
             // retain_publication already closed the exact affected connection.
             if observed.closed_connections == 0 && observed.stale_frames == 0 && observed.indeterminate_frames == 0 {
-                self.chunk_views.insert(key, ChunkView { center, visible });
+                self.chunk_views.insert(key, next);
             }
         }
         Ok(())
@@ -161,4 +220,41 @@ impl ConnectionLifecycle {
 pub(in crate::engine) struct ChunkView {
     pub(in crate::engine) center: ChunkPos,
     pub(in crate::engine) visible: BTreeSet<ChunkPos>,
+    awaiting_batch_ack: bool,
+    chunks_per_tick: f32,
+    waiting_ticks: u8,
+}
+
+impl ChunkView {
+    pub(in crate::engine) fn initial(center: ChunkPos, visible: BTreeSet<ChunkPos>) -> Self {
+        Self { center, visible, awaiting_batch_ack: true, chunks_per_tick: DEFAULT_CHUNKS_PER_TICK, waiting_ticks: 0 }
+    }
+
+    fn advance_wait(&mut self) {
+        if self.awaiting_batch_ack {
+            self.waiting_ticks = self.waiting_ticks.saturating_add(1).min(ACK_FALLBACK_TICKS);
+        }
+    }
+
+    fn outer_batch_cap(&self) -> usize {
+        if !self.awaiting_batch_ack {
+            self.chunks_per_tick.floor() as usize
+        } else if self.waiting_ticks >= ACK_FALLBACK_TICKS {
+            // Stay in conservative per-pass fallback until real feedback.
+            // A legacy client cannot stall forever; no ACK is synthesized.
+            self.chunks_per_tick.min(DEFAULT_CHUNKS_PER_TICK).floor() as usize
+        } else {
+            0
+        }
+    }
+
+    fn after_publication(&self, center: ChunkPos, visible: BTreeSet<ChunkPos>, batch_sent: bool) -> Self {
+        Self {
+            center, visible, chunks_per_tick: self.chunks_per_tick,
+            awaiting_batch_ack: self.awaiting_batch_ack || batch_sent,
+            // Urgent already-visible/center batches must not restart the
+            // timeout or revoke an established fallback while awaiting.
+            waiting_ticks: if self.awaiting_batch_ack { self.waiting_ticks } else { 0 },
+        }
+    }
 }

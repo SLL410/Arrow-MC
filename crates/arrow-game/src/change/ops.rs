@@ -4,6 +4,7 @@ use crate::types::{
     GameMode, InventoryRev, MobEffectId, PlayerId, Rotation, Vec3d,
 };
 use std::collections::BTreeSet;
+use arrow_world::nbt::{TypedNbtCompound, TypedNbtValue};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MutationCause {
@@ -17,6 +18,8 @@ pub enum MutationCause {
 pub enum Precondition {
     BlockStateIs { pos: BlockPos, expected: BlockStateId },
     BlockEntityGenIs { pos: BlockPos, expected: BlockEntityGen },
+    ContainerRevIs { pos: BlockPos, expected: u64 },
+    ContainerSlotIs { pos: BlockPos, slot: usize, expected: Option<ItemStack> },
     InventoryRevIs { player: PlayerId, expected: InventoryRev },
     ToolEpochIs { player: PlayerId, slot: SlotIndex, expected: u64 },
     ConnGenIs { player: PlayerId, expected: ConnGen },
@@ -30,7 +33,8 @@ pub enum Precondition {
 impl Precondition {
     pub(super) fn record(&self, footprint: &mut Footprint) {
         match self {
-            Self::BlockStateIs { pos, .. } | Self::BlockEntityGenIs { pos, .. } => footprint.record_block(*pos),
+            Self::BlockStateIs { pos, .. } | Self::BlockEntityGenIs { pos, .. }
+            | Self::ContainerRevIs { pos, .. } | Self::ContainerSlotIs { pos, .. } => footprint.record_block(*pos),
             Self::InventoryRevIs { player, .. } | Self::ToolEpochIs { player, .. }
             | Self::ConnGenIs { player, .. } | Self::MiningSessionIs { player, .. }
             | Self::PlayerAbilitiesAre { player, .. } | Self::PlayerCursorIs { player, .. } => footprint.record_player(*player),
@@ -42,6 +46,12 @@ impl Precondition {
 #[derive(Clone, Debug, PartialEq)]
 pub enum StateOp {
     SetBlock { pos: BlockPos, state: BlockStateId },
+    SetContainerSlot { pos: BlockPos, slot: usize, item: Option<ItemStack> },
+    SetBlockEntityField { pos: BlockPos, key: String, value: Option<TypedNbtValue> },
+    PlaceBlockEntity {
+        pos: BlockPos, state: BlockStateId, kind: String,
+        container_capacity: Option<usize>, nbt: TypedNbtCompound,
+    },
     SetPlayerSlot { player: PlayerId, slot: SlotIndex, item: Option<ItemStack> },
     SelectPlayerHotbar { player: PlayerId, slot: u8 },
     SetPlayerCursor { player: PlayerId, item: Option<ItemStack> },
@@ -61,6 +71,7 @@ pub enum StateOp {
     ApplyMobEffect { player: PlayerId, effect: MobEffectId, amplifier: u8, duration_ticks: u32 },
     RemoveMobEffect { player: PlayerId, effect: Option<MobEffectId> },
     SetDropStack { entity: EntityKey, item: ItemStack, pickup_delay_ticks: Option<u16>, age_ticks: Option<i32> },
+    SetDropMotion { entity: EntityKey, position: Vec3d, velocity: Vec3d, on_ground: bool },
     TickDropTimers { entity: EntityKey, age_ticks: i32, pickup_delay_ticks: u16 },
     BeginMining {
         player: PlayerId, target: BlockPos, expected_state: BlockStateId, start_tick: u64,
@@ -76,7 +87,8 @@ impl StateOp {
     /// Newly allocated entity IDs and old drop chunks need live-owner checks.
     pub fn fits_footprint(&self, footprint: &Footprint) -> bool {
         match self {
-            Self::SetBlock { pos, .. } => {
+            Self::SetBlock { pos, .. } | Self::SetContainerSlot { pos, .. }
+            | Self::SetBlockEntityField { pos, .. } | Self::PlaceBlockEntity { pos, .. } => {
                 footprint.contains_block(*pos) && footprint.contains_chunk(pos.chunk_pos())
             }
             Self::SetPlayerSlot { player, .. } | Self::DamagePlayerHeldTool { player, .. }
@@ -87,6 +99,9 @@ impl StateOp {
             | Self::SetPlayerCursor { player, .. } => footprint.contains_player(*player),
             Self::SpawnItemDrop { position, .. } => {
                 chunk_at(*position).is_ok_and(|chunk| footprint.contains_chunk(chunk))
+            }
+            Self::SetDropMotion { entity, position, .. } => {
+                footprint.contains_entity(entity.id) && chunk_at(*position).is_ok_and(|chunk| footprint.contains_chunk(chunk))
             }
             Self::DespawnEntity { entity } | Self::SetDropStack { entity, .. }
             | Self::TickDropTimers { entity, .. } => {
@@ -108,6 +123,32 @@ impl StateOp {
                 if neighbor_sources.insert(*pos) {
                     work.neighbor_updates.push(*pos);
                 }
+                work.packet_hints.push(PublishHint::Resync(ResyncHint::Block(*pos)));
+            }
+            Self::SetContainerSlot { pos, item, .. } => {
+                if item.as_ref().is_some_and(|stack| stack.count == 0) {
+                    return Err(Reject::new(RejectCode::InvalidInput, "empty container stack must be None", None));
+                }
+                footprint.record_block(*pos);
+                work.dirty_chunks.insert(pos.chunk_pos());
+            }
+            Self::SetBlockEntityField { pos, key, .. } => {
+                if key.is_empty() || matches!(key.as_str(), "id" | "x" | "y" | "z" | "Items") {
+                    return Err(Reject::new(RejectCode::InvalidInput, "empty or reserved block entity field key", None));
+                }
+                footprint.record_block(*pos);
+                work.dirty_chunks.insert(pos.chunk_pos());
+            }
+            Self::PlaceBlockEntity { pos, kind, container_capacity, nbt, .. } => {
+                if kind.is_empty() || container_capacity.is_some_and(|cap| !(1..=54).contains(&cap)) {
+                    return Err(Reject::new(RejectCode::InvalidInput, "invalid block entity kind or container capacity", None));
+                }
+                if ["id", "x", "y", "z", "Items"].into_iter().any(|key| nbt.get(key).is_some()) {
+                    return Err(Reject::new(RejectCode::InvalidInput, "reserved block entity placement NBT key", None));
+                }
+                footprint.record_block(*pos);
+                work.dirty_chunks.insert(pos.chunk_pos());
+                if neighbor_sources.insert(*pos) { work.neighbor_updates.push(*pos); }
                 work.packet_hints.push(PublishHint::Resync(ResyncHint::Block(*pos)));
             }
             Self::SetPlayerSlot { player, .. } | Self::DamagePlayerHeldTool { player, .. }
@@ -177,6 +218,15 @@ impl StateOp {
                     check_pickup_delay(*delay)?;
                 }
                 footprint.record_entity(entity.id);
+                work.packet_hints.push(PublishHint::Entity(*entity));
+            }
+            Self::SetDropMotion { entity, position, velocity, .. } => {
+                let chunk = chunk_at(*position)?;
+                if !velocity.is_finite() {
+                    return Err(Reject::new(RejectCode::InvalidInput, "nonfinite drop velocity", None));
+                }
+                footprint.record_entity(entity.id);
+                footprint.record_chunk(chunk);
                 work.packet_hints.push(PublishHint::Entity(*entity));
             }
             Self::TickDropTimers { entity, age_ticks, pickup_delay_ticks } => {

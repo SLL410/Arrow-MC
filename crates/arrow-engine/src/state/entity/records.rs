@@ -15,6 +15,8 @@ pub struct DropEntityRecord {
     pub key: EntityKey,
     pub pos: Vec3d,
     pub velocity: Vec3d,
+    /// Current motion collision result; the existing durable format has no ground flag.
+    pub on_ground: bool,
     pub stack: ItemStack,
     pub age_ticks: i32,
     pub pickup_delay_ticks: u16,

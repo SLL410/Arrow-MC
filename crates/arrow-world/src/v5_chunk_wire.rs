@@ -210,6 +210,141 @@ pub fn encode_world_chunk_with_lighting_and_light(
     Ok((frame, light))
 }
 
+/// Explicit block-entity input from the authoritative current chunk owner.
+/// nbt_bytes is one complete optional anonymous Network NBT value: [TAG_END]
+/// denotes no tag, otherwise a validated compound. The existing encoder
+/// still projects the type-specific public update tag (not private inventory).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct V5WireBlockEntity {
+    pub local_x: u8,
+    pub y: i32,
+    pub local_z: u8,
+    pub block_entity_type_id: i32,
+    pub nbt_bytes: Vec<u8>,
+}
+
+fn validated_block_entities(
+    coord: (i32, i32), chunk: &DecodedChunk, rows: &[V5WireBlockEntity],
+    block_entity_states: &BTreeSet<u32>,
+) -> Result<Vec<arrow_protocol::packets::chunk::BlockEntityData>, String> {
+    use arrow_protocol::nbt::{NbtTag, TAG_END};
+    use arrow_protocol::packets::chunk::BlockEntityData;
+    use crate::nbt::TypedNbtCompound;
+    use crate::types::{MAX_Y, MIN_Y};
+
+    if rows.len() > SECTION_COUNT * SECTION_VOLUME {
+        return Err(format!("chunk {coord:?} has too many block entities"));
+    }
+    // The key is also the canonical requested (y,z,x) wire ordering.
+    let mut indexed = BTreeMap::new();
+    for row in rows {
+        let pos = (row.y, row.local_z, row.local_x);
+        if row.local_x >= 16 || row.local_z >= 16 || !(MIN_Y..=MAX_Y).contains(&row.y)
+            || row.block_entity_type_id < 0
+        {
+            return Err(format!("chunk {coord:?} invalid block entity coordinate/type at {pos:?}"));
+        }
+        if indexed.contains_key(&pos) {
+            return Err(format!("chunk {coord:?} duplicate block entity at {pos:?}"));
+        }
+        let state = chunk.get_block(usize::from(row.local_x), row.y, usize::from(row.local_z));
+        if !block_entity_states.contains(&state) {
+            return Err(format!("chunk {coord:?} unexpected block entity at {pos:?} for state {state}"));
+        }
+        // encode_chunk_packet's existing world encoder filters this exact
+        // state/type relation. Reject incompatibility here instead of letting
+        // a validated required row silently disappear. The supplied state set
+        // remains authoritative; this is an encoder compatibility check.
+        if crate::mutable::block_entity_type_for_state(state) != Some(row.block_entity_type_id) {
+            return Err(format!("chunk {coord:?} incompatible wire block entity type at {pos:?} for state {state}"));
+        }
+        let nbt = if row.nbt_bytes.as_slice() == [TAG_END] {
+            None
+        } else {
+            let compound = TypedNbtCompound::decode_network(&row.nbt_bytes)
+                .map_err(|error| format!("chunk {coord:?} invalid block entity NBT at {pos:?}: {error}"))?;
+            Some(NbtTag::Compound(compound.to_protocol()))
+        };
+        let y = i16::try_from(row.y).map_err(|_| format!("chunk {coord:?} block entity Y outside i16"))?;
+        indexed.insert(pos, BlockEntityData {
+            local_x: row.local_x, y, local_z: row.local_z,
+            block_entity_type: row.block_entity_type_id, nbt,
+        });
+    }
+
+    // Do not cache the per-position presence check by block state: the
+    // same required state may occupy a different cell without a BE record.
+    for (section_index, section) in chunk.sections.iter().enumerate() {
+        if matches!(&section.blocks, DecodedBlockSection::Uniform(state) if !block_entity_states.contains(state)) {
+            continue;
+        }
+        for index in 0..SECTION_VOLUME {
+            let state = section.get_block_by_index(index);
+            if block_entity_states.contains(&state) {
+                let pos = (MIN_Y + (section_index * 16 + index / 256) as i32,
+                    (index / 16 % 16) as u8, (index % 16) as u8);
+                if !indexed.contains_key(&pos) {
+                    return Err(format!("chunk {coord:?} missing block entity at {pos:?} for state {state}"));
+                }
+            }
+        }
+    }
+    Ok(indexed.into_values().collect())
+}
+
+/// Additive supported block-entity path. Every loaded snapshot must have an
+/// exact, complete explicit record for each required BE state; unsupported,
+/// orphan, duplicate, malformed or encoder-incompatible rows fail closed.
+/// The old snapshot-only paths continue rejecting all BE-requiring states.
+pub fn encode_world_chunk_with_block_entities_and_light(
+    chunks: &BTreeMap<(i32, i32), V5ChunkSnapshot>,
+    block_entities: &BTreeMap<(i32, i32), Vec<V5WireBlockEntity>>,
+    target: (i32, i32),
+    biome_registry: &BTreeMap<String, i32>,
+    compression_threshold: Option<usize>,
+    block_entity_states: &BTreeSet<u32>,
+) -> Result<(Bytes, ChunkLightData), String> {
+    if !chunks.contains_key(&target) {
+        return Err(format!("missing target chunk {target:?}"));
+    }
+    if compression_threshold.is_some_and(|value| i32::try_from(value).is_err()) {
+        return Err("compression threshold outside negotiated protocol i32 range".into());
+    }
+    if let Some(coord) = block_entities.keys().find(|coord| !chunks.contains_key(*coord)) {
+        return Err(format!("block entities supplied for absent chunk {coord:?}"));
+    }
+    let names = biome_names(biome_registry)?;
+    // Never share the two validation caches: a state validated in the
+    // explicit-BE path must not bypass the old no-BE rejection in a neighbor.
+    let mut validated_no_be = BTreeSet::new();
+    let mut validated_known = BTreeSet::new();
+    let known_states_only = BTreeSet::new();
+    let mut decoded = HashMap::with_capacity(chunks.len());
+    for (&coord, snapshot) in chunks {
+        let rows = block_entities.get(&coord).map_or(&[][..], Vec::as_slice);
+        let chunk = if rows.is_empty() {
+            decode_snapshot(coord, snapshot, &names, &mut validated_no_be, block_entity_states)?
+        } else {
+            // The old decoder verifies section/biome/state validity and
+            // the unsupported-owner flag. BE presence is checked separately
+            // for every cell below before the chunk can enter the baker.
+            let mut chunk = decode_snapshot(coord, snapshot, &names, &mut validated_known, &known_states_only)?;
+            chunk.block_entities = validated_block_entities(coord, &chunk, rows, block_entity_states)?;
+            chunk
+        };
+        decoded.insert(coord, chunk);
+    }
+    let mut lights = bake_world_lighting(&decoded);
+    let chunk = decoded.get(&target).ok_or_else(|| format!("missing decoded chunk {target:?}"))?;
+    let light = lights.remove(&target).ok_or_else(|| format!("missing baked lighting for chunk {target:?}"))?;
+    validate_lighting(target, &light)?;
+    let registry = biome_registry.iter().map(|(name, &id)| (name.clone(), id)).collect();
+    let heightmaps = ChunkHeightmaps::compute(chunk);
+    let frame = encode_chunk_packet(chunk, &heightmaps, &light, &registry, compression_threshold)
+        .map_err(|error| format!("chunk {target:?} wire encode: {error}"))?;
+    Ok((frame, light))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -2,10 +2,12 @@
 //! Commit, menu admission, persistence and publication remain owner actions.
 #![forbid(unsafe_code)]
 
+mod bridge;
 mod chest;
 mod furnace;
 mod hopper;
 
+pub use bridge::{OfficialDataFurnaceRules, official_menu_type_id, stored_container_from_world};
 pub use chest::{ChestSelection, discover_chest};
 pub use furnace::{
     FurnaceClick, FurnaceRecipeTable, NamedCompletion, NamedFuel, NamedRecipe, NamedStack,

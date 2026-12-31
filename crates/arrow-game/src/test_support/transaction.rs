@@ -246,6 +246,10 @@ impl MemoryTxRunner {
                 StateOp::ClearMining { player } => {
                     set_mining(stage_player(&self.players, &mut players, *player)?, None)?;
                 }
+                StateOp::SetContainerSlot { .. } | StateOp::SetBlockEntityField { .. }
+                | StateOp::PlaceBlockEntity { .. } | StateOp::SetDropMotion { .. } => {
+                    return Err(backend_reject("memory backend has no container or drop-motion authority"));
+                }
             }
         }
 
@@ -308,6 +312,7 @@ impl PreconditionVerifier for MemoryTxRunner {
         match precondition {
             Precondition::BlockStateIs { pos, expected } => self.world.block_state(*pos) == Some(*expected),
             Precondition::BlockEntityGenIs { pos, expected } => self.world.block_entity_generation(*pos) == Some(*expected),
+            Precondition::ContainerRevIs { .. } | Precondition::ContainerSlotIs { .. } => false,
             Precondition::InventoryRevIs { player, expected } => self.players.get(*player)
                 .is_some_and(|state| state.inventory.revision() == *expected),
             Precondition::ToolEpochIs { player, slot, expected } => self.players.get(*player)

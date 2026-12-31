@@ -47,7 +47,7 @@ pub fn verify_all_260_packets() -> Result<usize, String> {
 
 pub use framing::{
     Compressor, EncodedPacket, Flate2Compressor, PacketDecryptor, PacketEncryptor, PacketFramer,
-    RawPacket, StreamCipher,
+    RawPacket, ReusableFramer, StreamCipher,
 };
 pub use nbt::{NbtCompound, NbtTag};
 pub use packets::{ClientboundPacket, DecodedServerbound, ServerboundPacket, decode_serverbound};

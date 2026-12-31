@@ -51,6 +51,7 @@ pub enum NameResolution<T> {
 /// Immutable official game data owned by startup/engine; no interior mutability.
 pub struct OfficialData {
     blocks: Blocks,
+    blocks_report_sha256: [u8; 32],
     items: Items,
     furnace: furnace::FurnaceData,
     effects: Registry,

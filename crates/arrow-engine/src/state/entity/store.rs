@@ -123,7 +123,7 @@ impl EntityStore {
             slots.insert(key.id, EntitySlot {
                 generation: key.r#gen,
                 record: Some(EntityRecord::ItemDrop(DropEntityRecord {
-                    key, pos: drop.pos, velocity: drop.velocity, stack: drop.item.clone(),
+                    key, pos: drop.pos, velocity: drop.velocity, on_ground: false, stack: drop.item.clone(),
                     age_ticks, pickup_delay_ticks,
                     pickup_owner,
                 })),
@@ -256,7 +256,7 @@ impl EntityStage<'_> {
             return Err(StoreError::InvalidInput);
         }
         self.spawn_record(|key| EntityRecord::ItemDrop(DropEntityRecord {
-            key, pos, velocity, stack, age_ticks: 0, pickup_delay_ticks, pickup_owner,
+            key, pos, velocity, on_ground: false, stack, age_ticks: 0, pickup_delay_ticks, pickup_owner,
         }))
     }
 
@@ -329,6 +329,19 @@ impl EntityStage<'_> {
         record.stack = stack;
         record.pickup_delay_ticks = delay;
         record.age_ticks = age;
+        self.edits.insert(key.id, EntitySlot { generation: key.r#gen, record: Some(EntityRecord::ItemDrop(record)) });
+        Ok(true)
+    }
+
+    /// Set the actual generational drop's candidate motion. The existing
+    /// spatial prepare/commit moves its index only with the sealed owner.
+    pub fn set_drop_motion(&mut self, key: EntityKey, pos: Vec3d, velocity: Vec3d, on_ground: bool) -> Result<bool, StoreError> {
+        let previous = self.get(key).ok_or(StoreError::MissingEntity)?;
+        if !pos.is_finite() || !velocity.is_finite() { return Err(StoreError::InvalidInput); }
+        if previous.pos == pos && previous.velocity == velocity && previous.on_ground == on_ground {
+            return Ok(false);
+        }
+        let record = DropEntityRecord { pos, velocity, on_ground, ..previous.clone() };
         self.edits.insert(key.id, EntitySlot { generation: key.r#gen, record: Some(EntityRecord::ItemDrop(record)) });
         Ok(true)
     }

@@ -576,7 +576,9 @@ impl PlayerStage<'_> {
             }
             StateOp::ClearMining { player } => self.edit(*player)?.1.set_mining(MiningState::Idle),
             StateOp::SetBlock { .. } | StateOp::SpawnItemDrop { .. } | StateOp::DespawnEntity { .. }
-            | StateOp::SetDropStack { .. } | StateOp::TickDropTimers { .. } => Err(StoreError::WrongOperation),
+            | StateOp::SetDropStack { .. } | StateOp::TickDropTimers { .. }
+            | StateOp::SetContainerSlot { .. } | StateOp::SetBlockEntityField { .. }
+            | StateOp::PlaceBlockEntity { .. } | StateOp::SetDropMotion { .. } => Err(StoreError::WrongOperation),
         }
     }
 

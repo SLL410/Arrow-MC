@@ -158,11 +158,12 @@ fn initial_frames(
     critical(&framer, &mut frames, &ChunkBatchStart)?;
     let mut size = 0_i32;
     let mut visible = BTreeSet::new();
-    // ChunkPos derives Ord over (x,z); the saturated inclusive square is
-    // exactly within_view's abs_diff bound, including i32 extrema. The
-    // immutable cache/world/profile is shared by frame and membership lookup.
-    for x in center.x.saturating_sub(view)..=center.x.saturating_add(view) {
-        for z in center.z.saturating_sub(view)..=center.z.saturating_add(view) {
+    // Send only the immediate feet-centered 3x3 before the teleport.
+    // Keep the configured full wire view radius; delivery owns later rings.
+    // The saturated square retains (x,z) order and exact membership.
+    let initial_radius = i32::from(config.view_distance.min(1));
+    for x in center.x.saturating_sub(initial_radius)..=center.x.saturating_add(initial_radius) {
+        for z in center.z.saturating_sub(initial_radius)..=center.z.saturating_add(initial_radius) {
             let pos = ChunkPos { x, z };
             if let Some(packet) = chunks.frame_if_current(&state.world, pos, compression) {
                 frames.push(OutboundFrame::Critical(packet.clone()));
@@ -263,7 +264,7 @@ impl ConnectionLifecycle {
         }
         let observed = self.retain_publication(report, config.network.critical_cap);
         if observed.closed_connections == 0 && observed.stale_frames == 0 && observed.indeterminate_frames == 0 {
-            self.chunk_views.insert((recipient.player, recipient.conn_gen), ChunkView { center, visible });
+            self.chunk_views.insert((recipient.player, recipient.conn_gen), ChunkView::initial(center, visible));
         }
         Ok(Some(observed))
     }

@@ -4,14 +4,14 @@ use crate::official::OfficialData;
 use crate::state::entity::EntityStore;
 use crate::state::player::PlayerStore;
 use crate::state::shared::SharedStore;
-use crate::state::world::WorldState;
+use crate::state::world::{BlockEntityData, WorldState};
 use arrow_game::change::{
     ActualCommitWork, BackendOutcome, CommitMint, CommitReceipt, Precondition, PreconditionVerifier, Reject, RejectCode, ReservationRequest,
     PreparedTx, PublishHint, Reservations, ResyncHint, StateOp, TransactionBackend,
 };
-use arrow_game::item::InventoryRead;
-use arrow_game::types::{BlockPos, BlockRead, ChunkPos, EntityKey, Vec3d};
-use std::collections::BTreeMap;
+use arrow_game::item::{InventoryRead, SlotBox};
+use arrow_game::types::{BlockEntityGen, BlockPos, BlockRead, BlockStateId, ChunkPos, EntityKey, ItemRead, Vec3d};
+use std::collections::{BTreeMap, BTreeSet};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -143,6 +143,10 @@ impl PreconditionVerifier for CommitExecutor<'_> {
                 .chunk(pos.chunk_pos())
                 .and_then(|chunk| chunk.block_entities().get(&pos.local_pos()?))
                 .is_some_and(|data| data.r#gen == *expected),
+            Precondition::ContainerRevIs { pos, expected } => self.world.block_entity(*pos)
+                .is_some_and(|be| be.container().is_some() && be.container_rev() == *expected),
+            Precondition::ContainerSlotIs { pos, slot, expected } => self.world.block_entity(*pos)
+                .and_then(|be| be.container()).and_then(|container| container.get(*slot).ok()) == Some(expected.as_ref()),
             Precondition::InventoryRevIs { player, expected } => self
                 .players
                 .get(*player)
@@ -178,6 +182,23 @@ impl PreconditionVerifier for CommitExecutor<'_> {
                     record.mode() == *mode && record.allow_flight() == *allow_flight
                 }),
         }
+    }
+}
+
+fn require_owner_fence(present: bool) -> Result<(), Reject> {
+    if present { Ok(()) }
+    else { Err(Reject::new(RejectCode::StalePrecondition, "required owner precondition missing", None)) }
+}
+
+/// N3 is limited to containers whose owner capacities are explicitly bound.
+/// The state-to-BE type registry check below is independent of the block name
+/// lookup (for example, trapped chest may share the chest BE type).
+fn n3_container_capacity(official: &OfficialData, state: BlockStateId) -> Option<usize> {
+    match official.block_id(state).and_then(|id| official.block_name(id))? {
+        "minecraft:chest" | "minecraft:trapped_chest" | "minecraft:barrel" => Some(27),
+        "minecraft:furnace" | "minecraft:blast_furnace" | "minecraft:smoker" => Some(3),
+        "minecraft:hopper" => Some(5),
+        _ => None,
     }
 }
 
@@ -263,11 +284,22 @@ impl TransactionBackend for CommitExecutor<'_> {
             return BackendOutcome::Rejected(isolated_reject());
         }
         let mut block_preimages = BTreeMap::new();
+        let mut placements = BTreeSet::new();
         for op in tx.operations() {
-            if let StateOp::SetBlock { pos, .. } = op {
-                block_preimages.entry(*pos).or_insert_with(|| self.world.block_state(*pos));
+            match op {
+                StateOp::SetBlock { pos, .. } => {
+                    block_preimages.entry(*pos).or_insert_with(|| self.world.block_state(*pos));
+                }
+                StateOp::PlaceBlockEntity { pos, .. } => {
+                    if !placements.insert(*pos) {
+                        return BackendOutcome::Rejected(backend_reject("duplicate block entity placement"));
+                    }
+                    block_preimages.entry(*pos).or_insert_with(|| self.world.block_state(*pos));
+                }
+                _ => {}
             }
         }
+        let world_revision = self.world.revision().0;
 
         // Every fallible operation below is against an owner's private touched
         // staging buffer. Dropping any candidate before installation leaves
@@ -280,6 +312,13 @@ impl TransactionBackend for CommitExecutor<'_> {
         let mut dirty_scope = OwnerDirtyScope::default();
 
         let stage_result = (|| -> Result<_, Reject> {
+            let preconditions = tx.preconditions();
+            let block_gen_is = |pos| preconditions.iter().any(|p| matches!(p,
+                Precondition::BlockEntityGenIs { pos: checked, .. } if *checked == pos));
+            let container_rev_is = |pos| preconditions.iter().any(|p| matches!(p,
+                Precondition::ContainerRevIs { pos: checked, .. } if *checked == pos));
+            let state_is = |pos| preconditions.iter().any(|p| matches!(p,
+                Precondition::BlockStateIs { pos: checked, .. } if *checked == pos));
             for op in tx.operations() {
                 match op {
                     StateOp::SetBlock { pos, state } => {
@@ -289,7 +328,59 @@ impl TransactionBackend for CommitExecutor<'_> {
                         if official.block_requires_block_entity(*state) {
                             return Err(Reject::new(RejectCode::InvalidInput, "unsupported block entity block state in N2", None));
                         }
+                        if placements.contains(pos) || world.block_entity(*pos).is_some() {
+                            return Err(Reject::new(RejectCode::InvalidInput, "block entity requires explicit lifecycle disposition", None));
+                        }
                         WorldSpatialStage::set_block(&mut world, *pos, *state).map_err(backend_reject)?;
+                    }
+                    StateOp::SetContainerSlot { pos, slot, item } => {
+                        require_owner_fence(block_gen_is(*pos) && container_rev_is(*pos))?;
+                        if placements.contains(pos) {
+                            return Err(backend_reject("container write conflicts with same-position placement"));
+                        }
+                        if let Some(stack) = item {
+                            let official = official.ok_or_else(|| backend_reject("official item lookup required"))?;
+                            let limit = crate::features::inventory::effective_max_stack(stack, official).map_err(backend_reject)?;
+                            if stack.count == 0 || stack.count > limit {
+                                return Err(backend_reject("container stack exceeds effective maximum"));
+                            }
+                        }
+                        world.set_container_slot(*pos, *slot, item.clone()).map_err(backend_reject)?;
+                        // BE changes are real owner state but not terrain-only
+                        // overlay persistence. A distinct BE durable owner is pending.
+                    }
+                    StateOp::SetBlockEntityField { pos, key, value } => {
+                        require_owner_fence(block_gen_is(*pos))?;
+                        if placements.contains(pos) {
+                            return Err(backend_reject("block entity field conflicts with same-position placement"));
+                        }
+                        world.set_block_entity_field(*pos, key.clone(), value.clone()).map_err(backend_reject)?;
+                    }
+                    StateOp::PlaceBlockEntity { pos, state, kind, container_capacity, nbt } => {
+                        require_owner_fence(state_is(*pos))?;
+                        let official = official.ok_or_else(|| backend_reject("official block entity lookup required"))?;
+                        let actual_kind = official.block_entity_type_for_state(*state)
+                            .and_then(|id| official.block_entity_type_name(id));
+                        let capacity = n3_container_capacity(official, *state)
+                            .ok_or_else(|| backend_reject("unsupported container state"))?;
+                        if actual_kind != Some(kind.as_str()) || *container_capacity != Some(capacity) {
+                            return Err(backend_reject("unsupported block entity kind or container capacity"));
+                        }
+                        let prior_gen = if let Some(previous) = world.block_entity(*pos) {
+                            require_owner_fence(block_gen_is(*pos))?;
+                            if previous.container().is_some_and(|slots| slots.iter().next().is_some()) {
+                                return Err(backend_reject("cannot replace a nonempty container"));
+                            }
+                            previous.r#gen.0.checked_add(1).ok_or_else(|| backend_reject("block entity generation exhausted"))?
+                        } else { 1 };
+                        // Session-local revision floor; restart and imported
+                        // generation fences need the eventual durable BE owner.
+                        let next = world_revision.checked_add(1).ok_or_else(|| backend_reject("world revision exhausted"))?;
+                        let generation = BlockEntityGen(next.max(prior_gen));
+                        let data = BlockEntityData::with_container(kind.clone(), generation, nbt.clone(),
+                            SlotBox::new(capacity).map_err(backend_reject)?);
+                        WorldSpatialStage::set_block(&mut world, *pos, *state).map_err(backend_reject)?;
+                        world.set_block_entity(*pos, Some(data)).map_err(backend_reject)?;
                     }
                     StateOp::SpawnItemDrop { position, velocity, item, pickup_delay_ticks, pickup_owner } => {
                         let chunk = owner_chunk(*position)?;
@@ -311,6 +402,20 @@ impl TransactionBackend for CommitExecutor<'_> {
                         if entities.set_drop_stack(*entity, item.clone(), *pickup_delay_ticks, *age_ticks)
                             .map_err(backend_reject)? {
                             record_drop_change(&mut actual, *entity, chunk);
+                        }
+                    }
+                    StateOp::SetDropMotion { entity, position, velocity, on_ground } => {
+                        require_owner_fence(preconditions.iter().any(|p| matches!(p,
+                            Precondition::EntityAlive { entity: checked } if *checked == *entity)))?;
+                        let record = entities.get(*entity).ok_or_else(|| backend_reject("missing drop"))?;
+                        let old_chunk = owner_chunk(record.pos)?;
+                        let new_chunk = owner_chunk(*position)?;
+                        if !world.is_loaded(new_chunk) {
+                            return Err(Reject::new(RejectCode::InvalidInput, "drop motion target chunk is not loaded", None));
+                        }
+                        if entities.set_drop_motion(*entity, *position, *velocity, *on_ground).map_err(backend_reject)? {
+                            record_drop_change(&mut actual, *entity, old_chunk);
+                            actual.footprint.record_chunk(new_chunk);
                         }
                     }
                     StateOp::TickDropTimers { entity, age_ticks, pickup_delay_ticks } => {
@@ -337,6 +442,21 @@ impl TransactionBackend for CommitExecutor<'_> {
                     StateOp::BeginMining { .. } | StateOp::UpdateMiningProgress { .. } | StateOp::ClearMining { .. } => {
                         players.apply(op, tx.cause()).map_err(backend_reject)?;
                     }
+                }
+            }
+            // Final candidate verification, not a check against the old live
+            // block. Every placement must retain the exact registered kind
+            // and authoritative capacity through the whole ordered plan.
+            for pos in &placements {
+                let official = official.ok_or_else(|| backend_reject("official block entity lookup required"))?;
+                let state = world.block_state(*pos).ok_or_else(|| backend_reject("missing placed block state"))?;
+                let data = world.block_entity(*pos).ok_or_else(|| backend_reject("missing placed block entity"))?;
+                let kind = official.block_entity_type_for_state(state)
+                    .and_then(|id| official.block_entity_type_name(id));
+                let capacity = n3_container_capacity(official, state)
+                    .ok_or_else(|| backend_reject("unsupported final container state"))?;
+                if kind != Some(data.kind.as_str()) || data.container().map(SlotBox::capacity) != Some(capacity) {
+                    return Err(backend_reject("final staged block entity does not match registered state"));
                 }
             }
             for edit in players.spatial_changes().into_iter().chain(entities.spatial_changes()) {

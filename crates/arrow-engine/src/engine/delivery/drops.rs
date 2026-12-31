@@ -19,6 +19,8 @@ use super::super::{EngineState, ingress::ConnectionLifecycle};
 #[derive(Default)]
 pub(in crate::engine) struct DropVisibility {
     uuids: BTreeMap<EntityKey, Uuid>,
+    // Sparse membership: only viewers with a nonempty set are stored.
+    // This makes visible.is_empty() an exact constant-time witness.
     visible: BTreeMap<(PlayerId, ConnGen), BTreeSet<EntityKey>>,
     centers: BTreeMap<(PlayerId, ConnGen), ChunkPos>,
     isolated: BTreeSet<EntityKey>,
@@ -102,6 +104,15 @@ impl DropVisibility {
         &mut self, config: &EngineConfig, official: &OfficialData, state: &EngineState,
         connections: &mut ConnectionLifecycle, metrics: &mut InboxMetrics,
     ) -> Result<Vec<EntityKey>, WireError> {
+        // EntityStore::is_empty is the existing drop-only index check.
+        // A nonempty membership must still reach the ordinary despawn path;
+        // already-retained critical frames belong to the outbound FIFO and
+        // are flushed independently. Center cleanup happens once on entry
+        // to an empty world, then steady idle reconciliations are O(1).
+        if state.entities.is_empty() && self.visible.is_empty() {
+            self.centers.clear();
+            return Ok(Vec::new());
+        }
         let mut faults = BTreeSet::new();
         let mut owners = DropWireOwners { config, official, state, connections, metrics };
         let viewers = state.players.iter().filter_map(|(id, player)|
@@ -154,7 +165,9 @@ impl DropVisibility {
             }
             if live {
                 self.centers.insert(viewer, center);
-                self.visible.insert(viewer, current);
+                if !current.is_empty() {
+                    self.visible.insert(viewer, current);
+                }
             }
         }
         self.isolated.extend(faults.iter().copied());
@@ -202,7 +215,12 @@ impl DropVisibility {
             if let Some(recipient) = owners.connections.read_directory().recipient(viewer.0).filter(|r| r.conn_gen == viewer.1) {
                 self.remove_visible(entity, recipient, owners)?;
             }
-            if let Some(set) = self.visible.get_mut(&viewer) { set.remove(&entity); }
+            if let std::collections::btree_map::Entry::Occupied(mut entry) = self.visible.entry(viewer) {
+                entry.get_mut().remove(&entity);
+                if entry.get().is_empty() {
+                    entry.remove();
+                }
+            }
         }
         for &viewer in desired.difference(&previous) {
             if let Some(recipient) = owners.connections.read_directory().recipient(viewer.0).filter(|r| r.conn_gen == viewer.1)

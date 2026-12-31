@@ -21,6 +21,9 @@ struct Cli {
     seed: Option<i64>,
     plugins_dir: Option<PathBuf>,
     generated_dir: Option<PathBuf>,
+    view_distance: Option<u8>,
+    // Outer None means no CLI override; Some(None) explicitly disables compression.
+    compression_threshold: Option<Option<usize>>,
     offline_login: bool,
     loopback_offline_operator_uuids: Vec<String>,
     trusted_native_plugins: Option<PathBuf>,
@@ -68,6 +71,15 @@ impl Cli {
                 "--seed" => set_once(&mut cli.seed, parsed(value, name)?, name)?,
                 "--plugins-dir" => set_once(&mut cli.plugins_dir, value.into(), name)?,
                 "--generated-dir" => set_once(&mut cli.generated_dir, value.into(), name)?,
+                "--view-distance" => set_once(&mut cli.view_distance, parsed(value, name)?, name)?,
+                "--compression-threshold" => {
+                    let threshold = if matches!(value.to_str(), Some("off" | "none")) {
+                        None
+                    } else {
+                        Some(parsed(value, name)?)
+                    };
+                    set_once(&mut cli.compression_threshold, threshold, name)?;
+                }
                 "--loopback-offline-op-uuid" => cli.loopback_offline_operator_uuids.push(
                     value.into_string().map_err(|_| invalid(format!("{name}: invalid UTF-8")))?,
                 ),
@@ -86,6 +98,8 @@ impl Cli {
         if let Some(value) = self.seed { config.world_seed = value; }
         if let Some(value) = self.plugins_dir { config.plugins_dir = value; }
         if let Some(value) = self.generated_dir { config.generated_dir = value; }
+        if let Some(value) = self.view_distance { config.view_distance = value; }
+        if let Some(value) = self.compression_threshold { config.network.compression_threshold = value; }
         if self.offline_login { config.offline_login = true; }
         if !self.loopback_offline_operator_uuids.is_empty() {
             config.set_loopback_offline_operator_uuids(self.loopback_offline_operator_uuids)?;
@@ -114,7 +128,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         return Ok(());
     }
     if arguments.len() == 1 && arguments[0] == OsStr::new("--help") {
-        println!("arrow-server [--config PATH] [--bind IP:PORT] [--data-dir PATH | --world PATH] [--seed I64] [--plugins-dir PATH] [--generated-dir PATH] [--offline-login] [--loopback-offline-op-uuid UUID]... [--trusted-native-plugin MANIFEST_JSON]... | [--trusted-native-plugins MANIFEST_JSON]");
+        println!("arrow-server [--config PATH] [--bind IP:PORT] [--data-dir PATH | --world PATH] [--seed I64] [--plugins-dir PATH] [--generated-dir PATH] [--view-distance U8] [--compression-threshold N|off] [--offline-login] [--loopback-offline-op-uuid UUID]... [--trusted-native-plugin MANIFEST_JSON]... | [--trusted-native-plugins MANIFEST_JSON]");
         println!("  --loopback-offline-op-uuid UUID: restricted loopback-only offline test role, not authentication");
         println!("  --trusted-native-plugin MANIFEST_JSON: one approved native plugin object, repeatable");
         println!("  --trusted-native-plugins MANIFEST_JSON: alternative approved native plugin array");

@@ -168,14 +168,18 @@ impl OfficialData {
         }
         let loot = LootTables::load(&jar, &block_registry)?;
         let blocks_bytes = read_verified(&reports.join("blocks.json"), BLOCKS_SHA)?;
+        let blocks_report_sha256 = Sha256::digest(&blocks_bytes).into();
         let blocks = Blocks::load(&blocks_bytes, block_registry, &tags)?;
         let block_entities = BlockEntities::load(block_entity_types, &blocks)?;
         let items = Items::load(reports, item_registry, blocks.registry(), &tags)?;
         let furnace = FurnaceData::load(&jar, &items, &item_tags, &blocks)?;
         let transforms = Transforms::load(&jar, &blocks, &tags)?;
         let packets = load_packets(&read_verified(&reports.join("packets.json"), PACKETS_SHA)?)?;
-        Ok(Self { blocks, items, furnace, effects, entities, block_entities, tags, item_tags, configuration, loot, packets, transforms, overworld_sea_level })
+        Ok(Self { blocks, blocks_report_sha256, items, furnace, effects, entities, block_entities, tags, item_tags, configuration, loot, packets, transforms, overworld_sea_level })
     }
+
+    /// SHA-256 of the exact verified blocks.json bytes used for this instance.
+    pub fn blocks_report_sha256(&self) -> [u8; 32] { self.blocks_report_sha256 }
 
     pub fn block_by_name(&self, name: &str) -> Option<BlockId> { self.blocks.id(name) }
     pub fn block_name(&self, id: BlockId) -> Option<&str> { self.blocks.name(id) }

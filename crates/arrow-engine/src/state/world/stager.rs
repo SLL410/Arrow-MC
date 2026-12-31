@@ -4,6 +4,7 @@ use std::sync::Arc;
 use arrow_game::change::CommitMint;
 use arrow_game::item::ItemStack;
 use arrow_game::types::{BlockPos, BlockStateId, ChunkPos, ChunkRev, LocalPos, WorldRev};
+use arrow_world::nbt::TypedNbtValue;
 
 use super::spatial::PreparedSpatial;
 use super::{BlockEntityData, ChunkSection, SpatialChange, WorldError, WorldState};
@@ -106,6 +107,17 @@ impl<'a> ChunkTickStager<'a> {
         Ok(())
     }
 
+    /// Read the actual candidate block, not the old live value after staging.
+    pub(crate) fn block_state(&self, pos: BlockPos) -> Option<BlockStateId> {
+        let local = pos.local_pos()?;
+        let section = local.section_index()?;
+        let index = local.section_block_index()?;
+        match self.sections.get(&(pos.chunk_pos(), section)) {
+            Some(staged) => Some(staged.value.get(index)),
+            None => self.world.chunk(pos.chunk_pos())?.block_state(local),
+        }
+    }
+
     /// Read the staged disposition first, including a staged removal.
     pub fn block_entity(&self, pos: BlockPos) -> Option<&BlockEntityData> {
         let local = pos.local_pos()?;
@@ -160,6 +172,36 @@ impl<'a> ChunkTickStager<'a> {
             Ok(false) => Ok(false),
             Err(error) => self.fail(error),
         }
+    }
+
+    /// Edit the typed NBT candidate without cloning an untouched live BE for
+    /// a no-op. A staged removal never falls back to the old live record.
+    pub fn set_block_entity_field(
+        &mut self, pos: BlockPos, key: String, value: Option<TypedNbtValue>,
+    ) -> Result<bool, WorldError> {
+        if let Some(error) = self.failure { return Err(error); }
+        let Some(local) = pos.local_pos() else { return self.fail(WorldError::InvalidBlockPosition); };
+        let chunk_pos = pos.chunk_pos();
+        if !self.world.chunks.contains_key(&chunk_pos) { return self.fail(WorldError::UnloadedChunk); }
+        let slot = (chunk_pos, local);
+        if let Some(desired) = self.entities.get_mut(&slot) {
+            let Some(data) = desired.as_mut() else { return self.fail(WorldError::MissingBlockEntity); };
+            if data.nbt.get(&key) == value.as_ref() { return Ok(false); }
+            match value {
+                Some(value) => { data.nbt.insert(key, value); }
+                None => { data.nbt.remove(&key); }
+            }
+            return Ok(true);
+        }
+        let Some(current) = self.world.block_entity(pos) else { return self.fail(WorldError::MissingBlockEntity); };
+        if current.nbt.get(&key) == value.as_ref() { return Ok(false); }
+        let mut data = current.clone();
+        match value {
+            Some(value) => { data.nbt.insert(key, value); }
+            None => { data.nbt.remove(&key); }
+        }
+        self.entities.insert(slot, Some(data));
+        Ok(true)
     }
 
     /// Append a narrow owner-provided index edit. The entire ordered batch
@@ -225,7 +267,12 @@ impl<'a> ChunkTickStager<'a> {
             }
         }
 
-        let mut world_revision = self.world.revision.0;
+        // Each committed live BE generation must remain below or equal to
+        // the actual session revision after this commit, even if replacing an
+        // imported high-generation record. Cross-restart authority is separate.
+        let generation_floor = entities.values().flatten()
+            .map(|data| data.r#gen.0.saturating_sub(1)).max().unwrap_or(0);
+        let mut world_revision = self.world.revision.0.max(generation_floor);
         let mut revisions = BTreeMap::new();
         for chunk_pos in touched {
             world_revision = world_revision.checked_add(1).ok_or(WorldError::RevisionExhausted)?;

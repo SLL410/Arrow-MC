@@ -68,7 +68,7 @@ impl ActionSequences {
 /// downstream matches are exhaustive over these owner-specific variants.
 enum PlayIngressPacket {
     AcceptTeleportation(AcceptTeleportation),
-    ChunkBatchReceived,
+    ChunkBatchReceived(ChunkBatchReceived),
     EventFree(EventFreePacket),
     // Chat carries an inline 256-byte signature; keep the hot movement/router enum small.
     Chat(Box<arrow_protocol::packets::chat_commands::ChatMessage>),
@@ -95,7 +95,7 @@ impl PlayIngressPacket {
         type CreativeSlot = SetCreativeModeSlotC2S<WireItemStack>;
         let route = match packet.id {
             AcceptTeleportation::PACKET_ID => Self::AcceptTeleportation(decode_exact(&packet)?),
-            ChunkBatchReceived::PACKET_ID => { let _: ChunkBatchReceived = decode_exact(&packet)?; Self::ChunkBatchReceived }
+            ChunkBatchReceived::PACKET_ID => Self::ChunkBatchReceived(decode_exact(&packet)?),
             PlayerAction::PACKET_ID => match decode_player_action(decode_exact(&packet)?) {
                 Ok(dig) => Self::Mining(MiningAction::Dig(dig)),
                 Err(action) => Self::UnsupportedPlayerAction(action),
@@ -282,7 +282,17 @@ impl ArrowEngine {
                 }
                 Ok(())
             }
-            PlayIngressPacket::ChunkBatchReceived => Ok(()),
+            PlayIngressPacket::ChunkBatchReceived(ack) => {
+                // The initial batch precedes PlayerPosition on the wire, so
+                // feedback can precede the teleport ACK. It affects only this
+                // generation's delivery pacing, never gameplay readiness.
+                if let Some(recipient) = self.connections.play_recipient(conn)
+                    && self.state.players.get(recipient.player).is_some_and(|record| record.conn_gen() == recipient.conn_gen)
+                {
+                    self.connections.receive_chunk_batch(recipient, ack.chunks_per_tick);
+                }
+                Ok(())
+            }
             PlayIngressPacket::Mining(action) => {
                 let recipient = self.play_recipient(conn)?;
                 let outcome = if self.pending_teleport(conn) {

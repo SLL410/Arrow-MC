@@ -1,6 +1,6 @@
 //! Drop timers, same-tick merge and player pickup through the common Flow.
-//! Read-only N3 solid-voxel motion planning is separate until its authoritative
-//! transaction, official slipperiness and committed movement delivery exist.
+//! Read-only N3 solid-voxel motion planning is separate from its authoritative
+//! transaction and committed movement delivery.
 mod tick;
 
 pub use tick::{DropTickInterruption, DropTickReport, run_drop_tick};
@@ -11,10 +11,34 @@ use arrow_world::block_props::{official_26_3::official_block_props_26_3, officia
 use crate::{official::OfficialData, state::{entity::DropEntityRecord, world::WorldState}};
 
 /// Authoritative block-level 26.3 friction read capability, keyed by the
-/// actual resolved official block ID. The current OfficialData has no such
-/// table; no default or guessed value is supplied by the drop feature.
+/// actual resolved official block ID. No default or guessed value is supplied
+/// by the drop feature.
 pub trait DropSlipperinessRead {
     fn slipperiness(&self, block: BlockId) -> Option<f64>;
+}
+
+/// Borrow the pinned official block-level slipperiness table.
+#[derive(Clone, Copy)]
+pub struct OfficialDropSlipperiness<'a> {
+    official: &'a OfficialData,
+}
+
+impl<'a> OfficialDropSlipperiness<'a> {
+    pub const fn new(official: &'a OfficialData) -> Self {
+        Self { official }
+    }
+}
+
+impl DropSlipperinessRead for OfficialDropSlipperiness<'_> {
+    fn slipperiness(&self, block: BlockId) -> Option<f64> {
+        self.official.block_slipperiness(block)
+    }
+}
+
+impl DropSlipperinessRead for OfficialData {
+    fn slipperiness(&self, block: BlockId) -> Option<f64> {
+        self.block_slipperiness(block)
+    }
 }
 
 /// The pure N3 full-solid-voxel subset of the current world. Fluids and
@@ -30,6 +54,10 @@ pub struct WorldCollisionRead<'a> {
 impl<'a> WorldCollisionRead<'a> {
     pub fn new(world: &'a WorldState, official: &'a OfficialData, slipperiness: &'a dyn DropSlipperinessRead) -> Self {
         Self { world, official, slipperiness }
+    }
+
+    pub fn from_official(world: &'a WorldState, official: &'a OfficialData) -> Self {
+        Self::new(world, official, official)
     }
 
     fn collision_facts(&self, pos: BlockPos) -> Option<(BlockId, bool)> {

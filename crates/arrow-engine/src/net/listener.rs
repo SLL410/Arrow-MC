@@ -79,6 +79,7 @@ impl ListenerConfig {
     fn validate(&self) -> io::Result<()> {
         if self.max_connections == 0 || self.max_connections > Semaphore::MAX_PERMITS
             || self.packet_capacity == 0 || self.critical_capacity == 0 || self.visual_capacity == 0
+            || self.critical_capacity.saturating_add(self.visual_capacity) > Semaphore::MAX_PERMITS
             || self.negotiation_timeout.is_zero()
             || self.compression_threshold.is_some_and(|n| i32::try_from(n).is_err())
         {
@@ -124,6 +125,7 @@ impl NetHandle {
 }
 
 pub(super) fn lifecycle_channel() -> (Sender<LifecycleEvent>, NetHandle) {
+    // R9 lifecycle: non-droppable connection admission/disconnect channel (spec §3.7 / R9)
     let (sender, lifecycle) = unbounded();
     (sender, NetHandle { lifecycle, counters: Arc::new(BoundaryCounters::default()) })
 }
@@ -266,7 +268,7 @@ pub struct ConnectionIo {
     counters: Arc<BoundaryCounters>,
     // One order notification per successfully enqueued frame. Its maximum
     // outstanding length is bounded by the sum of the two frame queue capacities.
-    order: mpsc::UnboundedSender<FrameClass>,
+    order: Option<mpsc::Sender<FrameClass>>,
     compression: Option<usize>,
     teleports: TeleportIds,
     delivery: Arc<ConnDeliveryCounter>,
@@ -327,7 +329,7 @@ pub(super) struct SocketQueues {
     pub(super) packets: Sender<InboundPacket>,
     critical: Receiver<ChargedFrame>,
     visual: Receiver<ChargedFrame>,
-    order: mpsc::UnboundedReceiver<FrameClass>,
+    order: mpsc::Receiver<FrameClass>,
     delivery: Arc<ConnDeliveryCounter>,
     budget: Arc<OutboundBudget>,
     budget_closed: watch::Receiver<bool>,
@@ -500,13 +502,13 @@ fn connection_channels_with_budget(
     let (packet_tx, packets) = bounded(config.packet_capacity);
     let (critical, critical_rx) = bounded(config.critical_capacity);
     let (visual, visual_rx) = bounded(config.visual_capacity);
-    let (order, order_rx) = mpsc::unbounded_channel();
+    let (order, order_rx) = mpsc::channel(config.critical_capacity.saturating_add(config.visual_capacity).max(1));
     let delivery = Arc::new(ConnDeliveryCounter::new());
     let budget = Arc::new(OutboundBudget { limit: max_outbound_bytes, used: AtomicUsize::new(0) });
     let (budget_closed, closed_rx) = watch::channel(false);
     (
         ConnectionIo {
-            packets, critical, visual, order, compression: config.compression_threshold,
+            packets, critical, visual, order: Some(order), compression: config.compression_threshold,
             budget: Arc::clone(&budget), retained_bytes: 0, budget_closed, counters,
             teleports: TeleportIds::default(), delivery: Arc::clone(&delivery), _admission: admission,
         },

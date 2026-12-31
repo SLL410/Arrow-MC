@@ -3,6 +3,7 @@
 mod footprint;
 mod id;
 mod rng;
+mod velocity;
 mod views;
 
 pub use footprint::Footprint;
@@ -12,6 +13,7 @@ pub use id::{
     MobEffectId, PlayerId, Rotation, SaveGen, Vec3d, WorldRev,
 };
 pub use rng::DeterministicRng;
+pub use velocity::{block_drop_velocity, player_toss_velocity};
 pub use views::{BlockRead, CountingBlockRead, ItemRead, PlayerRead, ToolInfo, ToolKind, ToolTier};
 
 #[cfg(test)]

@@ -16,6 +16,20 @@ use uuid::Uuid;
 
 use crate::sdk::TrustedNativePlugin;
 
+/// Explicit opt-in world persistence format. Existing configurations retain
+/// the original JSON startup and save path.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorldStorageFormat {
+    #[default]
+    JsonBootstrap,
+    ArwV2Wal,
+}
+
+impl WorldStorageFormat {
+    fn is_json_bootstrap(&self) -> bool { *self == Self::JsonBootstrap }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct EngineConfig {
@@ -36,6 +50,8 @@ pub struct EngineConfig {
     pub trusted_plugins: Vec<TrustedNativePlugin>,
     pub network: NetworkLimits,
     pub runtime: RuntimeLimits,
+    #[serde(default, skip_serializing_if = "WorldStorageFormat::is_json_bootstrap")]
+    pub storage_format: WorldStorageFormat,
 }
 
 impl Default for EngineConfig {
@@ -57,6 +73,7 @@ impl Default for EngineConfig {
             trusted_plugins: Vec::new(),
             network: NetworkLimits::default(),
             runtime: RuntimeLimits::default(),
+            storage_format: WorldStorageFormat::JsonBootstrap,
         }
     }
 }

@@ -11,6 +11,7 @@ use arrow_world::types::{LIGHT_ARRAY_LEN, LIGHT_SECTION_COUNT, SECTION_COUNT};
 use arrow_world::v5_chunk_wire::{encode_world_chunk_with_lighting_and_light, V5ChunkSnapshot};
 use thiserror::Error;
 use rayon::{ThreadPool, ThreadPoolBuilder};
+use rayon::prelude::{IntoParallelIterator, ParallelIterator};
 
 use crate::config::{ConfigError, EngineConfig};
 use crate::config_packets::build_configuration_packets;
@@ -252,12 +253,11 @@ pub(super) struct InitialChunkFrames {
 
 impl InitialChunkFrames {
     pub(super) fn build(
-        official: &OfficialData,
+        _official: &OfficialData,
         world: &mut WorldState,
         compression: Option<usize>,
         queue: &WorldWireQueue,
     ) -> Result<Self, StartupError> {
-        let biome_registry = official_biomes(official)?;
         let catalog = world.loaded_chunk_positions();
         if catalog.is_empty() {
             return Err(StartupError::ChunkWire("authoritative loaded chunk catalog is empty".into()));
@@ -282,6 +282,7 @@ impl InitialChunkFrames {
         }
         // The same single bounded pool serves boot and subsequent ticks;
         // nested Rayon work inside the real baker stays within that pool.
+        let biome_registry = Arc::clone(&queue.biome_registry);
         let block_entity_states = Arc::clone(&queue.block_entity_states);
         let results = queue.pool.install(move || bake_jobs(jobs, &biome_registry, compression, &block_entity_states));
         let mut completion = WorldWireCompletion::default();
@@ -449,6 +450,7 @@ pub(super) struct WorldWireCompletion {
 /// actual Lighting ticket and immutable COW neighborhood snapshots.
 pub(super) struct WorldWireQueue {
     pool: ThreadPool,
+    biome_registry: Arc<BTreeMap<String, i32>>,
     block_entity_states: Arc<BTreeSet<u32>>,
     pending: Option<oneshot::Receiver<BakeCompletion>>,
 }
@@ -457,6 +459,7 @@ impl WorldWireQueue {
     fn new(official: &OfficialData) -> Result<Self, StartupError> {
         // One immutable projection of the verified OfficialData owner for
         // all startup/background wire jobs; no per-job registry scans.
+        let biome_registry = Arc::new(official_biomes(official)?);
         let count = u32::try_from(official.state_count())
             .map_err(|_| StartupError::ChunkWire("official block state count exceeds u32".into()))?;
         let mut block_entity_states = BTreeSet::new();
@@ -472,13 +475,13 @@ impl WorldWireQueue {
         let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(4);
         let pool = ThreadPoolBuilder::new().num_threads(threads).build()
             .map_err(|error| StartupError::ChunkWire(format!("bounded chunk worker pool: {error}")))?;
-        Ok(Self { pool, block_entity_states: Arc::new(block_entity_states), pending: None })
+        Ok(Self { pool, biome_registry, block_entity_states: Arc::new(block_entity_states), pending: None })
     }
 
     pub(super) fn pending(&self) -> bool { self.pending.is_some() }
 
     pub(super) fn request(
-        &mut self, official: &OfficialData, world: &mut WorldState,
+        &mut self, _official: &OfficialData, world: &mut WorldState,
         cache: &InitialChunkFrames, compression: Option<usize>,
     ) -> Result<(), StartupError> {
         if self.pending.is_some() { return Ok(()); }
@@ -492,7 +495,6 @@ impl WorldWireQueue {
                 && !cache.isolated.get(&pos).is_some_and(|&stamp| world.light_stamp(pos) == Some(stamp)))
             .collect::<Vec<_>>();
         if dirty.is_empty() { return Ok(()); }
-        let biome_registry = official_biomes(official)?;
         let mut jobs = Vec::new();
         for pos in dirty {
             match world.request_background(pos, BackgroundKind::Lighting) {
@@ -509,6 +511,7 @@ impl WorldWireQueue {
         }
         if jobs.is_empty() { return Ok(()); }
         let (send, receive) = oneshot::channel();
+        let biome_registry = Arc::clone(&self.biome_registry);
         let block_entity_states = Arc::clone(&self.block_entity_states);
         self.pool.spawn(move || {
             let results = bake_jobs(jobs, &biome_registry, compression, &block_entity_states);
@@ -553,10 +556,17 @@ fn bake_jobs(
     jobs: Vec<BackgroundJob>, biome_registry: &BTreeMap<String,i32>, compression: Option<usize>,
     block_entity_states: &BTreeSet<u32>,
 ) -> Vec<(BackgroundJob, BakeResult)> {
-    jobs.into_iter().map(|job| {
+    let bake = |job: BackgroundJob| {
         let result = bake_job(&job, biome_registry, compression, block_entity_states);
         (job, result)
-    }).collect()
+    };
+    // Both callers execute within the same bounded owned Rayon pool.
+    // Indexed Vec parallel collection preserves deterministic adoption order.
+    if jobs.len() <= 1 {
+        jobs.into_iter().map(bake).collect()
+    } else {
+        jobs.into_par_iter().map(bake).collect()
+    }
 }
 
 fn adopt_bake(

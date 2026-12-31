@@ -7,7 +7,7 @@ use crate::change::{
     MutationCause, PlannedTx, PlannedTxBuilder, PostEventSpec, PreEventSpec, Precondition, PublishHint,
     Reject, RejectCode, ResyncHint, StateOp,
 };
-use crate::drops::block_drop_velocity;
+use crate::types::block_drop_velocity;
 use crate::item::SlotIndex;
 use crate::types::{BlockPos, BlockRead, BlockStateId, CountingBlockRead, DeterministicRng, GameMode, Vec3d};
 

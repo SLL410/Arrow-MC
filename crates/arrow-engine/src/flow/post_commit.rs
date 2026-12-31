@@ -104,6 +104,7 @@ pub(super) struct OwnerDirtyScope {
 pub struct PostCommitDispatcher {
     neighbor_capacity: usize,
     reserved_neighbors: usize,
+    completed_reservation_slots: u64,
     neighbors: VecDeque<NeighborUpdate>,
     neighbor_config: NeighborPumpConfig,
     carried_over_neighbors: usize,
@@ -124,6 +125,7 @@ impl PostCommitDispatcher {
         Self {
             neighbor_capacity,
             reserved_neighbors: 0,
+            completed_reservation_slots: 0,
             neighbors: VecDeque::new(),
             neighbor_config: NeighborPumpConfig {
                 max_queue_capacity: neighbor_capacity,
@@ -145,6 +147,17 @@ impl PostCommitDispatcher {
 
     pub fn pending_neighbors(&self) -> usize {
         self.neighbors.len()
+    }
+
+    /// Actual outstanding neighbor-slot grants, not queued work.
+    pub fn reserved_neighbor_slots(&self) -> usize {
+        self.reserved_neighbors
+    }
+
+    /// Lifetime count of reserved slots successfully transferred to this
+    /// queue by an applied receipt, excluding releases without admission.
+    pub fn completed_reservation_slots(&self) -> u64 {
+        self.completed_reservation_slots
     }
 
     /// Remaining work after the last pump, not a cumulative retry count.
@@ -375,6 +388,9 @@ impl PostCommitDispatcher {
             work.dirty_chunks.retain(|chunk| scope.chunks.contains(chunk));
             work.dirty_players.retain(|player| scope.players.contains(player));
         }
+        let transferred = dirty_scope.is_some()
+            && work.neighbor_updates.len() == reserved_neighbors
+            && reserved_neighbors <= self.reserved_neighbors;
         if work.neighbor_updates.len() != reserved_neighbors {
             // An internal invariant fault is explicit. Retain every committed
             // neighbor; new reservations see the real queue pressure and fail
@@ -387,6 +403,11 @@ impl PostCommitDispatcher {
         self.neighbors.extend(work.neighbor_updates.into_iter().map(|pos| NeighborUpdate {
             source: pos, target: pos, kind: NeighborKind::BlockChanged, depth: 0,
         }));
+        // Count only the real matching grant after its work enters the
+        // queue. Existing mismatch/underflow recovery remains unchanged.
+        if transferred {
+            self.completed_reservation_slots = self.completed_reservation_slots.saturating_add(reserved_neighbors as u64);
+        }
         self.dirty_chunks.extend(work.dirty_chunks);
         self.dirty_players.extend(work.dirty_players);
         for hint in work.packet_hints {

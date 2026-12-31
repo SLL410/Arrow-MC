@@ -41,6 +41,39 @@ impl ConnectionLifecycle {
 /// UUID allocation. Both UUID and wire ID come from the PlayerRecord.
 type SeenPlayer = (ConnGen, arrow_game::types::EntityId, Uuid);
 
+type VisiblePlayers = BTreeMap<PlayerId, SeenPlayer>;
+
+/// Exact ordered changes to accepted wire membership, not a second state owner.
+struct VisibilityDelta {
+    removed: Vec<(PlayerId, SeenPlayer)>,
+    added: Vec<(PlayerId, SeenPlayer)>,
+}
+
+impl VisibilityDelta {
+    fn between(current: &VisiblePlayers, wanted: &VisiblePlayers, viewer: Option<PlayerId>) -> Self {
+        Self {
+            removed: current.iter().filter_map(|(&id, &identity)|
+                (viewer == Some(id) || wanted.get(&id) != Some(&identity)).then_some((id, identity))).collect(),
+            added: wanted.iter().filter_map(|(&id, &identity)|
+                (viewer != Some(id) && current.get(&id) != Some(&identity)).then_some((id, identity))).collect(),
+        }
+    }
+}
+
+/// A single-recipient publication may synchronously remove exactly its own
+/// live generation. Later viewers must not announce it from the dense snapshot.
+fn prune_dense_target(
+    all_live: &mut Option<VisiblePlayers>, shared: &mut Option<VisibilityDelta>,
+    recipient: Recipient, connections: &ConnectionLifecycle,
+) {
+    if let Some(all_live) = all_live
+        && connections.read_directory().recipient(recipient.player) != Some(recipient)
+    {
+        all_live.remove(&recipient.player);
+        *shared = None;
+    }
+}
+
 // Keep the spatial owner's exact checked floor/divide rule: saturating float
 // casts would equate invalid positions with real edge cells.
 fn visibility_coordinate(value: f64) -> Option<i32> {
@@ -97,7 +130,7 @@ fn critical_batch<T, P: ClientboundPacket>(
 
 #[derive(Default)]
 pub(in crate::engine) struct PlayerVisibility {
-    seen: BTreeMap<(PlayerId, ConnGen), BTreeMap<PlayerId, SeenPlayer>>,
+    seen: BTreeMap<(PlayerId, ConnGen), VisiblePlayers>,
     pending_retry: BTreeSet<(PlayerId, ConnGen)>,
     last_cells: BTreeMap<(PlayerId, ConnGen), (i32, i32)>,
     last_positions: Vec<(Recipient, Vec3d)>,
@@ -106,6 +139,20 @@ pub(in crate::engine) struct PlayerVisibility {
 }
 
 impl PlayerVisibility {
+    /// When the previous pass observed every pair, recover its complete
+    /// membership from two existing wire observations, not another cache.
+    /// A singleton's own identity is irrelevant to that sole surviving viewer.
+    fn previous_complete(&self) -> Option<VisiblePlayers> {
+        if !self.all_pairs_seen { return None; }
+        let Some(&(first, _)) = self.last_positions.first() else { return Some(BTreeMap::new()); };
+        let mut previous = self.seen.get(&(first.player, first.conn_gen))?.clone();
+        if let Some(&(second, _)) = self.last_positions.get(1) {
+            let own_identity = *self.seen.get(&(second.player, second.conn_gen))?.get(&first.player)?;
+            previous.insert(first.player, own_identity);
+        }
+        Some(previous)
+    }
+
     pub(in crate::engine) fn reconcile(
         &mut self, config: &EngineConfig, official: &OfficialData, state: &EngineState,
         connections: &mut ConnectionLifecycle, metrics: &mut InboxMetrics,
@@ -130,26 +177,60 @@ impl PlayerVisibility {
             self.last_positions.clone_from(&self.viewers);
             return Ok(());
         }
+        // This is the very same finite 3D radius proof used by the dirty skip.
+        // No spatial query is needed for any viewer in a proven complete cluster.
+        let mut all_live = if cluster_in_radius(&self.viewers) {
+            Some(self.viewers.iter().map(|(recipient, _)| {
+                let id = recipient.player;
+                let record = state.players.get(id).ok_or(WireError::Unavailable("player visibility owner"))?;
+                Ok((id, (record.conn_gen(), record.entity_id(), record.uuid())))
+            }).collect::<Result<VisiblePlayers, WireError>>()?)
+        } else { None };
+        // Before retaining live generations, recover one old membership and
+        // compute its shared delta once. New/pending or previously incomplete
+        // viewers must compare their own exact wire observations instead.
+        let mut shared_delta = all_live.as_ref().and_then(|wanted|
+            self.previous_complete().map(|previous| VisibilityDelta::between(&previous, wanted, None)));
         self.seen.retain(|&(id, conn_gen), _| connections.read_directory().recipient(id).is_some_and(|r| r.conn_gen == conn_gen));
         self.pending_retry.retain(|&(id, conn_gen)| connections.read_directory().recipient(id).is_some_and(|r| r.conn_gen == conn_gen));
         let mut add_cache = BTreeMap::<(PlayerId, Option<usize>), EncodedPacket>::new();
+        let mut info_cache = BTreeMap::<(Option<usize>, Vec<PlayerId>), Vec<OutboundFrame>>::new();
         for &(recipient, position) in &self.viewers {
-            if connections.read_directory().recipient(recipient.player) != Some(recipient) { continue; }
-            let key = (recipient.player, recipient.conn_gen);
-            let query = state.world.spatial().query_radius(position, crate::publish::VISIBILITY_RADIUS);
-            let Some(query) = connections.isolate_publication(recipient, query) else {
-                self.pending_retry.insert(key);
+            if connections.read_directory().recipient(recipient.player) != Some(recipient) {
+                prune_dense_target(&mut all_live, &mut shared_delta, recipient, connections);
                 continue;
-            };
-            let mut wanted = BTreeMap::new();
-            for entry in query.entries {
-                let SpatialId::Player(id) = entry.id else { continue; };
-                if id == recipient.player || connections.read_directory().recipient(id).is_none() { continue; }
-                let record = state.players.get(id).ok_or(WireError::Unavailable("player visibility owner"))?;
-                wanted.insert(id, (record.conn_gen(), record.entity_id(), record.uuid()));
             }
+            let key = (recipient.player, recipient.conn_gen);
+            let mut wanted = BTreeMap::new();
+            if all_live.is_none() {
+                let query = state.world.spatial().query_radius(position, crate::publish::VISIBILITY_RADIUS);
+                let Some(query) = connections.isolate_publication(recipient, query) else {
+                    self.pending_retry.insert(key);
+                    continue;
+                };
+                for entry in query.entries {
+                    let SpatialId::Player(id) = entry.id else { continue; };
+                    if id == recipient.player || connections.read_directory().recipient(id).is_none() { continue; }
+                    let record = state.players.get(id).ok_or(WireError::Unavailable("player visibility owner"))?;
+                    wanted.insert(id, (record.conn_gen(), record.entity_id(), record.uuid()));
+                }
+            }
+            let settled = !self.pending_retry.contains(&key) && self.seen.contains_key(&key);
             let current = self.seen.entry(key).or_default();
-            if *current == wanted {
+            // Retain the sparse path's cheap equality check before any delta
+            // work, and its original complete-map install after acceptance.
+            if all_live.is_none() && *current == wanted {
+                self.pending_retry.remove(&key);
+                continue;
+            }
+            let local_delta;
+            let delta = if let Some(shared) = shared_delta.as_ref().filter(|_| settled) {
+                shared
+            } else {
+                local_delta = VisibilityDelta::between(current, all_live.as_ref().unwrap_or(&wanted), Some(recipient.player));
+                &local_delta
+            };
+            if delta.removed.iter().chain(&delta.added).all(|(id, _)| *id == recipient.player) {
                 self.pending_retry.remove(&key);
                 continue;
             }
@@ -159,12 +240,11 @@ impl PlayerVisibility {
                 let mut frames = Vec::new();
                 let mut removed_entities = Vec::new();
                 let mut removed_profiles = Vec::new();
-                for (&id, &identity) in current.iter() {
-                    if wanted.get(&id) != Some(&identity) {
-                        removed_entities.push(i32::try_from(identity.1.0)
-                            .map_err(|_| WireError::Unavailable("player wire ID"))?);
-                        removed_profiles.push(identity.2);
-                    }
+                for &(id, identity) in &delta.removed {
+                    if id == recipient.player { continue; }
+                    removed_entities.push(i32::try_from(identity.1.0)
+                        .map_err(|_| WireError::Unavailable("player wire ID"))?);
+                    removed_profiles.push(identity.2);
                 }
                 if !removed_entities.is_empty() {
                     critical_batch(&framer, &mut frames, removed_entities,
@@ -174,20 +254,27 @@ impl PlayerVisibility {
                 }
                 let mut entries = Vec::new();
                 let mut additions = Vec::new();
-                for (&id, &identity) in &wanted {
-                    if current.get(&id) == Some(&identity) { continue; }
+                let ids = delta.added.iter().filter_map(|&(id, _)| (id != recipient.player).then_some(id)).collect::<Vec<_>>();
+                // One exact ordered addition batch per compression profile.
+                // Do not retain a distinct large full-profile batch for every
+                // newly joined viewer; identical settled batches and singletons share.
+                let cacheable = all_live.is_some() && (settled || ids.len() == 1);
+                let info_key = (recipient.compression_threshold, ids);
+                let cached_info = if cacheable { info_cache.get(&info_key) } else { None };
+                for &id in &info_key.1 {
                     let player = state.players.get(id).ok_or(WireError::Unavailable("new visible player"))?;
-                    let entry = PlayerInfoEntry {
-                        id: player.uuid(),
-                        add_player: Some(AddedPlayer { name: player.name().to_owned(), properties: Vec::new() }),
-                        initialize_chat: Some(None),
-                        game_mode: Some(match player.mode() {
-                            GameMode::Survival => WireMode::Survival, GameMode::Creative => WireMode::Creative,
-                            GameMode::Adventure => WireMode::Adventure, GameMode::Spectator => WireMode::Spectator,
-                        }),
-                        listed: Some(true), latency: None, display_name: None, list_order: None, show_hat: None,
-                    };
-                    entries.push(entry);
+                    if cached_info.is_none() {
+                        entries.push(PlayerInfoEntry {
+                            id: player.uuid(),
+                            add_player: Some(AddedPlayer { name: player.name().to_owned(), properties: Vec::new() }),
+                            initialize_chat: Some(None),
+                            game_mode: Some(match player.mode() {
+                                GameMode::Survival => WireMode::Survival, GameMode::Creative => WireMode::Creative,
+                                GameMode::Adventure => WireMode::Adventure, GameMode::Spectator => WireMode::Spectator,
+                            }),
+                            listed: Some(true), latency: None, display_name: None, list_order: None, show_hat: None,
+                        });
+                    }
                     let cache_key = (id, recipient.compression_threshold);
                     let encoded = match add_cache.entry(cache_key) {
                         std::collections::btree_map::Entry::Occupied(cached) => cached.into_mut(),
@@ -204,20 +291,27 @@ impl PlayerVisibility {
                     };
                     additions.push(OutboundFrame::Critical(encoded.clone()));
                 }
-                if let Some(entry) = entries.first() {
+                if let Some(cached) = cached_info {
+                    frames.extend(cached.iter().cloned());
+                } else if let Some(entry) = entries.first() {
                     let actions = entry.actions();
                     // The typed encoder validates every entry's action mask
                     // and UUID uniqueness before emitting the one profile batch.
+                    let start = frames.len();
                     critical_batch(&framer, &mut frames, entries,
                         |entries| PlayerInfoUpdate { actions, entries }, |packet| packet.entries)?;
-                    frames.extend(additions);
+                    if cacheable {
+                        info_cache.insert(info_key, frames[start..].to_vec());
+                    }
                 }
+                frames.extend(additions);
                 Ok(frames)
             })();
             let frames = match built {
                 Ok(frames) => frames,
                 Err(error @ (WireError::Protocol(_) | WireError::Publish(_))) => {
                     let _ = connections.isolate_publication::<(), _>(recipient, Err(error));
+                    prune_dense_target(&mut all_live, &mut shared_delta, recipient, connections);
                     self.pending_retry.insert(key);
                     continue;
                 }
@@ -226,13 +320,25 @@ impl PlayerVisibility {
             if !frames.is_empty() {
                 let observed = connections.publish_critical_frames(recipient, frames, metrics, config.network.critical_cap);
                 if observed.indeterminate_frames != 0 || observed.closed_connections != 0 || observed.stale_frames != 0 {
+                    prune_dense_target(&mut all_live, &mut shared_delta, recipient, connections);
                     self.pending_retry.insert(key);
                     continue;
                 }
             }
             // Queued or retained FIFO suffixes belong to the actual delivery
             // owner; retrying such a clean result would duplicate frames.
-            *current = wanted;
+            // Apply only accepted membership changes, including generation
+            // replacements (old removal before new insertion).
+            if all_live.is_none() {
+                *current = wanted;
+            } else {
+                for &(id, _) in &delta.removed {
+                    if id != recipient.player { current.remove(&id); }
+                }
+                for &(id, identity) in &delta.added {
+                    if id != recipient.player { current.insert(id, identity); }
+                }
+            }
             self.pending_retry.remove(&key);
         }
         self.seen.retain(|&(id, conn_gen), _| connections.read_directory().recipient(id).is_some_and(|r| r.conn_gen == conn_gen));

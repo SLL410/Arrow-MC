@@ -10,12 +10,13 @@ use std::{
 };
 
 use arrow_game::types::{BlockStateId, ChunkPos, SaveGen};
-use arrow_world::arw::wal::{DirectorySync, RegionCoord, WalError, WalSchemaBinding};
+use arrow_world::arw::{v2::ArwV2ArchiveInput, wal::{DirectorySync, RegionCoord, WalError, WalSchemaBinding, WalValidation}};
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TryRecvError, TrySendError, bounded, never, select};
 use thiserror::Error;
 use uuid::Uuid;
 
-use super::arw_wal::{PersistWalConfig, RegionArchiveCodec, WalCodecConfig, WalJournal};
+use super::arw_wal::{ArwV2Bootstrap, PersistWalConfig, RegionArchiveCodec, WalCodecConfig, WalJournal};
+use super::region_store::{ArwV2RegionStore, RestoredRegionChunk};
 use super::format::{ChunkDeltaRecord, CoupledSaveOp, DropSaveRecord, PlayerSaveRecord, WorldDeltaRecord, WorldStorageKey, allocate_world_incarnation, list_primary_chunk_deltas, read_record, write_json};
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -94,6 +95,8 @@ pub enum PersistError {
     UnsupportedSchema(u32),
     #[error("invalid persistence record: {0}")]
     InvalidRecord(String),
+    #[error("invalid or incompatible persistence format: {0}")]
+    InvalidFormat(String),
     #[error(transparent)]
     Wal(#[from] WalError),
     #[error("coupled journal outcome uncertain; reopen before further operations")]
@@ -148,6 +151,12 @@ pub struct ShutdownReport {
 enum StartupRequest {
     AllocateIncarnation(Sender<Result<NonZeroU64, PersistError>>),
     ListChunkDeltas(Sender<Result<Vec<ChunkDeltaRecord>, PersistError>>),
+    ReadRegionSections(WorldStorageKey, RegionCoord, Sender<Result<Vec<RestoredRegionChunk>, PersistError>>),
+}
+
+struct StartupMetadata {
+    wal_enabled: bool,
+    tracked_regions: Vec<(WorldStorageKey,RegionCoord)>,
 }
 
 /// Sole producer/consumer handle for an exclusively owned storage root.
@@ -163,6 +172,7 @@ pub struct PersistHandle {
     drain_events: Vec<PersistEvent>,
     failed_saves: BTreeMap<PersistKey, SaveGen>,
     failed_compactions: BTreeSet<(WorldStorageKey, RegionCoord)>,
+    metadata: StartupMetadata,
 }
 
 impl PersistHandle {
@@ -185,7 +195,22 @@ impl PersistHandle {
         // The bound codec must validate schema even for an empty region WAL.
         // AIR is the actual registry identity, not a synthetic validation op.
         codec.validate_block_state_id(schema, BlockStateId::AIR.0)?;
-        Self::start_inner(root.into(), capacity, Some(WalCodecConfig { schema, codec, durability, initial_regions }))
+        Self::start_inner(root.into(), capacity, Some(WalCodecConfig { schema, codec, durability, initial_regions, bootstrap: None }))
+    }
+
+    /// Explicit ARWWLD02 mode; all disk discovery, staged base creation,
+    /// recovery and validation happen on the sole worker before this returns.
+    pub fn open_or_bootstrap_arw_v2(
+        root: impl Into<PathBuf>, capacity: usize, schema: WalSchemaBinding,
+        store: Arc<ArwV2RegionStore>, durability: Arc<dyn DirectorySync>,
+        baseline_regions: BTreeMap<(WorldStorageKey, RegionCoord), ArwV2ArchiveInput>,
+    ) -> Result<Self, PersistError> {
+        store.validate_block_state_id(schema,BlockStateId::AIR.0)?;
+        let codec: Arc<dyn RegionArchiveCodec> = store.clone();
+        Self::start_inner(root.into(), capacity, Some(WalCodecConfig {
+            schema, codec, durability, initial_regions: BTreeMap::new(),
+            bootstrap: Some(ArwV2Bootstrap {store,baseline_regions}),
+        }))
     }
 
     fn start_inner(root: PathBuf, capacity: usize, config: Option<WalCodecConfig>) -> Result<Self, PersistError> {
@@ -200,11 +225,11 @@ impl PersistHandle {
             .name("arrow-persist".into())
             .spawn(move || run_worker(root, config, inbox, outbox, startup_inbox, ready))
             .map_err(PersistError::ThreadStart)?;
-        match recovery.recv() {
-            Ok(Ok(())) => {},
+        let metadata = match recovery.recv() {
+            Ok(Ok(metadata)) => metadata,
             Ok(Err(error)) => { worker.join().map_err(|_| PersistError::WorkerPanicked)?; return Err(error); }
             Err(_) => { worker.join().map_err(|_| PersistError::WorkerPanicked)?; return Err(PersistError::WorkerDisconnected); }
-        }
+        };
         Ok(Self {
             commands: Some(commands),
             startup: Some(startup),
@@ -214,7 +239,21 @@ impl PersistHandle {
             drain_events: Vec::new(),
             failed_saves: BTreeMap::new(),
             failed_compactions: BTreeSet::new(),
+            metadata,
         })
+    }
+
+    /// Actual opened region ownership sealed by the startup worker.
+    pub fn wal_enabled(&self) -> bool { self.metadata.wal_enabled }
+    pub fn tracked_regions(&self) -> Vec<(WorldStorageKey,RegionCoord)> { self.metadata.tracked_regions.clone() }
+    pub fn initial_region_coords(&self) -> Vec<RegionCoord> {
+        self.metadata.tracked_regions.iter().map(|(_,coord)| *coord).collect::<BTreeSet<_>>().into_iter().collect()
+    }
+
+    /// Startup only: replay the actual already-open region writer, not a
+    /// competing second lease, and return its complete supported block image.
+    pub fn read_region_sections(&self, world: &WorldStorageKey, coord: RegionCoord) -> Result<Vec<RestoredRegionChunk>, PersistError> {
+        self.startup_request(|reply| StartupRequest::ReadRegionSections(world.clone(),coord,reply))
     }
 
     /// Startup only: allocate the next durable world incarnation before
@@ -376,12 +415,12 @@ struct DiskWorker {
     journal: WalJournal,
 }
 
-fn run_worker(root: PathBuf, config: Option<WalCodecConfig>, commands: Receiver<PersistCommand>, events: Sender<PersistEvent>, mut startup: Receiver<StartupRequest>, ready: Sender<Result<(), PersistError>>) {
+fn run_worker(root: PathBuf, config: Option<WalCodecConfig>, commands: Receiver<PersistCommand>, events: Sender<PersistEvent>, mut startup: Receiver<StartupRequest>, ready: Sender<Result<StartupMetadata, PersistError>>) {
     let journal = match WalJournal::open(root.clone(), config) {
         Ok(journal) => journal,
         Err(error) => { let _ = ready.send(Err(error)); return; }
     };
-    if ready.send(Ok(())).is_err() { return; }
+    if ready.send(Ok(StartupMetadata { wal_enabled: journal.wal_enabled(), tracked_regions: journal.tracked_regions() })).is_err() { return; }
     let mut worker = DiskWorker { root, generations: BTreeMap::new(), journal };
     loop {
         select! {
@@ -402,6 +441,9 @@ fn run_worker(root: PathBuf, config: Option<WalCodecConfig>, commands: Receiver<
                 }
                 Ok(StartupRequest::ListChunkDeltas(reply)) => {
                     let _ = reply.send(worker.journal.healthy().and_then(|()| list_primary_chunk_deltas(&worker.root)));
+                }
+                Ok(StartupRequest::ReadRegionSections(world,coord,reply)) => {
+                    let _ = reply.send(worker.journal.read_region_sections(&world,coord));
                 }
                 // Disable the closed private channel; the normal shutdown
                 // path must still finish every accepted FIFO command.

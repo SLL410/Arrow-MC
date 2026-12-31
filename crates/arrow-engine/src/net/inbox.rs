@@ -1,5 +1,8 @@
 use arrow_protocol::RawPacket;
 use std::collections::{BTreeMap, VecDeque};
+use std::time::Instant;
+
+const WAIT_US_WINDOW_CAPACITY: usize = 4_096;
 
 /// Unique within one listener lifetime; never reused on reconnect.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -40,6 +43,15 @@ pub struct InboxMetrics {
     pub visual_drops: u64,
 }
 
+/// Real service wait in microseconds: lifetime sample count and maximum,
+/// nearest-rank p99 of the bounded recent service window.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct WaitUsSummary {
+    pub samples: u64,
+    pub p99_us: u64,
+    pub max_us: u64,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct InboxConfig {
     pub capacity_per_connection: usize,
@@ -49,7 +61,7 @@ pub struct InboxConfig {
 
 pub struct ConnectionInbox {
     capacity: usize,
-    packets: VecDeque<InboundPacket>,
+    packets: VecDeque<(InboundPacket, Instant)>,
 }
 
 impl ConnectionInbox {
@@ -61,11 +73,15 @@ impl ConnectionInbox {
         if self.packets.len() >= self.capacity {
             return Err(packet);
         }
-        self.packets.push_back(packet);
+        self.packets.push_back((packet, Instant::now()));
         Ok(())
     }
 
     pub fn pop(&mut self) -> Option<InboundPacket> {
+        self.pop_timed().map(|(packet, _)| packet)
+    }
+
+    fn pop_timed(&mut self) -> Option<(InboundPacket, Instant)> {
         self.packets.pop_front()
     }
 
@@ -94,6 +110,9 @@ pub struct InboxScheduler {
     ids: Vec<ConnId>,
     next_start: usize,
     waits: Vec<u64>,
+    recent_wait_us: VecDeque<u64>,
+    wait_us_samples: u64,
+    max_wait_us: u64,
     queued_packets: usize,
     metrics: InboxMetrics,
 }
@@ -104,7 +123,10 @@ impl InboxScheduler {
             "network inbox budgets must be positive");
         Self {
             config, inboxes: BTreeMap::new(), cursor: None, ids: Vec::new(),
-            next_start: 0, waits: Vec::new(), queued_packets: 0, metrics: InboxMetrics::default(),
+            next_start: 0, waits: Vec::new(),
+            recent_wait_us: VecDeque::with_capacity(WAIT_US_WINDOW_CAPACITY),
+            wait_us_samples: 0, max_wait_us: 0,
+            queued_packets: 0, metrics: InboxMetrics::default(),
         }
     }
 
@@ -195,7 +217,14 @@ impl InboxScheduler {
             let inbox = self.inboxes.get_mut(&id).expect("id from inbox map");
             let budget = self.config.max_per_conn_per_tick.min(self.config.max_global_per_tick - drained.len());
             for _ in 0..budget {
-                let Some(packet) = inbox.pop() else { break };
+                let Some((packet, enqueued_at)) = inbox.pop_timed() else { break };
+                let wait_us = enqueued_at.elapsed().as_micros().min(u64::MAX as u128) as u64;
+                if self.recent_wait_us.len() == WAIT_US_WINDOW_CAPACITY {
+                    let _ = self.recent_wait_us.pop_front();
+                }
+                self.recent_wait_us.push_back(wait_us);
+                self.wait_us_samples = self.wait_us_samples.saturating_add(1);
+                self.max_wait_us = self.max_wait_us.max(wait_us);
                 let wait = tick.saturating_sub(packet.arrival_tick);
                 self.metrics.max_wait_ticks = self.metrics.max_wait_ticks.max(wait);
                 self.waits.push(wait);
@@ -211,7 +240,7 @@ impl InboxScheduler {
         // Also measure the age of the oldest outstanding packet in every FIFO.
         if self.queued_packets != 0 {
             for inbox in self.inboxes.values() {
-                if let Some(oldest) = inbox.packets.front() {
+                if let Some((oldest, _)) = inbox.packets.front() {
                     self.metrics.max_wait_ticks = self.metrics.max_wait_ticks.max(tick.saturating_sub(oldest.arrival_tick));
                 }
             }
@@ -223,6 +252,19 @@ impl InboxScheduler {
             self.waits[(self.waits.len() * 99).div_ceil(100) - 1]
         };
         drained
+    }
+
+    /// Read-only summary: selecting the exact nearest rank from a bounded
+    /// snapshot does not reorder the FIFO sample window.
+    pub fn wait_us_summary(&self) -> WaitUsSummary {
+        let mut samples: Vec<u64> = self.recent_wait_us.iter().copied().collect();
+        let p99_us = if samples.is_empty() {
+            0
+        } else {
+            let rank = (samples.len() * 99).div_ceil(100) - 1;
+            *samples.select_nth_unstable(rank).1
+        };
+        WaitUsSummary { samples: self.wait_us_samples, p99_us, max_us: self.max_wait_us }
     }
 
     pub fn metrics(&self) -> &InboxMetrics {

@@ -85,21 +85,44 @@ enum PluginHandle {
     Native(Box<NativePlugin>),
 }
 
+/// On every dispatch exit (including unwind), release the sole owned snapshot.
+struct ActiveSnapshotGuard<'a> {
+    slot: &'a mut Option<SdkSnapshot>,
+}
+
+impl Drop for ActiveSnapshotGuard<'_> {
+    fn drop(&mut self) {
+        drop(self.slot.take());
+    }
+}
+
 /// Tick-thread-owned plugin instances. No game-state lock, I/O during event
 /// capture, nor persistent shadow of player/world data belongs here.
 pub struct SdkHost {
     plugins: Vec<PluginSlot>,
     snapshot_capacity: usize,
     metrics: SnapshotMetrics,
+    active_snapshot: Option<SdkSnapshot>,
 }
 
 impl SdkHost {
     pub fn new(snapshot_capacity: usize) -> Self {
-        Self { plugins: Vec::new(), snapshot_capacity, metrics: SnapshotMetrics::default() }
+        Self { plugins: Vec::new(), snapshot_capacity, metrics: SnapshotMetrics::default(), active_snapshot: None }
     }
 
     pub fn snapshot_metrics(&self) -> SnapshotMetrics {
         self.metrics
+    }
+
+    /// Number of owned synchronous dispatch snapshots (zero or one).
+    pub fn pending_snapshots(&self) -> usize {
+        usize::from(self.active_snapshot.is_some())
+    }
+
+    /// Logical retained row payload; excludes allocator overhead and borrowed
+    /// startup views. Zero when no dispatch snapshot is held.
+    pub fn retained_snapshot_bytes(&self) -> usize {
+        self.active_snapshot.as_ref().map_or(0, SdkSnapshot::retained_payload_bytes)
     }
 
     /// Register and enable a real static plugin before accepting connections.
@@ -230,6 +253,8 @@ impl SdkHost {
         // equally for static and native registrations (no fake static success).
         codec::encode_event(event).map_err(|error| SdkHostError::InvalidEvent(error.to_string()))?;
         let snapshot = self.capture(source)?;
+        let active = ActiveSnapshotGuard { slot: &mut self.active_snapshot };
+        let snapshot: &SdkSnapshot = active.slot.insert(snapshot);
         for (index, policy) in eligible {
             let cancelled = output.action == EventAction::Cancel;
             if cancelled && policy.ignore_cancelled {
@@ -239,7 +264,7 @@ impl SdkHost {
             let slot = &mut self.plugins[index];
             // An attempted callback can have plugin-local effects; never retry it.
             output.invoked_callbacks = output.invoked_callbacks.saturating_add(1);
-            let reply = match slot.plugin.event(event, state, &snapshot) {
+            let reply = match slot.plugin.event(event, state, snapshot) {
                 Ok(reply) => reply,
                 Err(reason) => {
                     output.faults.push(CallbackFault { plugin_id: slot.id.clone(), reason: reason.to_string() });

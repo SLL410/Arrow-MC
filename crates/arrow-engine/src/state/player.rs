@@ -124,6 +124,7 @@ pub struct PlayerStore {
     uuids: BTreeMap<Uuid, PlayerId>,
     wire_ids: BTreeMap<EntityId, PlayerId>,
     active_miners: BTreeSet<PlayerId>,
+    active_effect_players: BTreeSet<PlayerId>,
     // Only disconnected identities retain a generation fence.
     retired: BTreeMap<PlayerId, ConnGen>,
 }
@@ -151,6 +152,15 @@ impl PlayerStore {
         self.active_miners.iter().copied()
     }
 
+    /// Derived index of committed players with a nonempty effect list.
+    pub fn active_effect_players(&self) -> impl Iterator<Item = PlayerId> + '_ {
+        self.active_effect_players.iter().copied()
+    }
+
+    pub fn has_active_effects(&self) -> bool {
+        !self.active_effect_players.is_empty()
+    }
+
     pub fn len(&self) -> usize { self.players.len() }
     pub fn is_empty(&self) -> bool { self.players.is_empty() }
 
@@ -174,6 +184,7 @@ impl PlayerStore {
         self.wire_ids.insert(record.entity_id, id);
         self.retired.remove(&id);
         if record.mining.state.target().is_some() { self.active_miners.insert(id); }
+        if !record.effects.is_empty() { self.active_effect_players.insert(id); }
         self.players.insert(id, record);
         Ok(())
     }
@@ -256,6 +267,11 @@ impl PlayerStore {
         admitted.effects = effects;
         admitted.save_gen = record.save_gen;
         admitted.restore_pending = false;
+        if admitted.effects.is_empty() {
+            self.active_effect_players.remove(&id);
+        } else {
+            self.active_effect_players.insert(id);
+        }
         Ok(id)
     }
 
@@ -292,6 +308,7 @@ impl PlayerStore {
         self.uuids.remove(&record.uuid);
         self.wire_ids.remove(&record.entity_id);
         self.active_miners.remove(&id);
+        self.active_effect_players.remove(&id);
         self.retired.insert(id, expected);
         Ok(record)
     }
@@ -585,11 +602,17 @@ impl PlayerStage<'_> {
         for (id, edit) in self.edits {
             let record = self.owner.players.get_mut(&id).expect("staged player is still present");
             let was_active = record.mining.state.target().is_some();
+            let had_effects = !record.effects.is_empty();
             edit.install(record);
             let active = record.mining.state.target().is_some();
             if active != was_active {
                 if active { self.owner.active_miners.insert(id); }
                 else { self.owner.active_miners.remove(&id); }
+            }
+            let has_effects = !record.effects.is_empty();
+            if has_effects != had_effects {
+                if has_effects { self.owner.active_effect_players.insert(id); }
+                else { self.owner.active_effect_players.remove(&id); }
             }
         }
     }

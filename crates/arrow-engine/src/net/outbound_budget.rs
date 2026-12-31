@@ -66,6 +66,7 @@ impl ConnectionIo {
     fn offer_frame(
         &mut self, frame: EncodedPacket, class: FrameClass, retained: bool, metrics: &mut InboxMetrics,
     ) -> Result<(), OutboundError> {
+        let Some(order) = self.order.as_ref() else { return Err(OutboundError::Closed); };
         let bytes = frame.len();
         if retained {
             let Some(remaining) = self.retained_bytes.checked_sub(bytes) else {
@@ -89,7 +90,18 @@ impl ConnectionIo {
         let charged = ChargedFrame { frame, charge: BudgetCharge { budget: Arc::clone(&self.budget), bytes } };
         let queue = match class { FrameClass::Critical => &self.critical, FrameClass::Visual => &self.visual };
         match queue.try_send(charged) {
-            Ok(()) => self.order.send(class).map_err(|_| OutboundError::Closed),
+            Ok(()) => {
+                if order.try_send(class).is_err() {
+                    // The frame now owns its charge in the bounded queue.
+                    // Close the sole order producer: prior valid tokens drain
+                    // FIFO, no later frame can enqueue, and the socket drops
+                    // any unnotified frame when its queues are destroyed.
+                    drop(self.order.take());
+                    Err(OutboundError::Closed)
+                } else {
+                    Ok(())
+                }
+            }
             Err(TrySendError::Full(mut charged)) => match class {
                 FrameClass::Critical => {
                     if retained {

@@ -19,6 +19,7 @@ pub use format::{
 };
 pub use arw_wal::PersistWalConfig;
 pub use arw_wal::RegionArchiveCodec;
+pub use region_store::RestoredRegionChunk;
 pub use worker::{
     PersistCommand, PersistError, PersistEvent, PersistHandle, PersistKey, PersistMetrics,
     PersistRecord, ShutdownReport, SubmitError,

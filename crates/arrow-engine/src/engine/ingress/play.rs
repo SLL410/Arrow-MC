@@ -204,10 +204,16 @@ pub(in crate::engine) fn return_cursor_before_final_save<H: PreEventHook + PostE
 impl ArrowEngine {
     pub(in crate::engine) fn collect_inputs(&mut self, tick: u64) -> Result<usize, EngineFault> {
         let mut dropped = 0;
-        // Register actual current socket IDs and drain only when the owner
+        // Register socket IDs on demand and drain only when the owner
         // scheduler has room; never pull a packet only to silently discard it.
         let mut faults = Vec::new();
         for (&conn, io) in &self.connections.endpoints {
+            // An empty transport queue needs no scheduler lookup. Any
+            // late arrival remains transport-owned until the next drain
+            // or lifecycle close disposition.
+            if io.pending_packets() == 0 {
+                continue;
+            }
             if self.inbox.remaining_capacity(conn).is_none() && !self.inbox.register(conn) {
                 faults.push(ActionFault::protocol(conn, "inbox registration inconsistent"));
                 continue;
@@ -225,10 +231,14 @@ impl ArrowEngine {
             }
         }
         for fault in faults { self.dispose_action_fault(fault)?; }
-        self.inputs.extend(self.inbox.drain_tick(tick));
+        // Always drain: queued packets may remain even with empty socket
+        // queues. The scheduler's empty path advances its fair cursor and
+        // resets wait telemetry without allocating a packet buffer.
+        let drained = self.inbox.drain_tick(tick);
+        if drained.is_empty() && self.inputs.is_empty() { return Ok(dropped); }
         // Still account for any staged FIFO from a previous tick even when
         // the scheduler delivered nothing new.
-        if self.inputs.is_empty() { return Ok(dropped); }
+        self.inputs.extend(drained);
         // A connection may have an exact pending mining correction. Keep its
         // FIFO in the bounded staging queue; one stalled socket cannot grow
         // without limit or block unrelated connections.

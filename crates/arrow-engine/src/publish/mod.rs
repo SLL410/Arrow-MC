@@ -17,7 +17,7 @@ pub use entity::{
     publish_entity_relative_move, publish_entity_remove, publish_entity_spawn, publish_pickup_animation,
 };
 pub use inventory::{publish_abilities, publish_cursor_resync, publish_held_slot, publish_inventory_content, publish_inventory_slot};
-pub use movement::{VISIBILITY_RADIUS, publish_movement, publish_player_position};
+pub use movement::{MovementCadence, MovementSchedule, VISIBILITY_RADIUS, publish_movement, publish_movement_tiered, publish_player_position, should_publish_at_distance};
 pub use self::core::retry_pending;
 
 use self::core::{FrameClass, publish_grouped, publish_packet};

@@ -2,12 +2,12 @@
 //! immutable generations; this module only validates and builds candidates.
 use std::{collections::{BTreeMap, BTreeSet}, fs::{self, File, OpenOptions},
     io::{Cursor, Read, Seek, Write}, path::Path, sync::Arc};
-use arrow_game::types::{BlockStateId, ItemRead};
+use arrow_game::types::{BlockStateId, ChunkPos, ItemRead, LocalPos};
 use arrow_world::{
     arw::{container::{MAX_ARCHIVE_BYTES, MAX_DECODED_BYTES},
         v2::{ArwV2ArchiveInput, ArwV2ChunkInput, ArwV2FileReader, BlockEntityInput, CompactSection,
             DictionaryStreamCompressor, StreamCompressor, encode_archive, encode_archive_with_dictionary},
-        wal::{CompactionPlan, DirectorySync, RegionCoord, RegionWalOverlay, WalError, WalOp, WalResult, WalSchemaBinding, WalValidation}},
+        wal::{CompactionPlan, DirectorySync, RegionCoord, RegionWalOverlay, RegionWalWriter, WalError, WalOp, WalResult, WalSchemaBinding, WalValidation}},
     nbt::TypedNbtValue,
     types::{BIOME_SECTION_VOLUME, DATA_VERSION_26_3, SECTION_VOLUME, section_block_index},
 };
@@ -28,6 +28,22 @@ pub struct ArwV2RegionStore {
     official: Arc<OfficialData>,
     schema: WalSchemaBinding,
     codec: Codec,
+}
+
+/// Startup-only block image in official global state IDs, not archive-local
+/// palette ordinals. The current courtyard owner accepts only uniform biome
+/// and no block entities; unsupported data is never silently discarded.
+pub struct RestoredRegionChunk {
+    pub chunk: ChunkPos,
+    pub block_sections: Vec<Arc<CompactSection>>,
+    pub biome_registry_id: u32,
+}
+
+impl RestoredRegionChunk {
+    pub fn block_state(&self, pos: LocalPos) -> Option<BlockStateId> {
+        let section = self.block_sections.get(pos.section_index()?)?;
+        Some(BlockStateId(section_value(section, pos.section_block_index()?)))
+    }
 }
 
 struct PaletteIds {
@@ -279,6 +295,77 @@ impl ArwV2RegionStore {
         normalize(&mut input);
         Ok(input)
     }
+    fn project_region(&self, input: ArwV2ArchiveInput) -> WalResult<Vec<RestoredRegionChunk>> {
+        let palette = self.palette(&input)?;
+        type MappedSection = (Arc<CompactSection>, Arc<CompactSection>);
+        let mut mapped: BTreeMap<*const CompactSection, MappedSection> = BTreeMap::new();
+        let mut result = Vec::with_capacity(input.chunks.len());
+        for chunk in input.chunks {
+            if !chunk.block_entities.is_empty() {
+                return Err(invalid("live ARW restore requires block entity owner"));
+            }
+            let biome = *chunk.biome_sections.first().and_then(|section| section.first())
+                .ok_or(invalid("missing persisted biome"))?;
+            if chunk.biome_sections.iter().flatten().any(|&id| id != biome) {
+                return Err(invalid("live ARW restore requires uniform biome"));
+            }
+            let biome_name = input.palettes.biomes.get(biome as usize).ok_or(invalid("biome palette index"))?;
+            let biome_registry_id = self.official.biome_id(biome_name).ok_or(invalid("unknown official biome"))?;
+            let mut block_sections = Vec::with_capacity(chunk.block_sections.len());
+            for section in chunk.block_sections {
+                // Pointer equality is only an in-memory lookup key. The
+                // immutable decoded allocation remains held by the map.
+                let id = Arc::as_ptr(&section);
+                let resolved = match mapped.entry(id) {
+                    std::collections::btree_map::Entry::Occupied(entry) => Arc::clone(&entry.get().1),
+                    std::collections::btree_map::Entry::Vacant(entry) => {
+                        let resolve = |local: u32| -> WalResult<u32> {
+                            let state = *palette.states.get(local as usize).ok_or(invalid("restore palette index"))?;
+                            if self.official.block_requires_block_entity(BlockStateId(state)) {
+                                return Err(invalid("live ARW restore requires block entity owner"));
+                            }
+                            Ok(state)
+                        };
+                        let compact = match section.as_ref() {
+                            CompactSection::Uniform(local) => CompactSection::Uniform(resolve(*local)?),
+                            CompactSection::Dense(cells) => {
+                                let mut values = Box::new([0; SECTION_VOLUME]);
+                                for (out, &local) in values.iter_mut().zip(cells.iter()) {
+                                    *out = resolve(local)?;
+                                }
+                                CompactSection::Dense(values)
+                            }
+                        };
+                        let resolved = Arc::new(compact);
+                        entry.insert((section, Arc::clone(&resolved)));
+                        resolved
+                    }
+                };
+                block_sections.push(resolved);
+            }
+            result.push(RestoredRegionChunk {
+                chunk: ChunkPos::new(chunk.cx, chunk.cz), block_sections, biome_registry_id,
+            });
+        }
+        Ok(result)
+    }
+
+    /// Read the exact active immutable archive plus ordered WAL replay while
+    /// the sole persistence worker still owns the recovered writer lease.
+    pub fn read_region_sections(&self, region: RegionCoord, writer: &RegionWalWriter) -> WalResult<Vec<RestoredRegionChunk>> {
+        if writer.is_poisoned() || writer.schema_binding() != Some(self.schema) {
+            return Err(invalid("unhealthy or mismatched region writer"));
+        }
+        let input = self.replay(region, &read_bytes(writer.active_base_path())?, writer.overlay())?;
+        self.project_region(input)
+    }
+
+    pub(super) fn baseline_sections(&self, mut input: ArwV2ArchiveInput) -> WalResult<Vec<RestoredRegionChunk>> {
+        normalize(&mut input);
+        drop(self.encode_verified(&input)?);
+        self.project_region(input)
+    }
+
     fn expected(&self, region: RegionCoord, base: &Path, plan: &CompactionPlan) -> WalResult<ArwV2ArchiveInput> {
         if plan.snapshot_through_seq != plan.overlay.last_seq { return Err(invalid("compaction cut")); }
         let bytes = read_bytes(base)?;

@@ -8,7 +8,7 @@ mod phase;
 pub use codec::ConfigurationPackets;
 pub use inbox::{
     ConnId, ConnectionInbox, EnqueueFailure, InboundPacket, InboxConfig, InboxMetrics,
-    InboxScheduler, OverloadAction,
+    InboxScheduler, OverloadAction, WaitUsSummary,
 };
 pub use listener::{
     ConnDeliveryCounter, ConnectionIo, DisconnectReason, LifecycleEvent, ListenerConfig,

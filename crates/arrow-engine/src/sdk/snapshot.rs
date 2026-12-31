@@ -161,6 +161,16 @@ impl SdkSnapshot {
         Self { players: BTreeMap::new() }
     }
 
+    /// Logical retained row payload, including actual keys, row storage and
+    /// UTF-8 name lengths. Excludes allocator slack and BTreeMap node headers;
+    /// this is not heap allocation telemetry or process RSS.
+    pub(super) fn retained_payload_bytes(&self) -> usize {
+        self.players.values().map(|player| {
+            std::mem::size_of::<[u8; 16]>() + std::mem::size_of::<SnapshotPlayer>()
+                + player.name.as_str().len()
+        }).sum()
+    }
+
     /// Lifecycle utility; event capture is controlled by SdkHost subscription
     /// filtering and metrics, never by eagerly capturing a snapshot here.
     pub fn capture(source: &dyn SnapshotSource, capacity: usize) -> Result<Self, SnapshotError> {

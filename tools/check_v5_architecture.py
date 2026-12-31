@@ -33,6 +33,75 @@ R4_IO_RE = re.compile(
     r"\bstd::(?:fs|net|thread|time::(?:SystemTime|Instant)|env::var)\b"
 )
 UNSAFE_RE = re.compile(r"\bunsafe\b")
+GAME_ACTIONS = (
+    "mining",
+    "combat",
+    "flight",
+    "movement",
+    "drops",
+    "container",
+    "inventory",
+    "command",
+)
+GAME_CROSS_ACTION_RE = re.compile(r"\bcrate::(" + "|".join(GAME_ACTIONS) + r")\b")
+DISALLOWED_THREAD_RE = re.compile(
+    r"\b(?:ThreadPoolBuilder|std::thread::(?:spawn|Builder)|thread::Builder)\b"
+)
+APPROVED_THREAD_OWNERS = frozenset({
+    "crates/arrow-engine/src/engine.rs",
+    "crates/arrow-engine/src/engine/startup.rs",
+    "crates/arrow-engine/src/persist/worker.rs",
+})
+UNBOUNDED_RE = re.compile(r"\b(?:unbounded|unbounded_channel)\s*\(")
+UNWRAP_RE = re.compile(r"\.unwrap\s*\(")
+EXPECT_STR_RE = re.compile(r'\.expect\s*\(\s*"')
+RESULT_STRING_RE = re.compile(r"Result\s*<[^;>{}]*,\s*String\s*>")
+TOP_PUB_ITEM_RE = re.compile(
+    r"^\s*pub(?:\([^)]*\))?\s+(?:async\s+)?(?:fn|struct|enum|trait|const|type)\s+([A-Za-z_][A-Za-z0-9_]*)"
+)
+USE_STMT_RE = re.compile(r"(?m)^\s*(?:pub(?:\([^)]*\))?\s+)?use\s+[^;]+;")
+IDENT_RE = re.compile(r"\b[A-Za-z_][A-Za-z0-9_]*\b")
+
+# Shrinking legacy baseline allowlists (ANY new site or count increase is a HARD ERROR).
+LEGACY_RESULT_STRING_MAX: dict[str, int] = {
+    "crates/arrow-engine/src/config_packets.rs": 1,
+    "crates/arrow-engine/src/net/codec.rs": 2,
+    "crates/arrow-engine/src/sdk/host.rs": 1,
+}
+LEGACY_EXPECT_STR_MAX: dict[str, int] = {
+    "crates/arrow-engine/src/config.rs": 1,
+    "crates/arrow-engine/src/engine/delivery/outbound.rs": 1,
+    "crates/arrow-engine/src/engine/persistence/queue.rs": 3,
+    "crates/arrow-engine/src/flow/post_commit.rs": 4,
+    "crates/arrow-engine/src/net/inbox.rs": 2,
+    "crates/arrow-engine/src/net/listener.rs": 1,
+    "crates/arrow-engine/src/net/outbound_budget.rs": 3,
+    "crates/arrow-engine/src/state/entity/store.rs": 2,
+    "crates/arrow-engine/src/state/player.rs": 5,
+    "crates/arrow-engine/src/state/world/background.rs": 5,
+    "crates/arrow-engine/src/state/world/stager.rs": 3,
+    "crates/arrow-engine/src/state/world/store.rs": 1,
+    "crates/arrow-engine/src/tick/metrics.rs": 3,
+    "crates/arrow-engine/src/tick/schedule.rs": 1,
+    "crates/arrow-game/src/types/id.rs": 1,
+    "crates/arrow-game/src/types/views.rs": 1,
+}
+# D-037 shrinking N3 wiring backlog: MUST shrink to 0 before N3 seal / N4 entry.
+# Any NEW unwired production module NOT in this map is an immediate HARD ERROR.
+N3_WIRING_BACKLOG: dict[str, str] = {
+    "crates/arrow-engine/src/features/container/mod.rs": "MC-N3-56B",
+    "crates/arrow-engine/src/features/container/chest.rs": "MC-N3-56B",
+    "crates/arrow-engine/src/features/container/furnace.rs": "MC-N3-56B",
+    "crates/arrow-engine/src/features/container/hopper.rs": "MC-N3-56B",
+    "crates/arrow-engine/src/features/container/bridge.rs": "MC-N3-56B",
+    "crates/arrow-engine/src/features/inventory/menu.rs": "MC-N3-56B",
+    "crates/arrow-engine/src/features/drops/mod.rs": "MC-N3-57B",
+    "crates/arrow-game/src/container/mod.rs": "MC-N3-56B",
+    "crates/arrow-game/src/container/chest.rs": "MC-N3-56B",
+    "crates/arrow-game/src/container/furnace.rs": "MC-N3-56B",
+    "crates/arrow-game/src/container/hopper.rs": "MC-N3-56B",
+    "crates/arrow-game/src/drops/physics.rs": "MC-N3-57B",
+}
 
 
 def _is_ident_char(ch: str) -> bool:
@@ -266,6 +335,23 @@ def check_v5_sources(root: pathlib.Path, errors: list[str], warnings: list[str])
 
             if len(lines) > 800:
                 warnings.append(f"§3.6 watchlist: {rel} has {len(lines)} lines (>800 split review threshold)")
+            is_test_only_file = (
+                rs.name in ("tests.rs", "contract_tests.rs")
+                or "/tests/" in rel
+                or "/test_support/" in rel
+            )
+            if rs.name == "mod.rs" and len(lines) > 200:
+                warnings.append(f"§3.6.5 watchlist: {rel} has {len(lines)} lines (mod.rs >200 threshold)")
+            if (
+                not is_test_only_file
+                and len(lines) > 500
+                and (
+                    rel.startswith("crates/arrow-engine/src/flow/")
+                    or rel.startswith("crates/arrow-engine/src/tick/")
+                    or rel == "crates/arrow-game/src/change/transaction.rs"
+                )
+            ):
+                warnings.append(f"§3.6.5 watchlist: {rel} has {len(lines)} lines (core runner >500 threshold)")
 
             if FORBIDDEN_MACROS_RE.search(clean_prod):
                 errors.append(f"Anti-cheat violation: todo!/unimplemented! in {rel}")
@@ -273,6 +359,30 @@ def check_v5_sources(root: pathlib.Path, errors: list[str], warnings: list[str])
                 errors.append(f"Anti-cheat violation: #[allow(warnings)] in {rel}")
             if ALLOW_DEAD_CODE_RE.search(clean_prod):
                 errors.append(f"Anti-cheat violation: #[allow(dead_code)] in production code {rel}")
+
+            if not is_test_only_file:
+                # §9.1 / §9.1.1 / D-032: zero production .unwrap(), unbounded channels (except // R9 lifecycle:),
+                # and zero NEW bare Result<_, String> or .expect("...") sites.
+                if UNWRAP_RE.search(clean_prod):
+                    errors.append(f"§9.1.1/D-032 violation: production .unwrap() forbidden in {rel}")
+                if UNBOUNDED_RE.search(clean_prod):
+                    for idx, ln in enumerate(lines):
+                        if UNBOUNDED_RE.search(strip_comments_and_strings(ln)):
+                            prev = lines[idx - 1] if idx > 0 else ""
+                            if "R9 lifecycle:" not in ln and "R9 lifecycle:" not in prev:
+                                errors.append(
+                                    f"§9.1/R9 violation: {rel}:{idx+1} unbounded channel without `// R9 lifecycle:`"
+                                )
+                res_str_count = len(RESULT_STRING_RE.findall(clean_prod))
+                if res_str_count > LEGACY_RESULT_STRING_MAX.get(rel, 0):
+                    errors.append(
+                        f"§9.1.1 violation: bare Result<_, String> ({res_str_count} > allowed {LEGACY_RESULT_STRING_MAX.get(rel, 0)}) in {rel}"
+                    )
+                expect_str_count = len(EXPECT_STR_RE.findall(clean_prod))
+                if expect_str_count > LEGACY_EXPECT_STR_MAX.get(rel, 0):
+                    errors.append(
+                        f"D-032 violation: production .expect(\"...\") ({expect_str_count} > allowed {LEGACY_EXPECT_STR_MAX.get(rel, 0)}) in {rel}"
+                    )
 
             if crate == "crates/arrow-game":
                 if ALLOW_DISALLOWED_RE.search(clean_all):
@@ -285,8 +395,22 @@ def check_v5_sources(root: pathlib.Path, errors: list[str], warnings: list[str])
                     errors.append(f"R7 violation: non-deterministic HashMap/HashSet/ThreadRng in {rel}")
                 if R4_IO_RE.search(clean_prod):
                     errors.append(f"R4 violation: filesystem/net/thread/clock/env usage in {rel}")
+                if not is_test_only_file:
+                    parts = rel.split("/")
+                    if len(parts) >= 4 and parts[3] in GAME_ACTIONS:
+                        own_action = parts[3]
+                        for m in GAME_CROSS_ACTION_RE.finditer(clean_prod):
+                            if m.group(1) != own_action:
+                                errors.append(
+                                    f"§2.2 violation: arrow-game cross-action import crate::{m.group(1)} in {rel}"
+                                )
+                                break
 
             elif crate == "crates/arrow-engine":
+                if not is_test_only_file and rel not in APPROVED_THREAD_OWNERS and DISALLOWED_THREAD_RE.search(clean_prod):
+                    errors.append(
+                        f"§9.2 violation: disallowed thread/pool creation outside approved owners in {rel}"
+                    )
                 is_boundary = rel.startswith(r2_allow_dirs)
                 is_feature_prod = (
                     rel.startswith("crates/arrow-engine/src/features/")
@@ -318,6 +442,116 @@ def check_v5_sources(root: pathlib.Path, errors: list[str], warnings: list[str])
     return scanned
 
 
+def _top_level_pub_symbols(clean_prod: str) -> set[str]:
+    syms: set[str] = set()
+    depth = 0
+    for ln in clean_prod.splitlines():
+        if depth == 0:
+            m = TOP_PUB_ITEM_RE.match(ln)
+            if m:
+                syms.add(m.group(1))
+        depth += ln.count("{") - ln.count("}")
+    return syms
+
+
+def check_production_reachability(root: pathlib.Path, errors: list[str]) -> dict[str, str]:
+    """D-037 Production Reachability Gate from engine.rs + engine/**.
+
+    Ensures every production module in arrow-engine/{features,persist,official}/ and
+    arrow-game action/neighbor domains is transitively reachable in production code
+    from engine/ (blocking pub-visibility dead-code bypass). Skipped on synthetic
+    fixtures that do not contain crates/arrow-engine/src/engine.rs.
+    """
+    engine_entry = root / "crates/arrow-engine/src/engine.rs"
+    if not engine_entry.is_file():
+        return {}
+
+    mods: dict[str, tuple[str, set[str], set[str]]] = {}
+    for crate_name, base in (
+        ("arrow_engine", root / "crates/arrow-engine/src"),
+        ("arrow_game", root / "crates/arrow-game/src"),
+    ):
+        if not base.is_dir():
+            continue
+        for rs in sorted(base.rglob("*.rs")):
+            rel = rs.relative_to(root).as_posix()
+            if rs.name in ("tests.rs", "contract_tests.rs") or "/tests/" in rel or "/test_support/" in rel:
+                continue
+            clean_prod = split_prod_and_test(strip_comments_and_strings(rs.read_text(encoding="utf-8")))
+            syms = _top_level_pub_symbols(clean_prod)
+            body_idents = set(IDENT_RE.findall(USE_STMT_RE.sub("", clean_prod))) - syms
+            mods[rel] = (crate_name, syms, body_idents)
+
+    reachable = {
+        rel for rel in mods
+        if rel == "crates/arrow-engine/src/engine.rs"
+        or rel.startswith("crates/arrow-engine/src/engine/")
+    }
+    changed = True
+    while changed:
+        changed = False
+        eng_used: set[str] = set()
+        game_used: set[str] = set()
+        for r in reachable:
+            c_name, _, idents = mods[r]
+            if c_name == "arrow_engine":
+                eng_used |= idents
+            else:
+                game_used |= idents
+        for rel, (c_name, syms, _) in mods.items():
+            if rel in reachable or rel.endswith("/lib.rs") or not syms:
+                continue
+            # Respect crate DAG: arrow_engine targets can only be reached from arrow_engine;
+            # arrow_game targets can be reached from arrow_engine OR arrow_game.
+            callers = eng_used if c_name == "arrow_engine" else (eng_used | game_used)
+            if syms & callers:
+                reachable.add(rel)
+                changed = True
+
+    target_prefixes = (
+        "crates/arrow-engine/src/features/",
+        "crates/arrow-engine/src/persist/",
+        "crates/arrow-engine/src/official/",
+        "crates/arrow-game/src/container/",
+        "crates/arrow-game/src/drops/",
+        "crates/arrow-game/src/neighbor/",
+        "crates/arrow-game/src/mining/",
+        "crates/arrow-game/src/movement/",
+        "crates/arrow-game/src/flight/",
+        "crates/arrow-game/src/command/",
+        "crates/arrow-game/src/inventory/",
+        "crates/arrow-game/src/effects/",
+    )
+    active_backlog: dict[str, str] = {}
+    for rel in sorted(mods):
+        _, syms, _ = mods[rel]
+        if not syms or not rel.startswith(target_prefixes):
+            continue
+        if rel not in reachable:
+            if rel in N3_WIRING_BACKLOG:
+                active_backlog[rel] = N3_WIRING_BACKLOG[rel]
+            else:
+                errors.append(
+                    f"D-037 violation: unwired production module (0 reachable callers from engine/) in {rel}"
+                )
+
+    # Also track explicit entrypoint wiring hooks whose parent module is reachable via legacy paths
+    # (so barrel modules like persist/worker.rs or official/loader.rs cannot hide unwired N3 entrypoints).
+    eng_body_all: set[str] = set()
+    for rel in reachable:
+        if mods[rel][0] == "arrow_engine":
+            eng_body_all |= mods[rel][2]
+    entrypoint_hooks = (
+        ("crates/arrow-engine/src/persist/region_store.rs::open_or_bootstrap_arw_v2", "open_or_bootstrap_arw_v2", "MC-N3-55D"),
+        ("crates/arrow-game/src/neighbor/mod.rs::expand_neighbors", "expand_neighbors", "MC-N3-58"),
+        ("crates/arrow-engine/src/official/furnace.rs::OfficialSmeltingRecipe", "OfficialSmeltingRecipe", "MC-N3-56B"),
+    )
+    for key, sym, owner_task in entrypoint_hooks:
+        if sym not in eng_body_all:
+            active_backlog[key] = owner_task
+    return active_backlog
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--root", default=".")
@@ -330,12 +564,15 @@ def main() -> int:
     if not args.skip_dag:
         check_dag(root, errors)
     scanned = check_v5_sources(root, errors, warnings)
+    backlog = check_production_reachability(root, errors)
 
     report = {
         "ok": len(errors) == 0,
         "files_scanned": scanned,
         "errors": errors,
         "warnings": warnings,
+        "n3_wiring_backlog_count": len(backlog),
+        "n3_wiring_backlog": backlog,
     }
     print(json.dumps(report, indent=2))
     return 0 if not errors else 1

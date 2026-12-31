@@ -608,3 +608,206 @@ fn t2_startup_restore_window_rejects_post_boot_bypass() {
     assert!(entities.is_empty());
     assert_eq!(entities.alloc_entity_id().expect("allocator unchanged by bypass"), EntityId(2));
 }
+
+use arrow_engine::{
+    config::EngineConfig,
+    engine::{ArrowEngine, EngineStopReport},
+    features::{command::{CommandIngress, CommandMetadata, CommandOwners, CommandSource}, mining::MiningTables},
+    official::OfficialData,
+    publish::{EnqueueProgress, OutboundFrame, PublishSink, Recipient},
+};
+use arrow_game::change::RejectCode;
+use arrow_protocol::{ClientboundPacket, NbtTag, PacketFramer, PacketReader, ProtocolState, packets::play::SystemChat};
+use bytes::BytesMut;
+
+fn seal_generated_dir() -> PathBuf {
+    std::env::var_os("ARROW_OFFICIAL_GENERATED").map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../generated"))
+}
+
+fn seal_config(storage: &TestStorage, generated: PathBuf) -> EngineConfig {
+    EngineConfig {
+        bind_addr: "127.0.0.1:0".parse().unwrap(),
+        offline_login: true,
+        world_path: storage.0.clone(),
+        plugins_dir: storage.0.join("plugins"),
+        generated_dir: generated,
+        max_players: 4,
+        view_distance: 2,
+        ..EngineConfig::default()
+    }
+}
+
+fn assert_clean_seal_shutdown(report: &EngineStopReport) {
+    let metrics = report.persistence.metrics;
+    assert_eq!(metrics.pending_commands, 0);
+    assert_eq!(metrics.pending_saves, 0);
+    assert_eq!(metrics.unresolved_failed_saves, 0);
+    assert_eq!(metrics.failed, 0);
+    assert_eq!(report.critical_overflows, 0);
+    assert_eq!(report.snapshot_overflows, 0);
+    assert_eq!(report.sdk_command_overflows, 0);
+    assert_eq!(report.sdk_callback_faults, 0);
+}
+
+#[tokio::test]
+async fn t2_p0a_persisted_unsupported_block_entity_quarantined_and_engine_reboots() {
+    let storage = TestStorage::new();
+    let generated = seal_generated_dir();
+    let official = OfficialData::load(&generated).expect("pinned official MC 26.3 assets");
+    let chest = official.block_state_by_name("minecraft:chest").unwrap();
+    let dirt = official.block_state_by_name("minecraft:dirt").unwrap();
+    assert!(arrow_world::mutable::block_entity_type_for_state(chest.0).is_some());
+    assert!(arrow_world::mutable::block_entity_type_for_state(dirt.0).is_none());
+    let dirt_pos = BlockPos::new(1, 70, 1).local_pos().unwrap();
+    let chest_pos = BlockPos::new(2, 70, 1).local_pos().unwrap();
+    let record = ChunkDeltaRecord {
+        schema_version: PERSIST_SCHEMA_VERSION, chunk: CHUNK, save_gen: SaveGen(1),
+        blocks: BTreeMap::from([(dirt_pos, dirt), (chest_pos, chest)]),
+    };
+    let world = world_key();
+    let key = PersistKey::Chunk { world: world.clone(), chunk: CHUNK };
+    let mut handle = storage.start();
+    save(&mut handle, PersistCommand::SaveWorld { world, delta: WorldDeltaRecord::Chunk(record.clone()) }, &key, record.save_gen);
+    let PersistRecord::Chunk(persisted) = load(&mut handle, key.clone()) else { panic!("missing persisted mixed overlay"); };
+    assert_eq!(persisted, record);
+    close(&mut handle);
+
+    let config = seal_config(&storage, generated);
+    let mut first = ArrowEngine::boot(config.clone()).await.expect("actual engine must boot with mixed persisted overlay");
+    let address = first.bound_addr().unwrap();
+    assert!(address.ip().is_loopback() && address.port() > 0);
+    let first_world = first.world_ref("minecraft:overworld").unwrap().unwrap();
+    first.step_one_tick().expect("real tick after first boot");
+    assert_clean_seal_shutdown(&first.shutdown().await.expect("clean first shutdown"));
+    let mut handle = storage.start();
+    let PersistRecord::Chunk(after) = load(&mut handle, key) else { panic!("valid persisted chunk was lost"); };
+    assert_eq!(after.blocks.get(&dirt_pos), Some(&dirt));
+    close(&mut handle);
+
+    let mut second = ArrowEngine::boot(config).await.expect("actual engine must reboot from same world storage");
+    let second_world = second.world_ref("minecraft:overworld").unwrap().unwrap();
+    assert_eq!(first_world.id(), second_world.id());
+    assert!(second_world.generation() > first_world.generation(), "real durable incarnation must advance");
+    second.step_one_tick().expect("real tick after second boot");
+    assert_clean_seal_shutdown(&second.shutdown().await.expect("clean second shutdown"));
+}
+
+// The authorized CommandIngress + actual Engine lifecycle form exercises
+// the genuine command path with independent, real owners. It deliberately
+// does not pretend that recorded packets were sent on a TCP connection.
+struct SealFeedbackSink {
+    recipient: Recipient,
+    frames: Vec<OutboundFrame>,
+}
+
+impl PublishSink for SealFeedbackSink {
+    fn enqueue_frames(&mut self, player: PlayerId, conn: ConnGen, frames: &[OutboundFrame]) -> EnqueueProgress {
+        assert_eq!((player, conn), (self.recipient.player, self.recipient.conn_gen));
+        self.frames.extend_from_slice(frames);
+        EnqueueProgress { consumed: frames.len(), visual_dropped: 0, stop: None }
+    }
+}
+
+#[tokio::test]
+async fn t2_p0b_real_engine_rejects_chest_and_unloaded_tp_then_shuts_down_cleanly() {
+    let storage = TestStorage::new();
+    let generated = seal_generated_dir();
+    let official = OfficialData::load(&generated).unwrap();
+    // A nonempty durable drop makes the real final checkpoint observable,
+    // rather than permitting an empty-server zero-work shutdown to pass.
+    let actual_item = official.item_by_name("minecraft:dirt").unwrap();
+    let persisted_drop = PersistedDrop {
+        entity: EntityKey { id: EntityId(41), r#gen: EntityGen(2) },
+        pos: Vec3d::new(2.5, 70.0, 2.5), velocity: Vec3d::new(0.0, 0.0, 0.0),
+        item: ItemStack::new(actual_item, 1), age_ticks: 10, pickup_delay_ticks: 10,
+        pickup_owner: None, infinite_age: false,
+    };
+    let drop_record = DropSaveRecord {
+        schema_version: PERSIST_SCHEMA_VERSION, save_gen: SaveGen(1),
+        drops: vec![persisted_drop.clone()],
+    };
+    let world_key = world_key();
+    let drop_key = PersistKey::Drops { world: world_key.clone() };
+    let mut handle = storage.start();
+    save(&mut handle, PersistCommand::SaveWorld { world: world_key, delta: WorldDeltaRecord::Drops(drop_record.clone()) }, &drop_key, drop_record.save_gen);
+    close(&mut handle);
+    let mut engine = ArrowEngine::boot(seal_config(&storage, generated)).await.expect("actual engine boot");
+    engine.step_one_tick().expect("first real engine tick");
+
+    // Real independent owners for the public CommandIngress contract.
+    let chest = official.block_state_by_name("minecraft:chest").unwrap();
+    assert!(arrow_world::mutable::block_entity_type_for_state(chest.0).is_some());
+    let stone = official.block_state_by_name("minecraft:stone").unwrap();
+    let mut world = WorldState::new(4);
+    world.seed_flat_chunk(CHUNK, &[(135, stone)]).unwrap();
+    world.finish_startup_restore();
+    let player = PlayerId(1);
+    let conn = ConnGen(1);
+    let mut players = PlayerStore::new();
+    let mut entities = EntityStore::new(EntityId(1));
+    let position = Vec3d::new(0.5, 71.0, 0.5);
+    let record = PlayerRecord::new(
+        Uuid::from_u128(0x2603), "SealOperator".into(), entities.alloc_entity_id().unwrap(),
+        position, Rotation { yaw: 0.0, pitch: 0.0 }, conn,
+    ).unwrap();
+    players.admit(player, record, world.spatial_mut()).unwrap();
+    let mut shared = SharedStore::with_config(BTreeMap::new(), [player]);
+    let mut dispatcher = PostCommitDispatcher::new(32);
+    let target = BlockPos::new(0, 70, 0);
+    let prior = world.block_state(target).unwrap();
+    assert_eq!(prior, stone);
+    assert!(world.chunk(BlockPos::new(10000, 100, 10000).chunk_pos()).is_none());
+    let revision = world.revision();
+    let overlay = world.dirty_chunk_deltas();
+    let metadata = CommandMetadata::from_official(&official).unwrap();
+    let mining = MiningTables::compile(&official).unwrap();
+    let ingress = CommandIngress::new(&official, &metadata, &mining, true);
+    let recipient = Recipient { player, conn_gen: conn, compression_threshold: None, protocol_state: ProtocolState::Play };
+    let mut sink = SealFeedbackSink { recipient, frames: Vec::new() };
+    for (line, reason) in [
+        ("setblock 0 70 0 minecraft:chest", "block entity"),
+        ("tp @s 10000 100 10000", "not loaded"),
+    ] {
+        let mut owners = CommandOwners {
+            world: &mut world, players: &mut players, entities: &mut entities,
+            shared: &mut shared, dispatcher: &mut dispatcher,
+        };
+        let result = ingress.run_line(CommandSource::Player(recipient), line, 263, &mut owners, &mut NoUnexpectedEvents, &mut sink);
+        let FlowOutcome::Rejected(reject) = result.outcome else { panic!("actual command unexpectedly accepted"); };
+        assert_eq!(reject.code, RejectCode::InvalidInput, "{reject:?}");
+        assert!(reject.message.contains(reason), "{reject:?}");
+        assert!(!result.emits_teleport);
+        let feedback = result.feedback.unwrap().unwrap();
+        assert_eq!(feedback.queued_frames, 1);
+        assert!(feedback.pending.is_empty() && feedback.unavailable.is_empty());
+        let frame = sink.frames.pop().expect("actual encoded command feedback");
+        assert!(sink.frames.is_empty());
+        assert!(matches!(&frame, OutboundFrame::Critical(_)));
+        let mut bytes = BytesMut::from(frame.packet().as_bytes());
+        let packet = PacketFramer::new().try_decode_frame(&mut bytes).unwrap().unwrap();
+        assert!(bytes.is_empty());
+        assert_eq!(packet.id, SystemChat::PACKET_ID);
+        let mut reader = PacketReader::new(&packet.payload);
+        let NbtTag::String(text) = NbtTag::decode_network(&mut reader).unwrap() else { panic!("unexpected actual feedback content"); };
+        assert!(text.contains("Command rejected:") && text.contains(reason), "{text}");
+        assert!(!reader.read_bool().unwrap());
+        assert!(reader.is_empty());
+        assert_eq!(world.block_state(target), Some(prior));
+        assert_eq!(world.revision(), revision);
+        assert_eq!(world.dirty_chunk_deltas(), overlay);
+        assert_eq!(players.get(player).unwrap().position(), position);
+        assert!(entities.is_empty());
+    }
+    engine.step_one_tick().expect("real lifecycle still ticks after public command contract");
+    let shutdown = engine.shutdown().await.expect("actual engine persistence drain");
+    assert_clean_seal_shutdown(&shutdown);
+    assert!(shutdown.persistence.metrics.written > 0, "real engine must write a nonempty checkpoint");
+    let mut handle = storage.start();
+    let PersistRecord::Drops(after) = load(&mut handle, drop_key) else { panic!("real final drop checkpoint missing"); };
+    assert!(after.save_gen.0 > drop_record.save_gen.0);
+    assert_eq!(after.drops.len(), 1);
+    assert_eq!(after.drops[0].entity, persisted_drop.entity);
+    assert_eq!(after.drops[0].item, persisted_drop.item);
+    close(&mut handle);
+}

@@ -566,3 +566,192 @@ fn t2_change_tx_v3_hotbar_cursor_and_drop_timers_commit_end_to_end() {
     assert_eq!(engine.entities.len(), 2);
     assert_eq!(spatial_entries(&engine.world), before.spatial);
 }
+
+use arrow_engine::{
+    features::{command::{CommandIngress, CommandMetadata, CommandOwners, CommandSource}, mining::MiningTables},
+    official::OfficialData,
+    publish::{EnqueueProgress, OutboundFrame, PublishSink, Recipient},
+};
+use arrow_protocol::{ClientboundPacket, NbtTag, PacketFramer, PacketReader, ProtocolState, packets::play::SystemChat};
+use bytes::BytesMut;
+
+/// Record the actual encoded feedback frame from the public publisher, not
+/// network delivery or a substitute transaction implementation.
+struct SealCommandSink {
+    recipient: Recipient,
+    frames: Vec<OutboundFrame>,
+}
+
+impl PublishSink for SealCommandSink {
+    fn enqueue_frames(&mut self, player: PlayerId, generation: ConnGen, frames: &[OutboundFrame]) -> EnqueueProgress {
+        assert_eq!((player, generation), (self.recipient.player, self.recipient.conn_gen));
+        self.frames.extend_from_slice(frames);
+        EnqueueProgress { consumed: frames.len(), visual_dropped: 0, stop: None }
+    }
+}
+
+fn seal_official() -> OfficialData {
+    OfficialData::load_from_env_or_root(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))
+        .expect("actual pinned official 26.3 data")
+}
+
+fn seal_rejected_command(fixture: &mut EngineFixture, official: &OfficialData, command: &str, reason: &str) {
+    let metadata = CommandMetadata::from_official(official).unwrap();
+    let mining = MiningTables::compile(official).unwrap();
+    let ingress = CommandIngress::new(official, &metadata, &mining, true);
+    let recipient = Recipient { player: PLAYER, conn_gen: CONN, compression_threshold: None, protocol_state: ProtocolState::Play };
+    let mut sink = SealCommandSink { recipient, frames: Vec::new() };
+    assert!(fixture.shared.is_operator(PLAYER));
+    let mut owners = CommandOwners {
+        world: &mut fixture.world, players: &mut fixture.players, entities: &mut fixture.entities,
+        shared: &mut fixture.shared, dispatcher: &mut fixture.dispatcher,
+    };
+    let result = ingress.run_line(CommandSource::Player(recipient), command, 263, &mut owners, &mut NoEvents, &mut sink);
+    let FlowOutcome::Rejected(reject) = result.outcome else { panic!("actual command did not reject"); };
+    assert_eq!(reject.code, RejectCode::InvalidInput, "{reject:?}");
+    assert!(reject.message.contains(reason), "{reject:?}");
+    assert!(!result.emits_teleport);
+    let feedback = result.feedback.expect("actual current recipient feedback").unwrap();
+    assert_eq!(feedback.queued_frames, 1);
+    assert!(feedback.pending.is_empty() && feedback.unavailable.is_empty());
+    assert_eq!(sink.frames.len(), 1);
+    assert!(matches!(&sink.frames[0], OutboundFrame::Critical(_)));
+    let mut bytes = BytesMut::from(sink.frames[0].packet().as_bytes());
+    let raw = PacketFramer::new().try_decode_frame(&mut bytes).unwrap().unwrap();
+    assert!(bytes.is_empty());
+    assert_eq!(raw.id, SystemChat::PACKET_ID);
+    let mut reader = PacketReader::new(&raw.payload);
+    let NbtTag::String(text) = NbtTag::decode_network(&mut reader).unwrap() else { panic!("unexpected real feedback content"); };
+    assert!(text.contains("Command rejected:") && text.contains(reason), "{text}");
+    assert!(!reader.read_bool().unwrap());
+    assert!(reader.is_empty());
+}
+
+#[test]
+fn t2_p0a_unsupported_block_entity_setblock_rejected_at_command_and_commit() {
+    let official = seal_official();
+    let chest = official.block_state_by_name("minecraft:chest").unwrap();
+    assert!(arrow_world::mutable::block_entity_type_for_state(chest.0).is_some());
+    let mut fixture = EngineFixture::new();
+    fixture.shared = SharedStore::with_config(BTreeMap::new(), [PLAYER]);
+    let before = fixture.snapshot();
+    assert_eq!(before.block, Some(official.block_state_by_name("minecraft:stone").unwrap()));
+    assert_ne!(before.block, Some(chest));
+    let mut tx = PlannedTxBuilder::new(MutationCause::Command);
+    tx.push(StateOp::SetBlock { pos: TARGET, state: chest }).unwrap();
+    let FlowOutcome::Rejected(reject) = fixture.run(tx.build()) else { panic!("unsupported BE state was accepted"); };
+    assert_eq!(reject.code, RejectCode::InvalidInput, "{reject:?}");
+    assert!(reject.message.contains("block entity"), "{reject:?}");
+    assert_eq!(fixture.snapshot(), before, "native commit rejection must not change the block, revision, overlay or any owner");
+    seal_rejected_command(&mut fixture, &official, "setblock 1 64 1 minecraft:chest", "block entity");
+    assert_eq!(fixture.snapshot(), before, "command ingress rejection must not change any owner");
+}
+
+#[test]
+fn t2_p0b_unloaded_drop_and_unloaded_teleport_rejected() {
+    let official = seal_official();
+    let mut fixture = EngineFixture::new();
+    fixture.shared = SharedStore::with_config(BTreeMap::new(), [PLAYER]);
+    let far = Vec3d::new(10000.5, 100.0, 10000.5);
+    let far_chunk = BlockPos::new(10000, 100, 10000).chunk_pos();
+    assert!(fixture.world.chunk(far_chunk).is_none());
+    let before = fixture.snapshot();
+    let far_before = fixture.world.spatial().query_chunk_square(far_chunk, 0);
+    assert!(far_before.entries.is_empty());
+    let mut tx = PlannedTxBuilder::new(MutationCause::PlayerAction);
+    tx.push(StateOp::SpawnItemDrop {
+        position: far, velocity: Vec3d::new(0.0, 0.2, 0.0),
+        item: ItemStack::new(official.item_by_name("minecraft:cobblestone").unwrap(), 1),
+        pickup_delay_ticks: 10, pickup_owner: None,
+    }).unwrap();
+    let FlowOutcome::Rejected(reject) = fixture.run(tx.build()) else { panic!("unloaded drop was accepted"); };
+    assert_eq!(reject.code, RejectCode::InvalidInput, "{reject:?}");
+    assert!(reject.message.contains("not loaded"), "{reject:?}");
+    assert_eq!(fixture.snapshot(), before);
+    assert!(fixture.world.spatial().query_chunk_square(far_chunk, 0).entries.is_empty(), "no leaked far-chunk spatial entry");
+    seal_rejected_command(&mut fixture, &official, "tp @s 10000 100 10000", "not loaded");
+    assert_eq!(fixture.snapshot(), before, "unloaded teleport must not move the admitted player or change owner state");
+    assert!(fixture.world.spatial().query_chunk_square(far_chunk, 0).entries.is_empty());
+}
+
+#[test]
+fn t2_ext_p1_spatial_chunk_square_by_uuid_and_isolated_footprint() {
+    use arrow_engine::state::world::SpatialCellGrid;
+    use arrow_game::change::CommitOutcome;
+
+    let mut grid = SpatialCellGrid::new();
+    let mut players = PlayerStore::new();
+    let mut entities = EntityStore::new(EntityId(1));
+    let cases = [
+        (PlayerId(8), Vec3d::new(31.5, 300.0, 31.5)),
+        (PlayerId(1), Vec3d::new(32.0, 64.0, 0.5)), // outside +x
+        (PlayerId(5), START),
+        (PlayerId(3), Vec3d::new(-16.5, 64.0, -16.5)), // outside -x/-z
+        (PlayerId(2), Vec3d::new(-15.5, -60.0, -15.5)),
+    ];
+    for (id, position) in cases {
+        let uuid = Uuid::from_u128(u128::from(id.0) + 1000);
+        let record = PlayerRecord::new(
+            uuid, format!("Seal{}", id.0), entities.alloc_entity_id().unwrap(), position,
+            ROTATION, CONN,
+        ).unwrap();
+        players.admit(id, record, &mut grid).unwrap();
+        let (found_id, found) = players.by_uuid(uuid).expect("actual admitted UUID index");
+        assert_eq!(found_id, id);
+        assert!(std::ptr::eq(found, players.get(id).unwrap()), "lookup must borrow actual admitted owner");
+        assert_eq!(found.uuid(), uuid);
+        assert_eq!(found.position(), position);
+    }
+    assert!(players.by_uuid(Uuid::from_u128(999)).is_none());
+    // Both diagonal corners are included regardless of vertical separation;
+    // insertion order and bucket order deliberately differ from numeric IDs.
+    let expected = vec![
+        (SpatialId::Player(PlayerId(2)), Vec3d::new(-15.5, -60.0, -15.5)),
+        (SpatialId::Player(PlayerId(5)), START),
+        (SpatialId::Player(PlayerId(8)), Vec3d::new(31.5, 300.0, 31.5)),
+    ];
+    for _ in 0..2 {
+        let query = grid.query_chunk_square(CHUNK, 1);
+        let actual = query.entries.into_iter().map(|entry| (entry.id, entry.position)).collect::<Vec<_>>();
+        assert_eq!(actual, expected, "2D Chebyshev membership and deterministic order");
+    }
+    let center = grid.query_chunk_square(CHUNK, 0);
+    assert_eq!(center.entries.len(), 1);
+    assert_eq!(center.entries[0].id, SpatialId::Player(PlayerId(5)));
+
+    // R409: real public lost-receipt fail-closed path. A normal successful
+    // FlowRunner transfers its sealed receipt immediately; here an actual
+    // public PreparedTx commits, then its executor leaves scope without
+    // accepting the outstanding receipt. This is UNKNOWN scope isolation,
+    // not a fabricated known-scope panic or a claim of disjoint progress.
+    // Known-scope overlap/disjoint coverage remains in flow/tests.rs.
+    let mut fixture = EngineFixture::new();
+    let mut original = PlannedTxBuilder::new(MutationCause::Command);
+    original.require(Precondition::BlockStateIs { pos: TARGET, expected: STONE });
+    original.push(StateOp::SetBlock { pos: TARGET, state: BlockStateId::AIR }).unwrap();
+    let footprint = {
+        let mut executor = fixture.executor();
+        let validated = original.build().approve(PreEventDecision::Continue).unwrap()
+            .validate(&executor).unwrap();
+        let prepared = validated.prepare_with(&mut executor).unwrap();
+        let CommitOutcome::Applied(receipt) = prepared.commit(&mut executor) else {
+            panic!("actual native commit did not produce an outstanding sealed receipt");
+        };
+        assert!(receipt.footprint().contains_block(TARGET));
+        receipt.footprint().clone()
+    };
+    assert_eq!(fixture.world.block_state(TARGET), Some(BlockStateId::AIR));
+    assert_eq!(fixture.dispatcher.isolated_transactions().len(), 1);
+    let ticket = *fixture.dispatcher.isolated_transactions().iter().next().unwrap();
+    assert!(fixture.dispatcher.isolated_plan(ticket).is_none(), "lost receipt scope is unknown, not a forged known plan");
+    assert!(fixture.dispatcher.is_footprint_isolated(&footprint));
+    assert!(fixture.dispatcher.reservation_faults() > 0);
+    let before = fixture.snapshot();
+    let mut overlapping = PlannedTxBuilder::new(MutationCause::Command);
+    overlapping.require(Precondition::BlockStateIs { pos: TARGET, expected: BlockStateId::AIR });
+    overlapping.push(StateOp::SetBlock { pos: TARGET, state: STONE }).unwrap();
+    let FlowOutcome::Rejected(reject) = fixture.run(overlapping.build()) else { panic!("isolated footprint write was not rejected"); };
+    assert_eq!(reject.code, RejectCode::IsolatedFootprint, "{reject:?}");
+    assert_ne!(reject.code, RejectCode::ReservationFailed);
+    assert_eq!(fixture.snapshot(), before, "isolated overlap must leave real state unchanged");
+}

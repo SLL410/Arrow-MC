@@ -859,7 +859,7 @@ struct BuildInputs {
     expected_sha: String,
     expected_head: String,
     expected_tree: String,
-    expected_combined_patch: String,
+    expected_source_patch: Option<(String, String)>,
     generated_dir: PathBuf,
     reports_dir: PathBuf,
     probe: ProbeBinary,
@@ -907,12 +907,12 @@ fn receipt_argv<'a>(receipt: &'a serde_json::Value, key: &str) -> Vec<&'a str> {
     args
 }
 
-const WAVE2B_BASE: &str = "13c995ee73e0fe13ccd0634fff18ea789263842e";
-
-/// R344: the immutable receipt's tree and canonical patch digest must match
-/// the actual source checkout that compiled this harness. Read Git only;
-/// never create a commit or derive an expected digest from the subject.
-fn verify_source_receipt(expected_head: &str, expected_tree: &str, expected_patch: &str) {
+/// The immutable receipt's tree and, when supplied, canonical patch digest
+/// must match the actual source checkout that compiled this harness. Read Git
+/// only; never create a commit or derive an expected digest from the subject.
+fn verify_source_receipt(
+    expected_head: &str, expected_tree: &str, source_patch: Option<&(String, String)>,
+) {
     let git = |args: &[&str]| {
         let output = std::process::Command::new("git").args(args)
             .current_dir(env!("CARGO_MANIFEST_DIR")).output().expect("read actual integration checkout");
@@ -923,18 +923,16 @@ fn verify_source_receipt(expected_head: &str, expected_tree: &str, expected_patc
     assert_eq!(std::str::from_utf8(&head).expect("actual HEAD UTF-8").trim(), expected_head);
     let tree = git(&["rev-parse", "--verify", "HEAD^{tree}"]);
     assert_eq!(std::str::from_utf8(&tree).expect("actual tree SHA UTF-8").trim(), expected_tree);
-    let parent = git(&["rev-parse", "--verify", "HEAD^"]);
-    assert_eq!(std::str::from_utf8(&parent).expect("actual parent SHA UTF-8").trim(), WAVE2B_BASE,
-        "R327 requires the single private integration commit on the approved base");
-    let branch = std::process::Command::new("git").args(["symbolic-ref", "--quiet", "HEAD"])
-        .current_dir(env!("CARGO_MANIFEST_DIR")).output().expect("verify actual detached checkout");
-    assert_eq!(branch.status.code(), Some(1), "R327 expects a private detached HEAD, not a moved branch");
     assert!(git(&["status", "--porcelain", "--untracked-files=all"]).is_empty(),
-        "R327 requires the immutable integration checkout, not dirty source");
-    let raw_patch = git(&["diff", "--binary", "--no-ext-diff", "--full-index", WAVE2B_BASE, expected_head]);
-    assert!(!raw_patch.is_empty(), "integration commit contains no approved Wave 2B source patch");
-    assert_eq!(hex::encode(Sha256::digest(&raw_patch)), expected_patch,
-        "actual canonical combined source patch differs from W12 receipt");
+        "the verified build requires an immutable clean checkout, not dirty source");
+    if let Some((base, expected_patch)) = source_patch {
+        let base_commit = git(&["rev-parse", "--verify", &format!("{base}^{{commit}}")]);
+        assert_eq!(std::str::from_utf8(&base_commit).expect("actual base SHA UTF-8").trim(), base.as_str());
+        let raw_patch = git(&["diff", "--binary", "--no-ext-diff", "--full-index", base, expected_head]);
+        assert!(!raw_patch.is_empty(), "receipt declares a source patch but actual diff is empty");
+        assert_eq!(hex::encode(Sha256::digest(&raw_patch)), expected_patch.as_str(),
+            "actual canonical combined source patch differs from build receipt");
+    }
 }
 
 impl BuildInputs {
@@ -971,16 +969,21 @@ impl BuildInputs {
         assert_eq!(default_features, !build_command.contains(&"--no-default-features"),
             "receipt default feature flag disagrees with actual build argv");
         assert!(!receipt_text(&receipt, "rustc_version").trim().is_empty(), "empty rustc version");
-        // R327 specifically authorizes one immutable detached integration
-        // commit of the combined Wave 2B patch. This run has an actual
-        // canonical source patch; unlike an unrelated plain source build,
-        // a null combined patch digest is not a valid receipt here.
-        let expected_combined_patch = receipt_text(&receipt, "combined_source_patch_sha256").to_owned();
-        exact_hex(&expected_combined_patch, 64, "R327 combined source patch SHA256");
-        assert_eq!(receipt_text(&receipt, "base_git_commit"), WAVE2B_BASE);
+        // A clean merged-main receipt may omit both patch fields, but a
+        // receipt claiming a patch must supply both valid digests. Never
+        // silently treat an inconsistent or malformed pair as a clean build.
+        let expected_source_patch = match (receipt.get("base_git_commit"), receipt.get("combined_source_patch_sha256")) {
+            (None | Some(serde_json::Value::Null), None | Some(serde_json::Value::Null)) => None,
+            (Some(serde_json::Value::String(base)), Some(serde_json::Value::String(patch))) => {
+                exact_hex(base, 40, "build receipt base git commit");
+                exact_hex(patch, 64, "build receipt combined source patch SHA256");
+                Some((base.clone(), patch.clone()))
+            }
+            _ => panic!("build receipt base_git_commit and combined_source_patch_sha256 must both be present or both absent/null"),
+        };
         let expected_tree = receipt_text(&receipt, "git_tree_sha").to_owned();
         exact_hex(&expected_tree, 40, "R344 integrated source tree SHA");
-        verify_source_receipt(&expected_head, &expected_tree, &expected_combined_patch);
+        verify_source_receipt(&expected_head, &expected_tree, expected_source_patch.as_ref());
         let probe = ProbeBinary::checked(&receipt);
 
         let generated_dir = required_absolute("ARROW_OFFICIAL_GENERATED");
@@ -996,7 +999,7 @@ impl BuildInputs {
         assert_eq!(identity.binary_path, binary);
         assert_eq!(identity.binary_sha256, expected_sha);
         assert_eq!(identity.git_commit, expected_head);
-        Self { identity, expected_sha, expected_head, expected_tree, expected_combined_patch, generated_dir, reports_dir, probe }
+        Self { identity, expected_sha, expected_head, expected_tree, expected_source_patch, generated_dir, reports_dir, probe }
     }
 
     fn reverify(&self) {
@@ -1006,7 +1009,7 @@ impl BuildInputs {
         assert_eq!(actual.binary_path, self.identity.binary_path);
         assert_eq!(actual.binary_sha256, self.expected_sha);
         assert_eq!(actual.git_commit, self.expected_head);
-        verify_source_receipt(&self.expected_head, &self.expected_tree, &self.expected_combined_patch);
+        verify_source_receipt(&self.expected_head, &self.expected_tree, self.expected_source_patch.as_ref());
         self.probe.reverify();
         assert_eq!(self.generated_dir.join("reports").canonicalize().expect("actual official reports directory"), self.reports_dir);
         assert_eq!(sha256_file(&self.generated_dir.join("server.jar")),

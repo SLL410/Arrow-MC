@@ -1,7 +1,7 @@
 //! Per-connection current chunk view, membership and updated-only delivery.
 
-use std::collections::BTreeSet;
-use arrow_game::types::{ChunkPos, Vec3d};
+use std::{collections::BTreeSet, num::NonZeroU64};
+use arrow_game::types::{ChunkPos, Vec3d, WorldRev};
 use arrow_protocol::PacketFramer;
 use arrow_protocol::packets::play::{ChunkBatchFinished, ChunkBatchStart, SetChunkCacheCenter};
 use crate::config::EngineConfig;
@@ -83,7 +83,11 @@ impl ConnectionLifecycle {
         let viewers = state.players.iter().filter_map(|(id, record)|
             self.read_directory().recipient(id).filter(|r| r.conn_gen == record.conn_gen())
                 .map(|r| (r, record.position()))).collect::<Vec<_>>();
-        let updated = updated.iter().copied().collect::<BTreeSet<_>>();
+        // Every accepted bake is a fresh delivery event, not a memoizable
+        // set identity. On idle ticks there is no dirty-set allocation.
+        let updated = (!updated.is_empty()).then(|| updated.iter().copied().collect::<BTreeSet<_>>());
+        let world_incarnation = state.world.world_incarnation();
+        let world_revision = state.world.revision();
         // A full unchanged view can be proved from direct owner lookups.
         // Otherwise share a single lazy catalog, not one scan per viewer.
         let mut loaded = None;
@@ -108,13 +112,29 @@ impl ConnectionLifecycle {
             };
             previous.advance_wait();
             let outer_cap = previous.outer_batch_cap();
-            let unchanged_center = previous.center == center && updated.is_empty();
+            // WorldRev is the existing conservative topology fence: actual
+            // loads/unloads advance it as do committed terrain changes.
+            // Cache adoption supplies every newly current frame in updated;
+            // removal/isolation alone cannot make another frame eligible.
+            // Advance the real ACK timer first, including on every idle pass.
+            let proof = if updated.is_none() {
+                world_incarnation.map(|incarnation| IdleViewProof {
+                    incarnation, world_revision, center, distance: config.view_distance,
+                    compression: recipient.compression_threshold, outer_cap,
+                })
+            } else {
+                None
+            };
+            if proof.is_some() && previous.idle_proof == proof { continue; }
+            previous.idle_proof = None;
+            let unchanged_center = previous.center == center && updated.is_none();
             if unchanged_center && previous.visible.len() == view_area(config.view_distance)
                 && previous.visible.iter().all(|&pos| within_view(center, pos, config.view_distance)
                     && state.world.chunk(pos).is_some())
             {
                 // Every coordinate in the square is already visible and still
                 // loaded; there cannot be any unseen loaded coordinate here.
+                previous.idle_proof = proof;
                 continue;
             }
             let loaded = loaded.get_or_insert_with(|| state.world.loaded_chunk_positions());
@@ -136,14 +156,17 @@ impl ConnectionLifecycle {
                             cache.frame_if_current(&state.world, pos, recipient.compression_threshold).is_none()
                         }
                     });
-                if no_additions && retained == previous.visible.len() { continue; }
+                if no_additions && retained == previous.visible.len() {
+                    previous.idle_proof = proof;
+                    continue;
+                }
             }
             let desired = desired_positions(&state.world, loaded, center, config.view_distance)
                 .collect::<BTreeSet<_>>();
             let mut visible = previous.visible.intersection(&desired).copied().collect::<BTreeSet<_>>();
             let mut additions = desired.iter().filter(|&&pos| {
                 let eligible = if previous.visible.contains(&pos) {
-                    updated.contains(&pos)
+                    updated.as_ref().is_some_and(|dirty| dirty.contains(&pos))
                 } else {
                     within_view(center, pos, 1) || outer_cap != 0
                 };
@@ -172,7 +195,10 @@ impl ConnectionLifecycle {
                     }
                 });
             }
-            if previous.center == center && previous.visible == visible && additions.is_empty() { continue; }
+            if previous.center == center && previous.visible == visible && additions.is_empty() {
+                previous.idle_proof = proof;
+                continue;
+            }
             let built = (|| -> Result<Vec<OutboundFrame>, WireError> {
                 let mut framer = PacketFramer::new();
                 framer.set_compression_threshold(recipient.compression_threshold);
@@ -217,17 +243,29 @@ impl ConnectionLifecycle {
     }
 }
 
+/// Last actual no-work reconciliation for this connection generation.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct IdleViewProof {
+    incarnation: NonZeroU64,
+    world_revision: WorldRev,
+    center: ChunkPos,
+    distance: u8,
+    compression: Option<usize>,
+    outer_cap: usize,
+}
+
 pub(in crate::engine) struct ChunkView {
     pub(in crate::engine) center: ChunkPos,
     pub(in crate::engine) visible: BTreeSet<ChunkPos>,
     awaiting_batch_ack: bool,
     chunks_per_tick: f32,
     waiting_ticks: u8,
+    idle_proof: Option<IdleViewProof>,
 }
 
 impl ChunkView {
     pub(in crate::engine) fn initial(center: ChunkPos, visible: BTreeSet<ChunkPos>) -> Self {
-        Self { center, visible, awaiting_batch_ack: true, chunks_per_tick: DEFAULT_CHUNKS_PER_TICK, waiting_ticks: 0 }
+        Self { center, visible, awaiting_batch_ack: true, chunks_per_tick: DEFAULT_CHUNKS_PER_TICK, waiting_ticks: 0, idle_proof: None }
     }
 
     fn advance_wait(&mut self) {
@@ -250,7 +288,7 @@ impl ChunkView {
 
     fn after_publication(&self, center: ChunkPos, visible: BTreeSet<ChunkPos>, batch_sent: bool) -> Self {
         Self {
-            center, visible, chunks_per_tick: self.chunks_per_tick,
+            center, visible, chunks_per_tick: self.chunks_per_tick, idle_proof: None,
             awaiting_batch_ack: self.awaiting_batch_ack || batch_sent,
             // Urgent already-visible/center batches must not restart the
             // timeout or revoke an established fallback while awaiting.

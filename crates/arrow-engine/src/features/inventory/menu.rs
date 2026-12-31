@@ -1,6 +1,6 @@
 //! Single-owner menu sessions and pure packet construction. The engine must
 //! still authorize block-entity generations, transactions, and publication.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use arrow_game::{
     container::FurnaceTickState,
@@ -116,11 +116,29 @@ struct ConnectionMenus {
     active: Option<OpenContainerMenu>,
 }
 
-/// Menu identity is owned here, not duplicated into container slots. The
-/// lifecycle owner prunes on disconnect; downstream sends recheck ConnGen.
+/// Menu identity and allocation cursors belong to one current generation
+/// per player. The reverse index contains only active menu positions.
 #[derive(Default)]
 pub struct ContainerMenuTracker {
-    connections: BTreeMap<(PlayerId, ConnGen), ConnectionMenus>,
+    connections: BTreeMap<PlayerId, (ConnGen, ConnectionMenus)>,
+    by_pos: BTreeMap<BlockPos, BTreeSet<PlayerId>>,
+}
+
+fn index_menu(by_pos: &mut BTreeMap<BlockPos, BTreeSet<PlayerId>>, player: PlayerId, menu: OpenContainerMenu) {
+    for pos in std::iter::once(menu.primary).chain(menu.secondary) {
+        by_pos.entry(pos).or_default().insert(player);
+    }
+}
+
+fn unindex_menu(by_pos: &mut BTreeMap<BlockPos, BTreeSet<PlayerId>>, player: PlayerId, menu: OpenContainerMenu) {
+    for pos in std::iter::once(menu.primary).chain(menu.secondary) {
+        if let Some(viewers) = by_pos.get_mut(&pos) {
+            viewers.remove(&player);
+            if viewers.is_empty() {
+                by_pos.remove(&pos);
+            }
+        }
+    }
 }
 
 fn current_player(players: &PlayerStore, player: PlayerId, generation: ConnGen) -> Result<&crate::state::player::PlayerRecord, MenuError> {
@@ -139,8 +157,15 @@ impl ContainerMenuTracker {
         let record = current_player(players, player, generation)?;
         if !layout_valid(kind, primary, secondary) { return Err(MenuError::InvalidLayout); }
         if !within_reach(record.position(), primary, secondary) { return Err(MenuError::OutOfReach); }
-        self.connections.retain(|&(id, owner_gen), _| id != player || owner_gen == generation);
-        let state = self.connections.entry((player, generation)).or_default();
+        let (owner_gen, state) = self.connections.entry(player)
+            .or_insert_with(|| (generation, ConnectionMenus::default()));
+        if let Some(previous) = state.active.take() {
+            unindex_menu(&mut self.by_pos, player, previous);
+        }
+        if *owner_gen != generation {
+            *owner_gen = generation;
+            *state = ConnectionMenus::default();
+        }
         state.window_cursor = state.window_cursor % 100 + 1;
         // Preserve the cursor across openings to avoid immediate stale state
         // collisions on the required cycling window ID. Protocol wraps at 15 bits.
@@ -149,11 +174,14 @@ impl ContainerMenuTracker {
             window_id: state.window_cursor, primary, secondary, kind, menu_state_id: state.state_cursor,
         };
         state.active = Some(menu);
+        index_menu(&mut self.by_pos, player, menu);
         Ok(menu)
     }
 
     pub fn active(&self, player: PlayerId, generation: ConnGen) -> Option<&OpenContainerMenu> {
-        self.connections.get(&(player, generation))?.active.as_ref()
+        let (owner_gen, connection) = self.connections.get(&player)?;
+        if *owner_gen != generation { return None; }
+        connection.active.as_ref()
     }
 
     /// Retain allocation cursors for this live connection after close.
@@ -161,11 +189,52 @@ impl ContainerMenuTracker {
         &mut self, players: &PlayerStore, player: PlayerId, generation: ConnGen, window_id: u8,
     ) -> Result<OpenContainerMenu, MenuError> {
         current_player(players, player, generation)?;
-        let connection = self.connections.get_mut(&(player, generation)).ok_or(MenuError::StaleMenu)?;
+        let (owner_gen, connection) = self.connections.get_mut(&player).ok_or(MenuError::StaleMenu)?;
+        if *owner_gen != generation { return Err(MenuError::StaleMenu); }
         if connection.active.is_none_or(|menu| menu.window_id != window_id) {
             return Err(MenuError::StaleMenu);
         }
-        connection.active.take().ok_or(MenuError::StaleMenu)
+        let menu = connection.active.take().ok_or(MenuError::StaleMenu)?;
+        unindex_menu(&mut self.by_pos, player, menu);
+        Ok(menu)
+    }
+
+    /// Close the registered generation's active menu without resetting its
+    /// allocation cursors. A delayed lifecycle event cannot close a replacement.
+    pub fn close_for_player(&mut self, player: PlayerId, generation: ConnGen) -> Option<OpenContainerMenu> {
+        let (owner_gen, connection) = self.connections.get_mut(&player)?;
+        if *owner_gen != generation { return None; }
+        let menu = connection.active.take()?;
+        unindex_menu(&mut self.by_pos, player, menu);
+        Some(menu)
+    }
+
+    /// Evict the registered generation, including its allocation cursors.
+    /// Returns its active menu, if any, for the caller's lifecycle disposition.
+    pub fn evict(&mut self, player: PlayerId, generation: ConnGen) -> Option<OpenContainerMenu> {
+        let (owner_gen, _) = self.connections.get(&player)?;
+        if *owner_gen != generation { return None; }
+        let (_, connection) = self.connections.remove(&player)?;
+        let menu = connection.active?;
+        unindex_menu(&mut self.by_pos, player, menu);
+        Some(menu)
+    }
+
+    /// Close every menu referencing the removed physical container. For a
+    /// double chest this closes the whole menu and unindexes both stored halves.
+    /// Preserve live generation cursors; return closures in PlayerId order to
+    /// the owner for generation-fenced publication.
+    pub fn invalidate_container(&mut self, pos: BlockPos) -> Vec<(PlayerId, ConnGen, OpenContainerMenu)> {
+        let Some(viewers) = self.by_pos.remove(&pos) else { return Vec::new(); };
+        let mut closed = Vec::with_capacity(viewers.len());
+        for player in viewers {
+            let Some((generation, connection)) = self.connections.get_mut(&player) else { continue; };
+            let Some(menu) = connection.active.filter(|menu| menu.primary == pos || menu.secondary == Some(pos)) else { continue; };
+            connection.active = None;
+            unindex_menu(&mut self.by_pos, player, menu);
+            closed.push((player, *generation, menu));
+        }
+        closed
     }
 
     /// Only the successful mutation/publication owner calls this; the menu
@@ -175,7 +244,8 @@ impl ContainerMenuTracker {
         window_id: u8, expected_state_id: i32,
     ) -> Result<OpenContainerMenu, MenuError> {
         current_player(players, player, generation)?;
-        let connection = self.connections.get_mut(&(player, generation)).ok_or(MenuError::StaleMenu)?;
+        let (owner_gen, connection) = self.connections.get_mut(&player).ok_or(MenuError::StaleMenu)?;
+        if *owner_gen != generation { return Err(MenuError::StaleMenu); }
         let menu = connection.active.as_mut().ok_or(MenuError::StaleMenu)?;
         if menu.window_id != window_id || menu.menu_state_id != expected_state_id {
             return Err(MenuError::StaleMenu);
@@ -185,17 +255,28 @@ impl ContainerMenuTracker {
         Ok(*menu)
     }
 
-    /// Deterministic generation-bound candidates. The lifecycle owner prunes
-    /// disconnects before publication; either chest half matches this menu.
+    /// Deterministic generation-bound candidates for one physical position.
+    /// Read only that position's indexed players and their current menus;
+    /// the lifecycle owner prunes disconnects before publication.
     pub fn viewers_of(&self, pos: BlockPos) -> Vec<(PlayerId, ConnGen, u8)> {
-        self.connections.iter().filter_map(|(&(player, generation), connection)| {
+        self.by_pos.get(&pos).into_iter().flatten().filter_map(|&player| {
+            let (generation, connection) = self.connections.get(&player)?;
             let menu = connection.active?;
-            (menu.primary == pos || menu.secondary == Some(pos)).then_some((player, generation, menu.window_id))
+            (menu.primary == pos || menu.secondary == Some(pos)).then_some((player, *generation, menu.window_id))
         }).collect()
     }
 
     pub fn prune_disconnected(&mut self, players: &PlayerStore) {
-        self.connections.retain(|&(player, generation), _| current_player(players, player, generation).is_ok());
+        let by_pos = &mut self.by_pos;
+        self.connections.retain(|&player, (generation, connection)| {
+            if current_player(players, player, *generation).is_ok() {
+                return true;
+            }
+            if let Some(menu) = connection.active {
+                unindex_menu(by_pos, player, menu);
+            }
+            false
+        });
     }
 }
 

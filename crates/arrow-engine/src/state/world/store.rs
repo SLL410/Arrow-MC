@@ -1,7 +1,7 @@
 //! Authoritative loaded chunks, startup restoration and world lifecycle.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::num::NonZeroU64;
+use std::{mem::size_of, num::NonZeroU64};
 use std::sync::Arc;
 
 use arrow_game::types::{BlockPos, BlockRead, BlockStateId, ChunkPos, ChunkRev, ItemRead, LocalPos, WorldRev};
@@ -10,6 +10,7 @@ use super::{
     BackgroundKind, BlockEntityData, Chunk, ChunkMetrics, ChunkSection, ChunkTickStager, SpatialCellGrid,
     WorldError, SECTION_COUNT, SECTION_VOLUME,
     background::InFlight,
+    metrics::{SectionLedger, SectionUse, section_address, section_payload},
 };
 
 /// Single startup/lifecycle owner supplies a fresh nonzero starting
@@ -40,6 +41,14 @@ pub struct ChunkWireSnapshot {
     pub has_unsupported_block_entities: bool,
 }
 
+#[derive(Debug, Default)]
+struct ResidentChunkAccount {
+    sections: BTreeSet<usize>,
+    /// The per-chunk payload except deduplicated section allocations, plus
+    /// this coordinate's retained overlay (including unloaded coordinates).
+    local_bytes: usize,
+}
+
 /// Each world owns its chunks, spatial index and background budget.
 /// Chunk revisions are allocated from the world revision so a reload never
 /// reuses a revision from an earlier chunk at the same coordinates.
@@ -50,11 +59,16 @@ pub struct WorldState {
     pub(super) dirty_overlay: BTreeMap<ChunkPos, BTreeMap<LocalPos, BlockStateId>>,
     pub(super) spatial: SpatialCellGrid,
     pub(super) metrics: ChunkMetrics,
+    pub(super) section_ledger: SectionLedger,
+    resident_accounts: BTreeMap<ChunkPos, ResidentChunkAccount>,
+    resident_local_bytes: usize,
     pub(super) revision: WorldRev,
     pub(super) jobs: BTreeMap<(ChunkPos, BackgroundKind), InFlight>,
     // Each dispatch watches only its actual loaded snapshot subset.
     pub(super) jobs_watching_chunk: BTreeMap<ChunkPos, BTreeSet<(ChunkPos, BackgroundKind)>>,
     pub(super) coalesced_refreshes: usize,
+    // Each kind counts its registered active jobs plus coalesced refreshes.
+    pub(super) pending_by_kind: [usize; 3],
     pub(super) max_bg_jobs: usize,
     pub(super) next_ticket: u64,
     world_incarnation: Option<NonZeroU64>,
@@ -69,10 +83,14 @@ impl WorldState {
             dirty_overlay: BTreeMap::new(),
             spatial: SpatialCellGrid::new(),
             metrics: ChunkMetrics::default(),
+            section_ledger: SectionLedger::default(),
+            resident_accounts: BTreeMap::new(),
+            resident_local_bytes: 0,
             revision: WorldRev(0),
             jobs: BTreeMap::new(),
             jobs_watching_chunk: BTreeMap::new(),
             coalesced_refreshes: 0,
+            pending_by_kind: [0; 3],
             max_bg_jobs,
             next_ticket: 0,
             world_incarnation: None,
@@ -97,6 +115,59 @@ impl WorldState {
     pub fn revision(&self) -> WorldRev { self.revision }
     pub fn metrics(&self) -> &ChunkMetrics { &self.metrics }
     pub fn spatial(&self) -> &SpatialCellGrid { &self.spatial }
+
+    /// Account the actual post-install image of one touched coordinate.
+    /// Chunk::heap_bytes already measures owned BE/light payload and section
+    /// allocation bytes deduplicated within a chunk. Separate those shared
+    /// sections, and update only changed allocation memberships across chunks.
+    /// No chunk/overlay/world traversal occurs in begin_tick or metrics().
+    pub(super) fn refresh_resident_chunk(&mut self, pos: ChunkPos) {
+        let mut sections = BTreeMap::new();
+        let mut local_bytes = 0;
+        if let Some(chunk) = self.chunks.get(&pos) {
+            for section in chunk.sections.iter() {
+                sections.entry(section_address(section)).or_insert(section);
+            }
+            let shared: usize = sections.values().map(|section| section_payload(section)).sum();
+            local_bytes = chunk.heap_bytes() - shared;
+        }
+        // This cumulative overlay survives unload and is not an unsaved-byte
+        // gauge. Match the existing logical map entry convention, not private
+        // BTreeMap nodes or allocator capacity.
+        if let Some(overlay) = self.dirty_overlay.get(&pos) {
+            local_bytes += size_of::<ChunkPos>() + size_of::<BTreeMap<LocalPos, BlockStateId>>()
+                + overlay.len() * (size_of::<LocalPos>() + size_of::<BlockStateId>());
+        }
+
+        let previous = self.resident_accounts.remove(&pos).unwrap_or_default();
+        for &id in &previous.sections {
+            if !sections.contains_key(&id) {
+                self.section_ledger.release(SectionUse::Resident, id);
+            }
+        }
+        for (&id, section) in &sections {
+            if !previous.sections.contains(&id) {
+                self.section_ledger.retain(SectionUse::Resident, section);
+            }
+        }
+        let accounted = self.resident_local_bytes.checked_sub(previous.local_bytes)
+            .and_then(|bytes| bytes.checked_add(local_bytes)).is_some();
+        debug_assert!(accounted, "resident local byte accounting");
+        if !accounted { tracing::error!(?pos, "resident local byte accounting invariant failed"); }
+        self.resident_local_bytes = self.resident_local_bytes.saturating_sub(previous.local_bytes)
+            .saturating_add(local_bytes);
+        let sections = sections.into_keys().collect();
+        if self.chunks.contains_key(&pos) || self.dirty_overlay.contains_key(&pos) {
+            self.resident_accounts.insert(pos, ResidentChunkAccount { sections, local_bytes });
+        }
+        self.refresh_byte_gauges();
+    }
+
+    pub(super) fn refresh_byte_gauges(&mut self) {
+        self.metrics.resident_chunk_bytes = self.resident_local_bytes + self.section_ledger.bytes(SectionUse::Resident);
+        self.metrics.snapshot_retained_bytes = self.section_ledger.bytes(SectionUse::Snapshot);
+        self.metrics.stale_arc_bytes = self.section_ledger.bytes(SectionUse::Stale);
+    }
 
     pub fn shared_air_section(&self) -> &Arc<ChunkSection> {
         &self.shared_air_section
@@ -291,6 +362,10 @@ impl WorldState {
         self.dirty_overlay.insert(record.chunk, record.blocks.clone());
         if changed {
             self.refresh_chunk_watchers(record.chunk);
+        } else {
+            // A real overlay insertion also consumes retained payload when
+            // all its block values equal the current base.
+            self.refresh_resident_chunk(record.chunk);
         }
         self.refresh_pending();
         Ok(())

@@ -1,16 +1,23 @@
 //! Owned background jobs, revision fences and bounded snapshot telemetry.
 
-use std::ops::Index;
+use std::{collections::{BTreeMap, BTreeSet}, ops::Index};
 use std::sync::{Arc, Weak};
 use arrow_game::types::{ChunkPos, ChunkRev};
 
 use super::{Chunk, ChunkSection, ChunkSnapshot, LightResult, LightRevisionStamp, WorldError, WorldState, chunk::LIGHT_BYTES};
+use super::metrics::{SectionUse, section_address, section_payload};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum BackgroundKind {
     Lighting,
     Encode,
     Save,
+}
+
+impl BackgroundKind {
+    const fn index(self) -> usize {
+        match self { Self::Lighting => 0, Self::Encode => 1, Self::Save => 2 }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -73,6 +80,13 @@ pub(super) struct InFlight {
     newer: Option<BackgroundRevision>,
     snapshot_sections: Vec<(ChunkPos, Box<[Weak<ChunkSection>]>)>,
     stale_sections: usize,
+    // Distinct allocation identities and payloads within this registered
+    // job. The actual BackgroundJob owns its pins; only weak guards are
+    // retained by the world. Finish/abort consumes that exact ticket.
+    snapshot_allocations: BTreeMap<usize, usize>,
+    snapshot_bytes: usize,
+    stale_allocations: BTreeSet<usize>,
+    stale_bytes: usize,
 }
 
 /// An accepted immutable light section; Uniform stores a nibble (0..=15),
@@ -175,7 +189,12 @@ impl WorldState {
     }
 
     pub(super) fn refresh_pending(&mut self) {
+        let [lighting, encode, save] = self.pending_by_kind;
         self.metrics.pending_bg_jobs = self.jobs.len() + self.coalesced_refreshes;
+        debug_assert_eq!(lighting + encode + save, self.metrics.pending_bg_jobs);
+        self.metrics.pending_light_jobs = lighting;
+        self.metrics.pending_chunk_encodes = encode;
+        self.metrics.pending_save_jobs = save;
     }
 
     /// A section replacement can affect only jobs that captured this chunk:
@@ -183,24 +202,39 @@ impl WorldState {
     /// each such job's bounded snapshot to preserve the exact stale gauge,
     /// without scanning unrelated in-flight jobs.
     pub(super) fn refresh_chunk_watchers(&mut self, pos: ChunkPos) {
+        // This also follows committed section/BE/overlay installs and unload.
+        // A chunk without any watching jobs still owns its resident payload.
+        self.refresh_resident_chunk(pos);
         let Some(watchers) = self.jobs_watching_chunk.get(&pos) else {
             return;
         };
         let chunks = &self.chunks;
         for key in watchers {
             let job = self.jobs.get_mut(key).expect("registered snapshot watcher");
+            let mut stale_allocations = BTreeSet::new();
             let stale_sections = job.snapshot_sections.iter().map(|(pos, old)| {
                 let current = chunks.get(pos);
                 old.iter().enumerate().filter(|(index, section)| {
-                    section.strong_count() != 0 && current
+                    let obsolete = section.strong_count() != 0 && current
                         .and_then(|chunk| chunk.sections.get(*index))
-                        .is_none_or(|current| !std::ptr::eq(Arc::as_ptr(current), section.as_ptr()))
+                        .is_none_or(|current| !std::ptr::eq(Arc::as_ptr(current), section.as_ptr()));
+                    if obsolete { stale_allocations.insert(section.as_ptr() as usize); }
+                    obsolete
                 }).count()
             }).sum::<usize>();
+            for &id in job.stale_allocations.difference(&stale_allocations) {
+                self.section_ledger.release(SectionUse::Stale, id);
+            }
+            for &id in stale_allocations.difference(&job.stale_allocations) {
+                self.section_ledger.retain_existing(SectionUse::Stale, id);
+            }
             self.metrics.stale_arc_snapshots -= job.stale_sections;
             self.metrics.stale_arc_snapshots += stale_sections;
             job.stale_sections = stale_sections;
+            job.stale_bytes = stale_allocations.iter().map(|id| job.snapshot_allocations[id]).sum();
+            job.stale_allocations = stale_allocations;
         }
+        self.refresh_byte_gauges();
     }
 
     /// Exactly one active snapshot per (chunk, kind); subsequent requests
@@ -216,8 +250,14 @@ impl WorldState {
             let had_newer = job.newer.is_some();
             job.newer = (job.ticket.revision != revision).then_some(revision);
             match (had_newer, job.newer.is_some()) {
-                (false, true) => self.coalesced_refreshes += 1,
-                (true, false) => self.coalesced_refreshes -= 1,
+                (false, true) => {
+                    self.coalesced_refreshes += 1;
+                    self.pending_by_kind[kind.index()] += 1;
+                }
+                (true, false) => {
+                    self.coalesced_refreshes -= 1;
+                    self.pending_by_kind[kind.index()] -= 1;
+                }
                 _ => {}
             }
             self.refresh_pending();
@@ -241,10 +281,23 @@ impl WorldState {
         for (chunk_pos, _) in &snapshot_sections {
             self.jobs_watching_chunk.entry(*chunk_pos).or_default().insert(key);
         }
+        let mut snapshot_allocations = BTreeMap::new();
+        for (_, snapshot) in &snapshots {
+            for section in snapshot.sections.iter() {
+                if let std::collections::btree_map::Entry::Vacant(entry) = snapshot_allocations.entry(section_address(section)) {
+                    entry.insert(section_payload(section));
+                    self.section_ledger.retain(SectionUse::Snapshot, section);
+                }
+            }
+        }
+        let snapshot_bytes = snapshot_allocations.values().sum();
         self.jobs.insert(key, InFlight {
             ticket: Arc::clone(&ticket), newer: None, snapshot_sections, stale_sections: 0,
+            snapshot_allocations, snapshot_bytes, stale_allocations: BTreeSet::new(), stale_bytes: 0,
         });
+        self.pending_by_kind[kind.index()] += 1;
         self.refresh_pending();
+        self.refresh_byte_gauges();
         BackgroundRequest::Started(Box::new(BackgroundJob { ticket, snapshots }))
     }
 
@@ -259,10 +312,21 @@ impl WorldState {
         }
         drop(job); // release snapshot references before freeing capacity
         let active = self.jobs.remove(&key).expect("matched active ticket");
+        let kind = active.ticket.kind.index();
+        self.pending_by_kind[kind] -= 1;
         if active.newer.is_some() {
             self.coalesced_refreshes -= 1;
+            self.pending_by_kind[kind] -= 1;
         }
         self.metrics.stale_arc_snapshots -= active.stale_sections;
+        debug_assert_eq!(active.snapshot_bytes, active.snapshot_allocations.values().sum::<usize>());
+        debug_assert_eq!(active.stale_bytes, active.stale_allocations.iter().map(|id| active.snapshot_allocations[id]).sum::<usize>());
+        for &id in &active.stale_allocations {
+            self.section_ledger.release(SectionUse::Stale, id);
+        }
+        for &id in active.snapshot_allocations.keys() {
+            self.section_ledger.release(SectionUse::Snapshot, id);
+        }
         for (pos, _) in &active.snapshot_sections {
             let watchers = self.jobs_watching_chunk.get_mut(pos).expect("registered snapshot watcher");
             let removed = watchers.remove(&key);
@@ -272,6 +336,7 @@ impl WorldState {
             }
         }
         self.refresh_pending();
+        self.refresh_byte_gauges();
         Ok(active)
     }
 
@@ -331,6 +396,7 @@ impl WorldState {
         chunk.sky_light = sky_light;
         chunk.block_light = block_light;
         chunk.light_stamp = Some(stamp);
+        self.refresh_resident_chunk(ticket.chunk);
         Ok(BackgroundCompletion::LightAccepted { refresh_required: active.newer.is_some() })
     }
 }

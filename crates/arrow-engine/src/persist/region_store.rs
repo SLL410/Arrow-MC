@@ -1,7 +1,7 @@
 //! ARWWLD02 persistence adapter. The region WAL writer alone publishes
 //! immutable generations; this module only validates and builds candidates.
 use std::{collections::{BTreeMap, BTreeSet}, fs::{self, File, OpenOptions},
-    io::{Cursor, Read, Seek, Write}, path::Path, sync::Arc};
+    io::{Cursor, Read, Seek, Write}, path::{Path, PathBuf}, sync::Arc};
 use arrow_game::types::{BlockStateId, ChunkPos, ItemRead, LocalPos};
 use arrow_world::{
     arw::{container::{MAX_ARCHIVE_BYTES, MAX_DECODED_BYTES},
@@ -19,6 +19,7 @@ use crate::official::OfficialData;
 // schema, not a hash of the mutable archive names or dictionary header.
 const BLOCKS_SHA: &str = "7a0de8aaf7b04d00c40b8ffdc4cfe75184cff2e821d336a020573201867105a4";
 
+#[derive(Clone)]
 enum Codec {
     Ordinary(Arc<dyn StreamCompressor>),
     Dictionary(Arc<dyn DictionaryStreamCompressor>),
@@ -232,6 +233,14 @@ impl ArwV2RegionStore {
         normalize(&mut input);
         Ok(input)
     }
+    fn edit_allowed(&self, prior: u32, state: u32, has_be: bool) -> WalResult<bool> {
+        if prior == state { return Ok(false); }
+        if self.official.block_requires_block_entity(BlockStateId(prior))
+            || self.official.block_requires_block_entity(BlockStateId(state)) || has_be {
+            return Err(invalid("block edit requires BE lifecycle"));
+        }
+        Ok(true)
+    }
     fn edit(&self, input: &mut ArwV2ArchiveInput, palette: &mut PaletteIds,
         coord: (i32,i32), cell: (u8,i16,u8), state: u32) -> WalResult<bool> {
         let chunk_index = input.chunks.binary_search_by_key(&coord, |c| (c.cx,c.cz)).map_err(|_| invalid("edit absent chunk"))?;
@@ -240,11 +249,9 @@ impl ArwV2RegionStore {
         let target = chunk.block_sections.get_mut(section).ok_or(invalid("edit absent section"))?;
         let prior = section_value(target, index);
         let prior_state = *palette.states.get(prior as usize).ok_or(invalid("edit palette index"))?;
-        if prior_state == state { return Ok(false); }
-        if self.official.block_requires_block_entity(BlockStateId(prior_state))
-            || self.official.block_requires_block_entity(BlockStateId(state))
-            || chunk.block_entities.iter().any(|be| (be.x,be.y,be.z) == cell) {
-            return Err(invalid("block edit requires BE lifecycle"));
+        if !self.edit_allowed(prior_state, state,
+            chunk.block_entities.iter().any(|be| (be.x,be.y,be.z) == cell))? {
+            return Ok(false);
         }
         let local = match palette.indices.entry(state) {
             std::collections::btree_map::Entry::Occupied(entry) => *entry.get(),
@@ -423,7 +430,113 @@ impl WalValidation for ArwV2RegionStore {
     }
 }
 
+// Keep only the validated immutable generation image needed for block
+// transition checks. All current edits belong to RegionWalWriter's overlay;
+// this adapter never stages or applies a speculative WAL record.
+type CellPos = (u8, i16, u8);
+struct ValidatedChunk {
+    sections: Vec<Arc<CompactSection>>,
+    be_positions: BTreeSet<CellPos>,
+}
+struct ValidatedBase {
+    path: PathBuf,
+    region: RegionCoord,
+    palette: PaletteIds,
+    chunks: BTreeMap<(i32,i32), ValidatedChunk>,
+}
+impl ValidatedBase {
+    fn validate_cells(&self, store: &ArwV2RegionStore, overlay: &RegionWalOverlay,
+        coord: (i32,i32), cells: impl Iterator<Item=(CellPos,u32)>) -> WalResult<()> {
+        let chunk = self.chunks.get(&coord).ok_or(invalid("edit absent chunk"))?;
+        let pending = overlay.block_id_edits.get(&coord);
+        let mut seen = BTreeSet::new();
+        let mut checked_states = BTreeSet::new();
+        for (cell,state) in cells {
+            if !seen.insert(cell) { return Err(invalid("duplicate WAL batch cell")); }
+            let (section,index) = block_indices(cell.0,cell.1,cell.2);
+            let section = chunk.sections.get(section).ok_or(invalid("edit absent section"))?;
+            let local = section_value(section,index);
+            let base = *self.palette.states.get(local as usize).ok_or(invalid("edit palette index"))?;
+            let prior = pending.and_then(|edits| edits.get(&cell)).copied().unwrap_or(base);
+            if store.edit_allowed(prior,state,chunk.be_positions.contains(&cell))?
+                && !self.palette.indices.contains_key(&state) && checked_states.insert(state) {
+                // A new archive palette member must have the same real
+                // canonical registry identity checked by ordinary replay.
+                drop(store.state_name(state)?);
+            }
+        }
+        Ok(())
+    }
+    fn validate(&self, store: &ArwV2RegionStore, overlay: &RegionWalOverlay, op: &WalOp) -> WalResult<()> {
+        op.validate(self.region)?;
+        match op {
+            WalOp::SetBlockId { cx,cz,lx,y,lz,state_id } => {
+                store.validate_block_state_id(store.schema,*state_id)?;
+                self.validate_cells(store,overlay,(*cx,*cz),std::iter::once(((*lx,*y,*lz),*state_id)))
+            }
+            WalOp::SetBlockIdBatch { cx,cz,palette,edits } => {
+                for &id in palette { store.validate_block_state_id(store.schema,id)?; }
+                self.validate_cells(store,overlay,(*cx,*cz),edits.iter().map(|&(x,y,z,index)|
+                    ((x,y,z),palette[usize::from(index)])))
+            }
+            _ => Err(invalid("unsupported ARWWLD02 WAL mutation")),
+        }
+    }
+}
+
+struct WriterValidator {
+    store: ArwV2RegionStore,
+    // WalValidation is Send + Sync and takes &self. This lock only
+    // publishes/reads an immutable base, never a mutable WAL overlay.
+    // R2 boundary: scoped to one leased IO worker's immutable generation.
+    #[allow(clippy::disallowed_types)]
+    base: std::sync::Mutex<Option<ValidatedBase>>,
+}
+impl WalValidation for WriterValidator {
+    fn validate_block_state_id(&self, schema: WalSchemaBinding, state_id: u32) -> WalResult<()> {
+        self.store.validate_block_state_id(schema,state_id)
+    }
+    fn validate_base_bytes(&self, region: RegionCoord, bytes: &[u8]) -> WalResult<()> {
+        self.store.validate_base_bytes(region,bytes)
+    }
+    fn validate_base_file(&self, region: RegionCoord, path: &Path) -> WalResult<()> {
+        // Writer verifies manifest lineage/digest and passes its canonical
+        // immutable generation path here on open, creation or cutover.
+        let input = self.store.decode(region,open_regular(path)?)?;
+        let palette = self.store.palette(&input)?;
+        let chunks = input.chunks.into_iter().map(|chunk| ((chunk.cx,chunk.cz), ValidatedChunk {
+            sections: chunk.block_sections,
+            be_positions: chunk.block_entities.into_iter().map(|be| (be.x,be.y,be.z)).collect(),
+        })).collect();
+        *self.base.lock().map_err(|_| WalError::Poisoned)? = Some(ValidatedBase {
+            path: path.to_owned(), region, palette, chunks,
+        });
+        Ok(())
+    }
+    fn validate_op(&self, region: RegionCoord, base: &Path, overlay: &RegionWalOverlay, op: &WalOp) -> WalResult<()> {
+        let generation = self.base.lock().map_err(|_| WalError::Poisoned)?;
+        let image = generation.as_ref().filter(|image| image.region == region && image.path.as_path() == base)
+            .ok_or(WalError::Corrupt("validated ARW generation mismatch"))?;
+        // Only this writer can supply the ordered overlay: recovery advances
+        // it after each verified ACK, append only after both fsyncs. No
+        // fallback reread or state update on ordinary preflight/append.
+        image.validate(&self.store,overlay,op)
+    }
+    fn validate_compaction(&self, region: RegionCoord, base: &Path, plan: &CompactionPlan, new_bytes: &[u8]) -> WalResult<()> {
+        // Independent full semantic compaction validation is unchanged.
+        // Candidate base hydration occurs via validate_base_file; a failed
+        // cutover poisons the owning journal, and reopen constructs anew.
+        self.store.validate_compaction(region,base,plan,new_bytes)
+    }
+}
+
 impl super::RegionArchiveCodec for ArwV2RegionStore {
+    fn writer_validator(&self) -> Option<Arc<dyn WalValidation>> {
+        Some(Arc::new(WriterValidator {
+            store: Self { official: Arc::clone(&self.official), schema: self.schema, codec: self.codec.clone() },
+            base: Default::default(),
+        }))
+    }
     fn build_compaction(&self, region: RegionCoord, base: &Path, plan: &CompactionPlan) -> WalResult<Vec<u8>> {
         ArwV2RegionStore::build_compaction(self, region, base, plan)
     }

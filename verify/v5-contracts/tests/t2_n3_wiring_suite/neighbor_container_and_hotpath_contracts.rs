@@ -655,7 +655,7 @@ impl ChildEngine {
         let world = directory.join("world");
         fs::create_dir(&world).unwrap();
         let child = Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", CHUNK_TEST, "--nocapture", "--test-threads=1"])
+            .args(["--exact", &format!("neighbor_container_and_hotpath_contracts::{CHUNK_TEST}"), "--nocapture", "--test-threads=1"])
             .env(CHUNK_CHILD, &world).stdin(Stdio::null())
             .stdout(fs::File::create(directory.join("out")).unwrap())
             .stderr(fs::File::create(directory.join("err")).unwrap()).spawn().unwrap();

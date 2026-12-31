@@ -178,6 +178,8 @@ pub struct PersistWalConfig {
 /// Build a candidate from the writer's exact immutable active generation.
 /// The writer still independently validates semantic replay and owns cutover.
 pub trait RegionArchiveCodec: WalValidation + Send + Sync {
+    /// Optional validator scoped to one leased writer, also used for intent preflight.
+    fn writer_validator(&self) -> Option<Arc<dyn WalValidation>> { None }
     fn build_compaction(&self, region: RegionCoord, base: &Path, plan: &CompactionPlan) -> WalResult<Vec<u8>>;
 }
 
@@ -461,10 +463,12 @@ impl Write for BoundedPayload {
     fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
 }
 
+struct JournalRegion { writer: RegionWalWriter, validator: Arc<dyn WalValidation> }
+
 pub(super) struct WalJournal {
     root: PathBuf,
     config: Option<WalCodecConfig>,
-    regions: BTreeMap<RegionKey, RegionWalWriter>,
+    regions: BTreeMap<RegionKey, JournalRegion>,
     v2_store: Option<Arc<ArwV2RegionStore>>,
     poisoned: bool,
 }
@@ -499,7 +503,7 @@ impl WalJournal {
     pub(super) fn read_region_sections(&self, world: &WorldStorageKey, region: RegionCoord) -> Result<Vec<RestoredRegionChunk>,PersistError> {
         self.healthy()?;
         let store = self.v2_store.as_ref().ok_or(invalid_format("ARW v2 startup restore unavailable"))?;
-        let writer = self.regions.get(&(world.clone(),region)).ok_or(invalid_format("region not tracked"))?;
+        let writer = &self.regions.get(&(world.clone(),region)).ok_or(invalid_format("region not tracked"))?.writer;
         Ok(store.read_region_sections(region,writer)?)
     }
     fn finish_bootstrap(&self, prepared: PreparedBootstrap) -> Result<(),PersistError> {
@@ -546,14 +550,14 @@ impl WalJournal {
         self.root.join("worlds").join(world.directory_name()).join("region_wal")
     }
 
-    fn region(&mut self, world: &WorldStorageKey, coord: RegionCoord) -> Result<&mut RegionWalWriter, PersistError> {
+    fn region(&mut self, world: &WorldStorageKey, coord: RegionCoord) -> Result<&mut JournalRegion, PersistError> {
         let dir = self.region_dir(world);
         match self.regions.entry((world.clone(), coord)) {
             std::collections::btree_map::Entry::Occupied(entry) => Ok(entry.into_mut()),
             std::collections::btree_map::Entry::Vacant(entry) => {
                 let cfg = self.config.as_ref().ok_or_else(|| invalid("WAL intent requires open_with_wal"))?;
                 ensure_durable_directory(&dir, cfg.durability.as_ref())?;
-                let validator: Arc<dyn WalValidation> = cfg.codec.clone();
+                let validator = cfg.codec.writer_validator().unwrap_or_else(|| cfg.codec.clone());
                 let (writer, _) = match open_region_v2(&dir, coord, cfg.schema, validator.clone(), cfg.durability.clone()) {
                     Ok(value) => value,
                     Err(WalError::MissingManifest) => {
@@ -564,11 +568,11 @@ impl WalJournal {
                         let mut bytes = Vec::new();
                         File::open(base).and_then(|file| file.take(meta.len() + 1).read_to_end(&mut bytes)).map_err(|e| io_error(base, e))?;
                         if bytes.len() as u64 != meta.len() { return Err(invalid("initial archive changed")); }
-                        RegionWalWriter::create_v2(&dir, coord, &bytes, cfg.schema, validator, cfg.durability.clone())?
+                        RegionWalWriter::create_v2(&dir, coord, &bytes, cfg.schema, validator.clone(), cfg.durability.clone())?
                     }
                     Err(error) => return Err(error.into()),
                 };
-                Ok(entry.insert(writer))
+                Ok(entry.insert(JournalRegion { writer, validator }))
             }
         }
     }
@@ -577,7 +581,8 @@ impl WalJournal {
     /// its replayed integer postimages must already have a durable JSON cut.
     fn verify_replayed_blocks(&self) -> Result<(), PersistError> {
         use arrow_game::types::{BlockStateId, ChunkPos, LocalPos};
-        for ((world, _), writer) in &self.regions {
+        for ((world, _), region) in &self.regions {
+            let writer = &region.writer;
             if writer.overlay().ordered_records.iter().any(|r| !matches!(&r.op, WalOp::SetBlockIdBatch { .. })) {
                 return Err(invalid("unsupported non-engine region WAL operation"));
             }
@@ -627,8 +632,10 @@ impl WalJournal {
                 }
                 if let Some(blocks) = chunk_wal_op(record)? {
                     let coord = RegionCoord::from_chunk(record.chunk.x, record.chunk.z);
-                    let (schema, validator) = self.config.as_ref().map(|c| (c.schema, c.codec.clone())).ok_or_else(|| invalid("missing WAL config"))?;
-                    let writer = self.region(world, coord)?;
+                    let schema = self.config.as_ref().map(|c| c.schema).ok_or_else(|| invalid("missing WAL config"))?;
+                    let region = self.region(world, coord)?;
+                    let writer = &region.writer;
+                    let validator = &region.validator;
                     // All entries are unique chunks, so each block-only edit
                     // preflights against the same actual immutable cut.
                     validator.validate_op(coord, writer.active_base_path(), writer.overlay(), &blocks)?;
@@ -739,7 +746,7 @@ impl WalJournal {
                 let blocks = chunk_wal_op(record)?.ok_or_else(|| invalid("empty region WAL intent"))?;
                 if self.config.as_ref().is_none_or(|config| config.schema != intent.schema) { return Err(invalid("coupled WAL schema mismatch")); }
                 let coord = RegionCoord::from_chunk(record.chunk.x, record.chunk.z);
-                let writer = self.region(world, coord)?;
+                let writer = &mut self.region(world, coord)?.writer;
                 if writer.generation() != intent.generation { return Err(invalid("coupled WAL generation mismatch")); }
                 if writer.last_seq().checked_add(1) == Some(intent.seq) {
                     if writer.append(blocks)? != intent.seq { return Err(invalid("unexpected region WAL receipt sequence")); }
@@ -776,7 +783,7 @@ impl WalJournal {
         self.healthy()?;
         let codec = self.config.as_ref().map(|c| c.codec.clone()).ok_or_else(|| invalid("region compaction requires WAL config"))?;
         let logical = region_arw_path(&self.region_dir(world), coord);
-        let writer = self.region(world, coord)?;
+        let writer = &mut self.region(world, coord)?.writer;
         if writer.overlay().pending_edit_count == 0 { return Ok(()); }
         let plan = writer.begin_compaction().ok_or_else(|| invalid("region compaction plan unavailable"))?;
         let result = codec.build_compaction(coord, writer.active_base_path(), &plan)

@@ -104,7 +104,10 @@ pub struct ChunkDeltaRecord {
 impl ChunkDeltaRecord {
     pub(super) fn validate(&self) -> Result<(), PersistError> {
         validate_version(self.schema_version)?;
-        if self.blocks.keys().any(|pos| pos.x >= 16 || pos.z >= 16) {
+        // Public LocalPos fields and serde can bypass its constructor; use the
+        // same absolute-Y storage envelope as live chunk indexing. The world
+        // storage key is an identity, not a dimension height profile.
+        if self.blocks.keys().any(|pos| LocalPos::new(pos.x, pos.y, pos.z).is_none()) {
             return Err(invalid("out-of-chunk block position"));
         }
         Ok(())

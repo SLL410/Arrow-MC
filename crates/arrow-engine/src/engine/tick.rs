@@ -142,6 +142,11 @@ impl ArrowEngine {
     }
 
     fn tick_effects(&mut self) -> Result<(), EngineFault> {
+        // Skip the effect planner on idle ticks, but retain the wire owner's
+        // generation baseline and pruning even when no effects remain.
+        if !self.state.players.has_active_effects() {
+            return self.publish_player_wire();
+        }
         let plans = crate::features::effects::plan_player_effect_ticks(&self.state.players)
             .map_err(|error| EngineFault::InvariantFault(format!("{error:?}")))?;
         for plan in plans {

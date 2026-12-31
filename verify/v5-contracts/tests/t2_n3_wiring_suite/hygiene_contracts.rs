@@ -115,7 +115,7 @@ impl LiveEngine {
         let stderr = storage.0.join(format!("{stem}.err"));
         let create = |path: &Path| OpenOptions::new().write(true).create_new(true).open(path).unwrap();
         let child = Command::new(std::env::current_exe().expect("exact integration-test executable"))
-            .args(["--exact", case, "--nocapture", "--test-threads=1"])
+            .args(["--exact", &format!("hygiene_contracts::{case}"), "--nocapture", "--test-threads=1"])
             .env(CHILD_CASE, case).env(CHILD_WORLD, storage.world())
             .stdin(Stdio::null()).stdout(create(&stdout)).stderr(create(&stderr))
             .spawn().expect("owned exact child test process");

@@ -9,9 +9,9 @@ use arrow_game::types::BlockStateId;
 use arrow_protocol::{framing::PacketFramer, packets::{ClientboundPacket, chunk::ChunkPacketData}, types::PacketReader};
 use bytes::{Bytes, BytesMut};
 use arrow_world::{
+    DATA_VERSION_26_3,
     arw::{
         container::crc32_ieee,
-        migrate::DATA_VERSION_26_3,
         v2::{
             ARW_V2_MAGIC, BUCKET_ENTRY_LEN, HEADER_LEN, ArwContainerError, ArwV2ArchiveInput,
             ArwV2ChunkInput, ArwV2FileReader, BlockEntityInput, BucketGrid, CompactSection,
@@ -419,10 +419,10 @@ mod persistence_contracts {
         PERSIST_SCHEMA_VERSION,WorldDeltaRecord,WorldStorageKey};
     use arrow_game::{item::ItemStack,types::{BlockStateId,ChunkPos,EntityGen,EntityId,EntityKey,GameMode,
         ItemId,LocalPos,Rotation,SaveGen,Vec3d}};
+    use arrow_world::DATA_VERSION_26_3;
     use arrow_world::arw::{
         container::{ArwArchiveInput,ArwChunkInput,ArwFlags,ChunkBiomeSectionInput,ChunkBlockSectionInput,
             ZlibCompressor,build_archive},
-        migrate::DATA_VERSION_26_3,
         wal::{ArchiveMutationProfile,ArchiveWalValidator,BlockEntityNbtEncoding,RegionCoord,
             StdDirectorySync,WalError,WalSchemaBinding},
     };

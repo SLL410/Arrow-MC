@@ -20,7 +20,6 @@ use crate::collision::{WorldAabb, WorldCollisionGrid};
 use crate::heightmap::ChunkHeightmaps;
 use crate::light::bake_world_lighting;
 use crate::map::{build_demo_courtyard, build_demo_courtyard_with_biome, load_anvil_dimension};
-use crate::prebake::{decode_arrowmap_bytes, encode_arrowmap_bytes, load_arrowmap, save_arrowmap};
 use crate::types::{DATA_VERSION_26_3, MIN_Y, SECTION_VOLUME, section_block_index};
 
 fn state(name: &str, props: &[(&str, &str)]) -> u32 {
@@ -770,35 +769,6 @@ fn demo_courtyard_encodes_valid_chunk_packets_and_roundtrips_arrowmap() {
         assert_eq!((pkt_cx, pkt_cz), (cx, cz));
     }
 
-    // Roundtrip through `.arrowmap` binary cache (both in-memory and on-disk)
-    let archive_bytes = encode_arrowmap_bytes(&dim).expect("encode .arrowmap");
-    let decoded = decode_arrowmap_bytes(&archive_bytes).expect("decode .arrowmap");
-    assert_eq!(decoded.chunk_count(), dim.chunk_count());
-    assert_eq!(decoded.compression_threshold, dim.compression_threshold);
-    for (coord, orig_bytes) in &dim.chunks {
-        assert_eq!(
-            decoded.chunks.get(coord).map(|b| b.as_ref()),
-            Some(orig_bytes.as_ref())
-        );
-    }
-    assert_eq!(
-        decoded.collision.get_block_state(0, 64, 0),
-        dim.collision.get_block_state(0, 64, 0)
-    );
-    assert_eq!(
-        decoded.collision.get_block_state(-10, 65, -4),
-        dim.collision.get_block_state(-10, 65, -4)
-    );
-
-    let tmp_path = std::env::temp_dir().join("arrow_world_test_courtyard.arrowmap");
-    save_arrowmap(&tmp_path, &dim).expect("save_arrowmap");
-    let loaded_disk = load_arrowmap(&tmp_path).expect("load_arrowmap");
-    let _ = std::fs::remove_file(&tmp_path);
-    assert_eq!(loaded_disk.chunk_count(), 9);
-    assert_eq!(
-        loaded_disk.collision.get_block_state(5, 65, 0),
-        dim.collision.get_block_state(5, 65, 0)
-    );
 
     // Also smoke-test default build_demo_courtyard(None) uncompressed path.
     let uncompressed = build_demo_courtyard(None);
@@ -990,23 +960,6 @@ fn skylight_spills_horizontally_under_roof_across_chunk_border() {
     assert_eq!(l0.get_sky_light(10, 66, 8), 9);
 }
 
-#[test]
-fn arrowmap_rejects_corrupt_magic_and_wrong_data_version() {
-    assert!(decode_arrowmap_bytes(b"NOTAMAP!").is_err());
-
-    let dim = build_demo_courtyard(None);
-    let mut bytes = encode_arrowmap_bytes(&dim).unwrap();
-    // Corrupt data version field (bytes 12..16) to 4000 != 5023
-    bytes[12..16].copy_from_slice(&4000i32.to_le_bytes());
-    let err = decode_arrowmap_bytes(&bytes).unwrap_err();
-    assert!(matches!(
-        err,
-        crate::types::WorldError::DataVersionMismatch {
-            expected: DATA_VERSION_26_3,
-            found: 4000
-        }
-    ));
-}
 
 #[test]
 fn chunk_light_data_is_heap_backed_and_safe_on_small_worker_stacks() {

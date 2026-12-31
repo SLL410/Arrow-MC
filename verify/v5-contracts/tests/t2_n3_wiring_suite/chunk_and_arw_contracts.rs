@@ -360,10 +360,10 @@ fn t1_arw_section_direct_bitpacked_compact_checked_and_best() {
 #[test]
 fn t2_arw_wal_v2_bound_replay_and_legacy_upgrade_guard() {
     use std::{collections::BTreeSet, fs, path::PathBuf, sync::Arc};
+    use arrow_world::DATA_VERSION_26_3;
     use arrow_world::arw::{
         container::{ArwArchiveInput, ArwChunkInput, ArwFlags, ChunkBiomeSectionInput,
             ChunkBlockSectionInput, ZlibCompressor, build_archive},
-        migrate::DATA_VERSION_26_3,
         wal::{ArchiveMutationProfile, ArchiveWalValidator, BlockEntityNbtEncoding,
             RegionCoord, RegionWalWriter, StdDirectorySync, WalError, WalSchemaBinding},
     };

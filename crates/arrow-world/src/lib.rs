@@ -25,7 +25,6 @@ pub mod map;
 pub mod mutable;
 pub mod nbt;
 pub mod optimizable;
-pub mod prebake;
 pub mod types;
 pub mod v5_chunk_wire;
 pub use v5_chunk_wire::encode_world_chunk_with_lighting;
@@ -141,12 +140,6 @@ pub use optimizable::{HeightmapPack9Bit, OptimizableOp};
 pub use map::{
     LoadedDimension, bake_decoded_dimension, build_demo_courtyard, build_demo_courtyard_with_biome,
     encode_chunk_packet, load_anvil_dimension,
-};
-pub use prebake::{
-    ARROWMAP_FORMAT_VERSION, ARROWMAP_MAGIC, ARROWMAP_V2_FORMAT_VERSION, ARROWMAP_V2_MAGIC,
-    decode_arrowmap_bytes, decode_arrowmap_v2_bytes, encode_arrowmap_bytes,
-    encode_arrowmap_v2_bytes, fingerprint_anvil_dimension, load_anvil_dimension_cached,
-    load_arrowmap, save_arrowmap,
 };
 pub use types::{
     BIOME_SECTION_VOLUME, CHUNK_WIDTH, DATA_VERSION_26_3, LIGHT_ARRAY_LEN, LIGHT_MAX_SECTION_Y,

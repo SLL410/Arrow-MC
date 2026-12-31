@@ -3,7 +3,7 @@
 
 use super::{ConnectionIo, DisconnectReason, FrameClass, OutboundBudget, OutboundError, SocketQueues};
 use crate::net::InboxMetrics;
-use arrow_protocol::{ClientboundPacket, EncodedPacket, PacketFramer};
+use arrow_protocol::{ClientboundPacket, EncodedPacket, PacketFramer, PacketMeta, TaggedPacket};
 use arrow_protocol::packets::play::PlayKeepAliveS2C;
 use crossbeam_channel::TrySendError;
 use std::sync::{Arc, atomic::Ordering};
@@ -28,17 +28,28 @@ impl Drop for BudgetCharge {
 
 pub(super) struct ChargedFrame {
     frame: EncodedPacket,
+    verified_meta: Option<PacketMeta>,
     charge: BudgetCharge,
 }
 
 impl ConnectionIo {
     /// Caller must retry a full critical frame before submitting later frames.
     pub fn try_send_critical(&mut self, frame: EncodedPacket, metrics: &mut InboxMetrics) -> Result<(), OutboundError> {
-        self.offer_frame(frame, FrameClass::Critical, false, metrics)
+        self.offer_frame(frame, None, FrameClass::Critical, false, metrics)
     }
 
     pub fn try_send_visual(&mut self, frame: EncodedPacket, metrics: &mut InboxMetrics) -> Result<(), OutboundError> {
-        self.offer_frame(frame, FrameClass::Visual, false, metrics)
+        self.offer_frame(frame, None, FrameClass::Visual, false, metrics)
+    }
+
+    pub fn try_send_critical_tagged(&mut self, frame: TaggedPacket, metrics: &mut InboxMetrics) -> Result<(), OutboundError> {
+        let meta = frame.verified_meta();
+        self.offer_frame(frame.into_packet(), meta, FrameClass::Critical, false, metrics)
+    }
+
+    pub fn try_send_visual_tagged(&mut self, frame: TaggedPacket, metrics: &mut InboxMetrics) -> Result<(), OutboundError> {
+        let meta = frame.verified_meta();
+        self.offer_frame(frame.into_packet(), meta, FrameClass::Visual, false, metrics)
     }
 
     /// Called exactly once before the engine retains an ordered suffix entry.
@@ -60,11 +71,11 @@ impl ConnectionIo {
 
     pub(crate) fn try_send_retained(&mut self, frame: EncodedPacket, visual: bool, metrics: &mut InboxMetrics) -> Result<(), OutboundError> {
         let class = if visual { FrameClass::Visual } else { FrameClass::Critical };
-        self.offer_frame(frame, class, true, metrics)
+        self.offer_frame(frame, None, class, true, metrics)
     }
 
     fn offer_frame(
-        &mut self, frame: EncodedPacket, class: FrameClass, retained: bool, metrics: &mut InboxMetrics,
+        &mut self, frame: EncodedPacket, verified_meta: Option<PacketMeta>, class: FrameClass, retained: bool, metrics: &mut InboxMetrics,
     ) -> Result<(), OutboundError> {
         let Some(order) = self.order.as_ref() else { return Err(OutboundError::Closed); };
         let bytes = frame.len();
@@ -87,7 +98,7 @@ impl ConnectionIo {
                 }
             };
         }
-        let charged = ChargedFrame { frame, charge: BudgetCharge { budget: Arc::clone(&self.budget), bytes } };
+        let charged = ChargedFrame { frame, verified_meta, charge: BudgetCharge { budget: Arc::clone(&self.budget), bytes } };
         let queue = match class { FrameClass::Critical => &self.critical, FrameClass::Visual => &self.visual };
         match queue.try_send(charged) {
             Ok(()) => {
@@ -155,14 +166,16 @@ impl WriterFrame {
 
 impl SocketQueues {
     pub(super) fn ordered_writer_frame(&self, framer: &PacketFramer, class: FrameClass) -> Result<WriterFrame, DisconnectReason> {
-        let ChargedFrame { frame, charge } = match class {
+        let ChargedFrame { frame, verified_meta, charge } = match class {
             FrameClass::Critical => self.critical.try_recv(),
             FrameClass::Visual => self.visual.try_recv(),
         }.map_err(|error| DisconnectReason::Transport(format!("outbound ordering invariant: {error}")))?;
-        // W5 passes encoded bytes, not packet IDs. Peek the actual wire prefix
-        // produced by the outbound encoders for the flushed delivery counter.
-        let packet_id = framer.peek_packet_id(frame.as_bytes())
-            .map_err(|error| DisconnectReason::Protocol(error.to_string()))?;
+        // Only matching immutable encoder provenance can skip the wire check.
+        let packet_id = match verified_meta {
+            Some(meta) if meta.matches_profile(framer) => meta.packet_id(),
+            _ => framer.peek_packet_id(frame.as_bytes())
+                .map_err(|error| DisconnectReason::Protocol(error.to_string()))?,
+        };
         Ok(WriterFrame { frame, packet_id, keepalive: false, charge: Some(charge) })
     }
 }

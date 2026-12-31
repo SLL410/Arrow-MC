@@ -6,11 +6,12 @@ use sha2::{Digest, Sha256};
 use super::{
     ArwContainerError as E, ArwV2ArchiveInput, ArwV2ChunkInput, ArwV2Header, ArwV2Result as Result,
     BlockEntityKindTable, BucketDirectory, BucketDirectoryEntry, ChunkWireCache, CompactSection, DecodedChunk,
-    DictionaryStreamCompressor, InternedBlockEntityV2, StreamCompressor, V2CodecId,
+    ChunkDurability, DurableBePayload, DictionaryStreamCompressor, InternedBlockEntityV2, RegionDurability, StreamCompressor, V2CodecId,
     format::{
         HEADER_LEN, BUCKET_ENTRY_LEN, ARW_V2_VERSION, MAX_BLOB, MAX_BIOME_ENTRY, MAX_CODEC_ENTRY,
         MAX_ENTITIES, MAX_KINDS, TERRAIN_PRESENT, WIRE_PRESENT, Budget, Extent, Writer, as_u32,
         capacity, checked_add, checked_mul, check_y, encode_metadata, validate_profile, write_refs,
+        DURABILITY_MAGIC, MAX_DURABLE_BE_PER_CHUNK, validate_durability_meta, validate_durable_be,
     },
 };
 use crate::{nbt::TypedNbtCompound, types::{BIOME_SECTION_VOLUME, SECTION_VOLUME}};
@@ -22,7 +23,7 @@ use crate::arw::{
 
 /// Encode one 32x32 region with the caller's actual None/Zlib/Zstd provider.
 pub fn encode_archive(input: &ArwV2ArchiveInput, compressor: &dyn StreamCompressor) -> Result<Vec<u8>> {
-    encode_inner(input, compressor, V2CodecId::ordinary(compressor.codec_id()), [0; 32])
+    encode_archive_with_durability(input, compressor, &RegionDurability::new())
 }
 
 /// Dictionary-aware path: the provider must actually use the bound dictionary.
@@ -30,14 +31,26 @@ pub fn encode_archive(input: &ArwV2ArchiveInput, compressor: &dyn StreamCompress
 pub fn encode_archive_with_dictionary(
     input: &ArwV2ArchiveInput, compressor: &dyn DictionaryStreamCompressor,
 ) -> Result<Vec<u8>> {
-    let hash = compressor.dictionary_hash();
-    if compressor.codec_id() != CodecId::Zstd || hash == [0; 32] { return Err(E::Codec); }
-    encode_inner(input, compressor, V2CodecId::ZstdDict, hash)
+    encode_archive_with_dictionary_and_durability(input, compressor, &RegionDurability::new())
+}
+
+/// Additive encoder: old input literals and the old encoder's exact bytes
+/// remain unchanged. Extension entries may refer only to actual chunks.
+pub fn encode_archive_with_durability(input: &ArwV2ArchiveInput, compressor: &dyn StreamCompressor,
+    durability: &RegionDurability) -> Result<Vec<u8>> {
+    encode_inner(input, compressor, V2CodecId::ordinary(compressor.codec_id()), [0;32],durability)
+}
+
+pub fn encode_archive_with_dictionary_and_durability(input: &ArwV2ArchiveInput,
+    compressor: &dyn DictionaryStreamCompressor,durability: &RegionDurability) -> Result<Vec<u8>> {
+    let hash=compressor.dictionary_hash();
+    if compressor.codec_id()!=CodecId::Zstd || hash==[0;32] { return Err(E::Codec); }
+    encode_inner(input,compressor,V2CodecId::ZstdDict,hash,durability)
 }
 
 fn encode_inner(
     input: &ArwV2ArchiveInput, compressor: &dyn StreamCompressor,
-    codec: V2CodecId, dictionary_hash: [u8; 32],
+    codec: V2CodecId, dictionary_hash: [u8; 32], durability: &RegionDurability,
 ) -> Result<Vec<u8>> {
     validate_profile(input.region, input.data_version, input.section_min_y, input.section_count, input.chunks.len())?;
     let mut buckets = vec![Vec::new(); input.grid.bucket_count()];
@@ -61,6 +74,13 @@ fn encode_inner(
         }
         buckets[bucket].push(chunk);
     }
+    let mut durable_count=0usize;
+    for (coord,data) in durability {
+        if !coordinates.contains(coord) { return Err(E::Invalid("v2 durability chunk absent")); }
+        if data.block_entities.len()>MAX_DURABLE_BE_PER_CHUNK { return Err(E::Limit("v2 durable BE chunk count")); }
+        durable_count=checked_add(durable_count,data.block_entities.len())?;
+        if durable_count>MAX_ENTITIES { return Err(E::Limit("v2 durable block entities")); }
+    }
     let kinds = BlockEntityKindTable { kinds: kind_names.into_iter().map(str::to_owned).collect() };
     let metadata = encode_metadata(&input.palettes, &kinds, input.chunks.len())?;
     let metadata_len = as_u32(metadata.len())?;
@@ -83,7 +103,7 @@ fn encode_inner(
         if chunks.is_empty() { continue; }
         chunks.sort_unstable_by_key(|c| (c.cx, c.cz));
         if chunks.len() > input.grid.chunks_per_bucket() { return Err(E::Limit("v2 bucket chunks")); }
-        let terrain = encode_terrain(&chunks, input, &kind_ids)?;
+        let terrain = encode_terrain(&chunks, input, &kind_ids,durability)?;
         let t = append_stream(&mut archive, &mut total_raw, &terrain, compressor)?;
         drop(terrain);
         entry.terrain_offset = t.offset; entry.terrain_compressed_len = t.compressed_len;
@@ -183,7 +203,7 @@ fn encode_blocks(section: &CompactSection, palette_len: usize) -> Result<Vec<u8>
 }
 
 fn encode_terrain(
-    chunks: &[&ArwV2ChunkInput], input: &ArwV2ArchiveInput, kind_ids: &BTreeMap<&str, u16>,
+    chunks: &[&ArwV2ChunkInput], input: &ArwV2ArchiveInput, kind_ids: &BTreeMap<&str, u16>,durability: &RegionDurability,
 ) -> Result<Vec<u8>> {
     let expected_refs = checked_mul(chunks.len(), usize::from(input.section_count))?;
     // Admit the same conservative decoded allocation budget as the reader.
@@ -270,8 +290,42 @@ fn encode_terrain(
             w.u8(be.xz)?; w.i16(be.y)?; w.u16(be.kind_id)?; w.u32(be.nbt_index)?;
         }
     }
+    encode_durability(&mut w,&mut budget,chunks,input,durability)?;
     budget.charge(w.0.len())?;
     Ok(w.0)
+}
+
+fn encode_durability(w:&mut Writer,budget:&mut Budget,chunks:&[&ArwV2ChunkInput],
+    input:&ArwV2ArchiveInput,durability:&RegionDurability)->Result<()> {
+    if durability.is_empty() { return Ok(()); }
+    let entries:Vec<_>=chunks.iter().filter_map(|chunk|
+        durability.get(&(chunk.cx,chunk.cz)).map(|data|(*chunk,data))).collect();
+    if entries.is_empty() { return Ok(()); }
+    w.put(DURABILITY_MAGIC)?;w.count(entries.len())?;
+    let mut entity_count=0usize;
+    for (chunk,data) in entries {
+        validate_durability_meta(&data.meta)?;
+        entity_count=checked_add(entity_count,data.block_entities.len())?;
+        if entity_count>MAX_ENTITIES { return Err(E::Limit("v2 durable block entities")); }
+        budget.items::<ChunkDurability>(1)?;
+        budget.items::<DurableBePayload>(data.block_entities.len())?;
+        w.i32(chunk.cx)?;w.i32(chunk.cz)?;w.u64(data.meta.save_gen)?;
+        w.put(&data.meta.last_input_sha256)?;w.u64(data.meta.be_gen_high_water)?;
+        w.count(data.block_entities.len())?;
+        let mut records:Vec<_>=data.block_entities.iter().collect();
+        records.sort_unstable_by_key(|be|(be.x,be.z,be.y));
+        let mut last=None;
+        for be in records {
+            validate_durable_be(be,&data.meta,input.section_min_y,input.section_count)?;
+            let xz=(be.x<<4)|be.z;
+            if last==Some((xz,be.y)) { return Err(E::Invalid("duplicate v2 durable BE")); }
+            last=Some((xz,be.y));
+            budget.charge(checked_add(be.kind.len(),be.payload_bytes.len())?)?;
+            w.u8(xz)?;w.i16(be.y)?;w.u64(be.generation)?;w.u16(be.payload_version)?;
+            w.blob(be.kind.as_bytes(),256)?;w.blob(&be.payload_bytes,MAX_BLOB)?;
+        }
+    }
+    Ok(())
 }
 
 /// Cache coordinates are independent of terrain so optional wire frames can

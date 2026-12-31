@@ -2,6 +2,7 @@
 //! Shared fixed-capacity slot contents. Container-specific admissibility and
 //! effective stack limits remain with the validated transaction/official owner.
 
+use std::collections::BTreeMap;
 use thiserror::Error;
 
 use super::ItemStack;
@@ -44,6 +45,24 @@ impl SlotBox {
             slots: vec![None; capacity].into_boxed_slice(),
             revision: 0,
         })
+    }
+
+    /// Restore an exact validated content image without consuming a revision.
+    /// Container-specific item admissibility remains with the restore owner.
+    pub fn from_restored(
+        capacity: usize,
+        revision: u64,
+        slots: BTreeMap<usize, ItemStack>,
+    ) -> Result<Self, SlotBoxError> {
+        let mut restored = Self::new(capacity)?;
+        for (index, stack) in slots {
+            Self::validate_stack(&stack)?;
+            let target = restored.slots.get_mut(index)
+                .ok_or(SlotBoxError::OutOfBounds { index, capacity })?;
+            *target = Some(stack);
+        }
+        restored.revision = revision;
+        Ok(restored)
     }
 
     pub fn capacity(&self) -> usize {

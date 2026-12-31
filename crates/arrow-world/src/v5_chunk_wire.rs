@@ -14,7 +14,7 @@ use bytes::Bytes;
 use crate::anvil::{DecodedBiomeSection, DecodedBlockSection, DecodedChunk, DecodedChunkSection};
 use crate::block_props::try_block_meta;
 use crate::heightmap::ChunkHeightmaps;
-use crate::light::{ChunkLightData, bake_world_lighting};
+use crate::light::{ChunkLightData, LightingChunkRead, bake_target_lighting, bake_world_lighting};
 use crate::map::encode_chunk_packet;
 use crate::types::{LIGHT_SECTION_COUNT, SECTION_COUNT, SECTION_VOLUME};
 
@@ -207,6 +207,139 @@ pub fn encode_world_chunk_with_lighting_and_light(
     let heightmaps = ChunkHeightmaps::compute(chunk);
     let frame = encode_chunk_packet(chunk, &heightmaps, &light, &registry, compression_threshold)
         .map_err(|error| format!("chunk {target:?} wire encode: {error}"))?;
+    Ok((frame, light))
+}
+
+/// Immutable, authoritative section read. A uniform hint must describe all
+/// 4096 cells exactly; otherwise the adapter validates each real cell and
+/// derives its own logical uniform hint. The engine delegates to its sealed
+/// CoW ChunkSection rather than copying its palette or block image.
+pub trait V5SectionRead: Sync {
+    fn is_uniform(&self) -> Option<u32>;
+    fn get(&self, index: usize) -> u32;
+}
+
+pub struct V5BorrowedChunkSnapshot<'a, S> {
+    pub sections: Vec<&'a S>,
+    pub biome_registry_id: i32,
+    pub has_unsupported_block_entities: bool,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum BorrowedChunkWireError {
+    #[error("missing target chunk {0:?}")]
+    MissingTarget((i32, i32)),
+    #[error("compression threshold outside negotiated protocol i32 range")]
+    CompressionThreshold,
+    #[error("{0}")]
+    BiomeRegistry(String),
+    #[error("chunk {0:?} has unsupported block entities")]
+    UnsupportedBlockEntities((i32, i32)),
+    #[error("chunk {coord:?} has {count} block sections, expected {}", SECTION_COUNT)]
+    SectionCount { coord: (i32, i32), count: usize },
+    #[error("chunk {coord:?} has unknown or negative biome ID {id}")]
+    UnknownBiome { coord: (i32, i32), id: i32 },
+    #[error("chunk {coord:?}, section {section}: {detail}")]
+    InvalidBlock { coord: (i32, i32), section: usize, detail: String },
+    #[error("missing baked lighting for chunk {0:?}")]
+    MissingLighting((i32, i32)),
+    #[error("{0}")]
+    InvalidLighting(String),
+    #[error("chunk {coord:?} wire encode: {detail}")]
+    Encode { coord: (i32, i32), detail: String },
+}
+
+struct ValidatedBorrowedChunk<'a, S> {
+    sections: [&'a S; SECTION_COUNT],
+    uniform: [Option<u32>; SECTION_COUNT],
+    biome_name: &'a str,
+}
+
+impl<S: V5SectionRead> LightingChunkRead for ValidatedBorrowedChunk<'_, S> {
+    fn section_is_all_air(&self, section: usize) -> bool {
+        self.uniform[section] == Some(0)
+    }
+
+    fn section_block(&self, section: usize, index: usize) -> u32 {
+        self.uniform[section].unwrap_or_else(|| self.sections[section].get(index))
+    }
+}
+
+impl<S: V5SectionRead> ValidatedBorrowedChunk<'_, S> {
+    /// Only the target needs the legacy owned heightmap/wire representation.
+    /// Uniform sections are kept compact, and nonuniform sections are
+    /// materialized once directly into their final dense box.
+    fn materialize_target(&self, coord: (i32, i32)) -> DecodedChunk {
+        DecodedChunk {
+            chunk_x: coord.0,
+            chunk_z: coord.1,
+            sections: std::array::from_fn(|section| DecodedChunkSection {
+                blocks: match self.uniform[section] {
+                    Some(state) => DecodedBlockSection::Uniform(state),
+                    None => DecodedBlockSection::Dense(Box::new(std::array::from_fn(|index|
+                        self.sections[section].get(index)))),
+                },
+                biomes: DecodedBiomeSection::Uniform(self.biome_name.to_owned()),
+            }),
+            inline_displays: Vec::new(),
+            block_entities: Vec::new(),
+        }
+    }
+}
+
+/// Borrow the complete loaded neighborhood; validate the same no-BE state
+/// rules and dynamic biome registry as the legacy dense snapshot boundary.
+/// The shared baker propagates across every real supplied neighbor before
+/// finalizing the target; neither neighbor blocks nor empty light sections
+/// are expanded into an extra wire-input image. The explicit BE path below
+/// remains separate and retains its complete row validation contract.
+pub fn encode_borrowed_world_chunk_with_lighting<S: V5SectionRead>(
+    chunks: &BTreeMap<(i32, i32), V5BorrowedChunkSnapshot<'_, S>>,
+    target: (i32, i32),
+    biome_registry: &BTreeMap<String, i32>,
+    compression_threshold: Option<usize>,
+    block_entity_states: &BTreeSet<u32>,
+) -> Result<(Bytes, ChunkLightData), BorrowedChunkWireError> {
+    use BorrowedChunkWireError as E;
+    if !chunks.contains_key(&target) { return Err(E::MissingTarget(target)); }
+    if compression_threshold.is_some_and(|value| i32::try_from(value).is_err()) {
+        return Err(E::CompressionThreshold);
+    }
+    let names = biome_names(biome_registry).map_err(E::BiomeRegistry)?;
+    let mut validated = BTreeSet::new();
+    let mut views = BTreeMap::new();
+    for (&coord, snapshot) in chunks {
+        if snapshot.has_unsupported_block_entities { return Err(E::UnsupportedBlockEntities(coord)); }
+        let sections: [&S; SECTION_COUNT] = snapshot.sections.as_slice().try_into()
+            .map_err(|_| E::SectionCount { coord, count: snapshot.sections.len() })?;
+        let biome_name = *names.get(&snapshot.biome_registry_id)
+            .ok_or(E::UnknownBiome { coord, id: snapshot.biome_registry_id })?;
+        let mut uniform = [None; SECTION_COUNT];
+        for (section, source) in sections.iter().enumerate() {
+            let invalid = |detail| E::InvalidBlock { coord, section, detail };
+            if let Some(state) = source.is_uniform() {
+                validate_block_state(state, &mut validated, block_entity_states).map_err(invalid)?;
+                uniform[section] = Some(state);
+            } else {
+                let first = source.get(0);
+                let mut same = true;
+                for index in 0..SECTION_VOLUME {
+                    let state = source.get(index);
+                    validate_block_state(state, &mut validated, block_entity_states).map_err(invalid)?;
+                    same &= state == first;
+                }
+                uniform[section] = same.then_some(first);
+            }
+        }
+        views.insert(coord, ValidatedBorrowedChunk { sections, uniform, biome_name });
+    }
+    let light = bake_target_lighting(&views, target).ok_or(E::MissingLighting(target))?;
+    validate_lighting(target, &light).map_err(E::InvalidLighting)?;
+    let chunk = views.get(&target).ok_or(E::MissingTarget(target))?.materialize_target(target);
+    let registry = biome_registry.iter().map(|(name, &id)| (name.clone(), id)).collect();
+    let heightmaps = ChunkHeightmaps::compute(&chunk);
+    let frame = encode_chunk_packet(&chunk, &heightmaps, &light, &registry, compression_threshold)
+        .map_err(|error| E::Encode { coord: target, detail: error.to_string() })?;
     Ok((frame, light))
 }
 

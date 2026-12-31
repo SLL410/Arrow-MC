@@ -6,7 +6,8 @@ pub mod format;
 pub mod reader;
 pub mod writer;
 
-use std::sync::Arc;
+use std::{collections::BTreeMap,sync::Arc};
+use serde::{Deserialize,Serialize};
 use crate::{nbt::TypedNbtCompound, types::{BIOME_SECTION_VOLUME, SECTION_VOLUME}};
 
 pub use super::container::{ArwContainerError, GlobalPalettes, NoneCompressor, StreamCompressor, ZlibCompressor};
@@ -16,7 +17,8 @@ pub use format::{
     BucketDirectoryEntry, BucketGrid, V2CodecId,
 };
 pub use reader::ArwV2FileReader;
-pub use writer::{encode_archive, encode_archive_with_dictionary};
+pub use writer::{encode_archive, encode_archive_with_dictionary,
+    encode_archive_with_durability, encode_archive_with_dictionary_and_durability};
 
 pub type ArwV2Result<T> = std::result::Result<T, ArwContainerError>;
 
@@ -84,6 +86,35 @@ impl InternedBlockEntityV2 {
     pub fn z(&self) -> u8 { self.xz & 15 }
 }
 
+/// Manifest-bound per-chunk save identity; BE high water includes removed
+/// incarnations and must never be inferred solely from current entities.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChunkDurabilityMeta {
+    pub save_gen: u64,
+    pub last_input_sha256: [u8;32],
+    pub be_gen_high_water: u64,
+}
+
+/// Versioned opaque canonical engine payload. World codec validates the
+/// envelope, not engine-specific slot/NBT semantics.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DurableBePayload {
+    pub x: u8,
+    pub y: i16,
+    pub z: u8,
+    pub kind: String,
+    pub generation: u64,
+    pub payload_version: u16,
+    pub payload_bytes: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChunkDurability {
+    pub meta: ChunkDurabilityMeta,
+    pub block_entities: Vec<DurableBePayload>,
+}
+pub type RegionDurability = BTreeMap<(i32,i32),ChunkDurability>;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DecodedChunk {
     pub cx: i32,
@@ -91,6 +122,15 @@ pub struct DecodedChunk {
     pub block_sections: Vec<Arc<CompactSection>>,
     pub biome_sections: Vec<[u32; BIOME_SECTION_VOLUME]>,
     pub block_entities: Vec<InternedBlockEntityV2>,
+    pub(super) durability: Option<Box<ChunkDurability>>,
+}
+impl DecodedChunk {
+    pub fn durability_meta(&self) -> Option<&ChunkDurabilityMeta> {
+        self.durability.as_ref().map(|data| &data.meta)
+    }
+    pub fn durable_block_entities(&self) -> &[DurableBePayload] {
+        self.durability.as_ref().map_or(&[][..], |data| data.block_entities.as_slice())
+    }
 }
 
 /// Sections are decoded exactly once per pool entry, then shared through

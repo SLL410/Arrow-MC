@@ -210,6 +210,29 @@ impl BlockEntityData {
         Self { kind, r#gen, nbt, container: Some(container), container_rev: 0 }
     }
 
+    /// Preserve the actual persisted generation and both container revisions.
+    /// The persistence owner validates official kind, block and item identities.
+    pub fn from_restored(
+        kind: String,
+        generation: BlockEntityGen,
+        nbt: TypedNbtCompound,
+        container: Option<SlotBox>,
+        container_rev: u64,
+    ) -> Result<Self, WorldError> {
+        let data = Self { kind, r#gen: generation, nbt, container, container_rev };
+        data.validate_restored()?;
+        Ok(data)
+    }
+
+    fn validate_restored(&self) -> Result<(), WorldError> {
+        if self.kind.is_empty() || self.r#gen.0 == 0
+            || (self.container.is_none() && self.container_rev != 0)
+        {
+            return Err(WorldError::InvalidPersistenceSchema);
+        }
+        Ok(())
+    }
+
     pub fn container(&self) -> Option<&SlotBox> { self.container.as_ref() }
     pub fn container_rev(&self) -> u64 { self.container_rev }
 
@@ -414,6 +437,36 @@ impl Chunk {
             light_stamp: None,
             uniform_biome_registry_id: None,
         })
+    }
+
+    /// Construct an exact full-chunk restore image without manufacturing
+    /// biome IDs or light data. Revision zero means absence in light stamps.
+    pub fn with_biome(
+        sections: Box<[Arc<ChunkSection>]>,
+        biome: u32,
+        block_entities: BTreeMap<LocalPos, BlockEntityData>,
+        rev: ChunkRev,
+    ) -> Result<Self, WorldError> {
+        let mut chunk = Self::new(sections, block_entities)?;
+        chunk.uniform_biome_registry_id = Some(biome);
+        chunk.revision = rev;
+        chunk.validate_restored()?;
+        Ok(chunk)
+    }
+
+    pub(super) fn validate_restored(&self) -> Result<(), WorldError> {
+        if self.sections.len() != SECTION_COUNT {
+            return Err(WorldError::InvalidSectionCount);
+        }
+        if self.block_entities.keys().any(|pos| pos.section_block_index().is_none()) {
+            return Err(WorldError::InvalidBlockPosition);
+        }
+        if self.revision.0 == 0 {
+            return Err(WorldError::InvalidPersistenceSchema);
+        }
+        let biome = self.uniform_biome_registry_id.ok_or(WorldError::InvalidBiomeRegistryId)?;
+        i32::try_from(biome).map_err(|_| WorldError::InvalidBiomeRegistryId)?;
+        self.block_entities.values().try_for_each(BlockEntityData::validate_restored)
     }
 
     pub fn filled(state: BlockStateId) -> Self {

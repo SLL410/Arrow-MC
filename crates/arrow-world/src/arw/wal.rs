@@ -23,7 +23,7 @@ use std::{
 use serde::{Deserialize,Serialize};
 use sha2::{Digest,Sha256};
 use thiserror::Error;
-use super::crc::crc32;
+use super::{crc::crc32,v2::ChunkDurabilityMeta};
 pub const WAL_HEADER_LEN:usize=20;
 const WAL_HEADER_V2_LEN:usize=56;
 pub const MAX_PAYLOAD:usize=16*1024*1024;
@@ -75,6 +75,15 @@ impl RegionCoord{pub fn from_chunk(cx:i32,cz:i32)->Self{Self{rx:cx.div_euclid(32
 fn stem(c:RegionCoord)->String{format!("r.{}.{}",c.rx,c.rz)}
 pub fn region_arw_path(dir:&Path,c:RegionCoord)->PathBuf{dir.join(format!("{}.arw",stem(c)))}
 pub fn region_wal_path(dir:&Path,c:RegionCoord)->PathBuf{dir.join(format!("{}.arw.wal",stem(c)))}
+#[derive(Debug,Clone,Copy,PartialEq,Eq,Serialize,Deserialize)]
+pub struct WalBlockEdit { pub x:u8,pub y:i16,pub z:u8,pub palette_index:u32 }
+#[derive(Debug,Clone,PartialEq,Eq,Serialize,Deserialize)]
+pub struct WalBlockEntityRecord { pub kind:String,pub generation:u64,pub payload_version:u16,pub payload_bytes:Vec<u8> }
+#[derive(Debug,Clone,PartialEq,Eq,Serialize,Deserialize)]
+pub struct WalBlockEntityChange {
+    pub x:u8,pub y:i16,pub z:u8,pub expected_gen:Option<u64>,pub postimage:Option<WalBlockEntityRecord>,
+}
+
 #[derive(Debug,Clone,PartialEq,Eq)]
 pub enum WalOp{
     SetBlock{cx:i32,cz:i32,lx:u8,y:i16,lz:u8,block_state:String},
@@ -88,6 +97,9 @@ pub enum WalOp{
     Checkpoint{compacted_through_seq:u64},
     SetBlockId{cx:i32,cz:i32,lx:u8,y:i16,lz:u8,state_id:u32},
     SetBlockIdBatch{cx:i32,cz:i32,palette:Vec<u32>,edits:Vec<(u8,i16,u8,u16)>},
+    // Schema-bound atomic chunk metadata, block postimages and BE CAS.
+    CommitChunkDelta{cx:i32,cz:i32,save_gen:u64,content_hash:Hash,block_palette:Vec<String>,
+        block_edits:Vec<WalBlockEdit>,be_changes:Vec<WalBlockEntityChange>},
 }
 fn chunk(c:RegionCoord,cx:i32,cz:i32)->Result<()>{if RegionCoord::from_chunk(cx,cz)!=c{return invalid("chunk outside region");}Ok(())}
 fn local(lx:u8,y:i16,lz:u8)->Result<()>{if lx>=16||lz>=16||!(-64..=319).contains(&y){return invalid("block coordinates");}Ok(())}
@@ -95,8 +107,8 @@ fn be_pos(cx:i32,cz:i32,x:i32,y:i32,z:i32)->Result<()>{if x.div_euclid(16)!=cx||
 fn text(s:&str,cap:usize)->Result<()>{limit(s.len(),cap,"string")?;if s.is_empty()||s.chars().any(char::is_control){return invalid("invalid identifier/state text");}Ok(())}
 fn nonempty(b:&[u8])->Result<()>{limit(b.len(),MAX_PAYLOAD,"blob")?;if b.is_empty(){return invalid("empty opaque blob");}Ok(())}
 impl WalOp{
-    fn requires_schema(&self)->bool{matches!(self,Self::SetBlockId{..}|Self::SetBlockIdBatch{..})}
-    pub fn tag(&self)->u8{match self{Self::SetBlock{..}=>1,Self::SetBlockBatch{..}=>2,Self::ReplaceChunkRaw{..}=>3,Self::DeleteChunk{..}=>4,Self::SetBlockEntity{..}=>5,Self::RemoveBlockEntity{..}=>6,Self::UpsertDisplay{..}=>7,Self::RemoveDisplay{..}=>8,Self::Checkpoint{..}=>9,Self::SetBlockId{..}=>10,Self::SetBlockIdBatch{..}=>11}}
+    fn requires_schema(&self)->bool{matches!(self,Self::SetBlockId{..}|Self::SetBlockIdBatch{..}|Self::CommitChunkDelta{..})}
+    pub fn tag(&self)->u8{match self{Self::SetBlock{..}=>1,Self::SetBlockBatch{..}=>2,Self::ReplaceChunkRaw{..}=>3,Self::DeleteChunk{..}=>4,Self::SetBlockEntity{..}=>5,Self::RemoveBlockEntity{..}=>6,Self::UpsertDisplay{..}=>7,Self::RemoveDisplay{..}=>8,Self::Checkpoint{..}=>9,Self::SetBlockId{..}=>10,Self::SetBlockIdBatch{..}=>11,Self::CommitChunkDelta{..}=>12}}
     pub fn validate(&self,c:RegionCoord)->Result<()>{match self{
         Self::SetBlock{cx,cz,lx,y,lz,block_state}=>{chunk(c,*cx,*cz)?;local(*lx,*y,*lz)?;text(block_state,MAX_STATE_BYTES)},
         Self::SetBlockBatch{cx,cz,palette,edits}=>{chunk(c,*cx,*cz)?;limit(palette.len(),MAX_PALETTE,"palette")?;limit(edits.len(),MAX_BATCH,"batch")?;
@@ -108,6 +120,11 @@ impl WalOp{
             if palette.is_empty()||edits.is_empty(){return invalid("empty batch");}
             for &(x,y,z,i) in edits{local(x,y,z)?;if usize::from(i)>=palette.len(){return invalid("palette index");}}Ok(())
         },
+        Self::CommitChunkDelta{cx,cz,save_gen,block_palette,block_edits,be_changes,..}=>{
+            chunk(c,*cx,*cz)?;
+            if *save_gen==0{return invalid("zero chunk save generation");}
+            validate_delta(block_palette,block_edits,be_changes)
+        },
         Self::ReplaceChunkRaw{cx,cz,chunk_blob}=>{chunk(c,*cx,*cz)?;nonempty(chunk_blob)},
         Self::DeleteChunk{cx,cz}=>chunk(c,*cx,*cz),
         Self::SetBlockEntity{cx,cz,x,y,z,id,nbt_bytes}=>{chunk(c,*cx,*cz)?;be_pos(*cx,*cz,*x,*y,*z)?;text(id,256)?;nonempty(nbt_bytes)},
@@ -115,6 +132,49 @@ impl WalOp{
         Self::UpsertDisplay{entity_bytes,..}=>nonempty(entity_bytes),
         Self::RemoveDisplay{..}|Self::Checkpoint{..}=>Ok(()),
     }}
+    /// Exact framed byte charge including the existing 17-byte record header/CRC.
+    pub fn encoded_record_len(&self,region:RegionCoord)->WalResult<u64>{
+        self.validate(region)?;Ok((REC_OVERHEAD+payload(self)?.len()) as u64)
+    }
+    /// Same conservative retained expansion charge used by writer admission.
+    pub fn expanded_cost(&self)->u64{op_cost(self)}
+}
+fn validate_delta(palette:&[String],edits:&[WalBlockEdit],changes:&[WalBlockEntityChange])->Result<()>{
+    limit(palette.len(),MAX_PALETTE,"delta palette")?;limit(edits.len(),MAX_BATCH,"delta edits")?;
+    limit(changes.len(),MAX_BATCH,"delta BE changes")?;
+    let mut names=BTreeSet::new();
+    // cx/cz, save_gen, hash and three u32 counts. All steps stay under
+    // MAX_PAYLOAD, so the subsequent encoding cannot allocate an oversized frame.
+    let mut bytes=60usize;
+    for name in palette{
+        text(name,MAX_STATE_BYTES)?;
+        if !names.insert(name){return invalid("duplicate delta palette state");}
+        bytes=bytes.checked_add(4+name.len()).ok_or(WalError::Limit("delta payload"))?;
+    }
+    let mut seen=BTreeSet::new();
+    for edit in edits{
+        local(edit.x,edit.y,edit.z)?;
+        if edit.palette_index as usize>=palette.len()||!seen.insert((edit.x,edit.y,edit.z)){
+            return invalid("delta duplicate cell or palette index");
+        }
+    }
+    bytes=bytes.checked_add(8*edits.len()).ok_or(WalError::Limit("delta payload"))?;
+    seen.clear();
+    for change in changes{
+        local(change.x,change.y,change.z)?;
+        if !seen.insert((change.x,change.y,change.z))||change.expected_gen==Some(0){
+            return invalid("delta duplicate BE cell or zero expected generation");
+        }
+        let mut size=6+8*usize::from(change.expected_gen.is_some());
+        if let Some(post)=&change.postimage{
+            text(&post.kind,256)?;limit(post.payload_bytes.len(),MAX_PAYLOAD,"durable BE payload")?;
+            if post.generation==0||post.payload_version==0{return invalid("zero durable BE generation/version");}
+            size=size.checked_add(18+post.kind.len()+post.payload_bytes.len()).ok_or(WalError::Limit("delta BE payload"))?;
+        }
+        bytes=bytes.checked_add(size).ok_or(WalError::Limit("delta payload"))?;
+        limit(bytes,MAX_PAYLOAD,"delta payload")?;
+    }
+    limit(bytes,MAX_PAYLOAD,"delta payload")
 }
 fn put(out:&mut Vec<u8>,bytes:&[u8])->Result<()>{if bytes.len()>MAX_PAYLOAD.saturating_sub(out.len()){return Err(WalError::Limit("payload"));}out.extend_from_slice(bytes);Ok(())}
 macro_rules! num{($out:expr,$($v:expr),+)=>{{$(put($out,&($v).to_le_bytes())?;)+}}}
@@ -129,6 +189,21 @@ fn payload(op:&WalOp)->Result<Vec<u8>>{
             num!(o,*cx,*cz,n);for id in palette{num!(o,*id);}
             let n=u32::try_from(edits.len()).map_err(|_|WalError::Limit("batch"))?;
             num!(o,n);for &(x,y,z,i) in edits{num!(o,x,y,z,i);}
+        },
+        WalOp::CommitChunkDelta{cx,cz,save_gen,content_hash,block_palette,block_edits,be_changes}=>{
+            num!(o,*cx,*cz,*save_gen);put(o,content_hash)?;
+            num!(o,block_palette.len() as u32);for state in block_palette{blob(o,state.as_bytes())?;}
+            num!(o,block_edits.len() as u32);
+            for edit in block_edits{num!(o,edit.x,edit.y,edit.z,edit.palette_index);}
+            num!(o,be_changes.len() as u32);
+            for change in be_changes{
+                num!(o,change.x,change.y,change.z);
+                match change.expected_gen{None=>num!(o,0u8),Some(generation)=>num!(o,1u8,generation)}
+                match &change.postimage{
+                    None=>num!(o,0u8),
+                    Some(post)=>{num!(o,1u8,post.generation,post.payload_version);blob(o,post.kind.as_bytes())?;blob(o,&post.payload_bytes)?;}
+                }
+            }
         },
         WalOp::ReplaceChunkRaw{cx,cz,chunk_blob}=>{num!(o,*cx,*cz);blob(o,chunk_blob)?;},
         WalOp::DeleteChunk{cx,cz}=>{num!(o,*cx,*cz);},
@@ -179,6 +254,30 @@ fn parse_payload(tag:u8,b:&[u8],c:RegionCoord)->Result<WalOp>{
             for _ in 0..n{edits.push((r.u8()?,r.i16()?,r.u8()?,r.u16()?));}
             WalOp::SetBlockIdBatch{cx,cz,palette,edits}
         },
+        12=>{
+            let cx=r.i32()?;let cz=r.i32()?;let save_gen=r.u64()?;let content_hash=r.fixed()?;
+            let n=r.count(MAX_PALETTE)?;
+            if n>r.left.len()/5{return corrupt("delta palette length exceeds frame");}
+            let mut block_palette=Vec::with_capacity(n);for _ in 0..n{block_palette.push(r.string(MAX_STATE_BYTES)?);}
+            let n=r.count(MAX_BATCH)?;
+            if n>r.left.len()/8{return corrupt("delta edit length exceeds frame");}
+            let mut block_edits=Vec::with_capacity(n);for _ in 0..n{
+                block_edits.push(WalBlockEdit{x:r.u8()?,y:r.i16()?,z:r.u8()?,palette_index:r.u32()?});
+            }
+            let n=r.count(MAX_BATCH)?;
+            if n>r.left.len()/6{return corrupt("delta BE length exceeds frame");}
+            let mut be_changes=Vec::with_capacity(n);for _ in 0..n{
+                let x=r.u8()?;let y=r.i16()?;let z=r.u8()?;
+                let expected_gen=match r.u8()?{0=>None,1=>Some(r.u64()?),_=>return corrupt("delta expected BE generation option")};
+                let postimage=match r.u8()?{
+                    0=>None,1=>Some(WalBlockEntityRecord{generation:r.u64()?,payload_version:r.u16()?,
+                        kind:r.string(256)?,payload_bytes:r.bytes(MAX_PAYLOAD)?}),
+                    _=>return corrupt("delta BE postimage option"),
+                };
+                be_changes.push(WalBlockEntityChange{x,y,z,expected_gen,postimage});
+            }
+            WalOp::CommitChunkDelta{cx,cz,save_gen,content_hash,block_palette,block_edits,be_changes}
+        },
         _=>return corrupt("unknown WAL tag"),
     };if !r.left.is_empty(){return corrupt("trailing op bytes");}op.validate(c)?;Ok(op)
 }
@@ -227,6 +326,7 @@ fn read_exact_at(f:&mut File,off:u64,n:usize)->Result<Vec<u8>>{f.seek(SeekFrom::
 pub type LocalBlockEdits=BTreeMap<(u8,i16,u8),String>;
 pub type LocalBlockIdEdits=BTreeMap<(u8,i16,u8),u32>;
 pub type BlockEntityEdit=Option<(String,Vec<u8>)>;
+pub type DurableBlockEntityEdits=BTreeMap<(u8,i16,u8),Option<WalBlockEntityRecord>>;
 
 #[derive(Debug,Clone,Default,PartialEq,Eq)]
 pub struct RegionWalOverlay{
@@ -236,6 +336,10 @@ pub struct RegionWalOverlay{
     pub block_id_edits:BTreeMap<(i32,i32),LocalBlockIdEdits>,
     pub replaced_chunks:BTreeMap<(i32,i32),Vec<u8>>,pub deleted_chunks:BTreeSet<(i32,i32)>,
     pub block_entity_edits:BTreeMap<(i32,i32,i32),BlockEntityEdit>,
+    /// Latest tag-12 metadata and explicit BE postimages/tombstones. High
+    /// water is WAL-only until combined with the immutable base metadata.
+    pub chunk_durability:BTreeMap<(i32,i32),ChunkDurabilityMeta>,
+    pub durable_block_entity_edits:BTreeMap<(i32,i32),DurableBlockEntityEdits>,
     pub display_edits:BTreeMap<[u8;16],Option<Vec<u8>>>,
     /// Counts ordered post-checkpoint operations, not distinct positions.
     pub pending_edit_count:usize,pub last_seq:u64,pub compacted_through_seq:u64,
@@ -261,6 +365,21 @@ fn op_cost(op:&WalOp)->u64{
         }
         WalOp::SetBlockId{..}=>256,
         WalOp::SetBlockIdBatch{palette,edits,..}=>256u64.saturating_add(4*add(palette.len())).saturating_add(164*add(edits.len())),
+        WalOp::CommitChunkDelta{block_palette,block_edits,be_changes,..}=>{
+            let mut n=384u64;
+            for state in block_palette{n=n.saturating_add(64+add(state.len()));}
+            for edit in block_edits{
+                let size=block_palette.get(edit.palette_index as usize).map_or(u64::MAX,|s|add(s.len()));
+                n=n.saturating_add(192).saturating_add(size);
+            }
+            for change in be_changes{
+                n=n.saturating_add(256);
+                if let Some(post)=&change.postimage{
+                    n=n.saturating_add(2*(add(post.kind.len())+add(post.payload_bytes.len())));
+                }
+            }
+            n
+        },
         WalOp::ReplaceChunkRaw{chunk_blob,..}=>256+2*add(chunk_blob.len()),
         WalOp::SetBlockEntity{id,nbt_bytes,..}=>256+2*(add(id.len())+add(nbt_bytes.len())),
         WalOp::UpsertDisplay{entity_bytes,..}=>256+2*add(entity_bytes.len()),_=>256,
@@ -270,14 +389,19 @@ impl RegionWalOverlay{
     pub fn expanded_cost(&self)->u64{self.expanded_cost}
     fn at(through:u64,schema:Option<WalSchemaBinding>)->Self{Self{last_seq:through,compacted_through_seq:through,schema,..Default::default()}}
     fn precheck(&self,op:&WalOp)->Result<()>{
-        let edited=match op{WalOp::SetBlock{cx,cz,..}|WalOp::SetBlockBatch{cx,cz,..}|WalOp::SetBlockId{cx,cz,..}|WalOp::SetBlockIdBatch{cx,cz,..}|WalOp::SetBlockEntity{cx,cz,..}|WalOp::RemoveBlockEntity{cx,cz,..}=>Some((*cx,*cz)),_=>None};
+        let edited=match op{WalOp::SetBlock{cx,cz,..}|WalOp::SetBlockBatch{cx,cz,..}|WalOp::SetBlockId{cx,cz,..}|WalOp::SetBlockIdBatch{cx,cz,..}|WalOp::CommitChunkDelta{cx,cz,..}|WalOp::SetBlockEntity{cx,cz,..}|WalOp::RemoveBlockEntity{cx,cz,..}=>Some((*cx,*cz)),_=>None};
         if edited.is_some_and(|k|self.deleted_chunks.contains(&k)){return invalid("edit deleted chunk without replacement");}
         if matches!(op,WalOp::Checkpoint{..}){return invalid("checkpoint reserved for compactor");}
+        if let WalOp::CommitChunkDelta{cx,cz,save_gen,..}=op
+            && self.chunk_durability.get(&(*cx,*cz)).is_some_and(|meta|meta.save_gen>=*save_gen){
+            return invalid("nonincreasing chunk save generation");
+        }
         if self.expanded_cost.saturating_add(op_cost(op))>MAX_OVERLAY_EXPANDED{return Err(WalError::Limit("overlay expansion; compact/backpressure"));}Ok(())
     }
     fn clear_chunk_views(&mut self,cx:i32,cz:i32){
         self.block_edits.remove(&(cx,cz));self.block_id_edits.remove(&(cx,cz));
         self.block_entity_edits.retain(|&(x,_,z),_|x.div_euclid(16)!=cx||z.div_euclid(16)!=cz);
+        self.chunk_durability.remove(&(cx,cz));self.durable_block_entity_edits.remove(&(cx,cz));
     }
     fn apply_block_text(&mut self,chunk:(i32,i32),pos:(u8,i16,u8),state:&str){
         if let Some(ids)=self.block_id_edits.get_mut(&chunk){ids.remove(&pos);}
@@ -295,6 +419,22 @@ impl RegionWalOverlay{
         WalOp::SetBlockId{cx,cz,lx,y,lz,state_id}=>self.apply_block_id((*cx,*cz),(*lx,*y,*lz),*state_id),
         WalOp::SetBlockIdBatch{cx,cz,palette,edits}=>{
             for &(x,y,z,i) in edits{self.apply_block_id((*cx,*cz),(x,y,z),palette[usize::from(i)]);}
+        },
+        WalOp::CommitChunkDelta{cx,cz,save_gen,content_hash,block_palette,block_edits,be_changes}=>{
+            let coord=(*cx,*cz);
+            for edit in block_edits{
+                self.apply_block_text(coord,(edit.x,edit.y,edit.z),&block_palette[edit.palette_index as usize]);
+            }
+            let mut high=self.chunk_durability.get(&coord).map_or(0,|meta|meta.be_gen_high_water);
+            for change in be_changes{
+                high=high.max(change.expected_gen.unwrap_or(0));
+                if let Some(post)=&change.postimage{high=high.max(post.generation);}
+                self.durable_block_entity_edits.entry(coord).or_default()
+                    .insert((change.x,change.y,change.z),change.postimage.clone());
+            }
+            self.chunk_durability.insert(coord,ChunkDurabilityMeta{
+                save_gen:*save_gen,last_input_sha256:*content_hash,be_gen_high_water:high,
+            });
         },
         WalOp::ReplaceChunkRaw{cx,cz,chunk_blob}=>{self.clear_chunk_views(*cx,*cz);self.deleted_chunks.remove(&(*cx,*cz));self.replaced_chunks.insert((*cx,*cz),chunk_blob.clone());},
         WalOp::DeleteChunk{cx,cz}=>{self.clear_chunk_views(*cx,*cz);self.replaced_chunks.remove(&(*cx,*cz));self.deleted_chunks.insert((*cx,*cz));},
@@ -467,6 +607,7 @@ impl ArchiveWalValidator{
                     set_archive_block(c,lx,y,lz,palette.get(usize::from(i)).ok_or(WalError::Invalid("batch palette"))?)?;
                 }
             },
+            WalOp::CommitChunkDelta{..}=>return invalid("durable chunk delta requires ARWWLD02 semantic owner"),
             WalOp::Checkpoint{..}=>return invalid("checkpoint is not an archive mutation"),
         }
         // No stale light/wire cache may survive any mutation; a native baker
@@ -820,7 +961,7 @@ fn uncommitted_tail(f:&mut File,c:RegionCoord,start:u64,len:u64,next:u64,schema:
     if len>MAX_PAYLOAD as u64+REC_OVERHEAD as u64{return corrupt("multiple/unbounded uncommitted records");}
     if len<REC_HEAD as u64{return Ok(true);}
     let h=read_exact_at(f,start,REC_HEAD)?;let mut r=Reader{left:&h};let seq=r.u64()?;let tag=r.u8()?;let n=r.count(MAX_PAYLOAD)?;
-    if seq!=next||!((1..=8).contains(&tag)||schema.is_some()&&matches!(tag,10|11)){return corrupt("uncommitted record identity");}
+    if seq!=next||!((1..=8).contains(&tag)||schema.is_some()&&matches!(tag,10..=12)){return corrupt("uncommitted record identity");}
     let total=(REC_OVERHEAD+n) as u64;if len>total{return corrupt("corruption before physical end");}
     if len<total{return Ok(true);}
     let b=read_exact_at(f,start,total as usize)?;let expected=u32::from_le_bytes(b[b.len()-4..].try_into().map_err(|_|WalError::Corrupt("tail CRC bytes"))?);

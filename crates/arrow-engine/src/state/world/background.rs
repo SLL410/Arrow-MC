@@ -3,6 +3,7 @@
 use std::{collections::{BTreeMap, BTreeSet}, ops::Index};
 use std::sync::{Arc, Weak};
 use arrow_game::types::{ChunkPos, ChunkRev};
+use arrow_world::{light::ChunkLightData, types::LIGHT_SECTION_COUNT};
 
 use super::{Chunk, ChunkSection, ChunkSnapshot, LightResult, LightRevisionStamp, WorldError, WorldState, chunk::LIGHT_BYTES};
 use super::metrics::{SectionUse, section_address, section_payload};
@@ -110,6 +111,18 @@ impl LightSection {
             Ok(Self::Uniform(nibble))
         } else {
             Ok(Self::Nibbles(Box::new(*bytes)))
+        }
+    }
+
+    /// Consume the actual baked allocation instead of copying a dense
+    /// nonuniform layer. An absent (validated empty-mask) layer is zero.
+    fn from_baked(bytes: Option<Box<[u8; LIGHT_BYTES]>>) -> Self {
+        let Some(bytes) = bytes else { return Self::Uniform(0); };
+        let nibble = bytes[0] & 0xf;
+        if bytes.iter().all(|&byte| byte == UNIFORM_LIGHT_BYTES[usize::from(nibble)]) {
+            Self::Uniform(nibble)
+        } else {
+            Self::Nibbles(bytes)
         }
     }
 
@@ -375,6 +388,47 @@ impl WorldState {
         job: BackgroundJob,
         result: LightResult,
     ) -> Result<BackgroundCompletion, Box<BackgroundJob>> {
+        self.finish_lighting_with(job, || {
+            if !result.is_valid() { return None; }
+            let compact = |sections: Vec<Vec<u8>>| sections.into_iter()
+                .map(|section| LightSection::from_bytes(&section)).collect::<Result<Vec<_>, _>>();
+            Some((compact(result.sky_light).ok()?, compact(result.block_light).ok()?))
+        })
+    }
+
+    /// Consume the exact owned bake through the same ticket and revision
+    /// fence as the compatibility LightResult API; no empty-layer vectors.
+    pub fn finish_baked_lighting(
+        &mut self,
+        job: BackgroundJob,
+        result: ChunkLightData,
+    ) -> Result<BackgroundCompletion, Box<BackgroundJob>> {
+        self.finish_lighting_with(job, || {
+            let all = (1u64 << LIGHT_SECTION_COUNT) - 1;
+            for (set, empty, sections) in [
+                (result.sky_y_mask, result.empty_sky_y_mask, &result.sky_sections),
+                (result.block_y_mask, result.empty_block_y_mask, &result.block_sections),
+            ] {
+                if (set | empty) != all || set & empty != 0
+                    || sections.iter().enumerate().any(|(index, section)|
+                        section.is_some() != (set & (1 << index) != 0))
+                {
+                    return None;
+                }
+            }
+            let compact = |sections: [Option<Box<[u8; LIGHT_BYTES]>>; LIGHT_SECTION_COUNT]| {
+                sections.into_iter().skip(1).take(super::chunk::SECTION_COUNT)
+                    .map(LightSection::from_baked).collect::<Vec<_>>()
+            };
+            Some((compact(result.sky_sections), compact(result.block_sections)))
+        })
+    }
+
+    fn finish_lighting_with(
+        &mut self,
+        job: BackgroundJob,
+        compact: impl FnOnce() -> Option<(Vec<LightSection>, Vec<LightSection>)>,
+    ) -> Result<BackgroundCompletion, Box<BackgroundJob>> {
         let ticket = job.ticket();
         let active = self.take_job(job)?;
         let Some(stamp) = ticket.light_stamp() else {
@@ -384,12 +438,7 @@ impl WorldState {
             self.metrics.revision_mismatch_discards += 1;
             return Ok(BackgroundCompletion::LightDiscarded { refresh_required: true });
         }
-        if !result.is_valid() {
-            return Ok(BackgroundCompletion::InvalidLightData);
-        }
-        let compact = |sections: Vec<Vec<u8>>| sections.into_iter()
-            .map(|section| LightSection::from_bytes(&section)).collect::<Result<Vec<_>, _>>();
-        let (Ok(sky_light), Ok(block_light)) = (compact(result.sky_light), compact(result.block_light)) else {
+        let Some((sky_light, block_light)) = compact() else {
             return Ok(BackgroundCompletion::InvalidLightData);
         };
         let chunk = self.chunks.get_mut(&ticket.chunk).expect("current nine-chunk stamp");

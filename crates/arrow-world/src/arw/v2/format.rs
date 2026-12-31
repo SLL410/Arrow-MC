@@ -7,7 +7,7 @@
 //! for each bucket in x-fast directory order.
 
 use std::{collections::BTreeSet, mem::size_of};
-use super::{ArwContainerError as E, ArwV2Result as Result, BlockEntityKindTable, GlobalPalettes, RegionCoord};
+use super::{ArwContainerError as E, ArwV2Result as Result, BlockEntityKindTable, ChunkDurabilityMeta, DurableBePayload, GlobalPalettes, RegionCoord};
 use crate::arw::{
     container::{CodecId, MAX_ARCHIVE_BYTES, MAX_DECODED_BYTES, MAX_STREAM_BYTES, MAX_TOTAL_RAW_BYTES},
     crc::crc32,
@@ -28,6 +28,11 @@ pub(super) const MAX_ENTITIES: usize = 1_048_576;
 pub(super) const MAX_SECTIONS: usize = 512;
 pub(super) const TERRAIN_PRESENT: u32 = 1;
 pub(super) const WIRE_PRESENT: u32 = 2;
+// Optional trailing TERRAIN extension, covered by the existing raw extent
+// CRC + length. No changes to the fixed header, directories or legacy
+// terrain bytes. Unknown/truncated/trailing extension data fails closed.
+pub(super) const DURABILITY_MAGIC: &[u8;8] = b"ARWCD001";
+pub(super) const MAX_DURABLE_BE_PER_CHUNK: usize = 16*16*384;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -309,6 +314,7 @@ impl<'a> Reader<'a> {
     pub(super) fn blob(&mut self, limit: usize) -> Result<&'a [u8]> {
         let n = self.count(limit, 1)?; self.take(n)
     }
+    pub(super) fn is_empty(&self) -> bool { self.bytes.is_empty() }
     pub(super) fn finish(self) -> Result<()> {
         if self.bytes.is_empty() { Ok(()) } else { Err(E::Invalid("trailing v2 bytes")) }
     }
@@ -333,6 +339,23 @@ impl Writer {
         if bytes.len() > limit { return Err(E::Limit("v2 blob")); }
         self.count(bytes.len())?; self.put(bytes)
     }
+}
+pub(super) fn validate_durability_meta(meta: &ChunkDurabilityMeta) -> Result<()> {
+    if meta.save_gen==0 && meta.last_input_sha256!=[0;32] {
+        return Err(E::Invalid("gen-zero durability digest"));
+    }
+    Ok(())
+}
+pub(super) fn validate_durable_be(be: &DurableBePayload, meta: &ChunkDurabilityMeta,
+    min: i16, count: u16) -> Result<()> {
+    if be.x>=16 || be.z>=16 || !(-64..=319).contains(&be.y)
+        || be.kind.is_empty() || be.kind.len()>256 || be.kind.chars().any(char::is_control)
+        || be.generation==0 || be.generation>meta.be_gen_high_water || be.payload_version==0 {
+        return Err(E::Invalid("v2 durable BE envelope"));
+    }
+    check_y(min,count,be.y)?;
+    if be.payload_bytes.len()>MAX_BLOB { return Err(E::Limit("v2 durable BE bytes")); }
+    Ok(())
 }
 fn valid_name(name: &str) -> bool { !name.is_empty() && name.len() <= MAX_NAME_BYTES }
 fn write_names(w: &mut Writer, names: &[String], limit: usize) -> Result<()> {

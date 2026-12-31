@@ -3,18 +3,18 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use arrow_game::types::{ConnGen, GameMode, PlayerId, Vec3d};
-use arrow_protocol::{Angle, ClientboundPacket, EncodedPacket, PacketFramer, ProtocolError, ProtocolState};
+use arrow_protocol::{Angle, ClientboundPacket, PacketFramer, ProtocolError, ProtocolState, TaggedPacket};
 use arrow_protocol::packets::display::{AddEntity, RemoveEntities};
 use glam::DVec3;
 use uuid::Uuid;
 
 use crate::config::EngineConfig;
-use crate::net::{ConnId, DisconnectReason, InboxMetrics};
+use crate::net::{ConnId, DisconnectReason, InboxMetrics, OutboundError};
 use crate::official::OfficialData;
-use crate::publish::{OutboundFrame, Recipient, RecipientRead};
+use crate::publish::{DeliveryStop, OutboundFrame, PendingDelivery, PublishReport, Recipient, RecipientRead};
 
 use super::super::EngineState;
-use super::super::delivery::{WireError, critical, game_mode_id, wire_pos};
+use super::super::delivery::{DeliveryObservations, WireError, game_mode_id, wire_pos};
 use super::super::ingress::{ConnectionEntry, ConnectionLifecycle, LifecyclePhase};
 
 impl ConnectionLifecycle {
@@ -34,6 +34,49 @@ impl ConnectionLifecycle {
                 None
             }
         }
+    }
+}
+
+impl ConnectionLifecycle {
+    /// Only immediate accepted frames keep metadata. An earlier retained
+    /// suffix, stale recipient or unavailable endpoint uses the established
+    /// raw publication owner; a newly blocked suffix returns to that same
+    /// owner without changing its byte charges or FIFO order.
+    fn publish_critical_tagged_frames(
+        &mut self, recipient: Recipient, frames: Vec<TaggedPacket>,
+        metrics: &mut InboxMetrics, capacity: usize,
+    ) -> DeliveryObservations {
+        let direct = self.active_by_player.get(&recipient.player).copied().filter(|conn| {
+            recipient.protocol_state == ProtocolState::Play
+                && self.entries.get(conn).is_some_and(|entry| {
+                    matches!(&entry.phase, LifecyclePhase::Ready(session)
+                        if session.player == recipient.player && session.generation == recipient.conn_gen)
+                        && entry.compression == recipient.compression_threshold
+                })
+                && self.pending_frames.get(conn).is_none_or(|pending| pending.is_empty())
+                && self.endpoints.get(conn).is_some_and(|io| io.compression_threshold() == recipient.compression_threshold)
+        });
+        let Some(io) = direct.and_then(|conn| self.endpoints.get_mut(&conn)) else {
+            return self.publish_critical_frames(recipient,
+                frames.into_iter().map(|frame| OutboundFrame::Critical(frame.into_packet())).collect(),
+                metrics, capacity);
+        };
+        let mut report = PublishReport::default();
+        let mut stop = None;
+        for frame in &frames {
+            match io.try_send_critical_tagged(frame.clone(), metrics) {
+                Ok(()) => report.queued_frames += 1,
+                Err(OutboundError::CriticalFull(_)) => { stop = Some(DeliveryStop::Backpressure); break; }
+                Err(OutboundError::Closed) => { stop = Some(DeliveryStop::Closed); break; }
+                Err(_) => { stop = Some(DeliveryStop::InvalidProgress); break; }
+            }
+        }
+        if let Some(reason) = stop {
+            report.pending.push(PendingDelivery { recipient, reason,
+                frames: frames.into_iter().skip(report.queued_frames)
+                    .map(|frame| OutboundFrame::Critical(frame.into_packet())).collect() });
+        }
+        self.retain_publication(report, capacity)
     }
 }
 
@@ -109,15 +152,22 @@ fn cluster_in_radius(viewers: &[(Recipient, Vec3d)]) -> bool {
     max.distance_sq(min) <= radius * radius
 }
 
+fn critical_tagged<P: ClientboundPacket>(
+    framer: &PacketFramer, frames: &mut Vec<TaggedPacket>, packet: &P,
+) -> Result<(), ProtocolError> {
+    frames.push(framer.encode_tagged(packet)?);
+    Ok(())
+}
+
 /// Normal publication is one packet. Only a real protocol size failure may
 /// split a batch, retaining contiguous sorted halves and typed validation.
 fn critical_batch<T, P: ClientboundPacket>(
-    framer: &PacketFramer, frames: &mut Vec<OutboundFrame>, values: Vec<T>,
+    framer: &PacketFramer, frames: &mut Vec<TaggedPacket>, values: Vec<T>,
     pack: impl Fn(Vec<T>) -> P + Copy, unpack: impl Fn(P) -> Vec<T> + Copy,
 ) -> Result<(), ProtocolError> {
     let count = values.len();
     let packet = pack(values);
-    match critical(framer, frames, &packet) {
+    match critical_tagged(framer, frames, &packet) {
         Err(ProtocolError::LengthExceedsLimit { .. } | ProtocolError::FrameTooLarge { .. }) if count > 1 => {
             let mut first = unpack(packet);
             let second = first.split_off(count / 2);
@@ -193,8 +243,8 @@ impl PlayerVisibility {
             self.previous_complete().map(|previous| VisibilityDelta::between(&previous, wanted, None)));
         self.seen.retain(|&(id, conn_gen), _| connections.read_directory().recipient(id).is_some_and(|r| r.conn_gen == conn_gen));
         self.pending_retry.retain(|&(id, conn_gen)| connections.read_directory().recipient(id).is_some_and(|r| r.conn_gen == conn_gen));
-        let mut add_cache = BTreeMap::<(PlayerId, Option<usize>), EncodedPacket>::new();
-        let mut info_cache = BTreeMap::<(Option<usize>, Vec<PlayerId>), Vec<OutboundFrame>>::new();
+        let mut add_cache = BTreeMap::<(PlayerId, Option<usize>), TaggedPacket>::new();
+        let mut info_cache = BTreeMap::<(Option<usize>, Vec<PlayerId>), Vec<TaggedPacket>>::new();
         for &(recipient, position) in &self.viewers {
             if connections.read_directory().recipient(recipient.player) != Some(recipient) {
                 prune_dense_target(&mut all_live, &mut shared_delta, recipient, connections);
@@ -234,7 +284,7 @@ impl PlayerVisibility {
                 self.pending_retry.remove(&key);
                 continue;
             }
-            let built = (|| -> Result<Vec<crate::publish::OutboundFrame>, WireError> {
+            let built = (|| -> Result<Vec<TaggedPacket>, WireError> {
                 let mut framer = PacketFramer::new();
                 framer.set_compression_threshold(recipient.compression_threshold);
                 let mut frames = Vec::new();
@@ -280,7 +330,7 @@ impl PlayerVisibility {
                         std::collections::btree_map::Entry::Occupied(cached) => cached.into_mut(),
                         std::collections::btree_map::Entry::Vacant(vacant) => {
                             let rot = player.rotation();
-                            vacant.insert(framer.encode_to_encoded(&AddEntity {
+                            vacant.insert(framer.encode_tagged(&AddEntity {
                                 entity_id: i32::try_from(player.entity_id().0)
                                     .map_err(|_| WireError::Unavailable("player wire ID"))?,
                                 entity_uuid: player.uuid(), entity_type, position: wire_pos(player.position()),
@@ -289,7 +339,7 @@ impl PlayerVisibility {
                             })?)
                         }
                     };
-                    additions.push(OutboundFrame::Critical(encoded.clone()));
+                    additions.push(encoded.clone());
                 }
                 if let Some(cached) = cached_info {
                     frames.extend(cached.iter().cloned());
@@ -318,7 +368,7 @@ impl PlayerVisibility {
                 Err(error) => return Err(error), // missing authoritative owner / wire ID
             };
             if !frames.is_empty() {
-                let observed = connections.publish_critical_frames(recipient, frames, metrics, config.network.critical_cap);
+                let observed = connections.publish_critical_tagged_frames(recipient, frames, metrics, config.network.critical_cap);
                 if observed.indeterminate_frames != 0 || observed.closed_connections != 0 || observed.stale_frames != 0 {
                     prune_dense_target(&mut all_live, &mut shared_delta, recipient, connections);
                     self.pending_retry.insert(key);
@@ -403,18 +453,18 @@ impl PlayerStateWire {
                 continue;
             }
             let actual = player.effects().iter().map(|effect| (effect.effect, *effect)).collect::<BTreeMap<_,_>>();
-            let built = (|| -> Result<Vec<crate::publish::OutboundFrame>, WireError> {
+            let built = (|| -> Result<Vec<TaggedPacket>, WireError> {
                 let mut framer = PacketFramer::new();
                 framer.set_compression_threshold(recipient.compression_threshold);
                 let mut frames = Vec::new();
                 if current.mode != player.mode() {
-                    critical(&framer, &mut frames, &GameEvent {
+                    critical_tagged(&framer, &mut frames, &GameEvent {
                         event: GameEventKind::ChangeGameMode, value: f32::from(game_mode_id(player.mode())),
                     })?;
                 }
                 let entity_id = i32::try_from(player.entity_id().0).map_err(|_| WireError::Unavailable("effect wire entity ID"))?;
                 for effect in current.effects.keys().filter(|effect| !actual.contains_key(effect)) {
-                    critical(&framer, &mut frames, &RemoveMobEffectS2C {
+                    critical_tagged(&framer, &mut frames, &RemoveMobEffectS2C {
                         entity_id, effect_id: i32::from(effect.0),
                     })?;
                 }
@@ -431,7 +481,7 @@ impl PlayerStateWire {
                     // N2 /effect supports target, duration, amplifier only.
                     // The default command effect is visible/nonambient with icon;
                     // custom flags/blending are outside the frozen state scope.
-                    critical(&framer, &mut frames, &UpdateMobEffectS2C {
+                    critical_tagged(&framer, &mut frames, &UpdateMobEffectS2C {
                         entity_id, effect_id: i32::from(id.0),
                         effect_amplifier: i32::from(effect.amplifier),
                         effect_duration_ticks: i32::try_from(effect.remaining_ticks)
@@ -443,7 +493,7 @@ impl PlayerStateWire {
             })();
             let Some(frames) = connections.isolate_publication(recipient, built) else { continue; };
             if !frames.is_empty() {
-                let observed = connections.publish_critical_frames(recipient, frames, metrics, config.network.critical_cap);
+                let observed = connections.publish_critical_tagged_frames(recipient, frames, metrics, config.network.critical_cap);
                 if observed.indeterminate_frames != 0 || observed.closed_connections != 0 || observed.stale_frames != 0 { continue; }
             }
             current.mode = player.mode();

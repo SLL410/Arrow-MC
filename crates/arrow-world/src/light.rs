@@ -9,7 +9,7 @@
 //! 2. **Phase 2 (Cross-chunk border BFS)**:
 //!    - Propagates boundary light smoothly across chunk edges for both SkyLight and BlockLight.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 
 use rayon::prelude::*;
 
@@ -245,9 +245,31 @@ fn set_section_nibble(
     write_nibble(data, section_block_index(x & 0xF, ly, z & 0xF), val);
 }
 
+/// Internal immutable terrain read for the common lighting algorithm. Both
+/// the legacy decoded chunk and validated borrowed CoW sections use it.
+pub(crate) trait LightingChunkRead: Sync {
+    fn section_is_all_air(&self, section: usize) -> bool;
+    fn section_block(&self, section: usize, index: usize) -> u32;
+}
+
+impl LightingChunkRead for DecodedChunk {
+    fn section_is_all_air(&self, section: usize) -> bool {
+        self.sections[section].is_all_air()
+    }
+
+    fn section_block(&self, section: usize, index: usize) -> u32 {
+        self.sections[section].get_block_by_index(index)
+    }
+}
+
 #[inline]
-fn block_state_at(chunk: &DecodedChunk, x: usize, y: i32, z: usize) -> u32 {
-    if !(MIN_Y..=MAX_Y).contains(&y) { 0 } else { chunk.get_block(x,y,z) }
+fn block_state_at(chunk: &impl LightingChunkRead, x: usize, y: i32, z: usize) -> u32 {
+    if !(MIN_Y..=MAX_Y).contains(&y) {
+        0
+    } else {
+        let section = ((y - MIN_Y) / 16) as usize;
+        chunk.section_block(section, section_block_index(x & 15, (y & 15) as usize, z & 15))
+    }
 }
 
 /// LightEngine.isEmptyShape is !canOcclude || !useShapeForLightOcclusion.
@@ -313,8 +335,47 @@ pub fn bake_world_lighting(
     if chunks.is_empty() {
         return HashMap::new();
     }
+    let working = bake_working_lighting(chunks);
+    // Finalize masks and prune any all-zero arrays (in parallel).
+    let entries: Vec<((i32, i32), WorkingChunkLight)> = working.into_iter().collect();
+    entries
+        .into_par_iter()
+        .map(|(coord, w)| (coord, w.finalize()))
+        .collect()
+}
 
-    let chunk_list: Vec<(&(i32, i32), &DecodedChunk)> = chunks.iter().collect();
+/// Validate/read views are prepared by the wire boundary. All loaded
+/// neighbors participate in both propagation phases; only the target's
+/// final mask and owned byte arrays are exported.
+pub(crate) fn bake_target_lighting<C: LightingChunkRead>(
+    chunks: &BTreeMap<(i32, i32), C>, target: (i32, i32),
+) -> Option<ChunkLightData> {
+    bake_working_lighting(chunks).remove(&target).map(WorkingChunkLight::finalize)
+}
+
+// Preserve the existing legacy world-only working map. The borrowed
+// input stays in its ordered map; no secondary terrain map is built.
+type LightingMap<T> = HashMap<(i32, i32), T>;
+
+trait LightingChunkLookup<C> {
+    fn entries<'a>(&'a self) -> impl Iterator<Item = (&'a (i32, i32), &'a C)> where C: 'a;
+    fn chunk(&self, coord: &(i32, i32)) -> Option<&C>;
+}
+
+impl<C> LightingChunkLookup<C> for LightingMap<C> {
+    fn entries<'a>(&'a self) -> impl Iterator<Item = (&'a (i32, i32), &'a C)> where C: 'a { self.iter() }
+    fn chunk(&self, coord: &(i32, i32)) -> Option<&C> { self.get(coord) }
+}
+
+impl<C> LightingChunkLookup<C> for BTreeMap<(i32, i32), C> {
+    fn entries<'a>(&'a self) -> impl Iterator<Item = (&'a (i32, i32), &'a C)> where C: 'a { self.iter() }
+    fn chunk(&self, coord: &(i32, i32)) -> Option<&C> { self.get(coord) }
+}
+
+fn bake_working_lighting<C: LightingChunkRead>(
+    chunks: &(impl LightingChunkLookup<C> + Sync),
+) -> LightingMap<WorkingChunkLight> {
+    let chunk_list = chunks.entries().collect::<Vec<_>>();
 
     // Phase 1: Parallel per-chunk skylight columns, blocklight emission seeds,
     // and intra-chunk BFS propagation.
@@ -336,17 +397,12 @@ pub fn bake_world_lighting(
     propagate_cross_chunk_borders(chunks, &mut working, true);
     propagate_cross_chunk_borders(chunks, &mut working, false);
 
-    // Finalize masks and prune any all-zero arrays (in parallel).
-    let entries: Vec<((i32, i32), WorkingChunkLight)> = working.into_iter().collect();
-    entries
-        .into_par_iter()
-        .map(|(coord, w)| (coord, w.finalize()))
-        .collect()
+    working
 }
 
 /// Phase 1 worker: initializes direct sky beams, seeds block emitters, and resolves
 /// all intra-chunk light propagation.
-fn bake_chunk_local(chunk: &DecodedChunk) -> WorkingChunkLight {
+fn bake_chunk_local(chunk: &impl LightingChunkRead) -> WorkingChunkLight {
     let mut light = WorkingChunkLight::new();
 
     // Section 25 (section_y = 20, above world top y=320..335) is full sky light 15.
@@ -355,7 +411,7 @@ fn bake_chunk_local(chunk: &DecodedChunk) -> WorkingChunkLight {
     // Find highest non-air section so completely open upper sky sections can be filled fast.
     let mut top_non_air_sec: Option<usize> = None;
     for sec_idx in (0..SECTION_COUNT).rev() {
-        if !chunk.sections[sec_idx].is_all_air() {
+        if !chunk.section_is_all_air(sec_idx) {
             top_non_air_sec = Some(sec_idx);
             break;
         }
@@ -471,8 +527,8 @@ fn bake_chunk_local(chunk: &DecodedChunk) -> WorkingChunkLight {
     }
 
     // Seed block light emitters across all non-air sections.
-    for (sec_idx, sec) in chunk.sections.iter().enumerate() {
-        if sec.is_all_air() {
+    for sec_idx in 0..SECTION_COUNT {
+        if chunk.section_is_all_air(sec_idx) {
             continue;
         }
         let base_y = MIN_Y + (sec_idx as i32) * 16;
@@ -480,7 +536,7 @@ fn bake_chunk_local(chunk: &DecodedChunk) -> WorkingChunkLight {
             let wy = base_y + ly as i32;
             for lz in 0..16usize {
                 for lx in 0..16usize {
-                    let state_id = sec.get_block_by_index(section_block_index(lx, ly, lz));
+                    let state_id = chunk.section_block(sec_idx, section_block_index(lx, ly, lz));
                     if state_id == 0 {
                         continue;
                     }
@@ -514,7 +570,7 @@ const NEIGHBORS_6: [(i32, i32, i32); 6] = [
 ];
 
 fn run_local_bfs(
-    chunk: &DecodedChunk,
+    chunk: &impl LightingChunkRead,
     light: &mut WorkingChunkLight,
     queue: &mut VecDeque<(u8, i16, u8, u8)>,
     is_sky: bool,
@@ -573,19 +629,19 @@ fn run_local_bfs(
 
 /// Phase 2: collects all border cells whose light can improve an adjacent loaded chunk,
 /// then runs a global BFS over only the cross-chunk spillover frontier.
-fn propagate_cross_chunk_borders(
-    chunks: &HashMap<(i32, i32), DecodedChunk>,
+fn propagate_cross_chunk_borders<C: LightingChunkRead>(
+    chunks: &(impl LightingChunkLookup<C> + Sync),
     working: &mut HashMap<(i32, i32), WorkingChunkLight>,
     is_sky: bool,
 ) {
     // Phase 2a: Parallel read-only scan of all chunk borders with hoisted HashMap lookups
     // and O(1) open-sky (`0xFF`) skip — eliminates ~120M+ redundant SipHash lookups.
-    let coords: Vec<(i32, i32)> = chunks.keys().copied().collect();
+    let coords: Vec<(i32, i32)> = chunks.entries().map(|(&coord, _)| coord).collect();
     let seeds: Vec<(i64, i32, i64, u8)> = coords
         .par_iter()
         .flat_map_iter(|&(cx, cz)| {
             let mut local_seeds: Vec<(i64, i32, i64, u8)> = Vec::new();
-            let (Some(src),Some(src_chunk))=(working.get(&(cx,cz)),chunks.get(&(cx,cz))) else {
+            let (Some(src),Some(src_chunk))=(working.get(&(cx,cz)),chunks.chunk(&(cx,cz))) else {
                 return local_seeds;
             };
             let border_specs = [
@@ -597,7 +653,7 @@ fn propagate_cross_chunk_borders(
             for (ncx,ncz,edge,is_x_edge,face) in border_specs {
                 let (Some(ncx),Some(ncz))=(ncx,ncz) else {continue;};
                 let (Some(neighbor_chunk), Some(dst)) =
-                    (chunks.get(&(ncx, ncz)), working.get(&(ncx, ncz)))
+                    (chunks.chunk(&(ncx, ncz)), working.get(&(ncx, ncz)))
                 else {
                     continue;
                 };
@@ -718,7 +774,7 @@ fn propagate_cross_chunk_borders(
             continue;
         }
 
-        let Some(src_chunk)=chunks.get(&(cx,cz)) else {continue;};
+        let Some(src_chunk)=chunks.chunk(&(cx,cz)) else {continue;};
         let from=block_state_at(src_chunk,lx,wy,lz);
         for (face,&(dx,dy,dz)) in NEIGHBORS_6.iter().enumerate() {
             let nwx = wx + i64::from(dx);
@@ -728,7 +784,7 @@ fn propagate_cross_chunk_borders(
                 continue;
             }
             let (Ok(ncx),Ok(ncz))=(i32::try_from(nwx>>4),i32::try_from(nwz>>4)) else {continue;};
-            let Some(n_chunk) = chunks.get(&(ncx, ncz)) else {
+            let Some(n_chunk) = chunks.chunk(&(ncx, ncz)) else {
                 continue;
             };
             let nlx = (nwx & 0xF) as usize;

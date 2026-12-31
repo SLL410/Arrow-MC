@@ -63,6 +63,7 @@ pub struct WorldState {
     resident_accounts: BTreeMap<ChunkPos, ResidentChunkAccount>,
     resident_local_bytes: usize,
     pub(super) revision: WorldRev,
+    be_gen_high_water: u64,
     pub(super) jobs: BTreeMap<(ChunkPos, BackgroundKind), InFlight>,
     // Each dispatch watches only its actual loaded snapshot subset.
     pub(super) jobs_watching_chunk: BTreeMap<ChunkPos, BTreeSet<(ChunkPos, BackgroundKind)>>,
@@ -87,6 +88,7 @@ impl WorldState {
             resident_accounts: BTreeMap::new(),
             resident_local_bytes: 0,
             revision: WorldRev(0),
+            be_gen_high_water: 0,
             jobs: BTreeMap::new(),
             jobs_watching_chunk: BTreeMap::new(),
             coalesced_refreshes: 0,
@@ -113,6 +115,16 @@ impl WorldState {
     pub fn finish_startup_restore(&mut self) { self.restore_open = false; }
 
     pub fn revision(&self) -> WorldRev { self.revision }
+
+    /// The durable restore owner supplies the historical floor, including
+    /// removed entities. The world revision also fences current generation
+    /// allocation, which uses the actual next world revision.
+    pub fn seed_be_gen_high_water(&mut self, floor: u64) {
+        self.be_gen_high_water = self.be_gen_high_water.max(floor);
+        self.revision = WorldRev(self.revision.0.max(self.be_gen_high_water));
+    }
+
+    pub fn be_gen_high_water(&self) -> u64 { self.be_gen_high_water }
     pub fn metrics(&self) -> &ChunkMetrics { &self.metrics }
     pub fn spatial(&self) -> &SpatialCellGrid { &self.spatial }
 
@@ -211,9 +223,39 @@ impl WorldState {
         if self.chunks.contains_key(&pos) {
             return Err(WorldError::AlreadyLoaded);
         }
-        if self.revision.0 == u64::MAX { return Err(WorldError::RevisionExhausted); }
+        let generation_floor = chunk.block_entities().values()
+            .map(|data| data.r#gen.0).max().unwrap_or(0);
+        if self.revision.0.max(self.be_gen_high_water).max(generation_floor) == u64::MAX {
+            return Err(WorldError::RevisionExhausted);
+        }
         Self::validate_chunk_position(pos)?;
+        self.seed_be_gen_high_water(generation_floor);
         chunk.revision = self.advance_revision();
+        chunk.light_stamp = None;
+        self.chunks.insert(pos, chunk);
+        self.refresh_chunk_watchers(pos);
+        self.refresh_pending();
+        Ok(())
+    }
+
+    /// Install a complete validated ARW image during startup. The caller
+    /// supplies the actual historical BE generation floor and a nonzero
+    /// chunk revision; no legacy overlay is synthesized or applied here.
+    pub fn restore_arw_chunk(
+        &mut self,
+        pos: ChunkPos,
+        mut chunk: Chunk,
+        be_gen_high_water: u64,
+    ) -> Result<(), WorldError> {
+        if !self.restore_open { return Err(WorldError::StartupRestoreClosed); }
+        if self.chunks.contains_key(&pos) { return Err(WorldError::AlreadyLoaded); }
+        if self.dirty_overlay.contains_key(&pos) { return Err(WorldError::DuplicateChunkRestore); }
+        Self::validate_chunk_position(pos)?;
+        chunk.validate_restored()?;
+        let generation_floor = chunk.block_entities().values()
+            .map(|data| data.r#gen.0).max().unwrap_or(0);
+        self.seed_be_gen_high_water(be_gen_high_water.max(generation_floor));
+        self.revision = WorldRev(self.revision.0.max(chunk.revision().0));
         chunk.light_stamp = None;
         self.chunks.insert(pos, chunk);
         self.refresh_chunk_watchers(pos);

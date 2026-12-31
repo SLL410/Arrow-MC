@@ -7,8 +7,8 @@ use std::time::Duration;
 use arrow_game::types::{BlockPos, BlockStateId, ChunkPos, EntityId, EntityKey, ItemId, ItemRead, SaveGen};
 use arrow_protocol::EncodedPacket;
 use arrow_sdk::HostCommandBatch;
-use arrow_world::types::{LIGHT_ARRAY_LEN, LIGHT_SECTION_COUNT, SECTION_COUNT};
-use arrow_world::v5_chunk_wire::{encode_world_chunk_with_lighting_and_light, V5ChunkSnapshot};
+use arrow_world::light::ChunkLightData;
+use arrow_world::v5_chunk_wire::{encode_borrowed_world_chunk_with_lighting, V5BorrowedChunkSnapshot, V5SectionRead};
 use thiserror::Error;
 use rayon::{ThreadPool, ThreadPoolBuilder};
 use rayon::prelude::{IntoParallelIterator, ParallelIterator};
@@ -24,7 +24,7 @@ use crate::sdk::{SdkHost, SdkHostError, SdkSnapshot};
 use crate::state::entity::EntityStore;
 use crate::state::player::PlayerStore;
 use crate::state::shared::{SharedStore, StoreError};
-use crate::state::world::{BackgroundJob, BackgroundKind, BackgroundRequest, BackgroundCompletion, LightResult, LightRevisionStamp, WorldError, WorldIncarnationAllocator, WorldState};
+use crate::state::world::{BackgroundJob, BackgroundKind, BackgroundRequest, BackgroundCompletion, ChunkSection, LightRevisionStamp, WorldError, WorldIncarnationAllocator, WorldState};
 
 use super::{EngineState, PRIMARY_WORLD, WorldRegistry};
 use super::connections::{inbox_config, listener_config, AdmissionIds, AdmissionError};
@@ -431,7 +431,7 @@ enum BakeFailure {
     Invariant(StartupError),
 }
 
-type BakeResult = Result<(CachedChunkFrame, LightResult), BakeFailure>;
+type BakeResult = Result<(CachedChunkFrame, ChunkLightData), BakeFailure>;
 
 struct BakeCompletion {
     results: Vec<(BackgroundJob, BakeResult)>,
@@ -594,7 +594,7 @@ fn adopt_bake(
             }
         }
     };
-    match world.finish_lighting(job, light)
+    match world.finish_baked_lighting(job, light)
         .map_err(|_| StartupError::ChunkWire("misrouted lighting completion".into()))? {
         BackgroundCompletion::LightAccepted { .. } => {
             completion.completed_lighting = completion.completed_lighting.checked_add(1)
@@ -609,6 +609,19 @@ fn adopt_bake(
         other => return Err(StartupError::ChunkWire(format!("invalid lighting completion: {other:?}"))),
     }
     Ok(())
+}
+
+// The actual immutable job retains the COW pins throughout the bake.
+// The world crate reads the sealed section representation without
+// introducing an arrow-world -> arrow-engine dependency.
+impl V5SectionRead for ChunkSection {
+    fn is_uniform(&self) -> Option<u32> {
+        ChunkSection::is_uniform(self).map(|state| state.0)
+    }
+
+    fn get(&self, index: usize) -> u32 {
+        ChunkSection::get(self, index).0
+    }
 }
 
 fn bake_job(
@@ -626,32 +639,16 @@ fn bake_job(
         let mut sections = Vec::with_capacity(snapshot.section_count());
         for index in 0..snapshot.section_count() {
             let section = snapshot.section(index).ok_or_else(|| BakeFailure::Invariant(StartupError::ChunkWire("actual snapshot section missing".into())))?;
-            sections.push(section.to_dense_u32());
+            sections.push(section);
         }
-        if input.insert((pos.x, pos.z), V5ChunkSnapshot {
+        if input.insert((pos.x, pos.z), V5BorrowedChunkSnapshot {
             sections, biome_registry_id: biome, has_unsupported_block_entities: !snapshot.block_entities().is_empty(),
         }).is_some() { return Err(BakeFailure::Invariant(StartupError::ChunkWire("duplicate lighting snapshot".into()))); }
     }
     // R369: real cross-border bake on actual loaded neighborhood, encode
     // only the dirty target, not all supplied neighbors.
-    let (frame, baked) = encode_world_chunk_with_lighting_and_light(
+    let (frame, light) = encode_borrowed_world_chunk_with_lighting(
         &input, (target.x, target.z), biome_registry, compression, block_entity_states,
-    ).map_err(BakeFailure::Encode)?;
-    let light = LightResult {
-        sky_light: inner_light(baked.sky_sections),
-        block_light: inner_light(baked.block_sections),
-    };
+    ).map_err(|error| BakeFailure::Encode(error.to_string()))?;
     Ok((CachedChunkFrame { stamp, frame: EncodedPacket(frame) }, light))
-}
-
-/// The validated wire bake's inner 24 sections are the world's exact light.
-/// A present boxed array transfers its allocation; an absent (empty-mask)
-/// section represents 2048 zero bytes, as the original wire decoder did.
-fn inner_light(sections: [Option<Box<[u8; LIGHT_ARRAY_LEN]>>; LIGHT_SECTION_COUNT]) -> Vec<Vec<u8>> {
-    sections.into_iter().skip(1).take(SECTION_COUNT).map(|section| {
-        section.map_or_else(|| vec![0; LIGHT_ARRAY_LEN], |bytes| {
-            let bytes: Box<[u8]> = bytes;
-            bytes.into_vec()
-        })
-    }).collect()
 }

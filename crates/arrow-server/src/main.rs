@@ -10,7 +10,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::str::FromStr;
 
-use arrow_engine::config::EngineConfig;
+use arrow_engine::config::{EngineConfig, WorldStorageFormat};
 use arrow_engine::engine::ArrowEngine;
 
 #[derive(Default)]
@@ -22,6 +22,7 @@ struct Cli {
     plugins_dir: Option<PathBuf>,
     generated_dir: Option<PathBuf>,
     view_distance: Option<u8>,
+    storage_format: Option<WorldStorageFormat>,
     // Outer None means no CLI override; Some(None) explicitly disables compression.
     compression_threshold: Option<Option<usize>>,
     offline_login: bool,
@@ -72,6 +73,14 @@ impl Cli {
                 "--plugins-dir" => set_once(&mut cli.plugins_dir, value.into(), name)?,
                 "--generated-dir" => set_once(&mut cli.generated_dir, value.into(), name)?,
                 "--view-distance" => set_once(&mut cli.view_distance, parsed(value, name)?, name)?,
+                "--storage-format" => {
+                    let format = match value.to_str() {
+                        Some("json_bootstrap") => WorldStorageFormat::JsonBootstrap,
+                        Some("arw_v2_wal") => WorldStorageFormat::ArwV2Wal,
+                        _ => return Err(invalid("--storage-format must be json_bootstrap or arw_v2_wal")),
+                    };
+                    set_once(&mut cli.storage_format, format, name)?;
+                }
                 "--compression-threshold" => {
                     let threshold = if matches!(value.to_str(), Some("off" | "none")) {
                         None
@@ -99,6 +108,7 @@ impl Cli {
         if let Some(value) = self.plugins_dir { config.plugins_dir = value; }
         if let Some(value) = self.generated_dir { config.generated_dir = value; }
         if let Some(value) = self.view_distance { config.view_distance = value; }
+        if let Some(value) = self.storage_format { config.storage_format = value; }
         if let Some(value) = self.compression_threshold { config.network.compression_threshold = value; }
         if self.offline_login { config.offline_login = true; }
         if !self.loopback_offline_operator_uuids.is_empty() {
@@ -128,7 +138,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         return Ok(());
     }
     if arguments.len() == 1 && arguments[0] == OsStr::new("--help") {
-        println!("arrow-server [--config PATH] [--bind IP:PORT] [--data-dir PATH | --world PATH] [--seed I64] [--plugins-dir PATH] [--generated-dir PATH] [--view-distance U8] [--compression-threshold N|off] [--offline-login] [--loopback-offline-op-uuid UUID]... [--trusted-native-plugin MANIFEST_JSON]... | [--trusted-native-plugins MANIFEST_JSON]");
+        println!("arrow-server [--config PATH] [--bind IP:PORT] [--data-dir PATH | --world PATH] [--seed I64] [--plugins-dir PATH] [--generated-dir PATH] [--view-distance U8] [--storage-format json_bootstrap|arw_v2_wal] [--compression-threshold N|off] [--offline-login] [--loopback-offline-op-uuid UUID]... [--trusted-native-plugin MANIFEST_JSON]... | [--trusted-native-plugins MANIFEST_JSON]");
         println!("  --loopback-offline-op-uuid UUID: restricted loopback-only offline test role, not authentication");
         println!("  --trusted-native-plugin MANIFEST_JSON: one approved native plugin object, repeatable");
         println!("  --trusted-native-plugins MANIFEST_JSON: alternative approved native plugin array");

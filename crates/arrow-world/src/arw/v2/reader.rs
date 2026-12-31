@@ -5,12 +5,12 @@
 use std::{collections::BTreeSet, io::{Read, Seek, SeekFrom}, sync::Arc};
 use super::{
     ArwContainerError as E, ArwV2Header, ArwV2Result as Result, BlockEntityKindTable,
-    BucketDirectory, ChunkWireCache, CompactSection, DecodedBucket, DecodedChunk,
+    BucketDirectory, ChunkDurability, ChunkDurabilityMeta, ChunkWireCache, CompactSection, DecodedBucket, DecodedChunk, DurableBePayload,
     DictionaryStreamCompressor, GlobalPalettes, InternedBlockEntityV2, StreamCompressor, V2CodecId,
     format::{
         HEADER_LEN, BUCKET_ENTRY_LEN, MAX_BLOB, MAX_BIOME_ENTRY, MAX_CODEC_ENTRY, MAX_ENTITIES,
         Budget, Extent, Reader, capacity, checked_add, checked_mul, check_y, decode_metadata,
-        read_refs, subcodec,
+        read_refs, subcodec, DURABILITY_MAGIC, MAX_DURABLE_BE_PER_CHUNK, validate_durability_meta, validate_durable_be,
     },
 };
 use crate::{
@@ -227,7 +227,7 @@ fn decode_terrain(
             }
             biome_sections.push(biomes);
         }
-        chunks.push(DecodedChunk { cx, cz, block_sections, biome_sections, block_entities: Vec::new() });
+        chunks.push(DecodedChunk { cx, cz, block_sections, biome_sections, block_entities: Vec::new(), durability: None });
     }
 
     let nbt_pool = decode_nbt_pool(&mut r, &mut budget)?;
@@ -256,9 +256,56 @@ fn decode_terrain(
         }
         chunk.block_entities = records;
     }
+    if !r.is_empty() { decode_durability(&mut r,&mut chunks,header,&mut budget)?; }
     r.finish()?;
     if used.iter().any(|&v| !v) { return Err(E::Invalid("unreferenced v2 NBT pool")); }
     Ok(DecodedBucket { bx, bz, chunks, section_pool, nbt_pool })
+}
+
+fn decode_durability(r: &mut Reader<'_>, chunks: &mut [DecodedChunk],
+    header: &ArwV2Header, budget: &mut Budget) -> Result<()> {
+    if r.take(DURABILITY_MAGIC.len())? != DURABILITY_MAGIC {
+        return Err(E::Invalid("unknown v2 terrain extension"));
+    }
+    let n=r.count(chunks.len(),60)?;
+    if n==0 { return Err(E::Invalid("empty v2 durability extension")); }
+    let mut previous=None;
+    let mut entity_count=0usize;
+    for _ in 0..n {
+        let coord=(r.i32()?,r.i32()?);
+        if previous.is_some_and(|p|p>=coord) { return Err(E::Invalid("v2 durability chunk order")); }
+        previous=Some(coord);
+        let index=chunks.binary_search_by_key(&coord,|c|(c.cx,c.cz))
+            .map_err(|_|E::Invalid("v2 durability chunk absent"))?;
+        let meta=ChunkDurabilityMeta{
+            save_gen:r.u64()?,last_input_sha256:r.array()?,be_gen_high_water:r.u64()?,
+        };
+        validate_durability_meta(&meta)?;
+        let count=r.count(MAX_DURABLE_BE_PER_CHUNK,22)?;
+        entity_count=checked_add(entity_count,count)?;
+        if entity_count>MAX_ENTITIES { return Err(E::Limit("v2 durable block entities")); }
+        budget.items::<ChunkDurability>(1)?;
+        budget.items::<DurableBePayload>(count)?;
+        let mut block_entities=capacity(count)?;
+        let mut last=None;
+        for _ in 0..count {
+            let xz=r.u8()?;let y=r.i16()?;
+            if last.is_some_and(|p|p>=(xz,y)) { return Err(E::Invalid("v2 durable BE order")); }
+            last=Some((xz,y));
+            let generation=r.u64()?;let payload_version=r.u16()?;
+            let name=r.blob(256)?;
+            let kind=std::str::from_utf8(name).map_err(|_|E::Invalid("v2 durable BE kind UTF-8"))?;
+            let payload=r.blob(MAX_BLOB)?;
+            budget.charge(checked_add(name.len(),payload.len())?)?;
+            let mut payload_bytes=capacity(payload.len())?;
+            payload_bytes.extend_from_slice(payload);
+            let be=DurableBePayload { x:xz>>4,y,z:xz&15,kind:kind.to_owned(),generation,payload_version,payload_bytes };
+            validate_durable_be(&be,&meta,header.section_min_y,header.section_count)?;
+            block_entities.push(be);
+        }
+        chunks[index].durability=Some(Box::new(ChunkDurability{meta,block_entities}));
+    }
+    Ok(())
 }
 
 fn decode_wire(raw: &[u8], bx: u8, bz: u8, header: &ArwV2Header) -> Result<Vec<ChunkWireCache>> {

@@ -94,6 +94,45 @@ impl From<BytesMut> for EncodedPacket {
     }
 }
 
+/// Provenance emitted only after successful framing by a built-in encoder.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PacketMeta {
+    packet_id: i32,
+    compression_threshold: Option<usize>,
+    max_frame_bytes: usize,
+}
+
+impl PacketMeta {
+    pub fn packet_id(&self) -> i32 { self.packet_id }
+    pub fn compression_threshold(&self) -> Option<usize> { self.compression_threshold }
+    pub fn max_frame_bytes(&self) -> usize { self.max_frame_bytes }
+
+    /// Non-default decompression limits use the existing frame validation.
+    pub fn matches_profile<C: Compressor>(&self, framer: &PacketFramer<C>) -> bool {
+        framer.trusted_encoder
+            && framer.max_uncompressed_len == DEFAULT_MAX_UNCOMPRESSED_LEN
+            && self.compression_threshold == framer.compression_threshold
+            && self.max_frame_bytes == framer.max_frame_len
+    }
+}
+
+/// Immutable association between one encoded packet and its encoder proof.
+/// Consuming into a raw packet intentionally drops the proof.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TaggedPacket {
+    packet: EncodedPacket,
+    meta: Option<PacketMeta>,
+}
+
+impl TaggedPacket {
+    pub fn packet(&self) -> &EncodedPacket { &self.packet }
+    pub fn into_packet(self) -> EncodedPacket { self.packet }
+    pub fn as_bytes(&self) -> &[u8] { self.packet.as_bytes() }
+    pub fn len(&self) -> usize { self.packet.len() }
+    pub fn is_empty(&self) -> bool { self.packet.is_empty() }
+    pub fn verified_meta(&self) -> Option<PacketMeta> { self.meta }
+}
+
 // ---------------------------------------------------------------------------
 // Pluggable Compressor trait + default flate2 backend
 // ---------------------------------------------------------------------------
@@ -181,12 +220,14 @@ pub struct PacketFramer<C: Compressor = Flate2Compressor> {
     max_frame_len: usize,
     max_uncompressed_len: usize,
     compressor: C,
+    // Only the built-in constructor can establish encoder provenance.
+    trusted_encoder: bool,
 }
 
 impl PacketFramer<Flate2Compressor> {
     /// Creates a framer with compression disabled and default `Flate2Compressor`.
     pub fn new() -> Self {
-        Self::with_compressor(Flate2Compressor::fast())
+        Self { trusted_encoder: true, ..Self::with_compressor(Flate2Compressor::fast()) }
     }
 }
 
@@ -203,6 +244,7 @@ impl<C: Compressor> PacketFramer<C> {
             max_frame_len: DEFAULT_MAX_FRAME_LEN,
             max_uncompressed_len: DEFAULT_MAX_UNCOMPRESSED_LEN,
             compressor,
+            trusted_encoder: false,
         }
     }
 
@@ -307,6 +349,16 @@ impl<C: Compressor> PacketFramer<C> {
         let mut out = BytesMut::new();
         self.encode_packet(packet, &mut out)?;
         Ok(EncodedPacket(out.freeze()))
+    }
+
+    /// Encode once; custom compressors and non-default decompression limits
+    /// never mint a proof that could bypass the receiver's original checks.
+    pub fn encode_tagged<P: ClientboundPacket>(&self, packet: &P) -> ProtocolResult<TaggedPacket> {
+        let encoded = self.encode_to_encoded(packet)?;
+        let meta = (self.trusted_encoder && self.max_uncompressed_len == DEFAULT_MAX_UNCOMPRESSED_LEN)
+            .then_some(PacketMeta { packet_id: P::PACKET_ID,
+                compression_threshold: self.compression_threshold, max_frame_bytes: self.max_frame_len });
+        Ok(TaggedPacket { packet: encoded, meta })
     }
 
     /// Frames a `(packet_id, payload)` pair directly into `out`.
@@ -642,6 +694,7 @@ impl ReusableFramer {
             max_frame_len: self.max_frame_len,
             max_uncompressed_len: self.max_uncompressed_len,
             compressor: Flate2Compressor::fast(),
+            trusted_encoder: true,
         }
     }
 
@@ -680,6 +733,15 @@ impl ReusableFramer {
         packet: &P,
     ) -> ProtocolResult<EncodedPacket> {
         self.encode_standalone(|owner, out| owner.encode_packet(packet, out))
+    }
+
+    /// Reuse the same actual encoder and preserve its immutable packet proof.
+    pub fn encode_tagged<P: ClientboundPacket>(&mut self, packet: &P) -> ProtocolResult<TaggedPacket> {
+        let encoded = self.encode_to_encoded(packet)?;
+        let meta = (self.max_uncompressed_len == DEFAULT_MAX_UNCOMPRESSED_LEN)
+            .then_some(PacketMeta { packet_id: P::PACKET_ID,
+                compression_threshold: self.compression_threshold, max_frame_bytes: self.max_frame_len });
+        Ok(TaggedPacket { packet: encoded, meta })
     }
 
     /// Frame a pre-encoded raw packet with the same append/error semantics.

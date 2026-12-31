@@ -1,46 +1,16 @@
-//! One drop-entity authority. IDs are generational, and only touched slots
-//! are staged. The world owns a single derived spatial index.
-
+//! Single-owner generational slots and transaction-local staging.
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound::{Excluded, Unbounded};
 
 use arrow_game::change::CommitMint;
-use arrow_game::drops::DropEntitySnapshot;
 use arrow_game::item::ItemStack;
-use arrow_game::types::{EntityGen, EntityId, EntityKey, PlayerId, SaveGen, Vec3d};
+use arrow_game::types::{EntityGen, EntityId, EntityKey, EntityTypeId, PlayerId, Rotation, SaveGen, Vec3d};
 use uuid::Uuid;
-use crate::persist::{DropSaveRecord, PERSIST_SCHEMA_VERSION};
+use crate::persist::PERSIST_SCHEMA_VERSION;
 
-use super::shared::{SpatialChange, StoreError};
-use super::world::{SpatialCellGrid, SpatialEntry, SpatialId};
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct DropEntityRecord {
-    pub key: EntityKey,
-    pub pos: Vec3d,
-    pub velocity: Vec3d,
-    pub stack: ItemStack,
-    pub age_ticks: i32,
-    pub pickup_delay_ticks: u16,
-    pub pickup_owner: Option<PlayerId>,
-}
-
-impl DropEntityRecord {
-    pub fn snapshot(&self) -> Option<DropEntitySnapshot> {
-        Some(DropEntitySnapshot {
-            entity: self.key,
-            stack: self.stack.clone(),
-            position: self.pos,
-            velocity: self.velocity,
-            pickup_delay: self.pickup_delay_ticks,
-            age: u16::try_from(self.age_ticks).ok()?,
-        })
-    }
-
-    fn spatial_entry(&self) -> SpatialEntry {
-        SpatialEntry { id: SpatialId::Entity(self.key), position: self.pos }
-    }
-}
+use super::records::{DropEntityRecord, DropSaveRecord, EntityRecord, LivingEntityRecord, ProjectileEntityRecord};
+use super::super::shared::{SpatialChange, StoreError};
+use super::super::world::{SpatialCellGrid, SpatialEntry};
 
 fn valid_age(age: i32) -> bool {
     age == -32768 || (0..=6000).contains(&age)
@@ -52,30 +22,32 @@ fn valid_delay(delay: u16) -> bool {
 
 struct EntitySlot {
     generation: EntityGen,
-    record: Option<DropEntityRecord>,
+    record: Option<EntityRecord>,
 }
 
 // The MC 26.3 entity wire field is a signed VarInt; never mint an ID that
-// cannot be sent. Player and fresh drop allocation share this one stream.
+// cannot be sent. Player and fresh world-entity allocation share this one stream.
 const WIRE_END_EXCLUSIVE: u64 = i32::MAX as u64 + 1;
 
 pub struct EntityStore {
     slots: BTreeMap<EntityId, EntitySlot>,
     free: BTreeSet<EntityId>,
     live_ids: BTreeSet<EntityId>,
+    // Derived index of IDs only, preserving the drop-only hot path and counts.
+    drop_ids: BTreeSet<EntityId>,
     next_id: EntityId,
     startup_restore_open: bool,
 }
 
 impl EntityStore {
     /// Seed the shared fresh wire-ID allocator. Player admissions and new
-    /// drops draw from the same monotonic stream; only old drop slots reuse IDs.
+    /// world entities draw from the same monotonic stream; only retired world slots reuse IDs.
     pub fn new(first_id: EntityId) -> Self {
-        Self { slots: BTreeMap::new(), free: BTreeSet::new(), live_ids: BTreeSet::new(), next_id: first_id, startup_restore_open: true }
+        Self { slots: BTreeMap::new(), free: BTreeSet::new(), live_ids: BTreeSet::new(), drop_ids: BTreeSet::new(), next_id: first_id, startup_restore_open: true }
     }
 
     /// Fresh wire ID for player lifecycle. Calling this consumes the ID even
-    /// if admission subsequently fails; it can never collide with a later drop.
+    /// if admission subsequently fails; it can never collide with a later world entity.
     pub fn alloc_entity_id(&mut self) -> Result<EntityId, StoreError> {
         let id = self.next_id;
         if id.0 == 0 || id.0 >= WIRE_END_EXCLUSIVE || self.slots.contains_key(&id) {
@@ -107,7 +79,7 @@ impl EntityStore {
         owner_ids: &BTreeMap<Uuid, PlayerId>,
     ) -> Result<PreparedDropRestore<'_>, StoreError> {
         if !self.startup_restore_open || !self.slots.is_empty() || !self.live_ids.is_empty()
-            || !self.free.is_empty()
+            || !self.free.is_empty() || !self.drop_ids.is_empty()
         {
             return Err(StoreError::RestoreClosed);
         }
@@ -150,30 +122,41 @@ impl EntityStore {
             next_id = next_id.max(EntityId(key.id.0.checked_add(1).ok_or(StoreError::Exhausted)?));
             slots.insert(key.id, EntitySlot {
                 generation: key.r#gen,
-                record: Some(DropEntityRecord {
+                record: Some(EntityRecord::ItemDrop(DropEntityRecord {
                     key, pos: drop.pos, velocity: drop.velocity, stack: drop.item.clone(),
                     age_ticks, pickup_delay_ticks,
                     pickup_owner,
-                }),
+                })),
             });
         }
         Ok(PreparedDropRestore { owner: self, slots, live_ids, next_id, save_gen: record.save_gen })
     }
 
-    pub fn get(&self, key: EntityKey) -> Option<&DropEntityRecord> {
+    pub fn get_record(&self, key: EntityKey) -> Option<&EntityRecord> {
         let slot = self.slots.get(&key.id)?;
         if slot.generation != key.r#gen { return None; }
         slot.record.as_ref()
     }
 
-    pub fn is_alive(&self, key: EntityKey) -> bool { self.get(key).is_some() }
+    pub fn get(&self, key: EntityKey) -> Option<&DropEntityRecord> { self.get_record(key)?.as_drop() }
+    /// Identity liveness (not living-kind health), checked against generation.
+    pub fn is_alive(&self, key: EntityKey) -> bool { self.get_record(key).is_some() }
 
-    pub fn iter(&self) -> impl Iterator<Item = &DropEntityRecord> {
-        self.live_ids.iter().map(|id| self.slots.get(id).and_then(|slot| slot.record.as_ref()).expect("live index points to its owner"))
+    fn indexed_record(&self, id: &EntityId) -> &EntityRecord {
+        self.slots.get(id).and_then(|slot| slot.record.as_ref()).expect("live index points to its owner")
     }
 
-    pub fn len(&self) -> usize { self.live_ids.len() }
-    pub fn is_empty(&self) -> bool { self.live_ids.is_empty() }
+    pub fn records_iter(&self) -> impl Iterator<Item = &EntityRecord> {
+        self.live_ids.iter().map(move |id| self.indexed_record(id))
+    }
+    pub fn record_count(&self) -> usize { self.live_ids.len() }
+
+    /// Legacy drop projection; never serialize or process another kind as a drop.
+    pub fn iter(&self) -> impl Iterator<Item = &DropEntityRecord> {
+        self.drop_ids.iter().filter_map(move |id| self.indexed_record(id).as_drop())
+    }
+    pub fn len(&self) -> usize { self.drop_ids.len() }
+    pub fn is_empty(&self) -> bool { self.drop_ids.is_empty() }
 
     /// Validate the actual allocator's reusable generations plus fresh wire
     /// range before reservation. No assumed or fabricated capacity.
@@ -208,6 +191,7 @@ impl PreparedDropRestore<'_> {
     pub fn save_gen(&self) -> SaveGen { self.save_gen }
 
     pub fn install(self, spatial: &mut SpatialCellGrid) -> Result<(), StoreError> {
+        let drop_ids = self.live_ids.clone();
         let mut inserted: Vec<SpatialEntry> = Vec::with_capacity(self.live_ids.len());
         for slot in self.slots.values() {
             let entry = slot.record.as_ref().expect("prepared live drop").spatial_entry();
@@ -223,6 +207,7 @@ impl PreparedDropRestore<'_> {
             inserted.push(entry);
         }
         self.owner.slots = self.slots;
+        self.owner.drop_ids = drop_ids;
         self.owner.live_ids = self.live_ids;
         self.owner.next_id = self.next_id;
         self.owner.startup_restore_open = false;
@@ -243,10 +228,20 @@ impl EntityStage<'_> {
         self.edits.get(&id).or_else(|| self.owner.slots.get(&id))
     }
 
-    pub fn get(&self, key: EntityKey) -> Option<&DropEntityRecord> {
+    pub fn get_record(&self, key: EntityKey) -> Option<&EntityRecord> {
         let slot = self.slot(key.id)?;
         if slot.generation != key.r#gen { return None; }
         slot.record.as_ref()
+    }
+    pub fn get(&self, key: EntityKey) -> Option<&DropEntityRecord> { self.get_record(key)?.as_drop() }
+    pub fn record_count(&self) -> usize { self.live }
+
+    /// Preview the staged owner in ID order. Existing IDs (including reuse)
+    /// precede the monotonic fresh IDs; retired slots contribute no values.
+    pub fn records_iter(&self) -> impl Iterator<Item = &EntityRecord> {
+        self.owner.slots.keys().filter_map(move |id| self.slot(*id)?.record.as_ref())
+            .chain(self.edits.iter().filter(move |(id, _)| !self.owner.slots.contains_key(*id))
+                .filter_map(|(_, slot)| slot.record.as_ref()))
     }
 
     pub fn spawn_drop(
@@ -260,6 +255,28 @@ impl EntityStage<'_> {
         if !pos.is_finite() || !velocity.is_finite() || stack.count == 0 || !valid_delay(pickup_delay_ticks) {
             return Err(StoreError::InvalidInput);
         }
+        self.spawn_record(|key| EntityRecord::ItemDrop(DropEntityRecord {
+            key, pos, velocity, stack, age_ticks: 0, pickup_delay_ticks, pickup_owner,
+        }))
+    }
+
+    pub fn spawn_living(&mut self, entity_type: EntityTypeId, uuid: Uuid, pos: Vec3d, rot: Rotation, max_health: f32) -> Result<EntityKey, StoreError> {
+        if !pos.is_finite() || !rot.yaw.is_finite() || !rot.pitch.is_finite()
+            || !max_health.is_finite() || max_health <= 0.0 { return Err(StoreError::InvalidInput); }
+        self.spawn_record(|key| EntityRecord::Living(LivingEntityRecord {
+            key, entity_type, uuid, pos, velocity: Vec3d::new(0.0, 0.0, 0.0), rot,
+            health: max_health, max_health, on_ground: false, ai_cooldown_ticks: 0,
+        }))
+    }
+
+    pub fn spawn_projectile(&mut self, entity_type: EntityTypeId, uuid: Uuid, pos: Vec3d, velocity: Vec3d, owner: Option<EntityKey>) -> Result<EntityKey, StoreError> {
+        if !pos.is_finite() || !velocity.is_finite() { return Err(StoreError::InvalidInput); }
+        self.spawn_record(|key| EntityRecord::Projectile(ProjectileEntityRecord {
+            key, entity_type, uuid, pos, velocity, owner, in_ground: false, age_ticks: 0,
+        }))
+    }
+
+    fn spawn_record(&mut self, make: impl FnOnce(EntityKey) -> EntityRecord) -> Result<EntityKey, StoreError> {
         let live = self.live.checked_add(1).ok_or(StoreError::Exhausted)?;
         let available = match self.last_reused {
             Some(last) => self.owner.free.range((Excluded(last), Unbounded)).next(),
@@ -281,9 +298,7 @@ impl EntityStage<'_> {
         self.live = live;
         self.edits.insert(key.id, EntitySlot {
             generation: key.r#gen,
-            record: Some(DropEntityRecord {
-                key, pos, velocity, stack, age_ticks: 0, pickup_delay_ticks, pickup_owner,
-            }),
+            record: Some(make(key)),
         });
         Ok(key)
     }
@@ -295,8 +310,15 @@ impl EntityStage<'_> {
         pickup_delay_ticks: Option<u16>,
         age_ticks: Option<i32>,
     ) -> Result<bool, StoreError> {
+        let previous = match self.get_record(key) {
+            Some(EntityRecord::ItemDrop(record)) => Some(record),
+            Some(_) => return Err(StoreError::MissingEntity),
+            None => None,
+        };
+        // Preserve the legacy invalid-count/missing-key precedence, while
+        // R425 requires a live non-drop key to be rejected as MissingEntity.
         if stack.count == 0 { return Err(StoreError::InvalidInput); }
-        let previous = self.get(key).ok_or(StoreError::MissingEntity)?;
+        let previous = previous.ok_or(StoreError::MissingEntity)?;
         let delay = pickup_delay_ticks.unwrap_or(previous.pickup_delay_ticks);
         let age = age_ticks.unwrap_or(previous.age_ticks);
         if !valid_age(age) || !valid_delay(delay) { return Err(StoreError::InvalidInput); }
@@ -307,7 +329,7 @@ impl EntityStage<'_> {
         record.stack = stack;
         record.pickup_delay_ticks = delay;
         record.age_ticks = age;
-        self.edits.insert(key.id, EntitySlot { generation: key.r#gen, record: Some(record) });
+        self.edits.insert(key.id, EntitySlot { generation: key.r#gen, record: Some(EntityRecord::ItemDrop(record)) });
         Ok(true)
     }
 
@@ -334,19 +356,49 @@ impl EntityStage<'_> {
         let mut record = previous.clone();
         record.age_ticks = age_ticks;
         record.pickup_delay_ticks = pickup_delay_ticks;
-        self.edits.insert(key.id, EntitySlot { generation: key.r#gen, record: Some(record) });
+        self.edits.insert(key.id, EntitySlot { generation: key.r#gen, record: Some(EntityRecord::ItemDrop(record)) });
+        Ok(true)
+    }
+
+    pub fn set_living_pose_and_health(&mut self, key: EntityKey, pos: Vec3d, velocity: Vec3d, rot: Rotation, health: f32, on_ground: bool) -> Result<bool, StoreError> {
+        let previous = self.get_record(key).ok_or(StoreError::MissingEntity)?.as_living().ok_or(StoreError::WrongOperation)?;
+        if !pos.is_finite() || !velocity.is_finite() || !rot.yaw.is_finite() || !rot.pitch.is_finite()
+            || !health.is_finite() || health < 0.0 || health > previous.max_health { return Err(StoreError::InvalidInput); }
+        let record = LivingEntityRecord { pos, velocity, rot, health, on_ground, ..previous.clone() };
+        if &record == previous { return Ok(false); }
+        self.edits.insert(key.id, EntitySlot { generation: key.r#gen, record: Some(EntityRecord::Living(record)) });
+        Ok(true)
+    }
+
+    pub fn set_projectile_motion(&mut self, key: EntityKey, pos: Vec3d, velocity: Vec3d, in_ground: bool, age_ticks: u16) -> Result<bool, StoreError> {
+        let previous = self.get_record(key).ok_or(StoreError::MissingEntity)?.as_projectile().ok_or(StoreError::WrongOperation)?;
+        if !pos.is_finite() || !velocity.is_finite() { return Err(StoreError::InvalidInput); }
+        let record = ProjectileEntityRecord { pos, velocity, in_ground, age_ticks, ..previous.clone() };
+        if &record == previous { return Ok(false); }
+        self.edits.insert(key.id, EntitySlot { generation: key.r#gen, record: Some(EntityRecord::Projectile(record)) });
         Ok(true)
     }
 
     pub fn despawn(&mut self, key: EntityKey) -> Result<DropEntityRecord, StoreError> {
         let record = self.get(key).ok_or(StoreError::MissingEntity)?.clone();
+        self.retire(key)?;
+        Ok(record)
+    }
+
+    pub fn despawn_record(&mut self, key: EntityKey) -> Result<EntityRecord, StoreError> {
+        let record = self.get_record(key).ok_or(StoreError::MissingEntity)?.clone();
+        self.retire(key)?;
+        Ok(record)
+    }
+
+    fn retire(&mut self, key: EntityKey) -> Result<(), StoreError> {
         // At the generation ceiling retire the ID permanently rather than
         // leaving an immortal entity or ever making an old key live again.
         let next_gen = key.r#gen.0.saturating_add(1);
         let live = self.live.checked_sub(1).ok_or(StoreError::InvalidInput)?;
         self.edits.insert(key.id, EntitySlot { generation: EntityGen(next_gen), record: None });
         self.live = live;
-        Ok(record)
+        Ok(())
     }
 
     pub fn has_changes(&self) -> bool {
@@ -364,12 +416,12 @@ impl EntityStage<'_> {
             match (before, edit.record.as_ref()) {
                 (None, Some(after)) => changes.push(SpatialChange::Insert(after.spatial_entry())),
                 (Some(before), None) => changes.push(SpatialChange::Remove(before.spatial_entry())),
-                (Some(before), Some(after)) if before.key != after.key => {
+                (Some(before), Some(after)) if before.key() != after.key() => {
                     changes.push(SpatialChange::Remove(before.spatial_entry()));
                     changes.push(SpatialChange::Insert(after.spatial_entry()));
                 }
-                (Some(before), Some(after)) if before.pos != after.pos => {
-                    changes.push(SpatialChange::Relocate { from: before.spatial_entry(), to: after.pos });
+                (Some(before), Some(after)) if before.pos() != after.pos() => {
+                    changes.push(SpatialChange::Relocate { from: before.spatial_entry(), to: after.pos() });
                 }
                 (None, None) | (Some(_), Some(_)) => {}
             }
@@ -382,6 +434,11 @@ impl EntityStage<'_> {
     /// interleave while this stage holds the unique owner borrow.
     pub fn commit(self, _mint: &CommitMint) {
         for (id, slot) in self.edits {
+            if slot.record.as_ref().is_some_and(|record| record.as_drop().is_some()) {
+                self.owner.drop_ids.insert(id);
+            } else {
+                self.owner.drop_ids.remove(&id);
+            }
             if slot.record.is_some() {
                 self.owner.free.remove(&id);
                 self.owner.live_ids.insert(id);

@@ -9,6 +9,7 @@
 
 pub mod types;
 pub mod item;
+pub mod container;
 pub mod change;
 pub mod movement;
 pub mod flight;

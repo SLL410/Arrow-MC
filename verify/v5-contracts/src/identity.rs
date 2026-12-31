@@ -59,6 +59,32 @@ fn source_head() -> Result<String, String> {
     Ok(commit.to_owned())
 }
 
+// Windows cmd.exe cannot launch a .cmd script using a verbatim drive path.
+// Strip only that drive prefix for spawning; the canonical path remains the
+// digest and identity subject, including both before/after digest checks.
+#[cfg(windows)]
+fn executable_path_for_spawn(path: &Path) -> PathBuf {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+
+    let wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    if wide.len() >= 7
+        && wide.starts_with(&[u16::from(b'\\'), u16::from(b'\\'), u16::from(b'?'), u16::from(b'\\')])
+        && u8::try_from(wide[4]).is_ok_and(|letter| letter.is_ascii_alphabetic())
+        && wide[5] == u16::from(b':')
+        && wide[6] == u16::from(b'\\')
+    {
+        PathBuf::from(OsString::from_wide(&wide[4..]))
+    } else {
+        path.to_path_buf()
+    }
+}
+
+#[cfg(not(windows))]
+fn executable_path_for_spawn(path: &Path) -> PathBuf {
+    path.to_path_buf()
+}
+
 /// Run the requested binary's identity CLI and record its SHA-256 and source
 /// checkout HEAD. Failure, missing executable, invalid output, or a changed
 /// binary/HEAD is an error. These are observations, not proof that the binary
@@ -79,7 +105,8 @@ pub fn verify_server_identity(
     })?;
     let binary_sha256 = binary_digest(&binary_path)?;
     let git_commit = source_head()?;
-    let output = Command::new(&binary_path)
+    let exec_path = executable_path_for_spawn(&binary_path);
+    let output = Command::new(&exec_path)
         .arg("--engine-id")
         .output()
         .map_err(|e| format!("cannot execute {} --engine-id: {e}", binary_path.display()))?;

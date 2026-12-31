@@ -39,7 +39,7 @@ pub struct PlayerRecord {
     inventory: InventoryBox,
     cursor_item: Option<ItemStack>,
     /// Authoritative N2 player-menu sequence, independent of inventory content revision.
-    pub menu_state_id: i32,
+    menu_state_id: i32,
     mining: MiningSession,
     effects: Vec<ActiveEffect>,
     max_single_step_squared: f64,

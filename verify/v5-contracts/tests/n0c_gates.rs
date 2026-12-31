@@ -61,8 +61,19 @@ impl Drop for Sandbox {
     }
 }
 
+fn python_executable() -> &'static str {
+    #[cfg(windows)]
+    let candidates = ["python", "python3"];
+    #[cfg(not(windows))]
+    let candidates = ["python3", "python"];
+    candidates.into_iter()
+        .find(|candidate| Command::new(candidate).arg("--version").output()
+            .is_ok_and(|output| output.status.success()))
+        .expect("N0c architecture checker requires a working python or python3 executable")
+}
+
 fn gate(root: &Path, skip_dag: bool) -> (Option<i32>, Value) {
-    let mut cmd = Command::new("python3");
+    let mut cmd = Command::new(python_executable());
     cmd.arg(repo().join("tools/check_v5_architecture.py"))
         .arg("--root").arg(root);
     if skip_dag {
@@ -223,7 +234,16 @@ fn identity_probe(fixture: &Sandbox, engine: &str) -> PathBuf {
     path
 }
 
-#[cfg(unix)]
+#[cfg(windows)]
+fn identity_probe(fixture: &Sandbox, engine: &str) -> PathBuf {
+    let path = fixture.0.join("identity-probe.cmd");
+    fixture.write(
+        "identity-probe.cmd",
+        &format!("@echo off\r\nif not \"%~1\"==\"--engine-id\" exit /b 91\r\necho {engine}\r\n"),
+    );
+    path
+}
+
 #[test]
 fn identity_accepts_exact_engine_and_records_actual_digest_and_head() {
     use sha2::{Digest, Sha256};
@@ -243,7 +263,6 @@ fn identity_accepts_exact_engine_and_records_actual_digest_and_head() {
     assert_eq!(observed.git_commit, String::from_utf8(head.stdout).expect("HEAD UTF-8").trim());
 }
 
-#[cfg(unix)]
 #[test]
 fn identity_rejects_wrong_engine() {
     let fixture = Sandbox::new();

@@ -6,19 +6,26 @@ pub mod format;
 pub mod reader;
 pub mod writer;
 
-use std::{collections::BTreeMap,sync::Arc};
-use serde::{Deserialize,Serialize};
-use crate::{nbt::TypedNbtCompound, types::{BIOME_SECTION_VOLUME, SECTION_VOLUME}};
+use crate::{
+    nbt::TypedNbtCompound,
+    types::{BIOME_SECTION_VOLUME, SECTION_VOLUME},
+};
+use serde::{Deserialize, Serialize};
+use std::{collections::BTreeMap, sync::Arc};
 
-pub use super::container::{ArwContainerError, GlobalPalettes, NoneCompressor, StreamCompressor, ZlibCompressor};
+pub use super::container::{
+    ArwContainerError, GlobalPalettes, NoneCompressor, StreamCompressor, ZlibCompressor,
+};
 pub use super::wal::RegionCoord;
 pub use format::{
-    ARW_V2_MAGIC, ARW_V2_VERSION, HEADER_LEN, BUCKET_ENTRY_LEN, ArwV2Header, BucketDirectory,
-    BucketDirectoryEntry, BucketGrid, V2CodecId,
+    ARW_V2_MAGIC, ARW_V2_VERSION, ArwV2Header, BUCKET_ENTRY_LEN, BucketDirectory,
+    BucketDirectoryEntry, BucketGrid, HEADER_LEN, V2CodecId,
 };
 pub use reader::ArwV2FileReader;
-pub use writer::{encode_archive, encode_archive_with_dictionary,
-    encode_archive_with_durability, encode_archive_with_dictionary_and_durability};
+pub use writer::{
+    encode_archive, encode_archive_with_dictionary, encode_archive_with_dictionary_and_durability,
+    encode_archive_with_durability,
+};
 
 pub type ArwV2Result<T> = std::result::Result<T, ArwContainerError>;
 
@@ -82,8 +89,12 @@ pub struct InternedBlockEntityV2 {
 }
 
 impl InternedBlockEntityV2 {
-    pub fn x(&self) -> u8 { self.xz >> 4 }
-    pub fn z(&self) -> u8 { self.xz & 15 }
+    pub fn x(&self) -> u8 {
+        self.xz >> 4
+    }
+    pub fn z(&self) -> u8 {
+        self.xz & 15
+    }
 }
 
 /// Manifest-bound per-chunk save identity; BE high water includes removed
@@ -91,7 +102,7 @@ impl InternedBlockEntityV2 {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChunkDurabilityMeta {
     pub save_gen: u64,
-    pub last_input_sha256: [u8;32],
+    pub last_input_sha256: [u8; 32],
     pub be_gen_high_water: u64,
 }
 
@@ -113,7 +124,7 @@ pub struct ChunkDurability {
     pub meta: ChunkDurabilityMeta,
     pub block_entities: Vec<DurableBePayload>,
 }
-pub type RegionDurability = BTreeMap<(i32,i32),ChunkDurability>;
+pub type RegionDurability = BTreeMap<(i32, i32), ChunkDurability>;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DecodedChunk {
@@ -129,7 +140,9 @@ impl DecodedChunk {
         self.durability.as_ref().map(|data| &data.meta)
     }
     pub fn durable_block_entities(&self) -> &[DurableBePayload] {
-        self.durability.as_ref().map_or(&[][..], |data| data.block_entities.as_slice())
+        self.durability
+            .as_ref()
+            .map_or(&[][..], |data| data.block_entities.as_slice())
     }
 }
 

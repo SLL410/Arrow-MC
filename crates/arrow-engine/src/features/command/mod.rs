@@ -3,7 +3,10 @@
 mod ingress;
 mod resolver;
 
-pub use ingress::{CommandIngress, CommandOutcome, CommandOwners, CommandPacket, CommandRun, CommandSource, decode_command_packet};
+pub use ingress::{
+    CommandIngress, CommandOutcome, CommandOwners, CommandPacket, CommandRun, CommandSource,
+    decode_command_packet,
+};
 pub use resolver::{CommandMetadata, EngineCommandResolver};
 
 #[cfg(test)]

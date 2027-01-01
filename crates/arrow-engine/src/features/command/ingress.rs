@@ -1,8 +1,8 @@
+use arrow_protocol::RawPacket;
 use arrow_protocol::packets::{
-    play::ChatCommand, play_c2s_session_chat::ChatCommandSignedC2S, ServerboundPacket,
+    ServerboundPacket, play::ChatCommand, play_c2s_session_chat::ChatCommandSignedC2S,
 };
 use arrow_protocol::types::{PacketReader, ProtocolError, ProtocolResult};
-use arrow_protocol::RawPacket;
 
 /// A decoded wire command: a signed envelope is not authentication proof.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -32,17 +32,21 @@ pub fn decode_command_packet(packet: &RawPacket) -> ProtocolResult<Option<Comman
     Ok(Some(decoded))
 }
 
-use crate::flow::{CommitExecutor, FlowOutcome, FlowRunner, PostCommitDispatcher, PostEventHook, PreEventHook};
-use crate::publish::{publish_system_chat, PublishError, PublishReport, PublishSink, Recipient};
-use crate::state::{entity::EntityStore, player::PlayerStore, shared::SharedStore, world::WorldState};
+use super::resolver::{CommandMetadata, EngineCommandResolver};
+use crate::features::mining::MiningTables;
+use crate::flow::{
+    CommitExecutor, FlowOutcome, FlowRunner, PostCommitDispatcher, PostEventHook, PreEventHook,
+};
+use crate::official::OfficialData;
+use crate::publish::{PublishError, PublishReport, PublishSink, Recipient, publish_system_chat};
+use crate::state::{
+    entity::EntityStore, player::PlayerStore, shared::SharedStore, world::WorldState,
+};
 use arrow_game::change::{PlannedTx, Reject, RejectCode, StateOp};
 use arrow_game::command::{CommandFeedback, CommandPlan, dispatch_with_feedback};
 use arrow_game::types::BlockPos;
 use arrow_protocol::state::ProtocolState;
-use crate::features::mining::MiningTables;
-use crate::official::OfficialData;
-use super::resolver::{CommandMetadata, EngineCommandResolver};
-use arrow_protocol::{packets::play::SystemChat, NbtTag};
+use arrow_protocol::{NbtTag, packets::play::SystemChat};
 
 /// Feedback reflects the actual flow result, not a successful parse. Retain
 /// the publication report: critical frames may still be pending delivery.
@@ -53,8 +57,12 @@ fn publish_feedback(
     feedback: CommandFeedback,
 ) -> Result<PublishReport, PublishError> {
     let message = match outcome {
-        FlowOutcome::Applied(_) => feedback.success_message.unwrap_or_else(|| "Command completed".to_owned()),
-        FlowOutcome::Unchanged(_) => feedback.unchanged_message.unwrap_or_else(|| "No state changed".to_owned()),
+        FlowOutcome::Applied(_) => feedback
+            .success_message
+            .unwrap_or_else(|| "Command completed".to_owned()),
+        FlowOutcome::Unchanged(_) => feedback
+            .unchanged_message
+            .unwrap_or_else(|| "No state changed".to_owned()),
         FlowOutcome::Scheduled(_) => "Command scheduled; not yet applied".to_owned(),
         FlowOutcome::Rejected(reject) => format!("Command rejected: {}", reject.message),
         FlowOutcome::Indeterminate(_) => "Command outcome indeterminate; not retrying".to_owned(),
@@ -62,7 +70,10 @@ fn publish_feedback(
     publish_system_chat(
         sink,
         std::slice::from_ref(recipient),
-        &SystemChat { content: NbtTag::String(message), overlay: false },
+        &SystemChat {
+            content: NbtTag::String(message),
+            overlay: false,
+        },
     )
 }
 
@@ -134,7 +145,12 @@ impl<'a> CommandIngress<'a> {
         loot: &'a MiningTables,
         offline_unsigned: bool,
     ) -> Self {
-        Self { official, metadata, loot, offline_unsigned }
+        Self {
+            official,
+            metadata,
+            loot,
+            offline_unsigned,
+        }
     }
 
     /// For a real network play packet, use the actual recipient and current
@@ -149,7 +165,9 @@ impl<'a> CommandIngress<'a> {
         hooks: &mut H,
         sink: &mut S,
     ) -> ProtocolResult<Option<CommandOutcome>> {
-        let Some(decoded) = decode_command_packet(packet)? else { return Ok(None); };
+        let Some(decoded) = decode_command_packet(packet)? else {
+            return Ok(None);
+        };
         let line = match &decoded {
             CommandPacket::Unsigned(command) => Ok(command.command.as_str()),
             CommandPacket::Signed(_) => Err(Reject::new(
@@ -158,7 +176,14 @@ impl<'a> CommandIngress<'a> {
                 None,
             )),
         };
-        Ok(Some(self.execute(CommandSource::Player(recipient), line, command_seed, owners, hooks, sink)))
+        Ok(Some(self.execute(
+            CommandSource::Player(recipient),
+            line,
+            command_seed,
+            owners,
+            hooks,
+            sink,
+        )))
     }
 
     /// Trusted local console or an already routed unsigned offline chat command.
@@ -188,15 +213,25 @@ impl<'a> CommandIngress<'a> {
             CommandSource::Console => (None, None, true),
             CommandSource::Player(recipient) => {
                 let current = recipient.protocol_state == ProtocolState::Play
-                    && owners.players.get(recipient.player)
+                    && owners
+                        .players
+                        .get(recipient.player)
                         .is_some_and(|record| record.conn_gen() == recipient.conn_gen);
                 (Some(recipient.player), Some(recipient), current)
             }
         };
         let plan = if !current {
-            Err(Reject::new(RejectCode::StalePrecondition, "Stale command connection", None))
+            Err(Reject::new(
+                RejectCode::StalePrecondition,
+                "Stale command connection",
+                None,
+            ))
         } else if issuer.is_some() && !self.offline_unsigned {
-            Err(Reject::new(RejectCode::PermissionDenied, "Unsigned offline commands are disabled", None))
+            Err(Reject::new(
+                RejectCode::PermissionDenied,
+                "Unsigned offline commands are disabled",
+                None,
+            ))
         } else {
             let resolver = EngineCommandResolver::new(
                 self.official,
@@ -215,17 +250,31 @@ impl<'a> CommandIngress<'a> {
         let plan = plan.and_then(|plan| {
             for op in plan.tx.operations() {
                 match op {
-                    StateOp::SetBlock { state, .. } if self.official.block_requires_block_entity(*state) =>
-                        return Err(Reject::new(RejectCode::InvalidInput, "unsupported block entity block state in N2", None)),
+                    StateOp::SetBlock { state, .. }
+                        if self.official.block_requires_block_entity(*state) =>
+                    {
+                        return Err(Reject::new(
+                            RejectCode::InvalidInput,
+                            "unsupported block entity block state in N2",
+                            None,
+                        ));
+                    }
                     StateOp::SetPlayerPosition { position, .. } => {
                         let x = position.x.floor();
                         let z = position.z.floor();
                         if !position.is_finite()
                             || !(f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(&x)
                             || !(f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(&z)
-                            || owners.world.chunk(BlockPos::new(x as i32, 0, z as i32).chunk_pos()).is_none()
+                            || owners
+                                .world
+                                .chunk(BlockPos::new(x as i32, 0, z as i32).chunk_pos())
+                                .is_none()
                         {
-                            return Err(Reject::new(RejectCode::InvalidInput, "teleport destination chunk is not loaded", None));
+                            return Err(Reject::new(
+                                RejectCode::InvalidInput,
+                                "teleport destination chunk is not loaded",
+                                None,
+                            ));
                         }
                     }
                     _ => {}
@@ -237,7 +286,10 @@ impl<'a> CommandIngress<'a> {
         // or issuer. Among the six N2 commands only teleport plans a
         // SetPlayerPosition; aliases follow the same typed operation.
         let plans_teleport = plan.as_ref().is_ok_and(|plan| {
-            plan.tx.operations().iter().any(|op| matches!(op, StateOp::SetPlayerPosition { .. }))
+            plan.tx
+                .operations()
+                .iter()
+                .any(|op| matches!(op, StateOp::SetPlayerPosition { .. }))
         });
         let (plan, proposed_feedback) = match plan {
             Ok(CommandPlan { tx, feedback }) => (Ok(tx), feedback),
@@ -245,9 +297,18 @@ impl<'a> CommandIngress<'a> {
         };
         let outcome = owners.run(plan, hooks, self.official);
         let emits_teleport = plans_teleport
-            && matches!(&outcome, FlowOutcome::Applied(_) | FlowOutcome::Unchanged(_));
-        let feedback = recipient.as_ref().filter(|_| current)
+            && matches!(
+                &outcome,
+                FlowOutcome::Applied(_) | FlowOutcome::Unchanged(_)
+            );
+        let feedback = recipient
+            .as_ref()
+            .filter(|_| current)
             .map(|recipient| publish_feedback(sink, recipient, &outcome, proposed_feedback));
-        CommandOutcome { outcome, feedback, emits_teleport }
+        CommandOutcome {
+            outcome,
+            feedback,
+            emits_teleport,
+        }
     }
 }

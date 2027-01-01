@@ -7,7 +7,10 @@ use arrow_protocol::packets::play::{PlayerPosition, PlayerPositionFlags};
 
 use crate::state::world::{SpatialCellGrid, SpatialId};
 
-use super::{FrameClass, PublishError, PublishReport, PublishSink, Recipient, RecipientRead, SpatialPublishStats, publish_entity_move, publish_packet};
+use super::{
+    FrameClass, PublishError, PublishReport, PublishSink, Recipient, RecipientRead,
+    SpatialPublishStats, publish_entity_move, publish_packet,
+};
 
 pub const VISIBILITY_RADIUS: f64 = 128.0;
 
@@ -33,7 +36,8 @@ impl Default for MovementCadence {
 
 impl MovementCadence {
     fn is_valid(self) -> bool {
-        self.near_radius != 0 && self.near_radius <= self.mid_radius
+        self.near_radius != 0
+            && self.near_radius <= self.mid_radius
             && f64::from(self.mid_radius) <= VISIBILITY_RADIUS
             && self.mid_interval_ticks != 0
             && self.far_interval_ticks != 0
@@ -61,7 +65,9 @@ pub fn should_publish_at_distance(
     subject: PlayerId,
     cadence: MovementCadence,
 ) -> bool {
-    if !cadence.is_valid() || !distance_sq.is_finite() || distance_sq < 0.0
+    if !cadence.is_valid()
+        || !distance_sq.is_finite()
+        || distance_sq < 0.0
         || distance_sq > VISIBILITY_RADIUS * VISIBILITY_RADIUS
     {
         return false;
@@ -88,7 +94,8 @@ pub fn publish_movement(
     position: Vec3d,
     packet: &TeleportEntity,
 ) -> Result<PublishReport, PublishError> {
-    let query = spatial.query_radius(position, VISIBILITY_RADIUS)
+    let query = spatial
+        .query_radius(position, VISIBILITY_RADIUS)
         .map_err(|error| PublishError::Spatial(format!("{error:?}")))?;
     let stats = SpatialPublishStats {
         visited_buckets: query.visited_buckets,
@@ -98,15 +105,21 @@ pub fn publish_movement(
     let mut recipients = Vec::new();
     let mut unavailable = Vec::new();
     for entry in query.entries {
-        let SpatialId::Player(id) = entry.id else { continue };
+        let SpatialId::Player(id) = entry.id else {
+            continue;
+        };
         if id == subject {
             continue;
         }
         match read.recipient(id) {
             Some(recipient) if recipient.player != id => {
-                return Err(PublishError::InvalidInput("recipient owner returned a different player"));
+                return Err(PublishError::InvalidInput(
+                    "recipient owner returned a different player",
+                ));
             }
-            Some(recipient) if recipient.protocol_state == ProtocolState::Play => recipients.push(recipient),
+            Some(recipient) if recipient.protocol_state == ProtocolState::Play => {
+                recipients.push(recipient)
+            }
             _ => unavailable.push(id),
         }
     }
@@ -136,17 +149,23 @@ pub fn publish_movement_tiered(
     }
     // A skipped relative pose or velocity increment would change the next
     // receiver baseline. Zero relative velocity preserves existing motion.
-    let relative_pose = PlayerPositionFlags::X | PlayerPositionFlags::Y
-        | PlayerPositionFlags::Z | PlayerPositionFlags::Y_ROT | PlayerPositionFlags::X_ROT
+    let relative_pose = PlayerPositionFlags::X
+        | PlayerPositionFlags::Y
+        | PlayerPositionFlags::Z
+        | PlayerPositionFlags::Y_ROT
+        | PlayerPositionFlags::X_ROT
         | PlayerPositionFlags::ROTATE_DELTA;
     if packet.flags.intersects(relative_pose)
         || (packet.flags.contains(PlayerPositionFlags::DELTA_X) && packet.delta_movement.x != 0.0)
         || (packet.flags.contains(PlayerPositionFlags::DELTA_Y) && packet.delta_movement.y != 0.0)
         || (packet.flags.contains(PlayerPositionFlags::DELTA_Z) && packet.delta_movement.z != 0.0)
     {
-        return Err(PublishError::InvalidInput("tiered movement requires an absolute pose"));
+        return Err(PublishError::InvalidInput(
+            "tiered movement requires an absolute pose",
+        ));
     }
-    let query = spatial.query_radius(position, VISIBILITY_RADIUS)
+    let query = spatial
+        .query_radius(position, VISIBILITY_RADIUS)
         .map_err(|error| PublishError::Spatial(format!("{error:?}")))?;
     let stats = SpatialPublishStats {
         visited_buckets: query.visited_buckets,
@@ -156,15 +175,28 @@ pub fn publish_movement_tiered(
     let mut recipients = Vec::new();
     let mut unavailable = Vec::new();
     for entry in query.entries {
-        let SpatialId::Player(id) = entry.id else { continue };
-        if id == subject || !should_publish_at_distance(position.distance_sq(entry.position), tick, subject, cadence) {
+        let SpatialId::Player(id) = entry.id else {
+            continue;
+        };
+        if id == subject
+            || !should_publish_at_distance(
+                position.distance_sq(entry.position),
+                tick,
+                subject,
+                cadence,
+            )
+        {
             continue;
         }
         match read.recipient(id) {
             Some(recipient) if recipient.player != id => {
-                return Err(PublishError::InvalidInput("recipient owner returned a different player"));
+                return Err(PublishError::InvalidInput(
+                    "recipient owner returned a different player",
+                ));
             }
-            Some(recipient) if recipient.protocol_state == ProtocolState::Play => recipients.push(recipient),
+            Some(recipient) if recipient.protocol_state == ProtocolState::Play => {
+                recipients.push(recipient)
+            }
             _ => unavailable.push(id),
         }
     }
@@ -181,10 +213,15 @@ pub fn publish_player_position(
     recipients: &[Recipient],
     packet: &PlayerPosition,
 ) -> Result<PublishReport, PublishError> {
-    if recipients.len() != 1 || !packet.position.is_finite() || !packet.delta_movement.is_finite()
-        || !packet.yaw.is_finite() || !packet.pitch.is_finite()
+    if recipients.len() != 1
+        || !packet.position.is_finite()
+        || !packet.delta_movement.is_finite()
+        || !packet.yaw.is_finite()
+        || !packet.pitch.is_finite()
     {
-        return Err(PublishError::InvalidInput("invalid self-position correction"));
+        return Err(PublishError::InvalidInput(
+            "invalid self-position correction",
+        ));
     }
     publish_packet(sink, recipients, packet, FrameClass::Critical)
 }

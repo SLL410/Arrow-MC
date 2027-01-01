@@ -9,15 +9,15 @@
 /// Canonical engine identifier reported by `--engine-id` and verified by T3 contracts (§2.1).
 pub const ENGINE_ID: &str = "arrow-engine";
 
-pub mod official;
 pub mod net;
+pub mod official;
 pub mod persist;
 pub mod state;
 
 pub mod flow;
-pub mod tick;
 pub mod publish;
 pub mod sdk;
+pub mod tick;
 
 pub mod config;
 pub mod config_packets;

@@ -10,12 +10,12 @@ pub use inbox::{
     ConnId, ConnectionInbox, EnqueueFailure, InboundPacket, InboxConfig, InboxMetrics,
     InboxScheduler, OverloadAction, WaitUsSummary,
 };
+pub(crate) use listener::PreparedCriticalBatch;
 pub use listener::{
     ConnDeliveryCounter, ConnectionIo, DisconnectReason, LifecycleEvent, ListenerConfig,
     LoginDecision, NetHandle, OutboundError, TcpServerListener,
 };
 pub use phase::ConnPhase;
-pub(crate) use listener::PreparedCriticalBatch;
 
 #[cfg(test)]
 mod tests;

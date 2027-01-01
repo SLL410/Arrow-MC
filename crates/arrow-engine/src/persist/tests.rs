@@ -1,8 +1,17 @@
-use std::{collections::BTreeMap, fs, path::PathBuf, thread, time::{Duration, Instant}};
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::PathBuf,
+    thread,
+    time::{Duration, Instant},
+};
 
 use arrow_game::{
     item::{ComponentPatchEntry, ItemStack},
-    types::{BlockStateId, ChunkPos, EntityGen, EntityId, EntityKey, GameMode, ItemId, LocalPos, MobEffectId, Rotation, SaveGen, Vec3d},
+    types::{
+        BlockStateId, ChunkPos, EntityGen, EntityId, EntityKey, GameMode, ItemId, LocalPos,
+        MobEffectId, Rotation, SaveGen, Vec3d,
+    },
 };
 use serde_json::json;
 use uuid::Uuid;
@@ -52,8 +61,15 @@ fn player(uuid: Uuid, generation: u64) -> PlayerSaveRecord {
         schema_version: PERSIST_SCHEMA_VERSION,
         uuid,
         save_gen: SaveGen(generation),
-        pos: Vec3d { x: -28.125, y: 72.0, z: 101.5 },
-        rot: Rotation { yaw: 125.5, pitch: -18.25 },
+        pos: Vec3d {
+            x: -28.125,
+            y: 72.0,
+            z: 101.5,
+        },
+        rot: Rotation {
+            yaw: 125.5,
+            pitch: -18.25,
+        },
         gamemode: GameMode::Creative,
         allow_flight: true,
         flying: true,
@@ -73,7 +89,10 @@ fn load_player(report: ShutdownReport, uuid: Uuid) -> PlayerSaveRecord {
     assert_eq!(report.metrics.failed, 0);
     assert_eq!(report.events.len(), 1);
     match report.events.into_iter().next().expect("one completion") {
-        PersistEvent::Loaded { key: PersistKey::Player(actual_uuid), record: Some(PersistRecord::Player(record)) } => {
+        PersistEvent::Loaded {
+            key: PersistKey::Player(actual_uuid),
+            record: Some(PersistRecord::Player(record)),
+        } => {
             assert_eq!(actual_uuid, uuid);
             record
         }
@@ -88,7 +107,9 @@ fn player_position_gamemode_inventory_flight_roundtrip_across_restart() {
     let expected = player(uuid, 1);
 
     let mut first = storage.start(4);
-    first.try_submit(PersistCommand::SavePlayer(expected.clone())).unwrap();
+    first
+        .try_submit(PersistCommand::SavePlayer(expected.clone()))
+        .unwrap();
     let saved = first.shutdown_and_drain(SHUTDOWN_TIMEOUT).unwrap();
     assert_eq!(saved.metrics.written, 1);
     assert_eq!(saved.metrics.pending_saves, 0);
@@ -99,14 +120,30 @@ fn player_position_gamemode_inventory_flight_roundtrip_across_restart() {
     drop(first);
 
     let mut second = storage.start(4);
-    second.try_submit(PersistCommand::Load(PersistKey::Player(uuid))).unwrap();
+    second
+        .try_submit(PersistCommand::Load(PersistKey::Player(uuid)))
+        .unwrap();
     let actual = load_player(second.shutdown_and_drain(SHUTDOWN_TIMEOUT).unwrap(), uuid);
     // Includes every stored field and the nested opaque component value.
     assert_eq!(actual, expected);
     assert!(actual.flying && actual.allow_flight);
     assert_eq!(actual.gamemode, GameMode::Creative);
-    assert_eq!(actual.slots.get(&3).unwrap().components.unknown_raw.get("test:unrecognized_component"),
-        expected.slots.get(&3).unwrap().components.unknown_raw.get("test:unrecognized_component"));
+    assert_eq!(
+        actual
+            .slots
+            .get(&3)
+            .unwrap()
+            .components
+            .unknown_raw
+            .get("test:unrecognized_component"),
+        expected
+            .slots
+            .get(&3)
+            .unwrap()
+            .components
+            .unknown_raw
+            .get("test:unrecognized_component")
+    );
 }
 
 // The coupled WAL requires durable directory sync.
@@ -125,13 +162,20 @@ fn coupled_worker_three_hundred_player_snapshots_roundtrip() {
             record
         })
         .collect();
-    let generations: Vec<_> = expected.iter()
+    let generations: Vec<_> = expected
+        .iter()
         .map(|record| (PersistKey::Player(record.uuid), record.save_gen))
         .collect();
-    let ops = expected.iter().cloned().map(CoupledSaveOp::Player).collect();
+    let ops = expected
+        .iter()
+        .cloned()
+        .map(CoupledSaveOp::Player)
+        .collect();
 
     let mut first = storage.start(4);
-    first.try_submit(PersistCommand::SaveCoupled { tx_id: 1, ops }).unwrap();
+    first
+        .try_submit(PersistCommand::SaveCoupled { tx_id: 1, ops })
+        .unwrap();
     let report = first.shutdown_and_drain(SHUTDOWN_TIMEOUT).unwrap();
     assert_eq!(report.metrics.accepted, 1);
     assert_eq!(report.metrics.completed, 1);
@@ -147,7 +191,9 @@ fn coupled_worker_three_hundred_player_snapshots_roundtrip() {
     // On restart, load and compare every owner, not merely a receipt count.
     let mut restarted = storage.start(300);
     for record in &expected {
-        restarted.try_submit(PersistCommand::Load(PersistKey::Player(record.uuid))).unwrap();
+        restarted
+            .try_submit(PersistCommand::Load(PersistKey::Player(record.uuid)))
+            .unwrap();
     }
     let restored = restarted.shutdown_and_drain(SHUTDOWN_TIMEOUT).unwrap();
     assert_eq!(restored.metrics.loaded, 300);
@@ -156,8 +202,10 @@ fn coupled_worker_three_hundred_player_snapshots_roundtrip() {
     assert_eq!(restored.events.len(), expected.len());
     for (event, wanted) in restored.events.into_iter().zip(expected) {
         match event {
-            PersistEvent::Loaded { key: PersistKey::Player(uuid),
-                record: Some(PersistRecord::Player(actual)) } => {
+            PersistEvent::Loaded {
+                key: PersistKey::Player(uuid),
+                record: Some(PersistRecord::Player(actual)),
+            } => {
                 assert_eq!(uuid, wanted.uuid);
                 assert_eq!(actual, wanted);
             }
@@ -168,11 +216,14 @@ fn coupled_worker_three_hundred_player_snapshots_roundtrip() {
 
 #[test]
 fn cursor_checkpoint_roundtrip_restores_owner_and_fences_stale_generation() {
-    use arrow_game::{item::{InventoryRead, SlotIndex}, types::{ConnGen, PlayerId}};
     use crate::state::{
         entity::EntityStore,
         player::{PlayerRecord, PlayerStore},
         world::SpatialCellGrid,
+    };
+    use arrow_game::{
+        item::{InventoryRead, SlotIndex},
+        types::{ConnGen, PlayerId},
     };
 
     let storage = TestStorage::new();
@@ -191,10 +242,15 @@ fn cursor_checkpoint_roundtrip_restores_owner_and_fences_stale_generation() {
     assert!(legacy.cursor_item.is_none());
     let mut malformed = expected.clone();
     malformed.cursor_item.as_mut().unwrap().count = 0;
-    assert!(malformed.validate().is_err(), "zero-count cursor is not an empty cursor");
+    assert!(
+        malformed.validate().is_err(),
+        "zero-count cursor is not an empty cursor"
+    );
 
     let mut first = storage.start(4);
-    first.try_submit(PersistCommand::SavePlayer(expected.clone())).unwrap();
+    first
+        .try_submit(PersistCommand::SavePlayer(expected.clone()))
+        .unwrap();
     let saved = first.shutdown_and_drain(SHUTDOWN_TIMEOUT).unwrap();
     assert_eq!(saved.metrics.failed, 0);
     assert_eq!(saved.metrics.written, 1);
@@ -206,18 +262,31 @@ fn cursor_checkpoint_roundtrip_restores_owner_and_fences_stale_generation() {
     let mut stale = player(uuid, 3);
     stale.slots.clear();
     let mut restarted = storage.start(4);
-    restarted.try_submit(PersistCommand::SavePlayer(stale)).unwrap();
-    restarted.try_submit(PersistCommand::Load(PersistKey::Player(uuid))).unwrap();
+    restarted
+        .try_submit(PersistCommand::SavePlayer(stale))
+        .unwrap();
+    restarted
+        .try_submit(PersistCommand::Load(PersistKey::Player(uuid)))
+        .unwrap();
     let result = restarted.shutdown_and_drain(SHUTDOWN_TIMEOUT).unwrap();
     assert_eq!(result.metrics.failed, 0);
-    assert_eq!((result.metrics.written, result.metrics.stale, result.metrics.loaded), (0, 1, 1));
+    assert_eq!(
+        (
+            result.metrics.written,
+            result.metrics.stale,
+            result.metrics.loaded
+        ),
+        (0, 1, 1)
+    );
     let [stale_event, loaded_event]: [PersistEvent; 2] = result.events.try_into().unwrap();
     assert!(matches!(stale_event, PersistEvent::Stale {
         key: PersistKey::Player(id), generation: SaveGen(3), newest_seen: SaveGen(5)
     } if id == uuid));
     let actual = match loaded_event {
-        PersistEvent::Loaded { key: PersistKey::Player(id),
-            record: Some(PersistRecord::Player(record)) } => {
+        PersistEvent::Loaded {
+            key: PersistKey::Player(id),
+            record: Some(PersistRecord::Player(record)),
+        } => {
             assert_eq!(id, uuid);
             record
         }
@@ -232,18 +301,36 @@ fn cursor_checkpoint_roundtrip_restores_owner_and_fences_stale_generation() {
     let mut entities = EntityStore::new(EntityId(1));
     let mut spatial = SpatialCellGrid::new();
     let wire = entities.alloc_entity_id().unwrap();
-    let admitted = PlayerRecord::new(uuid, "CursorCheckpoint".into(), wire,
-        actual.pos, actual.rot, generation).unwrap();
-    players.admit_for_restore(player_id, admitted, &mut spatial).unwrap();
+    let admitted = PlayerRecord::new(
+        uuid,
+        "CursorCheckpoint".into(),
+        wire,
+        actual.pos,
+        actual.rot,
+        generation,
+    )
+    .unwrap();
+    players
+        .admit_for_restore(player_id, admitted, &mut spatial)
+        .unwrap();
     assert!(players.restore_from_record(&actual, ConnGen(8)).is_err());
-    assert_eq!(players.restore_from_record(&actual, generation).unwrap(), player_id);
+    assert_eq!(
+        players.restore_from_record(&actual, generation).unwrap(),
+        player_id
+    );
     let restored = players.get(player_id).unwrap();
     assert_eq!(restored.cursor_item(), Some(&cursor));
     for index in 0..=40_u8 {
-        assert_eq!(restored.inventory().slot(SlotIndex(index)), actual.slots.get(&index));
+        assert_eq!(
+            restored.inventory().slot(SlotIndex(index)),
+            actual.slots.get(&index)
+        );
     }
     assert_eq!(restored.save_gen(), SaveGen(5));
-    assert_eq!(players.next_save_gen(player_id, generation).unwrap(), SaveGen(6));
+    assert_eq!(
+        players.next_save_gen(player_id, generation).unwrap(),
+        SaveGen(6)
+    );
 }
 
 #[test]
@@ -255,7 +342,14 @@ fn block_deltas_and_ground_drops_roundtrip_across_restart() {
         chunk: ChunkPos { x: -5, z: 8 },
         save_gen: SaveGen(7),
         blocks: BTreeMap::from([
-            (LocalPos { x: 0, y: -64, z: 15 }, BlockStateId(0)),
+            (
+                LocalPos {
+                    x: 0,
+                    y: -64,
+                    z: 15,
+                },
+                BlockStateId(0),
+            ),
             (LocalPos { x: 14, y: 73, z: 3 }, BlockStateId(42)),
         ]),
     };
@@ -263,9 +357,20 @@ fn block_deltas_and_ground_drops_roundtrip_across_restart() {
         schema_version: PERSIST_SCHEMA_VERSION,
         save_gen: SaveGen(11),
         drops: vec![PersistedDrop {
-            entity: EntityKey { id: EntityId(31), r#gen: EntityGen(2) },
-            pos: Vec3d { x: -71.75, y: 74.0, z: 132.5 },
-            velocity: Vec3d { x: 0.125, y: -0.25, z: 0.0 },
+            entity: EntityKey {
+                id: EntityId(31),
+                r#gen: EntityGen(2),
+            },
+            pos: Vec3d {
+                x: -71.75,
+                y: 74.0,
+                z: 132.5,
+            },
+            velocity: Vec3d {
+                x: 0.125,
+                y: -0.25,
+                z: 0.0,
+            },
             item: stack(),
             age_ticks: 49,
             pickup_delay_ticks: 5,
@@ -275,39 +380,65 @@ fn block_deltas_and_ground_drops_roundtrip_across_restart() {
     };
 
     let mut first = storage.start(4);
-    first.try_submit(PersistCommand::SaveWorld {
-        world: world.clone(), delta: WorldDeltaRecord::Chunk(chunk.clone()),
-    }).unwrap();
-    first.try_submit(PersistCommand::SaveWorld {
-        world: world.clone(), delta: WorldDeltaRecord::Drops(drops.clone()),
-    }).unwrap();
+    first
+        .try_submit(PersistCommand::SaveWorld {
+            world: world.clone(),
+            delta: WorldDeltaRecord::Chunk(chunk.clone()),
+        })
+        .unwrap();
+    first
+        .try_submit(PersistCommand::SaveWorld {
+            world: world.clone(),
+            delta: WorldDeltaRecord::Drops(drops.clone()),
+        })
+        .unwrap();
     let saved = first.shutdown_and_drain(SHUTDOWN_TIMEOUT).unwrap();
     assert_eq!(saved.metrics.written, 2);
     assert_eq!(saved.metrics.pending_saves, 0);
     drop(first);
 
-    let chunk_key = PersistKey::Chunk { world: world.clone(), chunk: chunk.chunk };
-    let drops_key = PersistKey::Drops { world: world.clone() };
+    let chunk_key = PersistKey::Chunk {
+        world: world.clone(),
+        chunk: chunk.chunk,
+    };
+    let drops_key = PersistKey::Drops {
+        world: world.clone(),
+    };
     let other_key = PersistKey::Chunk {
-        world: WorldStorageKey::new("minecraft:the_nether").unwrap(), chunk: chunk.chunk,
+        world: WorldStorageKey::new("minecraft:the_nether").unwrap(),
+        chunk: chunk.chunk,
     };
     let mut second = storage.start(4);
-    second.try_submit(PersistCommand::Load(chunk_key.clone())).unwrap();
-    second.try_submit(PersistCommand::Load(drops_key.clone())).unwrap();
-    second.try_submit(PersistCommand::Load(other_key.clone())).unwrap();
+    second
+        .try_submit(PersistCommand::Load(chunk_key.clone()))
+        .unwrap();
+    second
+        .try_submit(PersistCommand::Load(drops_key.clone()))
+        .unwrap();
+    second
+        .try_submit(PersistCommand::Load(other_key.clone()))
+        .unwrap();
     let loaded = second.shutdown_and_drain(SHUTDOWN_TIMEOUT).unwrap();
     assert_eq!(loaded.metrics.loaded, 3);
-    let [chunk_event, drop_event, other_event]: [PersistEvent; 3] =
-        loaded.events.try_into().expect("three ordered load completions");
+    let [chunk_event, drop_event, other_event]: [PersistEvent; 3] = loaded
+        .events
+        .try_into()
+        .expect("three ordered load completions");
     match chunk_event {
-        PersistEvent::Loaded { key, record: Some(PersistRecord::Chunk(actual)) } => {
+        PersistEvent::Loaded {
+            key,
+            record: Some(PersistRecord::Chunk(actual)),
+        } => {
             assert_eq!(key, chunk_key);
             assert_eq!(actual, chunk);
         }
         event => panic!("expected chunk record, got {event:?}"),
     }
     match drop_event {
-        PersistEvent::Loaded { key, record: Some(PersistRecord::Drops(actual)) } => {
+        PersistEvent::Loaded {
+            key,
+            record: Some(PersistRecord::Drops(actual)),
+        } => {
             assert_eq!(key, drops_key);
             assert_eq!(actual, drops);
         }
@@ -326,32 +457,70 @@ fn out_of_order_savegen_never_overwrites_newer_snapshot_even_after_restart() {
     stale.slots.clear();
 
     let mut first = storage.start(4);
-    first.try_submit(PersistCommand::SavePlayer(newest.clone())).unwrap();
-    first.try_submit(PersistCommand::SavePlayer(stale.clone())).unwrap();
+    first
+        .try_submit(PersistCommand::SavePlayer(newest.clone()))
+        .unwrap();
+    first
+        .try_submit(PersistCommand::SavePlayer(stale.clone()))
+        .unwrap();
     let saved = first.shutdown_and_drain(SHUTDOWN_TIMEOUT).unwrap();
     assert_eq!((saved.metrics.written, saved.metrics.stale), (1, 1));
-    assert!(matches!(saved.events.as_slice(), [
-        PersistEvent::Saved { generation: SaveGen(5), .. },
-        PersistEvent::Stale { generation: SaveGen(3), newest_seen: SaveGen(5), .. },
-    ]));
+    assert!(matches!(
+        saved.events.as_slice(),
+        [
+            PersistEvent::Saved {
+                generation: SaveGen(5),
+                ..
+            },
+            PersistEvent::Stale {
+                generation: SaveGen(3),
+                newest_seen: SaveGen(5),
+                ..
+            },
+        ]
+    ));
     drop(first);
 
     // No in-memory watermark survives this restart. Disk must enforce generation 5.
     let mut second = storage.start(4);
-    second.try_submit(PersistCommand::SavePlayer(stale)).unwrap();
-    second.try_submit(PersistCommand::Load(PersistKey::Player(uuid))).unwrap();
+    second
+        .try_submit(PersistCommand::SavePlayer(stale))
+        .unwrap();
+    second
+        .try_submit(PersistCommand::Load(PersistKey::Player(uuid)))
+        .unwrap();
     let verified = second.shutdown_and_drain(SHUTDOWN_TIMEOUT).unwrap();
-    assert_eq!((verified.metrics.written, verified.metrics.stale, verified.metrics.loaded), (0, 1, 1));
+    assert_eq!(
+        (
+            verified.metrics.written,
+            verified.metrics.stale,
+            verified.metrics.loaded
+        ),
+        (0, 1, 1)
+    );
     let [stale_event, load_event]: [PersistEvent; 2] = verified.events.try_into().unwrap();
-    assert!(matches!(stale_event, PersistEvent::Stale { generation: SaveGen(3), newest_seen: SaveGen(5), .. }));
-    assert!(matches!(load_event, PersistEvent::Loaded { record: Some(PersistRecord::Player(actual)), .. } if actual == newest));
+    assert!(matches!(
+        stale_event,
+        PersistEvent::Stale {
+            generation: SaveGen(3),
+            newest_seen: SaveGen(5),
+            ..
+        }
+    ));
+    assert!(
+        matches!(load_event, PersistEvent::Loaded { record: Some(PersistRecord::Player(actual)), .. } if actual == newest)
+    );
 }
 
 #[test]
 fn shutdown_drains_all_pending_writes_with_bounded_full_completion_queue() {
     let storage = TestStorage::new();
     let mut handle = storage.start(1);
-    let players = [player(Uuid::from_u128(1), 1), player(Uuid::from_u128(2), 1), player(Uuid::from_u128(3), 1)];
+    let players = [
+        player(Uuid::from_u128(1), 1),
+        player(Uuid::from_u128(2), 1),
+        player(Uuid::from_u128(3), 1),
+    ];
 
     // Never drain completions during submission. The first result fills the
     // bounded completion channel, the second write can then wait behind it,
@@ -385,13 +554,22 @@ fn shutdown_drains_all_pending_writes_with_bounded_full_completion_queue() {
     assert_eq!(report.metrics.pending_commands, 0);
     assert!(report.metrics.queue_full > 0);
     assert_eq!(report.events.len(), 3);
-    assert!(report.events.iter().all(|event| matches!(event, PersistEvent::Saved { .. })));
+    assert!(
+        report
+            .events
+            .iter()
+            .all(|event| matches!(event, PersistEvent::Saved { .. }))
+    );
 
     let mut restarted = storage.start(4);
     for record in &players {
-        restarted.try_submit(PersistCommand::Load(PersistKey::Player(record.uuid))).unwrap();
+        restarted
+            .try_submit(PersistCommand::Load(PersistKey::Player(record.uuid)))
+            .unwrap();
     }
-    restarted.try_submit(PersistCommand::Load(PersistKey::Player(rejected.uuid))).unwrap();
+    restarted
+        .try_submit(PersistCommand::Load(PersistKey::Player(rejected.uuid)))
+        .unwrap();
     let restored = restarted.shutdown_and_drain(SHUTDOWN_TIMEOUT).unwrap();
     assert_eq!(restored.metrics.loaded, 4);
     let mut events = restored.events.into_iter();
@@ -400,7 +578,10 @@ fn shutdown_drains_all_pending_writes_with_bounded_full_completion_queue() {
             record: Some(PersistRecord::Player(actual)), ..
         }) if actual == expected));
     }
-    assert!(matches!(events.next(), Some(PersistEvent::Loaded { record: None, .. })));
+    assert!(matches!(
+        events.next(),
+        Some(PersistEvent::Loaded { record: None, .. })
+    ));
     assert!(events.next().is_none());
 }
 
@@ -411,9 +592,16 @@ fn persist_world_incarnation_is_monotonic_across_restarts() {
     let temp = counter.with_extension("json.tmp");
     for expected in 1..=3u64 {
         let mut handle = storage.start(4);
-        assert_eq!(handle.load_and_bump_world_incarnation().unwrap().get(), expected);
-        let durable: serde_json::Value = serde_json::from_slice(&fs::read(&counter).unwrap()).unwrap();
-        assert_eq!(durable, json!({"schema_version": PERSIST_SCHEMA_VERSION, "world_incarnation": expected}));
+        assert_eq!(
+            handle.load_and_bump_world_incarnation().unwrap().get(),
+            expected
+        );
+        let durable: serde_json::Value =
+            serde_json::from_slice(&fs::read(&counter).unwrap()).unwrap();
+        assert_eq!(
+            durable,
+            json!({"schema_version": PERSIST_SCHEMA_VERSION, "world_incarnation": expected})
+        );
         assert!(!temp.exists());
         let report = handle.shutdown_and_drain(SHUTDOWN_TIMEOUT).unwrap();
         assert_eq!(report.metrics.accepted, 0);
@@ -425,7 +613,10 @@ fn persist_world_incarnation_is_monotonic_across_restarts() {
     // a committed allocation. The existing durable counter still determines next.
     fs::write(&temp, b"interrupted temp").unwrap();
     let mut restarted = storage.start(4);
-    assert_eq!(restarted.load_and_bump_world_incarnation().unwrap().get(), 4);
+    assert_eq!(
+        restarted.load_and_bump_world_incarnation().unwrap().get(),
+        4
+    );
     assert!(!temp.exists());
     restarted.shutdown_and_drain(SHUTDOWN_TIMEOUT).unwrap();
     drop(restarted);
@@ -434,9 +625,18 @@ fn persist_world_incarnation_is_monotonic_across_restarts() {
     // the committed bytes or resetting to the initial incarnation.
     let bad = [
         b"{".to_vec(),
-        serde_json::to_vec(&json!({"schema_version": PERSIST_SCHEMA_VERSION, "world_incarnation": 0})).unwrap(),
-        serde_json::to_vec(&json!({"schema_version": PERSIST_SCHEMA_VERSION + 1, "world_incarnation": 4})).unwrap(),
-        serde_json::to_vec(&json!({"schema_version": PERSIST_SCHEMA_VERSION, "world_incarnation": u64::MAX})).unwrap(),
+        serde_json::to_vec(
+            &json!({"schema_version": PERSIST_SCHEMA_VERSION, "world_incarnation": 0}),
+        )
+        .unwrap(),
+        serde_json::to_vec(
+            &json!({"schema_version": PERSIST_SCHEMA_VERSION + 1, "world_incarnation": 4}),
+        )
+        .unwrap(),
+        serde_json::to_vec(
+            &json!({"schema_version": PERSIST_SCHEMA_VERSION, "world_incarnation": u64::MAX}),
+        )
+        .unwrap(),
     ];
     for invalid in bad {
         fs::write(&counter, &invalid).unwrap();
@@ -458,42 +658,69 @@ fn persist_list_chunk_deltas_returns_all_saved_overlays_deterministically() {
 
     // Deliberately submit nonlexicographic coordinates and unique overlays
     // through the real normal worker save path.
-    let coordinates = [(10,0), (2,10), (-3,9), (2,-5)];
+    let coordinates = [(10, 0), (2, 10), (-3, 9), (2, -5)];
     let mut expected = Vec::new();
-    for (index, (x,z)) in coordinates.into_iter().enumerate() {
+    for (index, (x, z)) in coordinates.into_iter().enumerate() {
         let record = ChunkDeltaRecord {
             schema_version: PERSIST_SCHEMA_VERSION,
             chunk: ChunkPos { x, z },
-            save_gen: SaveGen(u64::try_from(index).unwrap()+1),
+            save_gen: SaveGen(u64::try_from(index).unwrap() + 1),
             blocks: BTreeMap::from([
-                (LocalPos { x: 1, y: 64, z: 3 }, BlockStateId(u32::try_from(index).unwrap()+1)),
-                (LocalPos { x: 15, y: -64, z: 0 }, BlockStateId::AIR),
+                (
+                    LocalPos { x: 1, y: 64, z: 3 },
+                    BlockStateId(u32::try_from(index).unwrap() + 1),
+                ),
+                (
+                    LocalPos {
+                        x: 15,
+                        y: -64,
+                        z: 0,
+                    },
+                    BlockStateId::AIR,
+                ),
             ]),
         };
-        handle.try_submit(PersistCommand::SaveWorld {
-            world: world.clone(), delta: WorldDeltaRecord::Chunk(record.clone()),
-        }).unwrap();
+        handle
+            .try_submit(PersistCommand::SaveWorld {
+                world: world.clone(),
+                delta: WorldDeltaRecord::Chunk(record.clone()),
+            })
+            .unwrap();
         expected.push(record);
     }
     // The N2 primary-world records carry no world identity, so other-world
     // overlays must not be flattened into the primary restore list.
     let mut other = expected[0].clone();
     other.blocks.clear();
-    handle.try_submit(PersistCommand::SaveWorld {
-        world: other_world, delta: WorldDeltaRecord::Chunk(other),
-    }).unwrap();
+    handle
+        .try_submit(PersistCommand::SaveWorld {
+            world: other_world,
+            delta: WorldDeltaRecord::Chunk(other),
+        })
+        .unwrap();
     assert!(handle.list_chunk_deltas().is_err());
     let written = handle.shutdown_and_drain(SHUTDOWN_TIMEOUT).unwrap();
     assert_eq!(written.metrics.written, 5);
     drop(handle);
 
-    let directory = storage.0.join("worlds").join(world.directory_name()).join("chunks");
+    let directory = storage
+        .0
+        .join("worlds")
+        .join(world.directory_name())
+        .join("chunks");
     fs::write(directory.join("99_99.json.tmp"), b"uncommitted").unwrap();
     expected.sort_by_key(|record| record.chunk);
     let mut restored = storage.start(4);
     assert_eq!(restored.list_chunk_deltas().unwrap(), expected);
     assert_eq!(restored.list_chunk_deltas().unwrap(), expected);
-    assert_eq!(restored.shutdown_and_drain(SHUTDOWN_TIMEOUT).unwrap().metrics.accepted, 0);
+    assert_eq!(
+        restored
+            .shutdown_and_drain(SHUTDOWN_TIMEOUT)
+            .unwrap()
+            .metrics
+            .accepted,
+        0
+    );
     drop(restored);
 
     // Every committed .json is validated; corrupt content, inconsistent

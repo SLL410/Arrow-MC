@@ -28,7 +28,9 @@ impl BlockBackend {
             blocks: BTreeMap::from([(POS, OLD)]),
             grants: BTreeMap::new(),
             dirty_isolation: BTreeMap::new(),
-            next_ticket: 1, fail_after_write: false, apply_calls: 0,
+            next_ticket: 1,
+            fail_after_write: false,
+            apply_calls: 0,
         }
     }
 }
@@ -37,12 +39,18 @@ impl PreconditionVerifier for BlockBackend {
     fn matches(&self, condition: &Precondition) -> bool {
         match condition {
             Precondition::BlockStateIs { pos, expected } => self.blocks.get(pos) == Some(expected),
-            Precondition::BlockEntityGenIs { .. } | Precondition::InventoryRevIs { .. }
-            | Precondition::ToolEpochIs { .. } | Precondition::ConnGenIs { .. }
-            | Precondition::EntityAlive { .. } | Precondition::DropStackIs { .. }
-            | Precondition::MiningSessionIs { .. } | Precondition::PlayerAbilitiesAre { .. }
-            | Precondition::PlayerCursorIs { .. } | Precondition::ContainerRevIs { .. }
-            | Precondition::ContainerSlotIs { .. } | Precondition::BlockEntityFieldIs { .. } => false,
+            Precondition::BlockEntityGenIs { .. }
+            | Precondition::InventoryRevIs { .. }
+            | Precondition::ToolEpochIs { .. }
+            | Precondition::ConnGenIs { .. }
+            | Precondition::EntityAlive { .. }
+            | Precondition::DropStackIs { .. }
+            | Precondition::MiningSessionIs { .. }
+            | Precondition::PlayerAbilitiesAre { .. }
+            | Precondition::PlayerCursorIs { .. }
+            | Precondition::ContainerRevIs { .. }
+            | Precondition::ContainerSlotIs { .. }
+            | Precondition::BlockEntityFieldIs { .. } => false,
         }
     }
 }
@@ -50,7 +58,11 @@ impl PreconditionVerifier for BlockBackend {
 impl TransactionBackend for BlockBackend {
     fn reserve(&mut self, request: ReservationRequest) -> Result<Reservations, Reject> {
         if request.drop_slots != 0 {
-            return Err(Reject::new(RejectCode::ReservationFailed, "test world has no drop allocator", None));
+            return Err(Reject::new(
+                RejectCode::ReservationFailed,
+                "test world has no drop allocator",
+                None,
+            ));
         }
         let id = self.next_ticket;
         self.next_ticket += 1;
@@ -59,13 +71,20 @@ impl TransactionBackend for BlockBackend {
     }
 
     fn release(&mut self, reservation: Reservations) {
-        assert_eq!(self.grants.remove(&reservation.ticket()), Some(reservation.request()));
+        assert_eq!(
+            self.grants.remove(&reservation.ticket()),
+            Some(reservation.request())
+        );
     }
 
     fn apply(&mut self, tx: &PreparedTx, _mint: &CommitMint) -> BackendOutcome {
         self.apply_calls += 1;
         if self.grants.get(&tx.reservations().ticket()) != Some(&tx.reservations().request()) {
-            return BackendOutcome::Rejected(Reject::new(RejectCode::ReservationFailed, "grant missing", None));
+            return BackendOutcome::Rejected(Reject::new(
+                RejectCode::ReservationFailed,
+                "grant missing",
+                None,
+            ));
         }
         let mut staged = self.blocks.clone();
         for op in tx.operations() {
@@ -73,23 +92,43 @@ impl TransactionBackend for BlockBackend {
                 StateOp::SetBlock { pos, state } => {
                     assert!(tx.footprint().contains_block(*pos));
                     if !staged.contains_key(pos) {
-                        return BackendOutcome::Rejected(Reject::new(RejectCode::BackendRejected, "block unloaded", None));
+                        return BackendOutcome::Rejected(Reject::new(
+                            RejectCode::BackendRejected,
+                            "block unloaded",
+                            None,
+                        ));
                     }
                     staged.insert(*pos, *state);
                 }
-                StateOp::SetPlayerSlot { .. } | StateOp::DamagePlayerHeldTool { .. }
-                | StateOp::GivePlayerItem { .. } | StateOp::ClearPlayerInventory { .. }
-                | StateOp::SpawnItemDrop { .. } | StateOp::DespawnEntity { .. }
-                | StateOp::SetPlayerPosition { .. } | StateOp::SetPlayerGameMode { .. }
-                | StateOp::SetPlayerFlight { .. } | StateOp::ApplyMobEffect { .. }
-                | StateOp::RemoveMobEffect { .. } | StateOp::SetDropStack { .. }
-                | StateOp::BeginMining { .. } | StateOp::UpdateMiningProgress { .. }
-                | StateOp::ClearMining { .. } | StateOp::SelectPlayerHotbar { .. }
-                | StateOp::SetPlayerCursor { .. } | StateOp::TickDropTimers { .. }
-                | StateOp::SetContainerSlot { .. } | StateOp::SetBlockEntityField { .. }
-                | StateOp::PlaceBlockEntity { .. } | StateOp::UpdateBlockEntityState { .. }
-                | StateOp::RemoveBlockEntity { .. } | StateOp::SetDropMotion { .. } => {
-                    return BackendOutcome::Rejected(Reject::new(RejectCode::BackendRejected, "not a block transaction", None));
+                StateOp::SetPlayerSlot { .. }
+                | StateOp::DamagePlayerHeldTool { .. }
+                | StateOp::GivePlayerItem { .. }
+                | StateOp::ClearPlayerInventory { .. }
+                | StateOp::SpawnItemDrop { .. }
+                | StateOp::DespawnEntity { .. }
+                | StateOp::SetPlayerPosition { .. }
+                | StateOp::SetPlayerGameMode { .. }
+                | StateOp::SetPlayerFlight { .. }
+                | StateOp::ApplyMobEffect { .. }
+                | StateOp::RemoveMobEffect { .. }
+                | StateOp::SetDropStack { .. }
+                | StateOp::BeginMining { .. }
+                | StateOp::UpdateMiningProgress { .. }
+                | StateOp::ClearMining { .. }
+                | StateOp::SelectPlayerHotbar { .. }
+                | StateOp::SetPlayerCursor { .. }
+                | StateOp::TickDropTimers { .. }
+                | StateOp::SetContainerSlot { .. }
+                | StateOp::SetBlockEntityField { .. }
+                | StateOp::PlaceBlockEntity { .. }
+                | StateOp::UpdateBlockEntityState { .. }
+                | StateOp::RemoveBlockEntity { .. }
+                | StateOp::SetDropMotion { .. } => {
+                    return BackendOutcome::Rejected(Reject::new(
+                        RejectCode::BackendRejected,
+                        "not a block transaction",
+                        None,
+                    ));
                 }
             }
         }
@@ -113,9 +152,17 @@ fn block_plan(expected: BlockStateId, desired: BlockStateId) -> PlannedTx {
     let mut b = PlannedTxBuilder::new(MutationCause::PlayerAction);
     b.resync(ResyncHint::Block(POS));
     b.require(Precondition::BlockStateIs { pos: POS, expected });
-    b.push(StateOp::SetBlock { pos: POS, state: desired }).expect("valid block plan");
-    b.pre_event(PreEventSpec { name: "before-block".into() });
-    b.post_event(PostEventSpec { name: "after-block".into() });
+    b.push(StateOp::SetBlock {
+        pos: POS,
+        state: desired,
+    })
+    .expect("valid block plan");
+    b.pre_event(PreEventSpec {
+        name: "before-block".into(),
+    });
+    b.post_event(PostEventSpec {
+        name: "after-block".into(),
+    });
     b.build()
 }
 
@@ -123,11 +170,21 @@ fn block_plan(expected: BlockStateId, desired: BlockStateId) -> PlannedTx {
 fn happy_path() {
     let mut backend = BlockBackend::new();
     // A real but mismatched grant must be returned, never lost or applied.
-    let validated = block_plan(OLD, NEW).approve(PreEventDecision::Continue).expect("approved")
-        .validate(&backend).expect("valid");
-    let wrong = backend.reserve(ReservationRequest { neighbor_slots: 0, drop_slots: 0 }).expect("grant");
+    let validated = block_plan(OLD, NEW)
+        .approve(PreEventDecision::Continue)
+        .expect("approved")
+        .validate(&backend)
+        .expect("valid");
+    let wrong = backend
+        .reserve(ReservationRequest {
+            neighbor_slots: 0,
+            drop_slots: 0,
+        })
+        .expect("grant");
     let wrong_ticket = wrong.ticket();
-    let error = validated.prepare(wrong).expect_err("mismatched reservation");
+    let error = validated
+        .prepare(wrong)
+        .expect_err("mismatched reservation");
     assert_eq!(error.reject.code, RejectCode::ReservationFailed);
     assert_eq!(error.reservations.ticket(), wrong_ticket);
     assert!(backend.grants.contains_key(&wrong_ticket));
@@ -137,26 +194,42 @@ fn happy_path() {
 
     let planned = block_plan(OLD, NEW);
     assert_eq!(planned.pre_event().expect("pre-event").name, "before-block");
-    let prepared = planned.approve(PreEventDecision::Continue).expect("approved")
-        .validate(&backend).expect("valid").prepare_with(&mut backend).expect("reserved");
+    let prepared = planned
+        .approve(PreEventDecision::Continue)
+        .expect("approved")
+        .validate(&backend)
+        .expect("valid")
+        .prepare_with(&mut backend)
+        .expect("reserved");
     assert_eq!(backend.blocks[&POS], OLD);
     assert_eq!(backend.grants.len(), 1);
-    let CommitOutcome::Applied(receipt) = prepared.commit(&mut backend) else { panic!("real change required") };
+    let CommitOutcome::Applied(receipt) = prepared.commit(&mut backend) else {
+        panic!("real change required")
+    };
     assert_eq!(backend.blocks[&POS], NEW);
     assert!(backend.grants.is_empty());
     assert!(receipt.footprint().contains_block(POS));
     let work = receipt.into_post_commit();
     assert_eq!(work.neighbor_updates, vec![POS]);
     assert!(work.dirty_chunks.contains(&POS.chunk_pos()));
-    assert!(work.packet_hints.contains(&PublishHint::Resync(ResyncHint::Block(POS))));
-    assert_eq!(work.post_events, vec![PostEventSpec { name: "after-block".into() }]);
+    assert!(
+        work.packet_hints
+            .contains(&PublishHint::Resync(ResyncHint::Block(POS)))
+    );
+    assert_eq!(
+        work.post_events,
+        vec![PostEventSpec {
+            name: "after-block".into()
+        }]
+    );
 }
 
 #[test]
 fn pre_event_cancel_with_resync() {
     let backend = BlockBackend::new();
     let reject = match block_plan(OLD, NEW).approve(PreEventDecision::Cancel) {
-        Err(reject) => reject, Ok(_) => panic!("cancel cannot approve"),
+        Err(reject) => reject,
+        Ok(_) => panic!("cancel cannot approve"),
     };
     assert_eq!(reject.code, RejectCode::Cancelled);
     assert_eq!(reject.resync, Some(ResyncHint::Block(POS)));
@@ -173,11 +246,18 @@ fn precondition_mismatch_reject_without_refiring_pre_event() {
     if plan.pre_event().is_some() {
         event_calls += 1;
     }
-    let prepared = plan.approve(PreEventDecision::Continue).expect("approved")
-        .validate(&backend).expect("valid").prepare_with(&mut backend).expect("reserved");
+    let prepared = plan
+        .approve(PreEventDecision::Continue)
+        .expect("approved")
+        .validate(&backend)
+        .expect("valid")
+        .prepare_with(&mut backend)
+        .expect("reserved");
     let replacement = BlockStateId(4);
     backend.blocks.insert(POS, replacement);
-    let CommitOutcome::Rejected(reject) = prepared.commit(&mut backend) else { panic!("stale transaction applied") };
+    let CommitOutcome::Rejected(reject) = prepared.commit(&mut backend) else {
+        panic!("stale transaction applied")
+    };
     assert_eq!(reject.code, RejectCode::StalePrecondition);
     assert_eq!(reject.resync, Some(ResyncHint::Block(POS)));
     assert_eq!(backend.blocks[&POS], replacement);
@@ -189,12 +269,27 @@ fn precondition_mismatch_reject_without_refiring_pre_event() {
 #[test]
 fn unchanged_idempotency() {
     let mut backend = BlockBackend::new();
-    let prepared = block_plan(OLD, NEW).approve(PreEventDecision::Continue).expect("approved")
-        .validate(&backend).expect("valid").prepare_with(&mut backend).expect("reserved");
-    assert!(matches!(prepared.commit(&mut backend), CommitOutcome::Applied(_)));
-    let prepared = block_plan(NEW, NEW).approve(PreEventDecision::Continue).expect("approved")
-        .validate(&backend).expect("valid").prepare_with(&mut backend).expect("reserved");
-    let CommitOutcome::Unchanged(evidence) = prepared.commit(&mut backend) else { panic!("already true must not be Applied") };
+    let prepared = block_plan(OLD, NEW)
+        .approve(PreEventDecision::Continue)
+        .expect("approved")
+        .validate(&backend)
+        .expect("valid")
+        .prepare_with(&mut backend)
+        .expect("reserved");
+    assert!(matches!(
+        prepared.commit(&mut backend),
+        CommitOutcome::Applied(_)
+    ));
+    let prepared = block_plan(NEW, NEW)
+        .approve(PreEventDecision::Continue)
+        .expect("approved")
+        .validate(&backend)
+        .expect("valid")
+        .prepare_with(&mut backend)
+        .expect("reserved");
+    let CommitOutcome::Unchanged(evidence) = prepared.commit(&mut backend) else {
+        panic!("already true must not be Applied")
+    };
     assert!(evidence.footprint().contains_block(POS));
     assert_eq!(backend.blocks[&POS], NEW);
     assert_eq!(backend.apply_calls, 2);
@@ -205,9 +300,16 @@ fn unchanged_idempotency() {
 fn indeterminate_ticket_isolation() {
     let mut backend = BlockBackend::new();
     backend.fail_after_write = true;
-    let prepared = block_plan(OLD, NEW).approve(PreEventDecision::Continue).expect("approved")
-        .validate(&backend).expect("valid").prepare_with(&mut backend).expect("reserved");
-    let CommitOutcome::Indeterminate(ticket) = prepared.commit(&mut backend) else { panic!("uncertain state must be quarantined") };
+    let prepared = block_plan(OLD, NEW)
+        .approve(PreEventDecision::Continue)
+        .expect("approved")
+        .validate(&backend)
+        .expect("valid")
+        .prepare_with(&mut backend)
+        .expect("reserved");
+    let CommitOutcome::Indeterminate(ticket) = prepared.commit(&mut backend) else {
+        panic!("uncertain state must be quarantined")
+    };
     assert_eq!(backend.dirty_isolation[&ticket.id()], POS);
     assert_eq!(backend.blocks[&POS], NEW);
     assert_eq!(backend.apply_calls, 1);
@@ -217,28 +319,95 @@ fn indeterminate_ticket_isolation() {
 #[test]
 fn footprint_completeness() {
     let mut b = PlannedTxBuilder::new(MutationCause::Command);
-    let actual_write = StateOp::SetBlock { pos: POS, state: NEW };
+    let actual_write = StateOp::SetBlock {
+        pos: POS,
+        state: NEW,
+    };
     assert!(!actual_write.fits_footprint(&Footprint::new()));
-    let entity = EntityKey { id: EntityId(77), r#gen: EntityGen(5) };
-    let position = Vec3d { x: -17.0, y: 64.0, z: 1.0 };
-    b.require(Precondition::InventoryRevIs { player: PLAYER, expected: InventoryRev(1) });
-    b.require(Precondition::ConnGenIs { player: PLAYER, expected: ConnGen(2) });
-    b.push(StateOp::SetBlock { pos: POS, state: NEW }).expect("block");
-    b.push(StateOp::SetPlayerSlot { player: PLAYER, slot: SlotIndex(0), item: Some(ItemStack::new(ItemId(5), 1)) }).expect("slot");
-    b.push(StateOp::SetPlayerPosition { player: PLAYER, position, rotation: Rotation { yaw: 0.0, pitch: 0.0 }, on_ground: None }).expect("movement");
+    let entity = EntityKey {
+        id: EntityId(77),
+        r#gen: EntityGen(5),
+    };
+    let position = Vec3d {
+        x: -17.0,
+        y: 64.0,
+        z: 1.0,
+    };
+    b.require(Precondition::InventoryRevIs {
+        player: PLAYER,
+        expected: InventoryRev(1),
+    });
+    b.require(Precondition::ConnGenIs {
+        player: PLAYER,
+        expected: ConnGen(2),
+    });
+    b.push(StateOp::SetBlock {
+        pos: POS,
+        state: NEW,
+    })
+    .expect("block");
+    b.push(StateOp::SetPlayerSlot {
+        player: PLAYER,
+        slot: SlotIndex(0),
+        item: Some(ItemStack::new(ItemId(5), 1)),
+    })
+    .expect("slot");
+    b.push(StateOp::SetPlayerPosition {
+        player: PLAYER,
+        position,
+        rotation: Rotation {
+            yaw: 0.0,
+            pitch: 0.0,
+        },
+        on_ground: None,
+    })
+    .expect("movement");
     b.push(StateOp::DespawnEntity { entity }).expect("entity");
-    b.push(StateOp::BeginMining { player: PLAYER, target: POS, expected_state: OLD, start_tick: 40,
-        held_slot: SlotIndex(0), tool_epoch: 1, progress: 0.0 }).expect("mining");
-    b.push(StateOp::UpdateMiningProgress { player: PLAYER, progress: 0.5, delayed: false }).expect("update mining");
-    b.push(StateOp::ClearMining { player: PLAYER }).expect("clear mining");
-    b.push(StateOp::RemoveMobEffect { player: PLAYER, effect: None }).expect("effect removal");
+    b.push(StateOp::BeginMining {
+        player: PLAYER,
+        target: POS,
+        expected_state: OLD,
+        start_tick: 40,
+        held_slot: SlotIndex(0),
+        tool_epoch: 1,
+        progress: 0.0,
+    })
+    .expect("mining");
+    b.push(StateOp::UpdateMiningProgress {
+        player: PLAYER,
+        progress: 0.5,
+        delayed: false,
+    })
+    .expect("update mining");
+    b.push(StateOp::ClearMining { player: PLAYER })
+        .expect("clear mining");
+    b.push(StateOp::RemoveMobEffect {
+        player: PLAYER,
+        effect: None,
+    })
+    .expect("effect removal");
     b.push_drop(StateOp::SpawnItemDrop {
-        position, velocity: Vec3d { x: 0.0, y: 0.0, z: 0.0 },
-        item: ItemStack::new(ItemId(5), 1), pickup_delay_ticks: 10, pickup_owner: None,
-    }).expect("drop");
-    b.pre_event(PreEventSpec { name: "before-drop".into() });
+        position,
+        velocity: Vec3d {
+            x: 0.0,
+            y: 0.0,
+            z: 0.0,
+        },
+        item: ItemStack::new(ItemId(5), 1),
+        pickup_delay_ticks: 10,
+        pickup_owner: None,
+    })
+    .expect("drop");
+    b.pre_event(PreEventSpec {
+        name: "before-drop".into(),
+    });
     let planned = b.build();
-    let drop_chunk = BlockPos { x: -17, y: 64, z: 1 }.chunk_pos();
+    let drop_chunk = BlockPos {
+        x: -17,
+        y: 64,
+        z: 1,
+    }
+    .chunk_pos();
     assert!(planned.footprint().contains_block(POS));
     assert!(actual_write.fits_footprint(planned.footprint()));
     assert!(planned.footprint().contains_chunk(POS.chunk_pos()));
@@ -251,14 +420,23 @@ fn footprint_completeness() {
     struct ReadOnly;
     impl PreconditionVerifier for ReadOnly {
         fn matches(&self, condition: &Precondition) -> bool {
-            matches!(condition,
-                Precondition::InventoryRevIs { player: PLAYER, expected: InventoryRev(1) } |
-                Precondition::ConnGenIs { player: PLAYER, expected: ConnGen(2) }
+            matches!(
+                condition,
+                Precondition::InventoryRevIs {
+                    player: PLAYER,
+                    expected: InventoryRev(1)
+                } | Precondition::ConnGenIs {
+                    player: PLAYER,
+                    expected: ConnGen(2)
+                }
             )
         }
     }
-    let validated = planned.approve(PreEventDecision::OverrideDrop(false)).expect("drop override")
-        .validate(&ReadOnly).expect("preimages");
+    let validated = planned
+        .approve(PreEventDecision::OverrideDrop(false))
+        .expect("drop override")
+        .validate(&ReadOnly)
+        .expect("preimages");
     let request = validated.reservation_request();
     assert_eq!(request.neighbor_slots, 1);
     assert_eq!(request.drop_slots, 0);
@@ -269,7 +447,12 @@ fn footprint_completeness() {
 
     // A live owner can report a resolved allocation/removal chunk separately
     // from the plan. Preserve the full entity key in publication hints.
-    let resolved_chunk = BlockPos { x: 81, y: 64, z: 97 }.chunk_pos();
+    let resolved_chunk = BlockPos {
+        x: 81,
+        y: 64,
+        z: 97,
+    }
+    .chunk_pos();
     let mut actual = ActualCommitWork::default();
     actual.record_entity_change(entity, resolved_chunk);
     assert!(actual.footprint.contains_entity(entity.id));
@@ -286,36 +469,63 @@ fn change_tx_v3_hotbar_cursor_and_drop_timers_footprint_and_preconditions() {
 
     let mut runner = MemoryTxRunner::default();
     let conn = ConnGen(30);
-    assert!(runner.players.insert(PLAYER, MemoryPlayer::new(
-        conn,
-        Vec3d::new(0.0, 64.0, 0.0),
-        Rotation { yaw: 0.0, pitch: 0.0 },
-        GameMode::Survival,
-        false,
-    )).is_none());
-    let original = &runner.players.get(PLAYER).expect("admitted player").inventory;
+    assert!(
+        runner
+            .players
+            .insert(
+                PLAYER,
+                MemoryPlayer::new(
+                    conn,
+                    Vec3d::new(0.0, 64.0, 0.0),
+                    Rotation {
+                        yaw: 0.0,
+                        pitch: 0.0
+                    },
+                    GameMode::Survival,
+                    false,
+                )
+            )
+            .is_none()
+    );
+    let original = &runner
+        .players
+        .get(PLAYER)
+        .expect("admitted player")
+        .inventory;
     let rev = original.revision();
     let epoch = original.tool_swap_epoch();
     let selected = original.held_slot();
     assert_eq!(selected, SlotIndex(0));
 
     let position = Vec3d::new(-17.0, 64.0, 1.0);
-    let chunk = BlockPos { x: -17, y: 64, z: 1 }.chunk_pos();
+    let chunk = BlockPos {
+        x: -17,
+        y: 64,
+        z: 1,
+    }
+    .chunk_pos();
     let dropped = ItemStack::new(ItemId(5), 2);
     let mut spawn = PlannedTxBuilder::new(MutationCause::Command);
-    spawn.push(StateOp::SpawnItemDrop {
-        position,
-        velocity: Vec3d::new(0.0, 0.0, 0.0),
-        item: dropped.clone(),
-        pickup_delay_ticks: 32767,
-        pickup_owner: Some(PLAYER),
-    }).expect("valid owned drop");
+    spawn
+        .push(StateOp::SpawnItemDrop {
+            position,
+            velocity: Vec3d::new(0.0, 0.0, 0.0),
+            item: dropped.clone(),
+            pickup_delay_ticks: 32767,
+            pickup_owner: Some(PLAYER),
+        })
+        .expect("valid owned drop");
     let spawn = spawn.build();
     assert!(spawn.footprint().contains_chunk(chunk));
     let CommitOutcome::Applied(receipt) = runner.run(spawn, PreEventDecision::Continue) else {
         panic!("owned drop must actually spawn");
     };
-    let entity = runner.entities.drops().next().expect("allocated drop").entity;
+    let entity = runner
+        .entities
+        .drops()
+        .next()
+        .expect("allocated drop")
+        .entity;
     assert!(receipt.footprint().contains_entity(entity.id));
     let live = runner.entities.drop(entity).expect("allocated live drop");
     assert_eq!(live.pickup_owner, Some(PLAYER));
@@ -325,21 +535,56 @@ fn change_tx_v3_hotbar_cursor_and_drop_timers_footprint_and_preconditions() {
     let cursor = ItemStack::new(ItemId(7), 1);
     let mut builder = PlannedTxBuilder::new(MutationCause::PlayerAction);
     builder.resync(ResyncHint::PlayerInventory(PLAYER));
-    builder.require(Precondition::ConnGenIs { player: PLAYER, expected: conn });
-    builder.require(Precondition::ToolEpochIs { player: PLAYER, slot: selected, expected: epoch });
-    builder.require(Precondition::PlayerCursorIs { player: PLAYER, expected: None });
+    builder.require(Precondition::ConnGenIs {
+        player: PLAYER,
+        expected: conn,
+    });
+    builder.require(Precondition::ToolEpochIs {
+        player: PLAYER,
+        slot: selected,
+        expected: epoch,
+    });
+    builder.require(Precondition::PlayerCursorIs {
+        player: PLAYER,
+        expected: None,
+    });
     builder.require(Precondition::EntityAlive { entity });
-    builder.require(Precondition::DropStackIs { entity, expected: dropped.clone() });
-    builder.push(StateOp::SelectPlayerHotbar { player: PLAYER, slot: 8 }).expect("hotbar");
-    builder.push(StateOp::SetPlayerCursor { player: PLAYER, item: Some(cursor.clone()) }).expect("cursor");
-    builder.push(StateOp::TickDropTimers {
-        entity, age_ticks: -32768, pickup_delay_ticks: 32767,
-    }).expect("exact infinite timer sentinels");
+    builder.require(Precondition::DropStackIs {
+        entity,
+        expected: dropped.clone(),
+    });
+    builder
+        .push(StateOp::SelectPlayerHotbar {
+            player: PLAYER,
+            slot: 8,
+        })
+        .expect("hotbar");
+    builder
+        .push(StateOp::SetPlayerCursor {
+            player: PLAYER,
+            item: Some(cursor.clone()),
+        })
+        .expect("cursor");
+    builder
+        .push(StateOp::TickDropTimers {
+            entity,
+            age_ticks: -32768,
+            pickup_delay_ticks: 32767,
+        })
+        .expect("exact infinite timer sentinels");
     let plan = builder.build();
     assert!(plan.footprint().contains_player(PLAYER));
     assert!(plan.footprint().contains_entity(entity.id));
-    assert!(plan.operations().iter().all(|op| op.fits_footprint(plan.footprint())));
-    assert!(plan.operations().iter().all(|op| !op.fits_footprint(&Footprint::new())));
+    assert!(
+        plan.operations()
+            .iter()
+            .all(|op| op.fits_footprint(plan.footprint()))
+    );
+    assert!(
+        plan.operations()
+            .iter()
+            .all(|op| !op.fits_footprint(&Footprint::new()))
+    );
     let CommitOutcome::Applied(receipt) = runner.run(plan, PreEventDecision::Continue) else {
         panic!("actual hotbar, cursor and timers must commit together");
     };
@@ -355,17 +600,34 @@ fn change_tx_v3_hotbar_cursor_and_drop_timers_footprint_and_preconditions() {
     assert_eq!(live.pickup_owner, Some(PLAYER));
     let work = receipt.into_post_commit();
     assert!(work.dirty_chunks.contains(&chunk));
-    assert!(!work.packet_hints.contains(&PublishHint::Entity(entity)),
-        "timer-only updates must not fabricate a visual entity change");
+    assert!(
+        !work.packet_hints.contains(&PublishHint::Entity(entity)),
+        "timer-only updates must not fabricate a visual entity change"
+    );
 
     let mut stale = PlannedTxBuilder::new(MutationCause::PlayerAction);
     stale.resync(ResyncHint::PlayerInventory(PLAYER));
-    stale.require(Precondition::PlayerCursorIs { player: PLAYER, expected: None });
-    stale.push(StateOp::SelectPlayerHotbar { player: PLAYER, slot: 0 }).expect("valid slot");
-    stale.push(StateOp::SetPlayerCursor { player: PLAYER, item: None }).expect("clear cursor");
+    stale.require(Precondition::PlayerCursorIs {
+        player: PLAYER,
+        expected: None,
+    });
+    stale
+        .push(StateOp::SelectPlayerHotbar {
+            player: PLAYER,
+            slot: 0,
+        })
+        .expect("valid slot");
+    stale
+        .push(StateOp::SetPlayerCursor {
+            player: PLAYER,
+            item: None,
+        })
+        .expect("clear cursor");
     let result = runner.run(stale.build(), PreEventDecision::Continue);
-    assert!(matches!(result, CommitOutcome::Rejected(ref r) if r.code == RejectCode::StalePrecondition
-        && r.resync == Some(ResyncHint::PlayerInventory(PLAYER))));
+    assert!(
+        matches!(result, CommitOutcome::Rejected(ref r) if r.code == RejectCode::StalePrecondition
+        && r.resync == Some(ResyncHint::PlayerInventory(PLAYER)))
+    );
     let current = runner.players.get(PLAYER).expect("player");
     assert_eq!(current.cursor_item.as_ref(), Some(&cursor));
     assert_eq!(current.inventory.held_slot(), SlotIndex(8));
@@ -374,13 +636,24 @@ fn change_tx_v3_hotbar_cursor_and_drop_timers_footprint_and_preconditions() {
     // Optional timer updates retain the signed infinite age and pickup owner.
     let mut restack = PlannedTxBuilder::new(MutationCause::Tick);
     restack.require(Precondition::EntityAlive { entity });
-    restack.require(Precondition::DropStackIs { entity, expected: dropped.clone() });
+    restack.require(Precondition::DropStackIs {
+        entity,
+        expected: dropped.clone(),
+    });
     let mut remainder = dropped;
     remainder.count = 1;
-    restack.push(StateOp::SetDropStack {
-        entity, item: remainder.clone(), pickup_delay_ticks: Some(0), age_ticks: None,
-    }).expect("valid drop stack update");
-    assert!(matches!(runner.run(restack.build(), PreEventDecision::Continue), CommitOutcome::Applied(_)));
+    restack
+        .push(StateOp::SetDropStack {
+            entity,
+            item: remainder.clone(),
+            pickup_delay_ticks: Some(0),
+            age_ticks: None,
+        })
+        .expect("valid drop stack update");
+    assert!(matches!(
+        runner.run(restack.build(), PreEventDecision::Continue),
+        CommitOutcome::Applied(_)
+    ));
     let updated = runner.entities.drop(entity).expect("same entity");
     assert_eq!(updated.item, remainder);
     assert_eq!(updated.age_ticks, -32768);
@@ -388,12 +661,38 @@ fn change_tx_v3_hotbar_cursor_and_drop_timers_footprint_and_preconditions() {
     assert_eq!(updated.pickup_owner, Some(PLAYER));
 
     let mut invalid = PlannedTxBuilder::new(MutationCause::PlayerAction);
-    assert_eq!(invalid.push(StateOp::SelectPlayerHotbar { player: PLAYER, slot: 9 })
-        .expect_err("out-of-range hotbar").code, RejectCode::InvalidInput);
-    assert_eq!(invalid.push(StateOp::TickDropTimers { entity, age_ticks: -1, pickup_delay_ticks: 0 })
-        .expect_err("invalid age sentinel").code, RejectCode::InvalidInput);
-    assert_eq!(invalid.push(StateOp::TickDropTimers { entity, age_ticks: 1, pickup_delay_ticks: 32768 })
-        .expect_err("invalid pickup delay").code, RejectCode::InvalidInput);
+    assert_eq!(
+        invalid
+            .push(StateOp::SelectPlayerHotbar {
+                player: PLAYER,
+                slot: 9
+            })
+            .expect_err("out-of-range hotbar")
+            .code,
+        RejectCode::InvalidInput
+    );
+    assert_eq!(
+        invalid
+            .push(StateOp::TickDropTimers {
+                entity,
+                age_ticks: -1,
+                pickup_delay_ticks: 0
+            })
+            .expect_err("invalid age sentinel")
+            .code,
+        RejectCode::InvalidInput
+    );
+    assert_eq!(
+        invalid
+            .push(StateOp::TickDropTimers {
+                entity,
+                age_ticks: 1,
+                pickup_delay_ticks: 32768
+            })
+            .expect_err("invalid pickup delay")
+            .code,
+        RejectCode::InvalidInput
+    );
     let rejected = invalid.build();
     assert!(rejected.operations().is_empty());
     assert!(rejected.footprint().is_empty());

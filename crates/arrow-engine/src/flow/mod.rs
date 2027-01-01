@@ -8,15 +8,23 @@ mod post_commit;
 pub use executor::CommitExecutor;
 pub use pipeline::{FlowApplied, FlowOutcome, FlowRunner, PreEventHook};
 pub use post_commit::{
-    DispatchReport, IsolatedCommit, NeighborDelivery, PostCommitDispatcher, PostCommitSink, PostEventDelivery,
-    PostEventHook, PostEventInvocation, PostEventReport, PublicationOrigin,
+    DispatchReport, IsolatedCommit, NeighborDelivery, PostCommitDispatcher, PostCommitSink,
+    PostEventDelivery, PostEventHook, PostEventInvocation, PostEventReport, PublicationOrigin,
 };
 
 #[cfg(test)]
 mod tests;
 
-use crate::state::{entity::EntityStore, player::PlayerStore, shared::{SharedStore, SpatialChange}, world::{ChunkTickStager, PreparedWorldAndSpatial, StagedWorldChange, WorldError, WorldState}};
-use arrow_game::{change::CommitMint, types::{BlockPos, BlockStateId}};
+use crate::state::{
+    entity::EntityStore,
+    player::PlayerStore,
+    shared::{SharedStore, SpatialChange},
+    world::{ChunkTickStager, PreparedWorldAndSpatial, StagedWorldChange, WorldError, WorldState},
+};
+use arrow_game::{
+    change::CommitMint,
+    types::{BlockPos, BlockStateId},
+};
 
 /// The actual world owner provides move-only staged touched sections and
 /// spatial buckets. R284 keeps the forwarding bridge in flow, not world.

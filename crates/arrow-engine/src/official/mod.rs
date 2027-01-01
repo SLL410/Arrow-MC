@@ -35,7 +35,11 @@ use self::loader::{
 #[derive(Debug, thiserror::Error)]
 pub enum OfficialError {
     #[error("official asset {path}: {source}")]
-    Read { path: PathBuf, #[source] source: std::io::Error },
+    Read {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
     #[error("invalid official assets: {0}")]
     Invalid(String),
 }

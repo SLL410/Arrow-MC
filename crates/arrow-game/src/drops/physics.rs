@@ -64,7 +64,8 @@ fn validate_bounds(v: [f64; 3]) -> Result<(), DropPhysicsError> {
     if v.iter().any(|c| !c.is_finite()) {
         return Err(DropPhysicsError::NonFiniteState);
     }
-    if v[0].abs() > HORIZONTAL_LIMIT || v[2].abs() > HORIZONTAL_LIMIT || v[1].abs() > VERTICAL_LIMIT {
+    if v[0].abs() > HORIZONTAL_LIMIT || v[2].abs() > HORIZONTAL_LIMIT || v[1].abs() > VERTICAL_LIMIT
+    {
         return Err(DropPhysicsError::OutOfBounds);
     }
     Ok(())
@@ -114,7 +115,8 @@ impl CellBox {
         for x in self.min[0]..=self.max[0] {
             for y in self.min[1]..=self.max[1] {
                 for z in self.min[2]..=self.max[2] {
-                    solid |= world.is_solid(BlockPos::new(x, y, z))
+                    solid |= world
+                        .is_solid(BlockPos::new(x, y, z))
                         .ok_or(DropPhysicsError::UnloadedChunk)?;
                 }
             }
@@ -137,7 +139,8 @@ impl CellBox {
         for x in self.min[0]..=self.max[0] {
             for y in self.min[1]..=self.max[1] {
                 for z in self.min[2]..=self.max[2] {
-                    let solid = world.is_solid(BlockPos::new(x, y, z))
+                    let solid = world
+                        .is_solid(BlockPos::new(x, y, z))
                         .ok_or(DropPhysicsError::UnloadedChunk)?;
                     if solid {
                         let block_center = f64::from([x, y, z][axis]) + 0.5;
@@ -186,14 +189,24 @@ fn resolve_axis(
     let target = pos[axis] + delta;
     let footprint = CellBox::at(pos)?;
     if footprint.blocks_overlap_motion(pos, axis, delta, world)? {
-        return Ok(AxisStep { position: pos[axis], collided: true });
+        return Ok(AxisStep {
+            position: pos[axis],
+            collided: true,
+        });
     }
     if target == pos[axis] {
-        return Ok(AxisStep { position: target, collided: false });
+        return Ok(AxisStep {
+            position: target,
+            collided: false,
+        });
     }
 
     let positive = delta > 0.0;
-    let offset = if positive { MAX_OFFSET[axis] } else { MIN_OFFSET[axis] };
+    let offset = if positive {
+        MAX_OFFSET[axis]
+    } else {
+        MIN_OFFSET[axis]
+    };
     let edge = pos[axis] + offset;
     let target_edge = target + offset;
     let (mut plane, last, direction) = if positive {
@@ -214,20 +227,25 @@ fn resolve_axis(
             } else {
                 contact.min(pos[axis]).max(target)
             };
-            return Ok(AxisStep { position, collided: position != target });
+            return Ok(AxisStep {
+                position,
+                collided: position != target,
+            });
         }
         if plane == last {
             break;
         }
-        plane = plane.checked_add(direction).ok_or(DropPhysicsError::OutOfBounds)?;
+        plane = plane
+            .checked_add(direction)
+            .ok_or(DropPhysicsError::OutOfBounds)?;
     }
-    Ok(AxisStep { position: target, collided: false })
+    Ok(AxisStep {
+        position: target,
+        collided: false,
+    })
 }
 
-fn resting_support(
-    pos: [f64; 3],
-    world: &dyn DropCollisionRead,
-) -> Result<bool, DropPhysicsError> {
+fn resting_support(pos: [f64; 3], world: &dyn DropCollisionRead) -> Result<bool, DropPhysicsError> {
     // A full solid cell supports feet only at its top face, not from an
     // arbitrarily distant block below an airborne drop.
     if pos[1] != pos[1].floor() {
@@ -271,7 +289,8 @@ pub fn step_drop_physics(
     let on_ground = hit_down || (velocity[1] <= 0.0 && resting_support(pos, world)?);
     if on_ground {
         let support = BlockPos::new(cell(pos[0])?, cell(pos[1] - 0.500001)?, cell(pos[2])?);
-        let slipperiness = world.block_slipperiness(support)
+        let slipperiness = world
+            .block_slipperiness(support)
             .ok_or(DropPhysicsError::UnloadedChunk)?;
         if !slipperiness.is_finite() || slipperiness <= 0.0 || slipperiness > 1.0 {
             return Err(DropPhysicsError::InvalidSlipperiness);

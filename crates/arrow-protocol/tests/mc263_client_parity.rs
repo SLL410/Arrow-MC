@@ -7,7 +7,9 @@
 //! GameEvent/SetExperience/SetHealth/EntityEvent/ChunkPacketData/ContainerSetSlot codecs.
 
 use arrow_protocol::{
-    framing::{DEFAULT_MAX_FRAME_LEN, MAX_VARINT21_FRAME_LEN, PacketFramer, RawPacket, StreamCipher},
+    framing::{
+        DEFAULT_MAX_FRAME_LEN, MAX_VARINT21_FRAME_LEN, PacketFramer, RawPacket, StreamCipher,
+    },
     packets::{
         ClientboundPacket,
         chunk::{
@@ -381,7 +383,9 @@ fn set_time_requested_raw_clock_id_and_state_order() {
     };
     expected_body(
         &p,
-        &[1, 2, 3, 4, 5, 6, 7, 8, 1, 0, 0xac, 2, 0x3f, 0, 0, 0, 0x3f, 0xc0, 0, 0],
+        &[
+            1, 2, 3, 4, 5, 6, 7, 8, 1, 0, 0xac, 2, 0x3f, 0, 0, 0, 0x3f, 0xc0, 0, 0,
+        ],
     );
 }
 
@@ -400,7 +404,9 @@ fn set_time_distinct_clock_id_and_freeze() {
     };
     expected_body(
         &p,
-        &[0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 0x80, 1, 0x3e, 0x80, 0, 0, 0, 0, 0, 0],
+        &[
+            0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 0x80, 1, 0x3e, 0x80, 0, 0, 0, 0, 0, 0,
+        ],
     );
 }
 
@@ -615,7 +621,9 @@ fn typed_game_event_experience_health_entity_event_26_3_golden() {
         experience_level: 42,
     };
     expected_body(&xp, &[0x3f, 0, 0, 0, 42, 0xd2, 9]);
-    let decoded_xp = SetExperienceS2C::decode_body(&mut PacketReader::new(&[0x3f, 0, 0, 0, 42, 0xd2, 9])).unwrap();
+    let decoded_xp =
+        SetExperienceS2C::decode_body(&mut PacketReader::new(&[0x3f, 0, 0, 0, 42, 0xd2, 9]))
+            .unwrap();
     assert_eq!(decoded_xp, xp);
 
     // 3. SetHealthS2C: health (f32), food (VarInt), saturation (f32)
@@ -625,12 +633,16 @@ fn typed_game_event_experience_health_entity_event_26_3_golden() {
         saturation: 5.25,
     };
     expected_body(&hp, &[0x41, 0x8c, 0, 0, 20, 0x40, 0xa8, 0, 0]);
-    let decoded_hp = SetHealthS2C::decode_body(&mut PacketReader::new(&[0x41, 0x8c, 0, 0, 20, 0x40, 0xa8, 0, 0])).unwrap();
+    let decoded_hp = SetHealthS2C::decode_body(&mut PacketReader::new(&[
+        0x41, 0x8c, 0, 0, 20, 0x40, 0xa8, 0, 0,
+    ]))
+    .unwrap();
     assert_eq!(decoded_hp, hp);
 
     // 4. EntityEventS2C: fixed BE i32 entity_id, u8 event_id (24 + op_level)
     let ev = EntityEventS2C::op_permission_level(0x0102_0304, 4);
     expected_body(&ev, &[1, 2, 3, 4, 28]);
-    let decoded_ev = EntityEventS2C::decode_body(&mut PacketReader::new(&[1, 2, 3, 4, 28])).unwrap();
+    let decoded_ev =
+        EntityEventS2C::decode_body(&mut PacketReader::new(&[1, 2, 3, 4, 28])).unwrap();
     assert_eq!(decoded_ev, ev);
 }

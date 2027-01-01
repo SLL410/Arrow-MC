@@ -69,10 +69,16 @@ pub struct LivingSaveRecord {
 impl From<&LivingEntityRecord> for LivingSaveRecord {
     fn from(record: &LivingEntityRecord) -> Self {
         Self {
-            key: record.key, entity_type: record.entity_type, uuid: record.uuid,
-            pos: record.pos, velocity: record.velocity, rot: record.rot,
-            health: record.health, max_health: record.max_health,
-            on_ground: record.on_ground, ai_cooldown_ticks: record.ai_cooldown_ticks,
+            key: record.key,
+            entity_type: record.entity_type,
+            uuid: record.uuid,
+            pos: record.pos,
+            velocity: record.velocity,
+            rot: record.rot,
+            health: record.health,
+            max_health: record.max_health,
+            on_ground: record.on_ground,
+            ai_cooldown_ticks: record.ai_cooldown_ticks,
         }
     }
 }
@@ -105,9 +111,14 @@ pub struct ProjectileSaveRecord {
 impl From<&ProjectileEntityRecord> for ProjectileSaveRecord {
     fn from(record: &ProjectileEntityRecord) -> Self {
         Self {
-            key: record.key, entity_type: record.entity_type, uuid: record.uuid,
-            pos: record.pos, velocity: record.velocity, owner: record.owner,
-            in_ground: record.in_ground, age_ticks: record.age_ticks,
+            key: record.key,
+            entity_type: record.entity_type,
+            uuid: record.uuid,
+            pos: record.pos,
+            velocity: record.velocity,
+            owner: record.owner,
+            in_ground: record.in_ground,
+            age_ticks: record.age_ticks,
         }
     }
 }
@@ -121,26 +132,49 @@ pub enum EntityRecord {
 
 impl EntityRecord {
     pub fn key(&self) -> EntityKey {
-        match self { Self::ItemDrop(v) => v.key, Self::Living(v) => v.key, Self::Projectile(v) => v.key }
+        match self {
+            Self::ItemDrop(v) => v.key,
+            Self::Living(v) => v.key,
+            Self::Projectile(v) => v.key,
+        }
     }
 
     pub fn pos(&self) -> Vec3d {
-        match self { Self::ItemDrop(v) => v.pos, Self::Living(v) => v.pos, Self::Projectile(v) => v.pos }
+        match self {
+            Self::ItemDrop(v) => v.pos,
+            Self::Living(v) => v.pos,
+            Self::Projectile(v) => v.pos,
+        }
     }
 
     pub fn as_drop(&self) -> Option<&DropEntityRecord> {
-        if let Self::ItemDrop(record) = self { Some(record) } else { None }
+        if let Self::ItemDrop(record) = self {
+            Some(record)
+        } else {
+            None
+        }
     }
 
     pub fn as_living(&self) -> Option<&LivingEntityRecord> {
-        if let Self::Living(record) = self { Some(record) } else { None }
+        if let Self::Living(record) = self {
+            Some(record)
+        } else {
+            None
+        }
     }
 
     pub fn as_projectile(&self) -> Option<&ProjectileEntityRecord> {
-        if let Self::Projectile(record) = self { Some(record) } else { None }
+        if let Self::Projectile(record) = self {
+            Some(record)
+        } else {
+            None
+        }
     }
 
     pub(super) fn spatial_entry(&self) -> SpatialEntry {
-        SpatialEntry { id: SpatialId::Entity(self.key()), position: self.pos() }
+        SpatialEntry {
+            id: SpatialId::Entity(self.key()),
+            position: self.pos(),
+        }
     }
 }

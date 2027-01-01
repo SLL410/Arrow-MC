@@ -6,11 +6,13 @@ use arrow_protocol::packets::config::{
 };
 use arrow_protocol::packets::config_ext::ServerboundCustomPayload;
 use arrow_protocol::packets::handshake::{HandshakeServerbound, IntentionNextState};
-use arrow_protocol::packets::login::{LoginCompression, LoginDisconnect, LoginFinished, LoginServerbound};
+use arrow_protocol::packets::login::{
+    LoginCompression, LoginDisconnect, LoginFinished, LoginServerbound,
+};
 use arrow_protocol::packets::status::{PongResponse, StatusResponse, StatusServerbound};
 use arrow_protocol::{
-    ClientboundPacket, DecodedServerbound, EncodedPacket, Flate2Compressor, PacketFramer,
-    PacketReader, ProtocolResult, ProtocolState, RawPacket, ServerboundPacket, PROTOCOL_VERSION,
+    ClientboundPacket, DecodedServerbound, EncodedPacket, Flate2Compressor, PROTOCOL_VERSION,
+    PacketFramer, PacketReader, ProtocolResult, ProtocolState, RawPacket, ServerboundPacket,
     decode_serverbound, offline_player_uuid,
 };
 use bytes::{Bytes, BytesMut};
@@ -45,14 +47,19 @@ impl ConfigurationPackets {
         features: UpdateEnabledFeatures,
         known_packs: Vec<KnownPack>,
     ) -> Result<Self, String> {
-        let unique: std::collections::BTreeSet<_> =
-            registries.iter().map(|registry| registry.registry_id.as_str()).collect();
+        let unique: std::collections::BTreeSet<_> = registries
+            .iter()
+            .map(|registry| registry.registry_id.as_str())
+            .collect();
         if registries.is_empty() || unique.len() != registries.len() {
             return Err("missing or duplicate configuration registries".into());
         }
         if registries.iter().any(|registry| {
-            let unique_entries: std::collections::BTreeSet<_> =
-                registry.entries.iter().map(|entry| entry.id.as_str()).collect();
+            let unique_entries: std::collections::BTreeSet<_> = registry
+                .entries
+                .iter()
+                .map(|entry| entry.id.as_str())
+                .collect();
             unique_entries.len() != registry.entries.len()
                 || registry.entries.iter().any(|entry| entry.data.is_none())
         }) {
@@ -61,15 +68,23 @@ impl ConfigurationPackets {
         if features.features.is_empty() {
             return Err("configuration requires enabled features".into());
         }
-        let unique_features: std::collections::BTreeSet<_> =
-            features.features.iter().map(|feature| feature.as_str()).collect();
+        let unique_features: std::collections::BTreeSet<_> = features
+            .features
+            .iter()
+            .map(|feature| feature.as_str())
+            .collect();
         if unique_features.len() != features.features.len() {
             return Err("duplicate configuration enabled features".into());
         }
         if !known_packs.is_empty() && known_packs != [KnownPack::minecraft_core_26_3()] {
             return Err("unsupported or duplicate configuration known packs".into());
         }
-        Ok(Self { registries, tags, features, known_packs })
+        Ok(Self {
+            registries,
+            tags,
+            features,
+            known_packs,
+        })
     }
 
     pub(super) fn prepare(self, threshold: Option<usize>) -> ProtocolResult<PreparedConfiguration> {
@@ -77,7 +92,12 @@ impl ConfigurationPackets {
         framer.set_compression_threshold(threshold);
         let mut initial_burst = BytesMut::new();
         framer.encode_packet(&self.features, &mut initial_burst)?;
-        framer.encode_packet(&SelectKnownPacksS2C { packs: self.known_packs.clone() }, &mut initial_burst)?;
+        framer.encode_packet(
+            &SelectKnownPacksS2C {
+                packs: self.known_packs.clone(),
+            },
+            &mut initial_burst,
+        )?;
         let mut finish_full = BytesMut::new();
         for registry in &self.registries {
             framer.encode_packet(registry, &mut finish_full)?;
@@ -105,7 +125,10 @@ pub(super) struct PacketCodec {
 
 impl PacketCodec {
     pub(super) fn new() -> Self {
-        Self { framer: PacketFramer::new(), buffer: BytesMut::with_capacity(4096) }
+        Self {
+            framer: PacketFramer::new(),
+            buffer: BytesMut::with_capacity(4096),
+        }
     }
 
     pub(super) async fn read_raw(
@@ -113,12 +136,19 @@ impl PacketCodec {
         stream: &mut (impl AsyncRead + Unpin),
     ) -> Result<RawPacket, DisconnectReason> {
         loop {
-            if let Some(packet) = self.framer.try_decode_frame(&mut self.buffer)
+            if let Some(packet) = self
+                .framer
+                .try_decode_frame(&mut self.buffer)
                 .map_err(|error| DisconnectReason::Protocol(error.to_string()))?
             {
                 return Ok(packet);
             }
-            if stream.read_buf(&mut self.buffer).await.map_err(transport_error)? == 0 {
+            if stream
+                .read_buf(&mut self.buffer)
+                .await
+                .map_err(transport_error)?
+                == 0
+            {
                 return if self.buffer.is_empty() {
                     Err(DisconnectReason::PeerClosed)
                 } else {
@@ -145,7 +175,8 @@ impl PacketCodec {
         // Configuration's generic decoder preserves this separately verified
         // body as Unknown. Validate it before handling its registered brand or
         // protocol-defined discarded unregistered channel.
-        if state == ProtocolState::Configuration && packet.id == ServerboundCustomPayload::PACKET_ID {
+        if state == ProtocolState::Configuration && packet.id == ServerboundCustomPayload::PACKET_ID
+        {
             ServerboundCustomPayload::decode(&mut PacketReader::new(&packet.payload))
                 .map_err(|error| DisconnectReason::Protocol(error.to_string()))?;
         }
@@ -158,7 +189,9 @@ impl PacketCodec {
         stream: &mut TcpStream,
         packet: &P,
     ) -> Result<(), DisconnectReason> {
-        let frame = self.framer.encode_to_encoded(packet)
+        let frame = self
+            .framer
+            .encode_to_encoded(packet)
             .map_err(|error| DisconnectReason::Protocol(error.to_string()))?;
         write_frame(stream, &frame).await
     }
@@ -172,7 +205,10 @@ pub(super) async fn write_frame(
     stream: &mut (impl AsyncWrite + Unpin),
     frame: &EncodedPacket,
 ) -> Result<(), DisconnectReason> {
-    stream.write_all(frame.as_bytes()).await.map_err(transport_error)
+    stream
+        .write_all(frame.as_bytes())
+        .await
+        .map_err(transport_error)
 }
 
 fn unexpected(expected: &str) -> DisconnectReason {
@@ -180,7 +216,9 @@ fn unexpected(expected: &str) -> DisconnectReason {
 }
 
 fn emit(events: &Sender<LifecycleEvent>, event: LifecycleEvent) -> Result<(), DisconnectReason> {
-    events.send(event).map_err(|_| DisconnectReason::OwnerClosed)
+    events
+        .send(event)
+        .map_err(|_| DisconnectReason::OwnerClosed)
 }
 
 /// Protocol transitions live on the socket; tick ownership is not delegated to
@@ -209,49 +247,119 @@ pub(super) async fn negotiate(
         IntentionNextState::Transfer => return Err(unexpected("login (transfer unsupported)")),
     }
     if intention.protocol_version != PROTOCOL_VERSION {
-        codec.send(stream, &LoginDisconnect::plain("Minecraft 26.3 protocol 777 required")).await?;
-        return Err(DisconnectReason::Protocol("unsupported login protocol".into()));
+        codec
+            .send(
+                stream,
+                &LoginDisconnect::plain("Minecraft 26.3 protocol 777 required"),
+            )
+            .await?;
+        return Err(DisconnectReason::Protocol(
+            "unsupported login protocol".into(),
+        ));
     }
     if !offline_login {
-        codec.send(stream, &LoginDisconnect::plain("Online authentication is not configured")).await?;
+        codec
+            .send(
+                stream,
+                &LoginDisconnect::plain("Online authentication is not configured"),
+            )
+            .await?;
         return Err(DisconnectReason::LoginDenied);
     }
     let phase = ConnPhase::Login { username: None };
-    let DecodedServerbound::Login(LoginServerbound::Hello(hello)) = codec.read(stream, &phase).await?
+    let DecodedServerbound::Login(LoginServerbound::Hello(hello)) =
+        codec.read(stream, &phase).await?
     else {
         return Err(unexpected("login hello"));
     };
     let username = hello.username;
-    if username.is_empty() || !username.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_') {
-        codec.send(stream, &LoginDisconnect::plain("Invalid username")).await?;
+    if username.is_empty()
+        || !username
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+    {
+        codec
+            .send(stream, &LoginDisconnect::plain("Invalid username"))
+            .await?;
         return Err(DisconnectReason::LoginDenied);
     }
     // This is explicitly offline admission; never trust the client-provided UUID.
     let uuid = offline_player_uuid(&username);
     let (respond, response) = oneshot::channel();
-    emit(events, LifecycleEvent::LoginRequested { conn, username: username.clone(), uuid, respond })?;
-    let (player_id, conn_gen, session_id) = match response.await.map_err(|_| DisconnectReason::OwnerClosed)? {
-        LoginDecision::Accept { player_id, conn_gen, session_id } => (player_id, conn_gen, session_id),
-        LoginDecision::Deny { reason } => {
-            codec.send(stream, &LoginDisconnect::plain(&reason)).await?;
-            return Err(DisconnectReason::LoginDenied);
-        }
-    };
+    emit(
+        events,
+        LifecycleEvent::LoginRequested {
+            conn,
+            username: username.clone(),
+            uuid,
+            respond,
+        },
+    )?;
+    let (player_id, conn_gen, session_id) =
+        match response.await.map_err(|_| DisconnectReason::OwnerClosed)? {
+            LoginDecision::Accept {
+                player_id,
+                conn_gen,
+                session_id,
+            } => (player_id, conn_gen, session_id),
+            LoginDecision::Deny { reason } => {
+                codec.send(stream, &LoginDisconnect::plain(&reason)).await?;
+                return Err(DisconnectReason::LoginDenied);
+            }
+        };
     if let Some(threshold) = compression {
-        let threshold_wire = i32::try_from(threshold).map_err(|_| unexpected("valid compression threshold"))?;
-        codec.send(stream, &LoginCompression { threshold: threshold_wire }).await?;
+        let threshold_wire =
+            i32::try_from(threshold).map_err(|_| unexpected("valid compression threshold"))?;
+        codec
+            .send(
+                stream,
+                &LoginCompression {
+                    threshold: threshold_wire,
+                },
+            )
+            .await?;
         codec.framer.set_compression_threshold(Some(threshold));
     }
-    let phase = ConnPhase::Login { username: Some(username.clone()) };
-    codec.send(stream, &LoginFinished::new(uuid, username.clone(), Vec::new(), session_id)).await?;
-    if !matches!(codec.read(stream, &phase).await?, DecodedServerbound::Login(LoginServerbound::LoginAcknowledged(_))) {
+    let phase = ConnPhase::Login {
+        username: Some(username.clone()),
+    };
+    codec
+        .send(
+            stream,
+            &LoginFinished::new(uuid, username.clone(), Vec::new(), session_id),
+        )
+        .await?;
+    if !matches!(
+        codec.read(stream, &phase).await?,
+        DecodedServerbound::Login(LoginServerbound::LoginAcknowledged(_))
+    ) {
         return Err(unexpected("login acknowledgement"));
     }
-    emit(events, LifecycleEvent::LoginComplete { conn, username: username.clone(), uuid, player_id, conn_gen })?;
+    emit(
+        events,
+        LifecycleEvent::LoginComplete {
+            conn,
+            username: username.clone(),
+            uuid,
+            player_id,
+            conn_gen,
+        },
+    )?;
     let phase = ConnPhase::Config { username, uuid };
     let information = configure(stream, codec, &phase, config).await?;
-    emit(events, LifecycleEvent::ConfigComplete { conn, player_id, conn_gen, information })?;
-    Ok(ConnPhase::Play { player_id, conn_gen })
+    emit(
+        events,
+        LifecycleEvent::ConfigComplete {
+            conn,
+            player_id,
+            conn_gen,
+            information,
+        },
+    )?;
+    Ok(ConnPhase::Play {
+        player_id,
+        conn_gen,
+    })
 }
 
 async fn status(
@@ -261,22 +369,36 @@ async fn status(
     events: &Sender<LifecycleEvent>,
 ) -> Result<(), DisconnectReason> {
     let phase = ConnPhase::Status;
-    if !matches!(codec.read(stream, &phase).await?, DecodedServerbound::Status(StatusServerbound::StatusRequest(_))) {
+    if !matches!(
+        codec.read(stream, &phase).await?,
+        DecodedServerbound::Status(StatusServerbound::StatusRequest(_))
+    ) {
         return Err(unexpected("status request"));
     }
     let (respond, response) = oneshot::channel();
     emit(events, LifecycleEvent::StatusRequested { conn, respond })?;
     let payload = response.await.map_err(|_| DisconnectReason::OwnerClosed)?;
     if payload.version.protocol != PROTOCOL_VERSION {
-        return Err(DisconnectReason::Protocol("status snapshot protocol mismatch".into()));
+        return Err(DisconnectReason::Protocol(
+            "status snapshot protocol mismatch".into(),
+        ));
     }
-    let response = StatusResponse::from_payload(&payload).map_err(|error| DisconnectReason::Protocol(error.to_string()))?;
+    let response = StatusResponse::from_payload(&payload)
+        .map_err(|error| DisconnectReason::Protocol(error.to_string()))?;
     codec.send(stream, &response).await?;
-    let DecodedServerbound::Status(StatusServerbound::PingRequest(ping)) = codec.read(stream, &phase).await?
+    let DecodedServerbound::Status(StatusServerbound::PingRequest(ping)) =
+        codec.read(stream, &phase).await?
     else {
         return Err(unexpected("status ping"));
     };
-    codec.send(stream, &PongResponse { timestamp: ping.timestamp }).await
+    codec
+        .send(
+            stream,
+            &PongResponse {
+                timestamp: ping.timestamp,
+            },
+        )
+        .await
 }
 
 async fn configure(
@@ -285,12 +407,14 @@ async fn configure(
     phase: &ConnPhase,
     config: &PreparedConfiguration,
 ) -> Result<Option<ClientInformation>, DisconnectReason> {
-    stream.write_all(&config.initial_burst).await.map_err(transport_error)?;
+    stream
+        .write_all(&config.initial_burst)
+        .await
+        .map_err(transport_error)?;
     let mut information = None;
     let mut sent_finish = false;
     loop {
-        let DecodedServerbound::Configuration(packet) = codec.read(stream, phase).await?
-        else {
+        let DecodedServerbound::Configuration(packet) = codec.read(stream, phase).await? else {
             return Err(unexpected("configuration packet"));
         };
         match packet {
@@ -299,18 +423,29 @@ async fn configure(
                 // A non-empty selection must exactly match the one supported,
                 // uniquely offered pack. No duplicate or unoffered pack is valid.
                 if !reply.packs.is_empty() && reply.packs != config.known_packs {
-                    return Err(DisconnectReason::Protocol("unsupported or duplicate selected known packs".into()));
+                    return Err(DisconnectReason::Protocol(
+                        "unsupported or duplicate selected known packs".into(),
+                    ));
                 }
                 // HOLD: finish_elided pending verified matched-core official capture/provenance provider.
                 // R445: the existing full-NBT capture does not prove entry ownership;
                 // selection alone never elides NBT.
-                stream.write_all(&config.finish_full).await.map_err(transport_error)?;
+                stream
+                    .write_all(&config.finish_full)
+                    .await
+                    .map_err(transport_error)?;
                 sent_finish = true;
             }
-            ConfigServerbound::ConfigurationAcknowledged(_) if sent_finish => return Ok(information),
+            ConfigServerbound::ConfigurationAcknowledged(_) if sent_finish => {
+                return Ok(information);
+            }
             // Already decoded with the dedicated verified body codec in read().
             ConfigServerbound::Unknown { id, .. } if id == ServerboundCustomPayload::PACKET_ID => {}
-            _ => return Err(unexpected("client information, known-pack selection, or finish acknowledgement")),
+            _ => {
+                return Err(unexpected(
+                    "client information, known-pack selection, or finish acknowledgement",
+                ));
+            }
         }
     }
 }

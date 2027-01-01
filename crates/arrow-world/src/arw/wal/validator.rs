@@ -68,7 +68,11 @@ impl ArchiveWalValidator {
         }
         Ok(bytes)
     }
-    pub(super) fn decode(&self, region: RegionCoord, bytes: &[u8]) -> Result<container::ArwArchiveInput> {
+    pub(super) fn decode(
+        &self,
+        region: RegionCoord,
+        bytes: &[u8],
+    ) -> Result<container::ArwArchiveInput> {
         use container::{ArwFlags, ArwReader};
         let reader = ArwReader::new(bytes, self.compressor.as_ref())
             .map_err(|_| WalError::Corrupt("ARW physical archive"))?;
@@ -90,7 +94,11 @@ impl ArchiveWalValidator {
         self.validate_input(region, &data)?;
         Ok(data)
     }
-    pub(super) fn validate_input(&self, region: RegionCoord, a: &container::ArwArchiveInput) -> Result<()> {
+    pub(super) fn validate_input(
+        &self,
+        region: RegionCoord,
+        a: &container::ArwArchiveInput,
+    ) -> Result<()> {
         let mut coords = BTreeSet::new();
         for c in &a.chunks {
             chunk(region, c.cx, c.cz)?;

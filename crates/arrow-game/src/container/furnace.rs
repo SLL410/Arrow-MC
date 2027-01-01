@@ -31,13 +31,18 @@ pub struct FurnaceFuel {
 /// Narrow official-data facts. None represents a known no-match/nonfuel, not
 /// an unavailable resolver. An unavailable/unsupported fact must return Err.
 pub trait FurnaceRuleResolver: ContainerItemRead {
-    fn smelting_recipe(&self, input: &ItemStack) -> Result<Option<FurnaceRecipe>, ContainerPlanError>;
+    fn smelting_recipe(
+        &self,
+        input: &ItemStack,
+    ) -> Result<Option<FurnaceRecipe>, ContainerPlanError>;
     fn fuel(&self, stack: &ItemStack) -> Result<Option<FurnaceFuel>, ContainerPlanError>;
     /// Exact additional fuel-slot result when an actual recipe completes
     /// (e.g. wet sponge + empty bucket -> water bucket). None means the
     /// official rule leaves the slot unchanged. This does not emit drops.
     fn smelt_fuel_replacement(
-        &self, input: &ItemStack, fuel_slot: Option<&ItemStack>,
+        &self,
+        input: &ItemStack,
+        fuel_slot: Option<&ItemStack>,
     ) -> Result<Option<ItemStack>, ContainerPlanError>;
 }
 
@@ -65,17 +70,27 @@ pub struct FurnaceTickPlan {
 }
 
 fn validate_furnace(view: ContainerView<'_>) -> Result<(), ContainerPlanError> {
-    if !matches!(view.target, ContainerTarget::Container(_)) { return Err(ContainerPlanError::InvalidTarget); }
+    if !matches!(view.target, ContainerTarget::Container(_)) {
+        return Err(ContainerPlanError::InvalidTarget);
+    }
     view.require_capacity(FURNACE_CAPACITY)
 }
 
-fn fuel_spec(rules: &(impl FurnaceRuleResolver + ?Sized), item: &ItemStack) -> Result<Option<FurnaceFuel>, ContainerPlanError> {
+fn fuel_spec(
+    rules: &(impl FurnaceRuleResolver + ?Sized),
+    item: &ItemStack,
+) -> Result<Option<FurnaceFuel>, ContainerPlanError> {
     let spec = rules.fuel(item)?;
     if let Some(fuel) = &spec {
-        if fuel.burn_ticks == 0 || !fuel.speed_multiplier.is_finite() || fuel.speed_multiplier <= 0.0 {
+        if fuel.burn_ticks == 0
+            || !fuel.speed_multiplier.is_finite()
+            || fuel.speed_multiplier <= 0.0
+        {
             return Err(ContainerPlanError::InvalidFurnaceRule);
         }
-        if let Some(remainder) = &fuel.remainder { stack_limit(rules, remainder)?; }
+        if let Some(remainder) = &fuel.remainder {
+            stack_limit(rules, remainder)?;
+        }
     }
     Ok(spec)
 }
@@ -84,7 +99,9 @@ fn fuel_spec(rules: &(impl FurnaceRuleResolver + ?Sized), item: &ItemStack) -> R
 /// extracts. Empty bucket insertion exception in full vanilla is not included.
 /// Placement does not create a stack; use the transfer planner to conserve it.
 pub fn can_place_furnace_item(
-    index: usize, item: &ItemStack, rules: &(impl FurnaceRuleResolver + ?Sized),
+    index: usize,
+    item: &ItemStack,
+    rules: &(impl FurnaceRuleResolver + ?Sized),
 ) -> Result<bool, ContainerPlanError> {
     stack_limit(rules, item)?;
     match index {
@@ -100,14 +117,22 @@ pub enum FurnaceClickSlot {
     Furnace(usize),
 }
 
-fn locate<'a>(furnace: ContainerView<'a>, player: ContainerView<'a>, slot: FurnaceClickSlot)
-    -> Result<(ContainerView<'a>, usize), ContainerPlanError>
-{
+fn locate<'a>(
+    furnace: ContainerView<'a>,
+    player: ContainerView<'a>,
+    slot: FurnaceClickSlot,
+) -> Result<(ContainerView<'a>, usize), ContainerPlanError> {
     match slot {
         FurnaceClickSlot::Player(index) if index < PLAYER_STORAGE => Ok((player, index)),
         FurnaceClickSlot::Furnace(index) if index < FURNACE_CAPACITY => Ok((furnace, index)),
-        FurnaceClickSlot::Player(index) => Err(ContainerPlanError::SlotOutOfBounds { target: player.target, index }),
-        FurnaceClickSlot::Furnace(index) => Err(ContainerPlanError::SlotOutOfBounds { target: furnace.target, index }),
+        FurnaceClickSlot::Player(index) => Err(ContainerPlanError::SlotOutOfBounds {
+            target: player.target,
+            index,
+        }),
+        FurnaceClickSlot::Furnace(index) => Err(ContainerPlanError::SlotOutOfBounds {
+            target: furnace.target,
+            index,
+        }),
     }
 }
 
@@ -122,21 +147,33 @@ pub fn plan_furnace_slot_click(
     rules: &(impl FurnaceRuleResolver + ?Sized),
 ) -> Result<ContainerTransferPlan, ContainerPlanError> {
     validate_furnace(furnace)?;
-    if player.target != ContainerTarget::PlayerMain { return Err(ContainerPlanError::InvalidTarget); }
+    if player.target != ContainerTarget::PlayerMain {
+        return Err(ContainerPlanError::InvalidTarget);
+    }
     player.require_capacity(PLAYER_CAPACITY)?;
-    if count == 0 { return Err(ContainerPlanError::InvalidCount); }
+    if count == 0 {
+        return Err(ContainerPlanError::InvalidCount);
+    }
     let (src, from) = locate(furnace, player, source)?;
     let (dst, to) = locate(furnace, player, destination)?;
     let mut plan = ContainerTransferPlan::default();
     plan.expect(player)?;
     plan.expect(furnace)?;
-    if src.target == dst.target && from == to { return Ok(plan); }
-    let Some(stack) = src.read(from)? else { return Ok(plan); };
+    if src.target == dst.target && from == to {
+        return Ok(plan);
+    }
+    let Some(stack) = src.read(from)? else {
+        return Ok(plan);
+    };
     let max = stack_limit(rules, stack)?;
-    if matches!(destination, FurnaceClickSlot::Furnace(_)) && !can_place_furnace_item(to, stack, rules)? {
+    if matches!(destination, FurnaceClickSlot::Furnace(_))
+        && !can_place_furnace_item(to, stack, rules)?
+    {
         return Err(ContainerPlanError::InvalidPlacement);
     }
-    if let Some((moved, replacement)) = merge_slot(dst.read(to)?, stack, count.min(stack.count), max)? {
+    if let Some((moved, replacement)) =
+        merge_slot(dst.read(to)?, stack, count.min(stack.count), max)?
+    {
         plan.write(dst, to, Some(replacement))?;
         plan.write(src, from, remaining(stack, moved)?)?;
     }
@@ -144,21 +181,41 @@ pub fn plan_furnace_slot_click(
 }
 
 fn smelt_output(
-    existing: Option<&ItemStack>, result: &ItemStack, rules: &(impl FurnaceRuleResolver + ?Sized),
+    existing: Option<&ItemStack>,
+    result: &ItemStack,
+    rules: &(impl FurnaceRuleResolver + ?Sized),
 ) -> Result<Option<ItemStack>, ContainerPlanError> {
     let max = stack_limit(rules, result)?;
-    let Some(old) = existing else { return Ok(Some(result.clone())); };
+    let Some(old) = existing else {
+        return Ok(Some(result.clone()));
+    };
     stack_limit(rules, old)?;
     // Furnace canBurn uses exact same item + components (not count).
-    if old.item != result.item || old.components != result.components { return Ok(None); }
-    let Some(count) = old.count.checked_add(result.count) else { return Ok(None); };
-    if count > max { return Ok(None); }
-    Ok(Some(ItemStack { count, ..old.clone() }))
+    if old.item != result.item || old.components != result.components {
+        return Ok(None);
+    }
+    let Some(count) = old.count.checked_add(result.count) else {
+        return Ok(None);
+    };
+    if count > max {
+        return Ok(None);
+    }
+    Ok(Some(ItemStack {
+        count,
+        ..old.clone()
+    }))
 }
 
-fn consume_fuel(fuel: &ItemStack, spec: &FurnaceFuel) -> Result<Option<ItemStack>, ContainerPlanError> {
-    if spec.speed_multiplier != 1.0 { return Err(ContainerPlanError::UnsupportedFurnaceEffect); }
-    if fuel.count > 1 && spec.remainder.is_some() { return Err(ContainerPlanError::ExternalRemainderRequired); }
+fn consume_fuel(
+    fuel: &ItemStack,
+    spec: &FurnaceFuel,
+) -> Result<Option<ItemStack>, ContainerPlanError> {
+    if spec.speed_multiplier != 1.0 {
+        return Err(ContainerPlanError::UnsupportedFurnaceEffect);
+    }
+    if fuel.count > 1 && spec.remainder.is_some() {
+        return Err(ContainerPlanError::ExternalRemainderRequired);
+    }
     match remaining(fuel, 1)? {
         Some(left) => Ok(Some(left)),
         None => Ok(spec.remainder.clone()),
@@ -177,7 +234,8 @@ pub fn plan_furnace_tick(
 ) -> Result<FurnaceTickPlan, ContainerPlanError> {
     validate_furnace(furnace)?;
     let mut delta = state.timers;
-    if delta.burn_ticks_left > delta.fuel_total || (delta.cook_progress != 0 && delta.cook_progress >= state.cook_total)
+    if delta.burn_ticks_left > delta.fuel_total
+        || (delta.cook_progress != 0 && delta.cook_progress >= state.cook_total)
         || !state.speed_multiplier.is_finite()
     {
         return Err(ContainerPlanError::InvalidFurnaceState);
@@ -190,7 +248,9 @@ pub fn plan_furnace_tick(
     let input = furnace.read(FURNACE_INPUT)?;
     let fuel = furnace.read(FURNACE_FUEL)?;
     let output = furnace.read(FURNACE_OUTPUT)?;
-    for stack in [input, fuel, output].into_iter().flatten() { stack_limit(rules, stack)?; }
+    for stack in [input, fuel, output].into_iter().flatten() {
+        stack_limit(rules, stack)?;
+    }
     delta.burn_ticks_left = delta.burn_ticks_left.saturating_sub(1);
     let already_lit = delta.burn_ticks_left != 0;
     let attempt = already_lit || (fuel.is_some() && input.is_some());
@@ -206,8 +266,12 @@ pub fn plan_furnace_tick(
         delta.cook_progress = 0;
         return Ok(FurnaceTickPlan { transfer, delta });
     };
-    if recipe.cook_ticks == 0 { return Err(ContainerPlanError::InvalidFurnaceRule); }
-    if delta.cook_progress != 0 && (state.cook_total != recipe.cook_ticks || state.speed_multiplier != 1.0) {
+    if recipe.cook_ticks == 0 {
+        return Err(ContainerPlanError::InvalidFurnaceRule);
+    }
+    if delta.cook_progress != 0
+        && (state.cook_total != recipe.cook_ticks || state.speed_multiplier != 1.0)
+    {
         return Err(ContainerPlanError::UnsupportedFurnaceEffect);
     }
     let Some(new_output) = smelt_output(output, &recipe.result, rules)? else {
@@ -216,7 +280,10 @@ pub fn plan_furnace_tick(
     };
     let mut new_fuel = fuel.cloned();
     if !already_lit {
-        let spec = match fuel { Some(item) => fuel_spec(rules, item)?, None => None };
+        let spec = match fuel {
+            Some(item) => fuel_spec(rules, item)?,
+            None => None,
+        };
         let Some(spec) = spec else {
             delta.cook_progress = 0;
             delta.fuel_total = 0;
@@ -227,7 +294,10 @@ pub fn plan_furnace_tick(
         delta.burn_ticks_left = spec.burn_ticks;
         delta.fuel_total = spec.burn_ticks;
     }
-    delta.cook_progress = delta.cook_progress.checked_add(1).ok_or(ContainerPlanError::InvalidFurnaceState)?;
+    delta.cook_progress = delta
+        .cook_progress
+        .checked_add(1)
+        .ok_or(ContainerPlanError::InvalidFurnaceState)?;
     if delta.cook_progress >= recipe.cook_ticks {
         if let Some(replacement) = rules.smelt_fuel_replacement(input, new_fuel.as_ref())? {
             if replacement.count != 1 || new_fuel.as_ref().is_none_or(|stack| stack.count != 1) {

@@ -1,16 +1,18 @@
 //! Pure official furnace facts and menu/storage projections, not a commit
 //! owner. The furnace planner still owns unsupported speed/remainder guards.
-use arrow_game::{
-    container::{ContainerItemRead, ContainerPlanError, FurnaceFuel, FurnaceRecipe, FurnaceRuleResolver},
-    item::{ItemComponents, ItemStack},
-    types::{BlockPos, ItemId},
-};
+use super::StoredContainer;
 use crate::{
     features::inventory::{effective_max_stack, menu::ContainerMenuKind},
     official::OfficialData,
     state::world::WorldState,
 };
-use super::StoredContainer;
+use arrow_game::{
+    container::{
+        ContainerItemRead, ContainerPlanError, FurnaceFuel, FurnaceRecipe, FurnaceRuleResolver,
+    },
+    item::{ItemComponents, ItemStack},
+    types::{BlockPos, ItemId},
+};
 
 /// Resolve directly from the startup-verified ordinary smelting and default
 /// cooking-fuel tables. Fast cooking selects the actual provider context;
@@ -22,7 +24,10 @@ pub struct OfficialDataFurnaceRules<'a> {
 
 impl<'a> OfficialDataFurnaceRules<'a> {
     pub fn new(official: &'a OfficialData, fast_cooking: bool) -> Self {
-        Self { official, fast_cooking }
+        Self {
+            official,
+            fast_cooking,
+        }
     }
 
     fn prototype(&self, stack: &ItemStack) -> Result<ItemId, ContainerPlanError> {
@@ -38,7 +43,9 @@ impl<'a> OfficialDataFurnaceRules<'a> {
     }
 
     fn item(&self, name: &str) -> Result<ItemId, ContainerPlanError> {
-        self.official.item_by_name(name).ok_or(ContainerPlanError::InvalidFurnaceRule)
+        self.official
+            .item_by_name(name)
+            .ok_or(ContainerPlanError::InvalidFurnaceRule)
     }
 }
 
@@ -49,12 +56,18 @@ impl ContainerItemRead for OfficialDataFurnaceRules<'_> {
 }
 
 impl FurnaceRuleResolver for OfficialDataFurnaceRules<'_> {
-    fn smelting_recipe(&self, input: &ItemStack) -> Result<Option<FurnaceRecipe>, ContainerPlanError> {
+    fn smelting_recipe(
+        &self,
+        input: &ItemStack,
+    ) -> Result<Option<FurnaceRecipe>, ContainerPlanError> {
         let item = self.prototype(input)?;
-        Ok(self.official.smelting_recipe_for(item).map(|recipe| FurnaceRecipe {
-            result: ItemStack::new(recipe.result, recipe.result_count),
-            cook_ticks: recipe.cooking_ticks,
-        }))
+        Ok(self
+            .official
+            .smelting_recipe_for(item)
+            .map(|recipe| FurnaceRecipe {
+                result: ItemStack::new(recipe.result, recipe.result_count),
+                cook_ticks: recipe.cooking_ticks,
+            }))
     }
 
     fn fuel(&self, stack: &ItemStack) -> Result<Option<FurnaceFuel>, ContainerPlanError> {
@@ -66,7 +79,8 @@ impl FurnaceRuleResolver for OfficialDataFurnaceRules<'_> {
                 (fuel.burn_ticks_normal, fuel.speed_multiplier_normal)
             };
             Ok(Some(FurnaceFuel {
-                burn_ticks, speed_multiplier,
+                burn_ticks,
+                speed_multiplier,
                 remainder: fuel.crafting_remainder.map(|item| ItemStack::new(item, 1)),
             }))
         } else if self.official.is_known_non_fuel(item) {
@@ -77,7 +91,9 @@ impl FurnaceRuleResolver for OfficialDataFurnaceRules<'_> {
     }
 
     fn smelt_fuel_replacement(
-        &self, input: &ItemStack, fuel_slot: Option<&ItemStack>,
+        &self,
+        input: &ItemStack,
+        fuel_slot: Option<&ItemStack>,
     ) -> Result<Option<ItemStack>, ContainerPlanError> {
         let item = self.prototype(input)?;
         if self.official.smelting_recipe_for(item).is_none() {
@@ -89,9 +105,14 @@ impl FurnaceRuleResolver for OfficialDataFurnaceRules<'_> {
         if item != self.item("minecraft:wet_sponge")? {
             return Ok(None);
         }
-        let Some(fuel) = fuel_slot else { return Ok(None); };
+        let Some(fuel) = fuel_slot else {
+            return Ok(None);
+        };
         if self.prototype(fuel)? == self.item("minecraft:bucket")? {
-            Ok(Some(ItemStack::new(self.item("minecraft:water_bucket")?, 1)))
+            Ok(Some(ItemStack::new(
+                self.item("minecraft:water_bucket")?,
+                1,
+            )))
         } else {
             Ok(None)
         }
@@ -105,10 +126,16 @@ pub fn official_menu_type_id(kind: ContainerMenuKind) -> Option<i32> {
 
 /// Borrow the live block entity's independent generation and container
 /// revision/SlotBox from the same authoritative WorldState.
-pub fn stored_container_from_world(world: &WorldState, pos: BlockPos) -> Option<StoredContainer<'_>> {
+pub fn stored_container_from_world(
+    world: &WorldState,
+    pos: BlockPos,
+) -> Option<StoredContainer<'_>> {
     let be = world.block_entity(pos)?;
     Some(StoredContainer {
-        pos, kind: be.kind.as_str(), generation: be.r#gen,
-        container_rev: be.container_rev(), slots: be.container()?,
+        pos,
+        kind: be.kind.as_str(),
+        generation: be.r#gen,
+        container_rev: be.container_rev(),
+        slots: be.container()?,
     })
 }

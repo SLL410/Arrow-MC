@@ -8,16 +8,23 @@ mod metrics;
 mod spatial;
 mod stager;
 
-pub use chunk::{BlockEntityData, Chunk, ChunkSection, ChunkSnapshot, LightResult, LightRevisionStamp,
-    SECTION_COUNT, SECTION_VOLUME};
+pub use chunk::{
+    BlockEntityData, Chunk, ChunkSection, ChunkSnapshot, LightResult, LightRevisionStamp,
+    SECTION_COUNT, SECTION_VOLUME,
+};
 pub use metrics::ChunkMetrics;
-pub use spatial::{SpatialCellGrid, SpatialChange, SpatialEntry, SpatialError, SpatialId, SpatialQuery};
+pub use spatial::{
+    SpatialCellGrid, SpatialChange, SpatialEntry, SpatialError, SpatialId, SpatialQuery,
+};
 pub use stager::{ChunkTickStager, PreparedWorldAndSpatial, StagedWorldChange};
 
 mod background;
 mod store;
 
-pub use background::{BackgroundCompletion, BackgroundJob, BackgroundKind, BackgroundRequest, BackgroundTicket, LightSection, LightSections};
+pub use background::{
+    BackgroundCompletion, BackgroundJob, BackgroundKind, BackgroundRequest, BackgroundTicket,
+    LightSection, LightSections,
+};
 pub use store::{ChunkWireSnapshot, WorldIncarnationAllocator, WorldState};
 
 use arrow_game::types::BlockStateId;

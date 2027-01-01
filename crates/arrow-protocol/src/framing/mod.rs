@@ -2,17 +2,17 @@
 //! zero-copy broadcast wrappers (`RawPacket`, `EncodedPacket`), and
 //! zero-allocation AES-128-CFB8 stream encryption.
 
-mod stream_cipher;
 mod compressor;
 mod framer;
 mod packet;
 mod reusable;
+mod stream_cipher;
 
-pub use stream_cipher::{PacketDecryptor, PacketEncryptor, StreamCipher};
 pub use compressor::{Compressor, Flate2Compressor};
 pub use framer::PacketFramer;
 pub use packet::{EncodedPacket, PacketMeta, RawPacket, TaggedPacket};
 pub use reusable::ReusableFramer;
+pub use stream_cipher::{PacketDecryptor, PacketEncryptor, StreamCipher};
 
 use reusable::{decode_uncompressed_packet, peek_compressed_packet_id};
 

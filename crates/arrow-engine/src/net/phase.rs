@@ -6,12 +6,19 @@ use uuid::Uuid;
 pub enum ConnPhase {
     Handshake,
     Status,
-    Login { username: Option<String> },
-    Config { username: String, uuid: Uuid },
-    Play { player_id: PlayerId, conn_gen: ConnGen },
+    Login {
+        username: Option<String>,
+    },
+    Config {
+        username: String,
+        uuid: Uuid,
+    },
+    Play {
+        player_id: PlayerId,
+        conn_gen: ConnGen,
+    },
     Closed,
 }
-
 
 /// Tick-owned teleport sequence local to one socket. A newer correction replaces
 /// the pending ID. IDs are never reused or wrapped within that connection.

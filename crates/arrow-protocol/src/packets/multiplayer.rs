@@ -857,7 +857,12 @@ mod tests {
             },
             PlayerInfoRemove::decode_body,
         );
-        rt(SetCamera { camera_entity_id: 99 }, SetCamera::decode_body);
+        rt(
+            SetCamera {
+                camera_entity_id: 99,
+            },
+            SetCamera::decode_body,
+        );
     }
 
     #[test]

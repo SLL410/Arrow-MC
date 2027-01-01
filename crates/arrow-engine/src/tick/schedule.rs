@@ -1,7 +1,18 @@
 use super::{TickMetrics, TickReport, TickTelemetry};
-use serde::{Deserialize, Deserializer, Serialize, Serializer, de::{MapAccess, Visitor}, ser::SerializeMap};
-use std::{fmt, iter::{FusedIterator, Zip}, marker::PhantomData, num::NonZeroUsize, ops::Index, slice};
+use serde::{
+    Deserialize, Deserializer, Serialize, Serializer,
+    de::{MapAccess, Visitor},
+    ser::SerializeMap,
+};
 use std::time::{Duration, Instant};
+use std::{
+    fmt,
+    iter::{FusedIterator, Zip},
+    marker::PhantomData,
+    num::NonZeroUsize,
+    ops::Index,
+    slice,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum TickPhase {
@@ -18,7 +29,9 @@ pub enum TickPhase {
 
 impl TickPhase {
     /// The declaration order is the canonical fixed phase array index.
-    pub const fn index(self) -> usize { self as usize }
+    pub const fn index(self) -> usize {
+        self as usize
+    }
 }
 
 /// Single explicit schedule. A phase implementation cannot reorder another
@@ -47,37 +60,70 @@ pub type TickPhaseTimings = FixedPhaseTimings<u64>;
 pub type TickPhaseCpuTimings = FixedPhaseTimings<Option<u64>>;
 
 impl<T> FixedPhaseTimings<T> {
-    pub const fn new() -> Self { Self { slots: [const { None }; TICK_PHASE_ORDER.len()] } }
+    pub const fn new() -> Self {
+        Self {
+            slots: [const { None }; TICK_PHASE_ORDER.len()],
+        }
+    }
     pub fn insert(&mut self, phase: TickPhase, value: T) -> Option<T> {
         self.slots[phase.index()].replace(value)
     }
-    pub fn get(&self, phase: &TickPhase) -> Option<&T> { self.slots[phase.index()].as_ref() }
-    pub fn get_mut(&mut self, phase: &TickPhase) -> Option<&mut T> { self.slots[phase.index()].as_mut() }
-    pub fn contains_key(&self, phase: &TickPhase) -> bool { self.get(phase).is_some() }
-    pub fn remove(&mut self, phase: &TickPhase) -> Option<T> { self.slots[phase.index()].take() }
-    pub fn clear(&mut self) { *self = Self::new(); }
-    pub fn len(&self) -> usize { self.slots.iter().filter(|slot| slot.is_some()).count() }
-    pub fn is_empty(&self) -> bool { self.slots.iter().all(Option::is_none) }
-
-    pub fn iter(&self) -> impl ExactSizeIterator<Item = (&TickPhase, &T)> + DoubleEndedIterator + FusedIterator + Clone {
-        let phases: &'static [TickPhase; TICK_PHASE_ORDER.len()] = &TICK_PHASE_ORDER;
-        PhaseIter { slots: phases.iter().zip(self.slots.iter()), remaining: self.len() }
+    pub fn get(&self, phase: &TickPhase) -> Option<&T> {
+        self.slots[phase.index()].as_ref()
     }
-    pub fn keys(&self) -> impl ExactSizeIterator<Item = &TickPhase> + DoubleEndedIterator + FusedIterator + Clone {
+    pub fn get_mut(&mut self, phase: &TickPhase) -> Option<&mut T> {
+        self.slots[phase.index()].as_mut()
+    }
+    pub fn contains_key(&self, phase: &TickPhase) -> bool {
+        self.get(phase).is_some()
+    }
+    pub fn remove(&mut self, phase: &TickPhase) -> Option<T> {
+        self.slots[phase.index()].take()
+    }
+    pub fn clear(&mut self) {
+        *self = Self::new();
+    }
+    pub fn len(&self) -> usize {
+        self.slots.iter().filter(|slot| slot.is_some()).count()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.slots.iter().all(Option::is_none)
+    }
+
+    pub fn iter(
+        &self,
+    ) -> impl ExactSizeIterator<Item = (&TickPhase, &T)> + DoubleEndedIterator + FusedIterator + Clone
+    {
+        let phases: &'static [TickPhase; TICK_PHASE_ORDER.len()] = &TICK_PHASE_ORDER;
+        PhaseIter {
+            slots: phases.iter().zip(self.slots.iter()),
+            remaining: self.len(),
+        }
+    }
+    pub fn keys(
+        &self,
+    ) -> impl ExactSizeIterator<Item = &TickPhase> + DoubleEndedIterator + FusedIterator + Clone
+    {
         self.iter().map(|(phase, _)| phase)
     }
-    pub fn values(&self) -> impl ExactSizeIterator<Item = &T> + DoubleEndedIterator + FusedIterator + Clone {
+    pub fn values(
+        &self,
+    ) -> impl ExactSizeIterator<Item = &T> + DoubleEndedIterator + FusedIterator + Clone {
         self.iter().map(|(_, value)| value)
     }
 }
 
 impl<T> Default for FixedPhaseTimings<T> {
-    fn default() -> Self { Self::new() }
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl<T> Extend<(TickPhase, T)> for FixedPhaseTimings<T> {
     fn extend<I: IntoIterator<Item = (TickPhase, T)>>(&mut self, iter: I) {
-        for (phase, value) in iter { self.insert(phase, value); }
+        for (phase, value) in iter {
+            self.insert(phase, value);
+        }
     }
 }
 
@@ -91,7 +137,9 @@ impl<T> FromIterator<(TickPhase, T)> for FixedPhaseTimings<T> {
 
 impl<T> Index<&TickPhase> for FixedPhaseTimings<T> {
     type Output = T;
-    fn index(&self, phase: &TickPhase) -> &Self::Output { self.get(phase).expect("no entry found for key") }
+    fn index(&self, phase: &TickPhase) -> &Self::Output {
+        self.get(phase).expect("no entry found for key")
+    }
 }
 
 /// Ordered, exact-size iteration over present keys, retaining the map's
@@ -102,7 +150,12 @@ struct PhaseIter<'a, T> {
 }
 
 impl<T> Clone for PhaseIter<'_, T> {
-    fn clone(&self) -> Self { Self { slots: self.slots.clone(), remaining: self.remaining } }
+    fn clone(&self) -> Self {
+        Self {
+            slots: self.slots.clone(),
+            remaining: self.remaining,
+        }
+    }
 }
 
 impl<'a, T> Iterator for PhaseIter<'a, T> {
@@ -118,7 +171,9 @@ impl<'a, T> Iterator for PhaseIter<'a, T> {
         None
     }
 
-    fn size_hint(&self) -> (usize, Option<usize>) { (self.remaining, Some(self.remaining)) }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.remaining, Some(self.remaining))
+    }
 }
 
 impl<T> DoubleEndedIterator for PhaseIter<'_, T> {
@@ -137,13 +192,17 @@ impl<T> ExactSizeIterator for PhaseIter<'_, T> {}
 impl<T> FusedIterator for PhaseIter<'_, T> {}
 
 impl<T: fmt::Debug> fmt::Debug for FixedPhaseTimings<T> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.debug_map().entries(self.iter()).finish() }
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_map().entries(self.iter()).finish()
+    }
 }
 
 impl<T: Serialize> Serialize for FixedPhaseTimings<T> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let mut map = serializer.serialize_map(Some(self.len()))?;
-        for (phase, value) in self.iter() { map.serialize_entry(phase, value)?; }
+        for (phase, value) in self.iter() {
+            map.serialize_entry(phase, value)?;
+        }
         map.end()
     }
 }
@@ -162,7 +221,9 @@ impl<'de, T: Deserialize<'de>> Deserialize<'de> for FixedPhaseTimings<T> {
 
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
                 let mut timings = FixedPhaseTimings::new();
-                while let Some((phase, value)) = map.next_entry()? { timings.insert(phase, value); }
+                while let Some((phase, value)) = map.next_entry()? {
+                    timings.insert(phase, value);
+                }
                 Ok(timings)
             }
         }
@@ -181,7 +242,10 @@ pub struct TickPhaseError {
 
 impl TickPhaseError {
     pub fn new(phase: TickPhase, message: impl Into<String>) -> Self {
-        Self { phase, message: message.into() }
+        Self {
+            phase,
+            message: message.into(),
+        }
     }
 }
 
@@ -206,14 +270,20 @@ pub struct TickScheduler {
 
 impl TickScheduler {
     pub fn new(history_capacity: NonZeroUsize) -> Self {
-        Self { metrics: TickMetrics::new(history_capacity) }
+        Self {
+            metrics: TickMetrics::new(history_capacity),
+        }
     }
 
     /// Deterministic single step; no wall-clock pacing, sleeping, retry, or
     /// game-specific branching. Wall time covers phase execution and the final
     /// telemetry snapshot and bounded history insertion, not external tick
     /// pacing or report serialization.
-    pub fn run_tick(&mut self, tick_index: u64, hooks: &mut impl TickHooks) -> Result<TickReport, TickPhaseError> {
+    pub fn run_tick(
+        &mut self,
+        tick_index: u64,
+        hooks: &mut impl TickHooks,
+    ) -> Result<TickReport, TickPhaseError> {
         let tick_started = Instant::now();
         let mut phase_timings = TickPhaseTimings::new();
         let mut phase_cpu_timings = TickPhaseCpuTimings::new();
@@ -235,9 +305,9 @@ impl TickScheduler {
             phase_cpu_timings,
             telemetry,
         };
-        report.duration_us = self.metrics.record_with_duration(
-            report.clone(), || elapsed_us(tick_started.elapsed()),
-        );
+        report.duration_us = self
+            .metrics
+            .record_with_duration(report.clone(), || elapsed_us(tick_started.elapsed()));
         Ok(report)
     }
 

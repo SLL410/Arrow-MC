@@ -57,7 +57,9 @@ impl SlotBox {
         let mut restored = Self::new(capacity)?;
         for (index, stack) in slots {
             Self::validate_stack(&stack)?;
-            let target = restored.slots.get_mut(index)
+            let target = restored
+                .slots
+                .get_mut(index)
                 .ok_or(SlotBoxError::OutOfBounds { index, capacity })?;
             *target = Some(stack);
         }
@@ -139,7 +141,10 @@ impl SlotBox {
             None => incoming.count <= max_stack,
             Some(existing) => {
                 existing.can_stack_with(incoming)
-                    && existing.count.checked_add(incoming.count).is_some_and(|count| count <= max_stack)
+                    && existing
+                        .count
+                        .checked_add(incoming.count)
+                        .is_some_and(|count| count <= max_stack)
             }
         })
     }
@@ -147,7 +152,11 @@ impl SlotBox {
     /// Replace an already validated slot value. The container/official owner
     /// decides admissibility and effective stack limits; zero-count values
     /// are never admitted by this core.
-    pub fn set_slot(&mut self, index: usize, stack: Option<ItemStack>) -> Result<bool, SlotBoxError> {
+    pub fn set_slot(
+        &mut self,
+        index: usize,
+        stack: Option<ItemStack>,
+    ) -> Result<bool, SlotBoxError> {
         let current = self.get(index)?;
         if let Some(stack) = &stack {
             Self::validate_stack(stack)?;
@@ -180,8 +189,14 @@ impl SlotBox {
         let revision = self.next_revision()?;
         let taken_count = current.count.div_ceil(2);
         let left = current.count - taken_count;
-        let taken = ItemStack { count: taken_count, ..current.clone() };
-        let remainder = (left != 0).then(|| ItemStack { count: left, ..current.clone() });
+        let taken = ItemStack {
+            count: taken_count,
+            ..current.clone()
+        };
+        let remainder = (left != 0).then(|| ItemStack {
+            count: left,
+            ..current.clone()
+        });
         self.slots[index] = remainder;
         self.revision = revision;
         Ok(Some(taken))
@@ -208,8 +223,17 @@ impl SlotBox {
                 continue;
             }
             let accepted = remaining.min(max_stack - existing.count);
-            let count = existing.count.checked_add(accepted).ok_or(SlotBoxError::StackOverflow)?;
-            updates.push((index, ItemStack { count, ..existing.clone() }));
+            let count = existing
+                .count
+                .checked_add(accepted)
+                .ok_or(SlotBoxError::StackOverflow)?;
+            updates.push((
+                index,
+                ItemStack {
+                    count,
+                    ..existing.clone()
+                },
+            ));
             remaining -= accepted;
         }
         for (index, slot) in self.slots.iter().enumerate() {
@@ -218,11 +242,20 @@ impl SlotBox {
             }
             if slot.is_none() {
                 let accepted = remaining.min(max_stack);
-                updates.push((index, ItemStack { count: accepted, ..incoming.clone() }));
+                updates.push((
+                    index,
+                    ItemStack {
+                        count: accepted,
+                        ..incoming.clone()
+                    },
+                ));
                 remaining -= accepted;
             }
         }
-        let remainder = (remaining != 0).then(|| ItemStack { count: remaining, ..incoming.clone() });
+        let remainder = (remaining != 0).then(|| ItemStack {
+            count: remaining,
+            ..incoming.clone()
+        });
         if !updates.is_empty() {
             let revision = self.next_revision()?;
             for (index, replacement) in updates {
@@ -270,13 +303,25 @@ impl SlotBox {
         let src_revision = self.next_revision()?;
         let dst_revision = dst.next_revision()?;
         let left = source.count - moved;
-        let remainder = (left != 0).then(|| ItemStack { count: left, ..source.clone() });
+        let remainder = (left != 0).then(|| ItemStack {
+            count: left,
+            ..source.clone()
+        });
         let destination = match target {
             Some(target) => {
-                let count = target.count.checked_add(moved).ok_or(SlotBoxError::StackOverflow)?;
-                ItemStack { count, ..target.clone() }
+                let count = target
+                    .count
+                    .checked_add(moved)
+                    .ok_or(SlotBoxError::StackOverflow)?;
+                ItemStack {
+                    count,
+                    ..target.clone()
+                }
             }
-            None => ItemStack { count: moved, ..source.clone() },
+            None => ItemStack {
+                count: moved,
+                ..source.clone()
+            },
         };
         self.slots[src_index] = remainder;
         dst.slots[dst_index] = Some(destination);

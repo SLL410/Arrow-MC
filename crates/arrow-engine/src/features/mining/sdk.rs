@@ -6,25 +6,27 @@
 //! stack. Only the generic receipt-driven hook invokes the post event.
 
 use arrow_game::{
-    change::{PlannedTx, PostEventSpec, PreEventDecision, PreEventSpec, Precondition, Reject, StateOp},
+    change::{
+        PlannedTx, PostEventSpec, PreEventDecision, PreEventSpec, Precondition, Reject, StateOp,
+    },
     types::{BlockPos, BlockStateId},
 };
 use arrow_protocol::packets::play::{BlockFace, InteractionHand};
 use arrow_sdk::HostEvent;
 use thiserror::Error;
 
+use super::events::world_incarnation_matches;
 use crate::{
     flow::{
-        CommitExecutor, FlowOutcome, FlowReadView, FlowRunner, PostEventDelivery,
-        PostEventHook, PreEventHook,
+        CommitExecutor, FlowOutcome, FlowReadView, FlowRunner, PostEventDelivery, PostEventHook,
+        PreEventHook,
     },
     sdk::{
-        ConnDeliveryRead, INTERACT_ACTION_RIGHT_CLICK_BLOCK, PlayerSnapshotSource,
-        SdkDispatch, SdkHost, SdkHostError,
+        ConnDeliveryRead, INTERACT_ACTION_RIGHT_CLICK_BLOCK, PlayerSnapshotSource, SdkDispatch,
+        SdkHost, SdkHostError,
     },
     state::shared::GameRuleValue,
 };
-use super::events::world_incarnation_matches;
 
 #[derive(Debug, Error)]
 pub enum MiningSdkError {
@@ -70,7 +72,10 @@ pub fn dispatch_planned_pre_event(
     plan: &PlannedTx,
     payload: &HostEvent,
 ) -> Result<MiningPreDispatch, MiningSdkError> {
-    if !plan.pre_event().is_some_and(|event| event.name == spec.name) {
+    if !plan
+        .pre_event()
+        .is_some_and(|event| event.name == spec.name)
+    {
         return Err(MiningSdkError::PreEventMismatch);
     }
     let matches = matches!(
@@ -93,15 +98,13 @@ pub fn dispatch_planned_pre_event(
     // the W4 planner's explicitly overridable drop ops through approval,
     // independently of whether there are any eligible plugin subscribers.
     let suppress_drops = match payload {
-        HostEvent::BlockBreakEvent(event) => {
-            match view.shared.game_rule("minecraft:block_drops") {
-                Some(GameRuleValue::Bool(false)) if event.drop_items => {
-                    return Err(MiningSdkError::DropRuleMismatch);
-                }
-                Some(GameRuleValue::Bool(enabled)) => !enabled,
-                _ => return Err(MiningSdkError::MissingBlockDropsRule),
+        HostEvent::BlockBreakEvent(event) => match view.shared.game_rule("minecraft:block_drops") {
+            Some(GameRuleValue::Bool(false)) if event.drop_items => {
+                return Err(MiningSdkError::DropRuleMismatch);
             }
-        }
+            Some(GameRuleValue::Bool(enabled)) => !enabled,
+            _ => return Err(MiningSdkError::MissingBlockDropsRule),
+        },
         _ => false,
     };
     // A real PlayerSnapshotSource uses current owner reads. Missing flushed
@@ -121,13 +124,11 @@ pub fn dispatch_planned_pre_event(
 /// Check the actual W4 plan's fenced player/target/state against the typed
 /// owner payload. World incarnation and interaction item projection are
 /// still the responsibility of the live owner, not fabricated here.
-fn payload_matches_plan(
-    plan: &PlannedTx, payload: &HostEvent, view: FlowReadView<'_>,
-) -> bool {
+fn payload_matches_plan(plan: &PlannedTx, payload: &HostEvent, view: FlowReadView<'_>) -> bool {
     let (pos, player, break_state) = match payload {
-        HostEvent::BlockBreakEvent(event) if event.exp_to_drop == 0 => (
-            event.pos, event.player, Some(BlockStateId(event.state_id)),
-        ),
+        HostEvent::BlockBreakEvent(event) if event.exp_to_drop == 0 => {
+            (event.pos, event.player, Some(BlockStateId(event.state_id)))
+        }
         HostEvent::PlayerInteractEvent(event)
             if event.action == INTERACT_ACTION_RIGHT_CLICK_BLOCK
                 && event.hand == InteractionHand::MainHand as u8
@@ -137,9 +138,17 @@ fn payload_matches_plan(
         }
         _ => return false,
     };
-    let target = BlockPos { x: pos.x, y: pos.y, z: pos.z };
+    let target = BlockPos {
+        x: pos.x,
+        y: pos.y,
+        z: pos.z,
+    };
     let actor = plan.preconditions().iter().any(|condition| {
-        let Precondition::ConnGenIs { player: id, expected } = condition else {
+        let Precondition::ConnGenIs {
+            player: id,
+            expected,
+        } = condition
+        else {
             return false;
         };
         expected.0 == player.generation()
@@ -192,7 +201,6 @@ pub fn dispatch_committed_break_post_event(
     Ok(MiningPostDispatch { delivery, dispatch })
 }
 
-
 /// Exact result of one generic FlowRunner invocation. Callback batches and
 /// errors remain distinct from transaction acceptance; the feature cannot
 /// silently discard callbacks or manufacture a successful receipt.
@@ -212,7 +220,10 @@ struct MiningSdkHooks<'a> {
 
 impl PreEventHook for MiningSdkHooks<'_> {
     fn pre_event(
-        &mut self, event: &PreEventSpec, plan: Option<&PlannedTx>, view: FlowReadView<'_>,
+        &mut self,
+        event: &PreEventSpec,
+        plan: Option<&PlannedTx>,
+        view: FlowReadView<'_>,
     ) -> PreEventDecision {
         // Single FlowRunner::run only; never invoke a repeated pre callback.
         if self.pre.is_some() {
@@ -225,7 +236,9 @@ impl PreEventHook for MiningSdkHooks<'_> {
             (None, _) => Err(MiningSdkError::PreEventMismatch),
             (_, None) => Err(MiningSdkError::MissingPayload),
         };
-        let decision = result.as_ref().map_or(PreEventDecision::Cancel, |dispatch| dispatch.decision);
+        let decision = result
+            .as_ref()
+            .map_or(PreEventDecision::Cancel, |dispatch| dispatch.decision);
         self.pre = Some(result);
         decision
     }
@@ -245,7 +258,9 @@ impl PostEventHook for MiningSdkHooks<'_> {
         };
         // W6 host errors occur before subscriber invocation; attempted
         // callbacks (including faults) are returned on the Ok dispatch path.
-        let delivery = result.as_ref().map_or(PostEventDelivery::NotInvoked, |dispatch| dispatch.delivery);
+        let delivery = result
+            .as_ref()
+            .map_or(PostEventDelivery::NotInvoked, |dispatch| dispatch.delivery);
         self.post = Some(result);
         delivery
     }
@@ -263,7 +278,17 @@ pub fn run_mining_plan(
     delivery: &dyn ConnDeliveryRead,
     payload: Option<&HostEvent>,
 ) -> MiningFlowDispatch {
-    let mut hooks = MiningSdkHooks { host, delivery, payload, pre: None, post: None };
+    let mut hooks = MiningSdkHooks {
+        host,
+        delivery,
+        payload,
+        pre: None,
+        post: None,
+    };
     let outcome = FlowRunner::run(executor, plan, &mut hooks);
-    MiningFlowDispatch { outcome, pre: hooks.pre, post: hooks.post }
+    MiningFlowDispatch {
+        outcome,
+        pre: hooks.pre,
+        post: hooks.post,
+    }
 }

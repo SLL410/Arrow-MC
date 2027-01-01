@@ -1,4 +1,4 @@
-use super::{TickPhase, TickPhaseCpuTimings, TickPhaseTimings, TICK_PHASE_ORDER};
+use super::{TICK_PHASE_ORDER, TickPhase, TickPhaseCpuTimings, TickPhaseTimings};
 use serde::Serialize;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, VecDeque};
@@ -23,9 +23,18 @@ pub struct WorkCounters {
 
 impl WorkCounters {
     fn complete(self) -> bool {
-        [self.completed_bot_goals, self.processed_inputs, self.completed_neighbor_updates,
-            self.completed_reservations, self.spawned_entities, self.completed_saves,
-            self.completed_lighting, self.completed_chunk_encodes].iter().all(Option::is_some)
+        [
+            self.completed_bot_goals,
+            self.processed_inputs,
+            self.completed_neighbor_updates,
+            self.completed_reservations,
+            self.spawned_entities,
+            self.completed_saves,
+            self.completed_lighting,
+            self.completed_chunk_encodes,
+        ]
+        .iter()
+        .all(Option::is_some)
     }
 }
 
@@ -45,9 +54,19 @@ pub struct BacklogDepths {
 
 impl BacklogDepths {
     fn complete(self) -> bool {
-        [self.pending_inputs, self.neighbor_updates, self.reservations, self.pending_entity_spawns,
-            self.pending_saves, self.pending_light_jobs, self.pending_chunk_encodes,
-            self.pending_snapshot_jobs, self.unsaved_changes].iter().all(Option::is_some)
+        [
+            self.pending_inputs,
+            self.neighbor_updates,
+            self.reservations,
+            self.pending_entity_spawns,
+            self.pending_saves,
+            self.pending_light_jobs,
+            self.pending_chunk_encodes,
+            self.pending_snapshot_jobs,
+            self.unsaved_changes,
+        ]
+        .iter()
+        .all(Option::is_some)
     }
 }
 
@@ -66,9 +85,17 @@ pub struct TrafficCounters {
 
 impl TrafficCounters {
     fn complete(self) -> bool {
-        [self.dropped_inputs, self.deferred_inputs, self.rejected_inputs, self.dropped_visual_frames,
-            self.critical_overflows, self.abnormal_disconnects, self.snapshot_overflows]
-            .iter().all(Option::is_some)
+        [
+            self.dropped_inputs,
+            self.deferred_inputs,
+            self.rejected_inputs,
+            self.dropped_visual_frames,
+            self.critical_overflows,
+            self.abnormal_disconnects,
+            self.snapshot_overflows,
+        ]
+        .iter()
+        .all(Option::is_some)
     }
 }
 
@@ -82,8 +109,14 @@ pub struct MemoryTelemetry {
 
 impl MemoryTelemetry {
     fn complete(self) -> bool {
-        [self.resident_bytes, self.snapshot_bytes, self.stale_arc_bytes, self.unsaved_bytes]
-            .iter().all(Option::is_some)
+        [
+            self.resident_bytes,
+            self.snapshot_bytes,
+            self.stale_arc_bytes,
+            self.unsaved_bytes,
+        ]
+        .iter()
+        .all(Option::is_some)
     }
 }
 
@@ -101,7 +134,10 @@ impl WorkWaitTelemetry {
     fn complete(self) -> bool {
         match self.samples_since_start {
             0 => self.p99_us.is_none() && self.max_us.is_none(),
-            _ => self.p99_us.zip(self.max_us).is_some_and(|(p99, max)| p99 <= max),
+            _ => self
+                .p99_us
+                .zip(self.max_us)
+                .is_some_and(|(p99, max)| p99 <= max),
         }
     }
 }
@@ -193,8 +229,16 @@ impl From<&TickReport> for TickSampleExport {
         Self {
             tick_index: report.tick_index,
             duration_us: report.duration_us,
-            phase_wall_us: report.phase_timings.iter().map(|(&phase, &us)| (phase, us)).collect(),
-            phase_cpu_us: report.phase_cpu_timings.iter().map(|(&phase, &us)| (phase, us)).collect(),
+            phase_wall_us: report
+                .phase_timings
+                .iter()
+                .map(|(&phase, &us)| (phase, us))
+                .collect(),
+            phase_cpu_us: report
+                .phase_cpu_timings
+                .iter()
+                .map(|(&phase, &us)| (phase, us))
+                .collect(),
             world_substeps: report.telemetry.world_substeps,
             backlog: report.telemetry.backlog,
             traffic: report.telemetry.traffic,
@@ -229,13 +273,19 @@ impl DurationStats {
                     max_us: measured.last().copied(),
                 }
             }
-            (false, false) => Self { observed_samples, ..Self::default() },
+            (false, false) => Self {
+                observed_samples,
+                ..Self::default()
+            },
         }
     }
 
     fn complete(&self, expected: usize) -> bool {
-        expected > 0 && self.observed_samples == expected
-            && self.avg_us.is_some() && self.p99_us.is_some() && self.max_us.is_some()
+        expected > 0
+            && self.observed_samples == expected
+            && self.avg_us.is_some()
+            && self.p99_us.is_some()
+            && self.max_us.is_some()
     }
 }
 
@@ -322,9 +372,15 @@ pub struct TickMetrics {
 impl TickMetrics {
     pub fn new(capacity: NonZeroUsize) -> Self {
         Self {
-            capacity, samples: VecDeque::new(), total_recorded: 0, skipped_ticks: 0,
-            missed_tick_indices: Some(0), non_monotonic_tick_indices: 0, last_tick_index: None,
-            overflow_seen: false, overflow_measurement_missing: false,
+            capacity,
+            samples: VecDeque::new(),
+            total_recorded: 0,
+            skipped_ticks: 0,
+            missed_tick_indices: Some(0),
+            non_monotonic_tick_indices: 0,
+            last_tick_index: None,
+            overflow_seen: false,
+            overflow_measurement_missing: false,
         }
     }
 
@@ -335,27 +391,49 @@ impl TickMetrics {
 
     /// The scheduler finalizes its monotonic measurement after inserting the
     /// observation so telemetry-storage work is included in elapsed tick time.
-    pub(super) fn record_with_duration(&mut self, report: TickReport, finalize: impl FnOnce() -> u64) -> u64 {
-        self.total_recorded = self.total_recorded.checked_add(1).expect("tick count exhausted");
+    pub(super) fn record_with_duration(
+        &mut self,
+        report: TickReport,
+        finalize: impl FnOnce() -> u64,
+    ) -> u64 {
+        self.total_recorded = self
+            .total_recorded
+            .checked_add(1)
+            .expect("tick count exhausted");
         let (gap, backwards) = self.last_tick_index.map_or((0, false), |last| {
-            (report.tick_index.saturating_sub(last).saturating_sub(1), report.tick_index <= last)
+            (
+                report.tick_index.saturating_sub(last).saturating_sub(1),
+                report.tick_index <= last,
+            )
         });
         self.missed_tick_indices = match backwards {
             true => None,
-            false => self.missed_tick_indices.and_then(|total| total.checked_add(gap)),
+            false => self
+                .missed_tick_indices
+                .and_then(|total| total.checked_add(gap)),
         };
         self.non_monotonic_tick_indices += backwards as u64;
         self.last_tick_index = Some(report.tick_index);
-        let overflow = overflow_flag(report.telemetry.traffic.critical_overflows, report.telemetry.traffic.snapshot_overflows);
+        let overflow = overflow_flag(
+            report.telemetry.traffic.critical_overflows,
+            report.telemetry.traffic.snapshot_overflows,
+        );
         self.overflow_seen |= overflow == Some(true);
         self.overflow_measurement_missing |= overflow.is_none();
-        let excess = self.samples.len().saturating_add(1).saturating_sub(self.capacity.get());
+        let excess = self
+            .samples
+            .len()
+            .saturating_add(1)
+            .saturating_sub(self.capacity.get());
         drop(self.samples.drain(..excess));
         self.samples.push_back(report);
         let duration_us = finalize();
         let latest = self.samples.back_mut().expect("just inserted tick report");
         latest.duration_us = duration_us;
-        self.skipped_ticks = self.skipped_ticks.checked_add(latest.over_budget() as u64).expect("over-budget count exhausted");
+        self.skipped_ticks = self
+            .skipped_ticks
+            .checked_add(latest.over_budget() as u64)
+            .expect("over-budget count exhausted");
         duration_us
     }
 
@@ -376,7 +454,11 @@ impl TickMetrics {
     /// observations all four values are zero; tick_count distinguishes this
     /// case. Sort a duration-only copy on demand, never on the tick path.
     pub fn duration_quantiles_us(&self) -> [u64; 4] {
-        let mut durations: Vec<_> = self.samples.iter().map(|report| report.duration_us).collect();
+        let mut durations: Vec<_> = self
+            .samples
+            .iter()
+            .map(|report| report.duration_us)
+            .collect();
         let count = durations.len();
         if count == 0 {
             return [0; 4];
@@ -395,68 +477,128 @@ impl TickMetrics {
         let phase_timings = self.phase_summary(window_samples);
         let completed = self.completed_summary();
         let traffic = self.traffic_summary();
-        let backlog_latest = self.samples.back().map_or_else(BacklogDepths::default, |r| r.telemetry.backlog);
+        let backlog_latest = self
+            .samples
+            .back()
+            .map_or_else(BacklogDepths::default, |r| r.telemetry.backlog);
         let backlog_peak = self.backlog_peak();
         let work_wait = self.samples.back().and_then(|r| r.telemetry.work_wait);
         let memory = self.memory_trend();
         let thread_throughput = self.thread_throughput();
-        let tick_duration = DurationStats::from_samples(self.samples.iter().map(|r| Some(r.duration_us)), window_samples);
-        let history_covers_full_run = u64::try_from(window_samples).ok() == Some(self.total_recorded);
+        let tick_duration = DurationStats::from_samples(
+            self.samples.iter().map(|r| Some(r.duration_us)),
+            window_samples,
+        );
+        let history_covers_full_run =
+            u64::try_from(window_samples).ok() == Some(self.total_recorded);
         // Export-only diagnostics; never capture, allocate or sort on record().
-        let max_duration_tick = self.samples.iter().min_by_key(|r| (Reverse(r.duration_us), r.tick_index))
+        let max_duration_tick = self
+            .samples
+            .iter()
+            .min_by_key(|r| (Reverse(r.duration_us), r.tick_index))
             .map(TickSampleExport::from);
         let mut retained: Vec<_> = self.samples.iter().filter(|r| r.over_budget()).collect();
         let retained_overrun_count = retained.len();
         retained.sort_by_key(|r| (Reverse(r.duration_us), r.tick_index));
-        let retained_overrun_ticks: Vec<_> = retained.into_iter().take(MAX_EXPORTED_OVERRUN_TICKS)
-            .map(TickSampleExport::from).collect();
+        let retained_overrun_ticks: Vec<_> = retained
+            .into_iter()
+            .take(MAX_EXPORTED_OVERRUN_TICKS)
+            .map(TickSampleExport::from)
+            .collect();
         // Every exported row is a counted lifetime overrun; the cap bounds
         // conversion to u64 and subtraction is exact for that subset.
-        let omitted_overrun_count = self.overrun_count().saturating_sub(retained_overrun_ticks.len() as u64);
-        let complete_for_load_evaluation = history_covers_full_run && self.missed_tick_indices.is_some()
+        let omitted_overrun_count = self
+            .overrun_count()
+            .saturating_sub(retained_overrun_ticks.len() as u64);
+        let complete_for_load_evaluation = history_covers_full_run
+            && self.missed_tick_indices.is_some()
             && tick_duration.complete(window_samples)
-            && phase_timings.values().all(|p| p.wall.complete(window_samples) && p.cpu.complete(window_samples))
-            && completed.complete() && traffic.complete() && backlog_latest.complete() && backlog_peak.complete()
+            && phase_timings
+                .values()
+                .all(|p| p.wall.complete(window_samples) && p.cpu.complete(window_samples))
+            && completed.complete()
+            && traffic.complete()
+            && backlog_latest.complete()
+            && backlog_peak.complete()
             && work_wait.is_some_and(WorkWaitTelemetry::complete)
-            && memory.first.complete() && memory.latest.complete() && memory.peak.complete()
-            && memory.resident_growth_bytes.is_some() && memory.snapshot_growth_bytes.is_some()
-            && memory.stale_arc_growth_bytes.is_some() && memory.unsaved_growth_bytes.is_some()
+            && memory.first.complete()
+            && memory.latest.complete()
+            && memory.peak.complete()
+            && memory.resident_growth_bytes.is_some()
+            && memory.snapshot_growth_bytes.is_some()
+            && memory.stale_arc_growth_bytes.is_some()
+            && memory.unsaved_growth_bytes.is_some()
             && thread_throughput.is_some();
         TickSummaryReport {
-            history_capacity: self.capacity.get(), window_samples, history_covers_full_run,
+            history_capacity: self.capacity.get(),
+            window_samples,
+            history_covers_full_run,
             first_tick_index: self.samples.front().map(|r| r.tick_index),
-            last_tick_index: self.last_tick_index, total_recorded: self.total_recorded,
-            tick_duration, phase_timings, skipped_ticks: self.skipped_ticks,
+            last_tick_index: self.last_tick_index,
+            total_recorded: self.total_recorded,
+            tick_duration,
+            phase_timings,
+            skipped_ticks: self.skipped_ticks,
             window_skipped_ticks: retained_overrun_count,
             missed_tick_indices: self.missed_tick_indices,
             non_monotonic_tick_indices: self.non_monotonic_tick_indices,
-            completed, backlog_latest, backlog_peak, traffic,
-            critical_or_snapshot_overflow: match (self.overflow_seen, self.overflow_measurement_missing, self.total_recorded > 0) {
+            completed,
+            backlog_latest,
+            backlog_peak,
+            traffic,
+            critical_or_snapshot_overflow: match (
+                self.overflow_seen,
+                self.overflow_measurement_missing,
+                self.total_recorded > 0,
+            ) {
                 (true, _, _) => Some(true),
                 (false, false, true) => Some(false),
                 _ => None,
             },
-            work_wait, memory, thread_throughput, complete_for_load_evaluation,
-            max_duration_tick, retained_overrun_ticks, retained_overrun_count, omitted_overrun_count,
+            work_wait,
+            memory,
+            thread_throughput,
+            complete_for_load_evaluation,
+            max_duration_tick,
+            retained_overrun_ticks,
+            retained_overrun_count,
+            omitted_overrun_count,
         }
     }
 
     fn phase_summary(&self, window: usize) -> BTreeMap<TickPhase, PhaseTimingSummary> {
-        TICK_PHASE_ORDER.into_iter().map(|phase| {
-            let wall = DurationStats::from_samples(self.samples.iter().map(|r| r.phase_timings.get(&phase).copied()), window);
-            let cpu = DurationStats::from_samples(self.samples.iter().map(|r| r.phase_cpu_timings.get(&phase).copied().flatten()), window);
-            (phase, PhaseTimingSummary { wall, cpu })
-        }).collect()
+        TICK_PHASE_ORDER
+            .into_iter()
+            .map(|phase| {
+                let wall = DurationStats::from_samples(
+                    self.samples
+                        .iter()
+                        .map(|r| r.phase_timings.get(&phase).copied()),
+                    window,
+                );
+                let cpu = DurationStats::from_samples(
+                    self.samples
+                        .iter()
+                        .map(|r| r.phase_cpu_timings.get(&phase).copied().flatten()),
+                    window,
+                );
+                (phase, PhaseTimingSummary { wall, cpu })
+            })
+            .collect()
     }
 
     fn sum_at(&self, value: impl Fn(&TickTelemetry) -> Option<u64>) -> Option<u64> {
         self.samples.front()?;
-        self.samples.iter().try_fold(0u64, |acc, report| acc.checked_add(value(&report.telemetry)?))
+        self.samples.iter().try_fold(0u64, |acc, report| {
+            acc.checked_add(value(&report.telemetry)?)
+        })
     }
 
     fn max_at(&self, value: impl Fn(&TickTelemetry) -> Option<u64>) -> Option<u64> {
         self.samples.front()?;
-        self.samples.iter().try_fold(0u64, |acc, report| Some(acc.max(value(&report.telemetry)?)))
+        self.samples
+            .iter()
+            .try_fold(0u64, |acc, report| Some(acc.max(value(&report.telemetry)?)))
     }
 
     fn completed_summary(&self) -> WorkCounters {
@@ -499,8 +641,14 @@ impl TickMetrics {
     }
 
     fn memory_trend(&self) -> MemoryTrend {
-        let first = self.samples.front().map_or_else(MemoryTelemetry::default, |r| r.telemetry.memory);
-        let latest = self.samples.back().map_or_else(MemoryTelemetry::default, |r| r.telemetry.memory);
+        let first = self
+            .samples
+            .front()
+            .map_or_else(MemoryTelemetry::default, |r| r.telemetry.memory);
+        let latest = self
+            .samples
+            .back()
+            .map_or_else(MemoryTelemetry::default, |r| r.telemetry.memory);
         let peak = MemoryTelemetry {
             resident_bytes: self.max_at(|t| t.memory.resident_bytes),
             snapshot_bytes: self.max_at(|t| t.memory.snapshot_bytes),
@@ -508,7 +656,9 @@ impl TickMetrics {
             unsaved_bytes: self.max_at(|t| t.memory.unsaved_bytes),
         };
         MemoryTrend {
-            first, latest, peak,
+            first,
+            latest,
+            peak,
             resident_growth_bytes: growth(first.resident_bytes, latest.resident_bytes),
             snapshot_growth_bytes: growth(first.snapshot_bytes, latest.snapshot_bytes),
             stale_arc_growth_bytes: growth(first.stale_arc_bytes, latest.stale_arc_bytes),
@@ -520,18 +670,30 @@ impl TickMetrics {
         self.samples.front()?;
         let mut buckets = BTreeMap::<u32, (u64, u64)>::new();
         for report in &self.samples {
-            let thread = report.telemetry.threads.filter(|t| t.active_threads > 0 && t.interval_elapsed_us > 0)?;
+            let thread = report
+                .telemetry
+                .threads
+                .filter(|t| t.active_threads > 0 && t.interval_elapsed_us > 0)?;
             let completed = report.telemetry.completed.completed_bot_goals?;
             let (elapsed, goals) = buckets.entry(thread.active_threads).or_default();
             *elapsed = elapsed.checked_add(thread.interval_elapsed_us)?;
             *goals = goals.checked_add(completed)?;
         }
-        Some(buckets.into_iter().map(|(threads, (elapsed, goals))| {
-            (threads, ThreadThroughput {
-                interval_elapsed_us: elapsed, completed_bot_goals: goals,
-                completed_goals_per_second: goals as f64 * 1_000_000.0 / elapsed as f64,
-            })
-        }).collect())
+        Some(
+            buckets
+                .into_iter()
+                .map(|(threads, (elapsed, goals))| {
+                    (
+                        threads,
+                        ThreadThroughput {
+                            interval_elapsed_us: elapsed,
+                            completed_bot_goals: goals,
+                            completed_goals_per_second: goals as f64 * 1_000_000.0 / elapsed as f64,
+                        },
+                    )
+                })
+                .collect(),
+        )
     }
 }
 

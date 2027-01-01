@@ -1,7 +1,12 @@
 use super::FlowReadView;
 use crate::state::player::PlayerStore;
-use arrow_game::change::{CommitReceipt, PostEventSpec, Precondition, PreparedTx, PublishHint, Reject, RejectCode, ResyncHint, StateOp};
-use arrow_game::neighbor::{NeighborEnqueueError, NeighborKind, NeighborPumpConfig, NeighborQueue, NeighborUpdate};
+use arrow_game::change::{
+    CommitReceipt, PostEventSpec, Precondition, PreparedTx, PublishHint, Reject, RejectCode,
+    ResyncHint, StateOp,
+};
+use arrow_game::neighbor::{
+    NeighborEnqueueError, NeighborKind, NeighborPumpConfig, NeighborQueue, NeighborUpdate,
+};
 use arrow_game::types::{BlockPos, ChunkPos, ConnGen, EntityKey, Footprint, PlayerId};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -70,11 +75,20 @@ pub trait PostCommitSink {
     /// One contiguous committed-position run, at its original publication
     /// position. One actual downstream acceptance result per input, in order.
     /// A sink without a batch owner preserves the exact single-hint behavior.
-    fn publish_committed_positions(&mut self, positions: &[(PlayerId, Option<ConnGen>)]) -> Vec<bool> {
-        positions.iter().map(|&(player, generation)| self.publish_current(
-            PublicationOrigin::Committed, generation,
-            &PublishHint::Resync(ResyncHint::PlayerPosition(player)),
-        )).collect()
+    fn publish_committed_positions(
+        &mut self,
+        positions: &[(PlayerId, Option<ConnGen>)],
+    ) -> Vec<bool> {
+        positions
+            .iter()
+            .map(|&(player, generation)| {
+                self.publish_current(
+                    PublicationOrigin::Committed,
+                    generation,
+                    &PublishHint::Resync(ResyncHint::PlayerPosition(player)),
+                )
+            })
+            .collect()
     }
 }
 
@@ -179,19 +193,28 @@ impl PostCommitDispatcher {
         self.depth_capped_neighbors
     }
 
-    pub fn enqueue_neighbor_update(&mut self, update: NeighborUpdate) -> Result<(), NeighborEnqueueError> {
+    pub fn enqueue_neighbor_update(
+        &mut self,
+        update: NeighborUpdate,
+    ) -> Result<(), NeighborEnqueueError> {
         self.enqueue_neighbor_updates(&[update])
     }
 
     /// Atomic explicit admission. A full or capped cascade batch is refused
     /// without appending any subset or consuming already-reserved slots.
-    pub fn enqueue_neighbor_updates(&mut self, updates: &[NeighborUpdate]) -> Result<(), NeighborEnqueueError> {
+    pub fn enqueue_neighbor_updates(
+        &mut self,
+        updates: &[NeighborUpdate],
+    ) -> Result<(), NeighborEnqueueError> {
         if self.reservation_faults != 0 || self.unknown_isolation() {
             return Err(NeighborEnqueueError::ReservationFault);
         }
         NeighborQueue::enqueue_bounded(
-            &mut self.neighbors, self.reserved_neighbors, &self.neighbor_config,
-            updates, &mut self.depth_capped_neighbors,
+            &mut self.neighbors,
+            self.reserved_neighbors,
+            &self.neighbor_config,
+            updates,
+            &mut self.depth_capped_neighbors,
         )
     }
 
@@ -210,8 +233,15 @@ impl PostCommitDispatcher {
     /// Dirty work still eligible for persistence. Isolated keys remain
     /// pending for reconciliation and do not block a nonisolated drain.
     pub fn pending_nonisolated_dirty(&self) -> usize {
-        self.dirty_chunks.iter().filter(|&&chunk| !self.is_chunk_isolated(chunk)).count()
-            + self.dirty_players.iter().filter(|&&player| !self.is_player_isolated(player)).count()
+        self.dirty_chunks
+            .iter()
+            .filter(|&&chunk| !self.is_chunk_isolated(chunk))
+            .count()
+            + self
+                .dirty_players
+                .iter()
+                .filter(|&&player| !self.is_player_isolated(player))
+                .count()
     }
 
     pub fn uncertain_neighbors(&self) -> u64 {
@@ -237,31 +267,48 @@ impl PostCommitDispatcher {
     }
 
     pub fn is_footprint_isolated(&self, footprint: &Footprint) -> bool {
-        self.unknown_isolation() || self.isolated_plans.values().any(|plan| {
-            let other = &plan.footprint;
-            !other.chunks().is_disjoint(footprint.chunks())
-                || !other.blocks().is_disjoint(footprint.blocks())
-                || !other.players().is_disjoint(footprint.players())
-                || !other.entities().is_disjoint(footprint.entities())
-        })
+        self.unknown_isolation()
+            || self.isolated_plans.values().any(|plan| {
+                let other = &plan.footprint;
+                !other.chunks().is_disjoint(footprint.chunks())
+                    || !other.blocks().is_disjoint(footprint.blocks())
+                    || !other.players().is_disjoint(footprint.players())
+                    || !other.entities().is_disjoint(footprint.entities())
+            })
     }
 
     pub fn is_player_isolated(&self, player: PlayerId) -> bool {
-        self.unknown_isolation() || self.isolated_plans.values().any(|plan| plan.footprint.contains_player(player))
+        self.unknown_isolation()
+            || self
+                .isolated_plans
+                .values()
+                .any(|plan| plan.footprint.contains_player(player))
     }
 
     pub fn is_chunk_isolated(&self, chunk: ChunkPos) -> bool {
-        self.unknown_isolation() || self.isolated_plans.values().any(|plan| plan.footprint.contains_chunk(chunk))
+        self.unknown_isolation()
+            || self
+                .isolated_plans
+                .values()
+                .any(|plan| plan.footprint.contains_chunk(chunk))
     }
 
     pub fn is_entity_isolated(&self, entity: EntityKey) -> bool {
         // The footprint owns the entity ID slot; an uncertain generation
         // change must not allow reuse of that same slot.
-        self.unknown_isolation() || self.isolated_plans.values().any(|plan| plan.footprint.contains_entity(entity.id))
+        self.unknown_isolation()
+            || self
+                .isolated_plans
+                .values()
+                .any(|plan| plan.footprint.contains_entity(entity.id))
     }
 
     pub fn has_isolated_entities(&self) -> bool {
-        self.unknown_isolation() || self.isolated_plans.values().any(|plan| !plan.footprint.entities().is_empty())
+        self.unknown_isolation()
+            || self
+                .isolated_plans
+                .values()
+                .any(|plan| !plan.footprint.entities().is_empty())
     }
 
     /// Reserve actual queue capacity before applying any operation. The grant
@@ -282,9 +329,18 @@ impl PostCommitDispatcher {
             ));
         }
         let reserved = self.reserved_neighbors.checked_add(count).ok_or_else(|| {
-            Reject::new(RejectCode::ReservationFailed, "neighbor reservation overflow", None)
+            Reject::new(
+                RejectCode::ReservationFailed,
+                "neighbor reservation overflow",
+                None,
+            )
         })?;
-        if self.neighbors.len().checked_add(reserved).is_none_or(|n| n > self.neighbor_capacity) {
+        if self
+            .neighbors
+            .len()
+            .checked_add(reserved)
+            .is_none_or(|n| n > self.neighbor_capacity)
+        {
             return Err(Reject::new(
                 RejectCode::ReservationFailed,
                 "neighbor capacity exhausted",
@@ -292,11 +348,15 @@ impl PostCommitDispatcher {
             ));
         }
         let next = self.next_ticket.checked_add(1).ok_or_else(|| {
-            Reject::new(RejectCode::ReservationFailed, "reservation ticket exhausted", None)
+            Reject::new(
+                RejectCode::ReservationFailed,
+                "reservation ticket exhausted",
+                None,
+            )
         })?;
-        self.neighbors.try_reserve(reserved).map_err(|error| {
-            Reject::new(RejectCode::ReservationFailed, error.to_string(), None)
-        })?;
+        self.neighbors
+            .try_reserve(reserved)
+            .map_err(|error| Reject::new(RejectCode::ReservationFailed, error.to_string(), None))?;
         let ticket = self.next_ticket;
         self.next_ticket = next;
         self.reserved_neighbors = reserved;
@@ -325,12 +385,15 @@ impl PostCommitDispatcher {
         self.isolate(ticket);
         let mut footprint = tx.footprint().clone();
         footprint.merge(actual);
-        self.isolated_plans.insert(ticket, IsolatedCommit {
-            footprint,
-            operations: tx.operations().to_vec(),
-            preconditions: tx.preconditions().to_vec(),
-            reserved_neighbors: tx.reservations().request().neighbor_slots,
-        });
+        self.isolated_plans.insert(
+            ticket,
+            IsolatedCommit {
+                footprint,
+                operations: tx.operations().to_vec(),
+                preconditions: tx.preconditions().to_vec(),
+                reserved_neighbors: tx.reservations().request().neighbor_slots,
+            },
+        );
     }
 
     pub fn stale_player_hints(&self) -> u64 {
@@ -341,7 +404,8 @@ impl PostCommitDispatcher {
     /// The downstream publisher must validate the passed generation as well.
     pub fn evict_player(&mut self, player: PlayerId) -> usize {
         let before = self.packet_hints.len();
-        self.packet_hints.retain(|(_, hint), _| Self::hint_player(hint) != Some(player));
+        self.packet_hints
+            .retain(|(_, hint), _| Self::hint_player(hint) != Some(player));
         let evicted = before - self.packet_hints.len();
         self.stale_player_hints = self.stale_player_hints.saturating_add(evicted as u64);
         evicted
@@ -382,7 +446,11 @@ impl PostCommitDispatcher {
     }
 
     pub(super) fn queue_resync(&mut self, hint: ResyncHint, players: &PlayerStore) {
-        self.queue_hint(PublicationOrigin::Rejected, PublishHint::Resync(hint), players);
+        self.queue_hint(
+            PublicationOrigin::Rejected,
+            PublishHint::Resync(hint),
+            players,
+        );
     }
 
     pub(super) fn accept_receipt<H: PostEventHook>(
@@ -395,8 +463,10 @@ impl PostCommitDispatcher {
     ) -> PostEventReport {
         let mut work = receipt.into_post_commit();
         if let Some(scope) = dirty_scope {
-            work.dirty_chunks.retain(|chunk| scope.chunks.contains(chunk));
-            work.dirty_players.retain(|player| scope.players.contains(player));
+            work.dirty_chunks
+                .retain(|chunk| scope.chunks.contains(chunk));
+            work.dirty_players
+                .retain(|player| scope.players.contains(player));
         }
         let transferred = dirty_scope.is_some()
             && work.neighbor_updates.len() == reserved_neighbors
@@ -410,13 +480,19 @@ impl PostCommitDispatcher {
         self.release_neighbors(reserved_neighbors);
         // Legacy receipt entries are source work (one per changed block),
         // not pre-expanded callbacks. Preserve the grant's exact job count.
-        self.neighbors.extend(work.neighbor_updates.into_iter().map(|pos| NeighborUpdate {
-            source: pos, target: pos, kind: NeighborKind::BlockChanged, depth: 0,
-        }));
+        self.neighbors
+            .extend(work.neighbor_updates.into_iter().map(|pos| NeighborUpdate {
+                source: pos,
+                target: pos,
+                kind: NeighborKind::BlockChanged,
+                depth: 0,
+            }));
         // Count only the real matching grant after its work enters the
         // queue. Existing mismatch/underflow recovery remains unchanged.
         if transferred {
-            self.completed_reservation_slots = self.completed_reservation_slots.saturating_add(reserved_neighbors as u64);
+            self.completed_reservation_slots = self
+                .completed_reservation_slots
+                .saturating_add(reserved_neighbors as u64);
         }
         self.dirty_chunks.extend(work.dirty_chunks);
         self.dirty_players.extend(work.dirty_players);
@@ -426,7 +502,9 @@ impl PostCommitDispatcher {
         let mut report = PostEventReport::default();
         for event in work.post_events {
             let delivery = hooks.post_event(&event, view);
-            report.invocations.push(PostEventInvocation { event, delivery });
+            report
+                .invocations
+                .push(PostEventInvocation { event, delivery });
         }
         report
     }
@@ -438,11 +516,14 @@ impl PostCommitDispatcher {
         sink: &mut impl PostCommitSink,
         neighbor_budget: usize,
     ) -> DispatchReport {
-        self.dispatch_with_config(sink, &NeighborPumpConfig {
-            max_updates_per_tick: neighbor_budget,
-            max_queue_capacity: self.neighbor_capacity,
-            ..NeighborPumpConfig::default()
-        })
+        self.dispatch_with_config(
+            sink,
+            &NeighborPumpConfig {
+                max_updates_per_tick: neighbor_budget,
+                max_queue_capacity: self.neighbor_capacity,
+                ..NeighborPumpConfig::default()
+            },
+        )
     }
 
     pub fn dispatch_with_config(
@@ -492,7 +573,11 @@ impl PostCommitDispatcher {
         let unknown = self.unknown_isolation();
         let isolated = &self.isolated_plans;
         self.dirty_chunks.retain(|chunk| {
-            if unknown || isolated.values().any(|plan| plan.footprint.contains_chunk(*chunk)) {
+            if unknown
+                || isolated
+                    .values()
+                    .any(|plan| plan.footprint.contains_chunk(*chunk))
+            {
                 return true;
             }
             if sink.mark_chunk_dirty(*chunk) {
@@ -503,7 +588,11 @@ impl PostCommitDispatcher {
             }
         });
         self.dirty_players.retain(|player| {
-            if unknown || isolated.values().any(|plan| plan.footprint.contains_player(*player)) {
+            if unknown
+                || isolated
+                    .values()
+                    .any(|plan| plan.footprint.contains_player(*player))
+            {
                 return true;
             }
             if sink.mark_player_dirty(*player) {
@@ -516,30 +605,55 @@ impl PostCommitDispatcher {
         // Walk the actual ordered hints, retaining each false disposition.
         // Only adjacent committed positions enter one callback; every other
         // hint (including rejected positions) is an observable order barrier.
-        let mut pending = std::mem::take(&mut self.packet_hints).into_iter().peekable();
+        let mut pending = std::mem::take(&mut self.packet_hints)
+            .into_iter()
+            .peekable();
         while let Some(((origin, hint), generation)) = pending.next() {
             match (origin, hint) {
-                (PublicationOrigin::Committed, PublishHint::Resync(ResyncHint::PlayerPosition(player))) => {
+                (
+                    PublicationOrigin::Committed,
+                    PublishHint::Resync(ResyncHint::PlayerPosition(player)),
+                ) => {
                     let mut positions = vec![(player, generation)];
-                    while let Some(((PublicationOrigin::Committed, PublishHint::Resync(ResyncHint::PlayerPosition(player))), generation)) = pending.peek() {
+                    while let Some((
+                        (
+                            PublicationOrigin::Committed,
+                            PublishHint::Resync(ResyncHint::PlayerPosition(player)),
+                        ),
+                        generation,
+                    )) = pending.peek()
+                    {
                         positions.push((*player, *generation));
                         let _ = pending.next();
                     }
                     let accepted = sink.publish_committed_positions(&positions);
                     // A malformed acceptance vector is an unrecoverable sink
                     // contract violation, never an invitation to replay.
-                    assert_eq!(accepted.len(), positions.len(), "movement acceptance count mismatch");
+                    assert_eq!(
+                        accepted.len(),
+                        positions.len(),
+                        "movement acceptance count mismatch"
+                    );
                     for ((player, generation), accepted) in positions.into_iter().zip(accepted) {
-                        if accepted { report.accepted_packets += 1; }
-                        else {
-                            self.packet_hints.insert((PublicationOrigin::Committed,
-                                PublishHint::Resync(ResyncHint::PlayerPosition(player))), generation);
+                        if accepted {
+                            report.accepted_packets += 1;
+                        } else {
+                            self.packet_hints.insert(
+                                (
+                                    PublicationOrigin::Committed,
+                                    PublishHint::Resync(ResyncHint::PlayerPosition(player)),
+                                ),
+                                generation,
+                            );
                         }
                     }
                 }
                 (origin, hint) => {
-                    if sink.publish_current(origin, generation, &hint) { report.accepted_packets += 1; }
-                    else { self.packet_hints.insert((origin, hint), generation); }
+                    if sink.publish_current(origin, generation, &hint) {
+                        report.accepted_packets += 1;
+                    } else {
+                        self.packet_hints.insert((origin, hint), generation);
+                    }
                 }
             }
         }

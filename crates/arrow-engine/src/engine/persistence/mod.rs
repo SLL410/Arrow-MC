@@ -75,8 +75,12 @@ impl PersistQueueError {
     pub(super) fn classify(self) -> CheckpointFailure {
         match self {
             Self::Deferred(reason) => CheckpointFailure::Deferred(reason),
-            Self::Persist(_) | Self::Store(_) | Self::Closed | Self::GenerationExhausted
-            | Self::FinalSaveFenceMismatch | Self::MissingChunkOverlay(_)
+            Self::Persist(_)
+            | Self::Store(_)
+            | Self::Closed
+            | Self::GenerationExhausted
+            | Self::FinalSaveFenceMismatch
+            | Self::MissingChunkOverlay(_)
             | Self::UnrepresentableDrop(_) => CheckpointFailure::Fatal(self),
         }
     }

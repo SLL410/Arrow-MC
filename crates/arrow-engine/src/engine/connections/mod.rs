@@ -4,8 +4,8 @@ mod admission;
 mod publish;
 
 pub(super) use admission::{
-    admit_loaded_offline, remove_admitted, AdmissionError, AdmittedSession, OfflineLoginRequest,
-    drain_lifecycle, drain_persistence_completions,
+    AdmissionError, AdmittedSession, OfflineLoginRequest, admit_loaded_offline, drain_lifecycle,
+    drain_persistence_completions, remove_admitted,
 };
 pub(super) use publish::{ConnectionRead, PlayerStateWire, PlayerVisibility};
 
@@ -13,14 +13,14 @@ use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use arrow_game::types::{ConnGen, PlayerId, Vec3d};
 use crate::publish::VISIBILITY_RADIUS;
+use arrow_game::types::{ConnGen, PlayerId, Vec3d};
 use uuid::Uuid;
 
+use super::fault::EngineFault;
 use crate::config::EngineConfig;
 use crate::net::{ConnId, DisconnectReason, InboxConfig, ListenerConfig};
 use crate::persist::PersistEvent;
-use super::fault::EngineFault;
 
 pub(super) fn listener_config(config: &EngineConfig) -> ListenerConfig {
     ListenerConfig {
@@ -112,7 +112,6 @@ impl AdmissionIds {
         self.next_generation = generation.checked_add(1);
         Ok((player, ConnGen(generation)))
     }
-
 }
 
 /// Actual observed lifecycle dispositions. Preserve disconnect reasons for
@@ -148,17 +147,30 @@ pub(super) struct PersistenceObservations {
 // bounds, and the existing visibility pass's finite 3D diagonal proof.
 pub(super) fn valid_radius_position(pos: Vec3d) -> bool {
     let radius = VISIBILITY_RADIUS;
-    pos.is_finite() && [pos.x, pos.z, pos.x - radius, pos.x + radius, pos.z - radius, pos.z + radius]
-        .into_iter().all(|value| {
+    pos.is_finite()
+        && [
+            pos.x,
+            pos.z,
+            pos.x - radius,
+            pos.x + radius,
+            pos.z - radius,
+            pos.z + radius,
+        ]
+        .into_iter()
+        .all(|value| {
             let cell = (value / 16.0).floor();
             cell.is_finite() && (f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(&cell)
         })
 }
 pub(super) fn dense_cluster(first: Vec3d, positions: impl Iterator<Item = Vec3d>) -> bool {
-    if !valid_radius_position(first) { return false; }
+    if !valid_radius_position(first) {
+        return false;
+    }
     let (mut min, mut max) = (first, first);
     for pos in positions {
-        if !valid_radius_position(pos) { return false; }
+        if !valid_radius_position(pos) {
+            return false;
+        }
         min = Vec3d::new(min.x.min(pos.x), min.y.min(pos.y), min.z.min(pos.z));
         max = Vec3d::new(max.x.max(pos.x), max.y.max(pos.y), max.z.max(pos.z));
     }

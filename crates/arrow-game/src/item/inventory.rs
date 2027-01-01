@@ -276,7 +276,12 @@ impl InventoryBox {
     /// Remove all player inventory slots, including equipped and offhand items.
     /// Returns the number of removed items, not the number of slots.
     pub fn clear(&mut self) -> Result<u64, InventoryError> {
-        let removed = self.slots.iter().flatten().map(|s| u64::from(s.count)).sum();
+        let removed = self
+            .slots
+            .iter()
+            .flatten()
+            .map(|s| u64::from(s.count))
+            .sum();
         if removed == 0 {
             return Ok(0);
         }

@@ -217,10 +217,7 @@ pub enum BlockStatePalette {
         data: Vec<u64>,
     },
     /// Direct global block state IDs (`bits_per_entry = global_block_state_bits()`, no palette list).
-    Direct {
-        bits_per_entry: u8,
-        data: Vec<u64>,
-    },
+    Direct { bits_per_entry: u8, data: Vec<u64> },
 }
 
 impl BlockStatePalette {
@@ -379,10 +376,7 @@ pub enum BiomePalette {
         data: Vec<u64>,
     },
     /// Direct global biome registry IDs (`bits_per_entry = ceil_log2(biome_registry_size)`, >= 4).
-    Direct {
-        bits_per_entry: u8,
-        data: Vec<u64>,
-    },
+    Direct { bits_per_entry: u8, data: Vec<u64> },
 }
 
 impl BiomePalette {

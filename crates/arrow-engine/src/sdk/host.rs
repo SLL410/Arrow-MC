@@ -8,12 +8,12 @@ use std::ptr::{self, NonNull};
 
 use arrow_sdk::abi::{ABI_MAJOR, ABI_MINOR, EventReply, SCHEMA_HASH, codec};
 use arrow_sdk::c_abi::{
-    self, ARROW_ERR_CODEC, ARROW_ERR_INVALID, ARROW_OK, ArrowHostVTable,
-    ArrowPluginVTable, ArrowPluginVTableExtended, ArrowSlice, ArrowWriteFn, WriteSink,
+    self, ARROW_ERR_CODEC, ARROW_ERR_INVALID, ARROW_OK, ArrowHostVTable, ArrowPluginVTable,
+    ArrowPluginVTableExtended, ArrowSlice, ArrowWriteFn, WriteSink,
 };
 use arrow_sdk::{
-    ContextFault, EventAction, EventContextState, EventDispatchPolicy, EventPhase, HostCommandBatch,
-    HostEvent, HostQueryPort, PluginContext, PluginEntry,
+    ContextFault, EventAction, EventContextState, EventDispatchPolicy, EventPhase,
+    HostCommandBatch, HostEvent, HostQueryPort, PluginContext, PluginEntry,
 };
 use libloading::Library;
 use sha2::{Digest, Sha256};
@@ -61,17 +61,28 @@ pub struct PluginShutdown {
 /// diagnostic boundaries. Transparent wrappers retain the SDK's exact Display.
 #[derive(Debug, thiserror::Error)]
 enum CallbackError {
-    #[error("plugin callback panicked")] Panicked,
-    #[error(transparent)] Context(ContextFault),
-    #[error(transparent)] Encode(codec::EncodeError),
-    #[error(transparent)] Decode(codec::DecodeError),
-    #[error(transparent)] Utf8(std::string::FromUtf8Error),
-    #[error("missing {0}")] MissingCallback(&'static str),
-    #[error("invalid native {0}")] InvalidNativeValue(&'static str),
-    #[error("native {0} ignored a host boundary fault")] HostBoundaryFault(&'static str),
-    #[error("native callback did not reserve a batch")] MissingReservation,
-    #[error("native callback returned a foreign batch pointer or length")] ForeignReservation,
-    #[error("native SDK callback returned error {0}")] Status(i32),
+    #[error("plugin callback panicked")]
+    Panicked,
+    #[error(transparent)]
+    Context(ContextFault),
+    #[error(transparent)]
+    Encode(codec::EncodeError),
+    #[error(transparent)]
+    Decode(codec::DecodeError),
+    #[error(transparent)]
+    Utf8(std::string::FromUtf8Error),
+    #[error("missing {0}")]
+    MissingCallback(&'static str),
+    #[error("invalid native {0}")]
+    InvalidNativeValue(&'static str),
+    #[error("native {0} ignored a host boundary fault")]
+    HostBoundaryFault(&'static str),
+    #[error("native callback did not reserve a batch")]
+    MissingReservation,
+    #[error("native callback returned a foreign batch pointer or length")]
+    ForeignReservation,
+    #[error("native SDK callback returned error {0}")]
+    Status(i32),
 }
 
 struct PluginSlot {
@@ -107,7 +118,12 @@ pub struct SdkHost {
 
 impl SdkHost {
     pub fn new(snapshot_capacity: usize) -> Self {
-        Self { plugins: Vec::new(), snapshot_capacity, metrics: SnapshotMetrics::default(), active_snapshot: None }
+        Self {
+            plugins: Vec::new(),
+            snapshot_capacity,
+            metrics: SnapshotMetrics::default(),
+            active_snapshot: None,
+        }
     }
 
     pub fn snapshot_metrics(&self) -> SnapshotMetrics {
@@ -122,7 +138,9 @@ impl SdkHost {
     /// Logical retained row payload; excludes allocator overhead and borrowed
     /// startup views. Zero when no dispatch snapshot is held.
     pub fn retained_snapshot_bytes(&self) -> usize {
-        self.active_snapshot.as_ref().map_or(0, SdkSnapshot::retained_payload_bytes)
+        self.active_snapshot
+            .as_ref()
+            .map_or(0, SdkSnapshot::retained_payload_bytes)
     }
 
     /// Register and enable a real static plugin before accepting connections.
@@ -133,8 +151,14 @@ impl SdkHost {
         subscriptions: EventSubscriptions,
         enable_snapshot: &SdkSnapshot,
     ) -> Result<HostCommandBatch, SdkHostError> {
-        let id = catch_plugin(|| entry.id().to_owned()).map_err(|error| SdkHostError::Plugin(error.to_string()))?;
-        self.register(id, PluginHandle::Static(entry), subscriptions, enable_snapshot)
+        let id = catch_plugin(|| entry.id().to_owned())
+            .map_err(|error| SdkHostError::Plugin(error.to_string()))?;
+        self.register(
+            id,
+            PluginHandle::Static(entry),
+            subscriptions,
+            enable_snapshot,
+        )
     }
 
     /// Administrative startup boundary for explicitly approved trusted native
@@ -149,13 +173,21 @@ impl SdkHost {
     ) -> Result<HostCommandBatch, SdkHostError> {
         if !spec.absolute_path.is_absolute()
             || spec.expected_sha256.len() != 64
-            || !spec.expected_sha256.bytes().all(|byte| byte.is_ascii_hexdigit())
+            || !spec
+                .expected_sha256
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit())
         {
-            return Err(SdkHostError::NativeLoad("approved absolute path and SHA-256 required".into()));
+            return Err(SdkHostError::NativeLoad(
+                "approved absolute path and SHA-256 required".into(),
+            ));
         }
         let canonical = fs::canonicalize(&spec.absolute_path).map_err(native_io_error)?;
-        if !canonical.is_absolute() || !fs::metadata(&canonical).map_err(native_io_error)?.is_file() {
-            return Err(SdkHostError::NativeLoad("approved plugin path is not a canonical regular file".into()));
+        if !canonical.is_absolute() || !fs::metadata(&canonical).map_err(native_io_error)?.is_file()
+        {
+            return Err(SdkHostError::NativeLoad(
+                "approved plugin path is not a canonical regular file".into(),
+            ));
         }
         // R2 boundary: startup-only file identity verification. Event capture
         // and callbacks never use this path or read from disk.
@@ -165,21 +197,31 @@ impl SdkHost {
         let mut block = [0u8; 16 * 1024];
         loop {
             let size = file.read(&mut block).map_err(native_io_error)?;
-            if size == 0 { break; }
+            if size == 0 {
+                break;
+            }
             sha.update(&block[..size]);
         }
         let actual = hex::encode(sha.finalize());
         if !actual.eq_ignore_ascii_case(&spec.expected_sha256) {
-            return Err(SdkHostError::NativeLoad("approved native plugin SHA-256 mismatch".into()));
+            return Err(SdkHostError::NativeLoad(
+                "approved native plugin SHA-256 mismatch".into(),
+            ));
         }
         let after = file.metadata().map_err(native_io_error)?;
         let current = fs::metadata(&canonical).map_err(native_io_error)?;
         if fs::canonicalize(&spec.absolute_path).map_err(native_io_error)? != canonical
-            || !current.is_file() || before.len() != after.len() || after.len() != current.len()
-            || before.modified().map_err(native_io_error)? != after.modified().map_err(native_io_error)?
-            || after.modified().map_err(native_io_error)? != current.modified().map_err(native_io_error)?
+            || !current.is_file()
+            || before.len() != after.len()
+            || after.len() != current.len()
+            || before.modified().map_err(native_io_error)?
+                != after.modified().map_err(native_io_error)?
+            || after.modified().map_err(native_io_error)?
+                != current.modified().map_err(native_io_error)?
         {
-            return Err(SdkHostError::NativeLoad("approved native plugin path or file changed during verification".into()));
+            return Err(SdkHostError::NativeLoad(
+                "approved native plugin path or file changed during verification".into(),
+            ));
         }
         // SAFETY: D-008 permits only this explicit operator trust manifest.
         // Identity is verified before loading, and the operator-controlled
@@ -204,8 +246,15 @@ impl SdkHost {
         // R2 boundary: native loader lifetime and ABI checks; no native load on tick dispatch.
         // SAFETY: caller establishes trusted path and validates the external code contract.
         let native = unsafe { NativePlugin::load(path) }?;
-        let id = native.id().map_err(|error| SdkHostError::Plugin(error.to_string()))?;
-        self.register(id, PluginHandle::Native(Box::new(native)), subscriptions, enable_snapshot)
+        let id = native
+            .id()
+            .map_err(|error| SdkHostError::Plugin(error.to_string()))?;
+        self.register(
+            id,
+            PluginHandle::Native(Box::new(native)),
+            subscriptions,
+            enable_snapshot,
+        )
     }
 
     fn register(
@@ -215,14 +264,25 @@ impl SdkHost {
         subscriptions: EventSubscriptions,
         snapshot: &SdkSnapshot,
     ) -> Result<HostCommandBatch, SdkHostError> {
-        if id.is_empty() || id.len() > 64 || !id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-') {
+        if id.is_empty()
+            || id.len() > 64
+            || !id
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+        {
             return Err(SdkHostError::InvalidPluginId(id));
         }
         if self.plugins.iter().any(|slot| slot.id == id) {
             return Err(SdkHostError::DuplicatePlugin(id));
         }
-        let batch = plugin.enable(snapshot).map_err(|error| SdkHostError::Plugin(error.to_string()))?;
-        self.plugins.push(PluginSlot { id, subscriptions, plugin });
+        let batch = plugin
+            .enable(snapshot)
+            .map_err(|error| SdkHostError::Plugin(error.to_string()))?;
+        self.plugins.push(PluginSlot {
+            id,
+            subscriptions,
+            plugin,
+        });
         Ok(batch)
     }
 
@@ -242,7 +302,10 @@ impl SdkHost {
             match slot.plugin.policy(opcode) {
                 Ok(policy) if selection.includes(policy.phase) => eligible.push((index, policy)),
                 Ok(_) => {}
-                Err(reason) => output.faults.push(CallbackFault { plugin_id: slot.id.clone(), reason: reason.to_string() }),
+                Err(reason) => output.faults.push(CallbackFault {
+                    plugin_id: slot.id.clone(),
+                    reason: reason.to_string(),
+                }),
             }
         }
         if eligible.is_empty() {
@@ -251,37 +314,55 @@ impl SdkHost {
         eligible.sort_by_key(|(index, policy)| (policy.phase, policy.priority, *index));
         // Use the SDK's real bounded encoder to reject invalid event payloads
         // equally for static and native registrations (no fake static success).
-        codec::encode_event(event).map_err(|error| SdkHostError::InvalidEvent(error.to_string()))?;
+        codec::encode_event(event)
+            .map_err(|error| SdkHostError::InvalidEvent(error.to_string()))?;
         let snapshot = self.capture(source)?;
-        let active = ActiveSnapshotGuard { slot: &mut self.active_snapshot };
+        let active = ActiveSnapshotGuard {
+            slot: &mut self.active_snapshot,
+        };
         let snapshot: &SdkSnapshot = active.slot.insert(snapshot);
         for (index, policy) in eligible {
             let cancelled = output.action == EventAction::Cancel;
             if cancelled && policy.ignore_cancelled {
                 continue;
             }
-            let state = EventContextState { cancelled, phase: policy.phase, priority: policy.priority };
+            let state = EventContextState {
+                cancelled,
+                phase: policy.phase,
+                priority: policy.priority,
+            };
             let slot = &mut self.plugins[index];
             // An attempted callback can have plugin-local effects; never retry it.
             output.invoked_callbacks = output.invoked_callbacks.saturating_add(1);
             let reply = match slot.plugin.event(event, state, snapshot) {
                 Ok(reply) => reply,
                 Err(reason) => {
-                    output.faults.push(CallbackFault { plugin_id: slot.id.clone(), reason: reason.to_string() });
+                    output.faults.push(CallbackFault {
+                        plugin_id: slot.id.clone(),
+                        reason: reason.to_string(),
+                    });
                     continue;
                 }
             };
             if state.phase == EventPhase::Monitor {
-                let discarded = u64::try_from(reply.batch.commands().len()).unwrap_or(u64::MAX)
+                let discarded = u64::try_from(reply.batch.commands().len())
+                    .unwrap_or(u64::MAX)
                     .saturating_add(u64::from(reply.batch.dropped()));
-                output.monitor_rejected_commands = output.monitor_rejected_commands.saturating_add(discarded);
+                output.monitor_rejected_commands =
+                    output.monitor_rejected_commands.saturating_add(discarded);
                 continue;
             }
-            if state.phase == EventPhase::PreCommit && event.cancellable() && reply.action == EventAction::Cancel {
+            if state.phase == EventPhase::PreCommit
+                && event.cancellable()
+                && reply.action == EventAction::Cancel
+            {
                 output.action = EventAction::Cancel;
             }
             if !reply.batch.commands().is_empty() || reply.batch.dropped() != 0 {
-                output.batches.push(PluginCommands { plugin_id: slot.id.clone(), batch: reply.batch });
+                output.batches.push(PluginCommands {
+                    plugin_id: slot.id.clone(),
+                    batch: reply.batch,
+                });
             }
         }
         Ok(output)
@@ -296,7 +377,8 @@ impl SdkHost {
             }
             Err(error) => {
                 if matches!(error, SnapshotError::CapacityExceeded { .. }) {
-                    self.metrics.overflow_failures = self.metrics.overflow_failures.saturating_add(1);
+                    self.metrics.overflow_failures =
+                        self.metrics.overflow_failures.saturating_add(1);
                 }
                 Err(error.into())
             }
@@ -308,9 +390,16 @@ impl SdkHost {
     pub fn shutdown(mut self) -> Vec<PluginShutdown> {
         let mut output = Vec::with_capacity(self.plugins.len());
         for mut slot in self.plugins.drain(..).rev() {
-            let state = slot.plugin.export_state().map_err(|error| error.to_string());
+            let state = slot
+                .plugin
+                .export_state()
+                .map_err(|error| error.to_string());
             let disable = slot.plugin.disable().map_err(|error| error.to_string());
-            output.push(PluginShutdown { plugin_id: slot.id, state, disable });
+            output.push(PluginShutdown {
+                plugin_id: slot.id,
+                state,
+                disable,
+            });
         }
         output
     }
@@ -350,7 +439,12 @@ impl PluginHandle {
         }
     }
 
-    fn event(&mut self, event: &HostEvent, state: EventContextState, snapshot: &SdkSnapshot) -> Result<EventReply, CallbackError> {
+    fn event(
+        &mut self,
+        event: &HostEvent,
+        state: EventContextState,
+        snapshot: &SdkSnapshot,
+    ) -> Result<EventReply, CallbackError> {
         match self {
             Self::Static(entry) => catch_plugin(|| {
                 let mut ctx = if state.phase == EventPhase::Monitor {
@@ -359,7 +453,9 @@ impl PluginHandle {
                     PluginContext::new(snapshot)
                 };
                 let action = entry.on_event_with_state(event, state, &mut ctx);
-                ctx.finish().map(|batch| EventReply { action, batch }).map_err(CallbackError::Context)
+                ctx.finish()
+                    .map(|batch| EventReply { action, batch })
+                    .map_err(CallbackError::Context)
             })?,
             Self::Native(entry) => entry.event(event, state, snapshot),
         }
@@ -393,34 +489,53 @@ struct NativePlugin {
 impl NativePlugin {
     unsafe fn load(path: &Path) -> Result<Self, SdkHostError> {
         if !path.is_absolute() {
-            return Err(SdkHostError::NativeLoad("an authorized absolute path is required".into()));
+            return Err(SdkHostError::NativeLoad(
+                "an authorized absolute path is required".into(),
+            ));
         }
         // SAFETY: the caller authorizes this trusted library and its constructors.
-        let library = unsafe { Library::new(path) }.map_err(|error| SdkHostError::NativeLoad(error.to_string()))?;
+        let library = unsafe { Library::new(path) }
+            .map_err(|error| SdkHostError::NativeLoad(error.to_string()))?;
         // SAFETY: trusted plugin contract provides exactly this exported symbol/signature.
         let raw = unsafe {
-            let entry = library.get::<unsafe extern "C" fn() -> *const ArrowPluginVTable>(c_abi::ENTRY_SYMBOL.as_bytes())
+            let entry = library
+                .get::<unsafe extern "C" fn() -> *const ArrowPluginVTable>(
+                    c_abi::ENTRY_SYMBOL.as_bytes(),
+                )
                 .map_err(|error| SdkHostError::NativeLoad(error.to_string()))?;
             entry()
         };
         if raw.is_null() || !raw.is_aligned() {
-            return Err(SdkHostError::NativeLoad("invalid plugin vtable pointer".into()));
+            return Err(SdkHostError::NativeLoad(
+                "invalid plugin vtable pointer".into(),
+            ));
         }
         // SAFETY: the trusted entry returns at least the readable size field; it
         // remains valid while the library is retained. Check advertised size
         // before reading any further fields.
         let advertised_size = unsafe { raw.cast::<usize>().read() };
         if advertised_size < size_of::<ArrowPluginVTable>() {
-            return Err(SdkHostError::NativeLoad("plugin vtable prefix too small".into()));
+            return Err(SdkHostError::NativeLoad(
+                "plugin vtable prefix too small".into(),
+            ));
         }
         // SAFETY: the trusted export guarantees advertised readable prefix bytes.
         let table = unsafe { raw.read() };
-        if table.abi_major != ABI_MAJOR || table.abi_minor != ABI_MINOR || table.schema_hash != SCHEMA_HASH
-            || table.create.is_none() || table.destroy.is_none() || table.on_enable.is_none()
-            || table.on_disable.is_none() || table.on_event.is_none() || table.export_state.is_none()
-            || table.import_state.is_none() || table.id.is_none()
+        if table.abi_major != ABI_MAJOR
+            || table.abi_minor != ABI_MINOR
+            || table.schema_hash != SCHEMA_HASH
+            || table.create.is_none()
+            || table.destroy.is_none()
+            || table.on_enable.is_none()
+            || table.on_disable.is_none()
+            || table.on_event.is_none()
+            || table.export_state.is_none()
+            || table.import_state.is_none()
+            || table.id.is_none()
         {
-            return Err(SdkHostError::NativeLoad("plugin ABI/version/schema/function mismatch".into()));
+            return Err(SdkHostError::NativeLoad(
+                "plugin ABI/version/schema/function mismatch".into(),
+            ));
         }
         let extension = if advertised_size >= size_of::<ArrowPluginVTableExtended>() {
             // SAFETY: the extended ABI has equal alignment and the trusted size
@@ -430,23 +545,48 @@ impl NativePlugin {
         } else {
             None
         };
-        let create = table.create.ok_or_else(|| SdkHostError::NativeLoad("missing create".into()))?;
-        let instance = NonNull::new(create()).ok_or_else(|| SdkHostError::NativeLoad("plugin instance creation failed".into()))?;
-        Ok(Self { instance, table, extension, enabled: false, _library: library })
+        let create = table
+            .create
+            .ok_or_else(|| SdkHostError::NativeLoad("missing create".into()))?;
+        let instance = NonNull::new(create())
+            .ok_or_else(|| SdkHostError::NativeLoad("plugin instance creation failed".into()))?;
+        Ok(Self {
+            instance,
+            table,
+            extension,
+            enabled: false,
+            _library: library,
+        })
     }
 
     fn id(&self) -> Result<String, CallbackError> {
-        let id = self.table.id.ok_or(CallbackError::MissingCallback("plugin id function"))?;
+        let id = self
+            .table
+            .id
+            .ok_or(CallbackError::MissingCallback("plugin id function"))?;
         let (code, bytes) = WriteSink::collect(|write, ctx| id(self.instance.as_ptr(), write, ctx));
         check_code(code)?;
         String::from_utf8(bytes).map_err(CallbackError::Utf8)
     }
 
     fn enable(&mut self, snapshot: &SdkSnapshot) -> Result<HostCommandBatch, CallbackError> {
-        let enable = self.table.on_enable.ok_or(CallbackError::MissingCallback("plugin enable function"))?;
-        let mut call = NativeCall { snapshot, reservation: None, fault: false };
+        let enable = self
+            .table
+            .on_enable
+            .ok_or(CallbackError::MissingCallback("plugin enable function"))?;
+        let mut call = NativeCall {
+            snapshot,
+            reservation: None,
+            fault: false,
+        };
         let (code, bytes) = WriteSink::collect(|write, out| {
-            enable(self.instance.as_ptr(), query_host, (&raw mut call).cast(), write, out)
+            enable(
+                self.instance.as_ptr(),
+                query_host,
+                (&raw mut call).cast(),
+                write,
+                out,
+            )
         });
         check_code(code)?;
         self.enabled = true;
@@ -461,28 +601,61 @@ impl NativePlugin {
             return Ok(EventDispatchPolicy::default());
         };
         let (mut priority, mut phase, mut ignore) = (u8::MAX, u8::MAX, u8::MAX);
-        check_code(policy(self.instance.as_ptr(), opcode, &mut priority, &mut phase, &mut ignore))?;
-        let priority = c_abi::decode_event_priority(priority).ok_or(CallbackError::InvalidNativeValue("event priority"))?;
-        let phase = c_abi::decode_event_phase(phase).ok_or(CallbackError::InvalidNativeValue("event phase"))?;
+        check_code(policy(
+            self.instance.as_ptr(),
+            opcode,
+            &mut priority,
+            &mut phase,
+            &mut ignore,
+        ))?;
+        let priority = c_abi::decode_event_priority(priority)
+            .ok_or(CallbackError::InvalidNativeValue("event priority"))?;
+        let phase = c_abi::decode_event_phase(phase)
+            .ok_or(CallbackError::InvalidNativeValue("event phase"))?;
         if ignore > 1 {
             return Err(CallbackError::InvalidNativeValue("ignore_cancelled value"));
         }
-        Ok(EventDispatchPolicy { priority, phase, ignore_cancelled: ignore == 1 }.normalized())
+        Ok(EventDispatchPolicy {
+            priority,
+            phase,
+            ignore_cancelled: ignore == 1,
+        }
+        .normalized())
     }
 
-    fn event(&mut self, event: &HostEvent, state: EventContextState, snapshot: &SdkSnapshot) -> Result<EventReply, CallbackError> {
+    fn event(
+        &mut self,
+        event: &HostEvent,
+        state: EventContextState,
+        snapshot: &SdkSnapshot,
+    ) -> Result<EventReply, CallbackError> {
         let frame = codec::encode_event(event).map_err(CallbackError::Encode)?;
-        let mut call = NativeCall { snapshot, reservation: None, fault: false };
+        let mut call = NativeCall {
+            snapshot,
+            reservation: None,
+            fault: false,
+        };
         if let Some(callback) = self.extension.and_then(|table| table.on_event_with_state) {
             let host = ArrowHostVTable {
-                struct_size: size_of::<ArrowHostVTable>(), abi_major: c_abi::HOST_EVENT_ABI_MAJOR,
-                abi_minor: c_abi::HOST_EVENT_ABI_MINOR, query: Some(query_host), reserve_batch: Some(reserve_batch),
+                struct_size: size_of::<ArrowHostVTable>(),
+                abi_major: c_abi::HOST_EVENT_ABI_MAJOR,
+                abi_minor: c_abi::HOST_EVENT_ABI_MINOR,
+                query: Some(query_host),
+                reserve_batch: Some(reserve_batch),
             };
             let (mut action, mut batch_ptr, mut batch_len) = (u8::MAX, ptr::null_mut(), 0usize);
             check_code(callback(
-                self.instance.as_ptr(), &host, (&raw mut call).cast(), frame.as_bytes().as_ptr(), frame.as_bytes().len(),
-                u8::from(state.cancelled), state.phase as u8, state.priority as u8,
-                &mut action, &mut batch_ptr, &mut batch_len,
+                self.instance.as_ptr(),
+                &host,
+                (&raw mut call).cast(),
+                frame.as_bytes().as_ptr(),
+                frame.as_bytes().len(),
+                u8::from(state.cancelled),
+                state.phase as u8,
+                state.priority as u8,
+                &mut action,
+                &mut batch_ptr,
+                &mut batch_len,
             ))?;
             if call.fault {
                 return Err(CallbackError::HostBoundaryFault("event"));
@@ -499,11 +672,20 @@ impl NativePlugin {
             let batch = codec::decode_batch(&reservation).map_err(CallbackError::Decode)?;
             Ok(EventReply { action, batch })
         } else {
-            let callback = self.table.on_event.ok_or(CallbackError::MissingCallback("native event callback"))?;
-            let (code, bytes) = WriteSink::collect(|write, out| callback(
-                self.instance.as_ptr(), ArrowSlice::new(frame.as_bytes()), query_host,
-                (&raw mut call).cast(), write, out,
-            ));
+            let callback = self
+                .table
+                .on_event
+                .ok_or(CallbackError::MissingCallback("native event callback"))?;
+            let (code, bytes) = WriteSink::collect(|write, out| {
+                callback(
+                    self.instance.as_ptr(),
+                    ArrowSlice::new(frame.as_bytes()),
+                    query_host,
+                    (&raw mut call).cast(),
+                    write,
+                    out,
+                )
+            });
             check_code(code)?;
             if call.fault {
                 return Err(CallbackError::HostBoundaryFault("event"));
@@ -513,8 +695,12 @@ impl NativePlugin {
     }
 
     fn export_state(&self) -> Result<Vec<u8>, CallbackError> {
-        let callback = self.table.export_state.ok_or(CallbackError::MissingCallback("native state export"))?;
-        let (code, bytes) = WriteSink::collect(|write, out| callback(self.instance.as_ptr(), write, out));
+        let callback = self
+            .table
+            .export_state
+            .ok_or(CallbackError::MissingCallback("native state export"))?;
+        let (code, bytes) =
+            WriteSink::collect(|write, out| callback(self.instance.as_ptr(), write, out));
         check_code(code)?;
         Ok(bytes)
     }
@@ -524,7 +710,10 @@ impl NativePlugin {
             return Ok(());
         }
         self.enabled = false;
-        let callback = self.table.on_disable.ok_or(CallbackError::MissingCallback("native disable callback"))?;
+        let callback = self
+            .table
+            .on_disable
+            .ok_or(CallbackError::MissingCallback("native disable callback"))?;
         check_code(callback(self.instance.as_ptr()))
     }
 }
@@ -560,7 +749,12 @@ struct NativeCall<'a> {
 
 // R2 boundary: a synchronous native call receives a pointer to its live local
 // context, never a pointer to mutable engine state. No callback retains it.
-extern "C" fn query_host(ctx: *mut c_void, request: ArrowSlice, write: ArrowWriteFn, out: *mut c_void) -> i32 {
+extern "C" fn query_host(
+    ctx: *mut c_void,
+    request: ArrowSlice,
+    write: ArrowWriteFn,
+    out: *mut c_void,
+) -> i32 {
     c_abi::guard(|| {
         let call = ctx.cast::<NativeCall<'_>>();
         if call.is_null() || !call.is_aligned() {
@@ -574,14 +768,20 @@ extern "C" fn query_host(ctx: *mut c_void, request: ArrowSlice, write: ArrowWrit
                 return ARROW_ERR_INVALID;
             }
             // SAFETY: trusted native caller keeps the input valid for this call.
-            let Some(bytes) = (unsafe { request.bytes() }) else { return ARROW_ERR_INVALID; };
-            let Ok((id, query)) = codec::decode_query(bytes) else { return ARROW_ERR_CODEC; };
+            let Some(bytes) = (unsafe { request.bytes() }) else {
+                return ARROW_ERR_INVALID;
+            };
+            let Ok((id, query)) = codec::decode_query(bytes) else {
+                return ARROW_ERR_CODEC;
+            };
             let reply = match call.snapshot.query(&query) {
                 Ok(reply) => reply,
                 Err(ContextFault::Query(code)) => return code,
                 Err(ContextFault::Encode(_)) => return ARROW_ERR_CODEC,
             };
-            let Ok(frame) = codec::encode_reply(&reply, id) else { return ARROW_ERR_CODEC; };
+            let Ok(frame) = codec::encode_reply(&reply, id) else {
+                return ARROW_ERR_CODEC;
+            };
             write(out, frame.as_bytes().as_ptr(), frame.as_bytes().len())
         })();
         if result != ARROW_OK {

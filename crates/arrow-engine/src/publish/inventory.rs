@@ -52,7 +52,9 @@ pub fn publish_cursor_resync(
     packet: &SetCursorItemS2C,
 ) -> Result<PublishReport, PublishError> {
     if recipients.len() != 1 {
-        return Err(PublishError::InvalidInput("cursor resync requires one owning recipient"));
+        return Err(PublishError::InvalidInput(
+            "cursor resync requires one owning recipient",
+        ));
     }
     publish_packet(sink, recipients, packet, FrameClass::Critical)
 }

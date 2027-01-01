@@ -111,8 +111,16 @@ impl DecodedBlockSection {
         match self {
             Self::Uniform(id) => {
                 let meta = block_meta(*id);
-                let blocks = if meta.is_air() { 0 } else { SECTION_VOLUME as i16 };
-                let fluids = if meta.has_fluid() { SECTION_VOLUME as i16 } else { 0 };
+                let blocks = if meta.is_air() {
+                    0
+                } else {
+                    SECTION_VOLUME as i16
+                };
+                let fluids = if meta.has_fluid() {
+                    SECTION_VOLUME as i16
+                } else {
+                    0
+                };
                 (blocks, fluids)
             }
             Self::Dense(arr) => {
@@ -159,9 +167,7 @@ impl DecodedBiomeSection {
             Self::Uniform(name) => name.as_str(),
             Self::Paletted { palette, indices } => {
                 let pidx = usize::from(indices[section_biome_index(bx, by, bz)]);
-                palette
-                    .get(pidx)
-                    .map_or("minecraft:plains", String::as_str)
+                palette.get(pidx).map_or("minecraft:plains", String::as_str)
             }
         }
     }
@@ -619,16 +625,20 @@ pub fn load_region_dir(region_dir: &Path) -> WorldResult<HashMap<(i32, i32), Dec
 /// Explicitly ignores Paper `starlight.*` metadata, `isLightOn`, and pre-existing
 /// `BlockLight`/`SkyLight` arrays so lighting is baked cleanly from block states.
 pub fn parse_chunk_nbt(root: &NbtCompound) -> WorldResult<Option<DecodedChunk>> {
-    let chunk_x = root.get_int("xPos").ok_or_else(|| WorldError::InvalidChunkNbt {
-        cx: 0,
-        cz: 0,
-        reason: "missing xPos".into(),
-    })?;
-    let chunk_z = root.get_int("zPos").ok_or_else(|| WorldError::InvalidChunkNbt {
-        cx: chunk_x,
-        cz: 0,
-        reason: "missing zPos".into(),
-    })?;
+    let chunk_x = root
+        .get_int("xPos")
+        .ok_or_else(|| WorldError::InvalidChunkNbt {
+            cx: 0,
+            cz: 0,
+            reason: "missing xPos".into(),
+        })?;
+    let chunk_z = root
+        .get_int("zPos")
+        .ok_or_else(|| WorldError::InvalidChunkNbt {
+            cx: chunk_x,
+            cz: 0,
+            reason: "missing zPos".into(),
+        })?;
 
     let mut chunk = DecodedChunk::empty(chunk_x, chunk_z);
 
@@ -1002,10 +1012,7 @@ pub fn extract_display_entity(ent: &NbtCompound) -> Option<ExtractedDisplayProp>
 }
 
 fn extract_item_display(ent: &NbtCompound) -> ExtractedItemDisplay {
-    let display_transform = ent
-        .get_str("item_display")
-        .unwrap_or("none")
-        .to_owned();
+    let display_transform = ent.get_str("item_display").unwrap_or("none").to_owned();
 
     let Some(item) = ent.get_compound("item") else {
         return ExtractedItemDisplay {
@@ -1185,15 +1192,15 @@ fn nbt_to_json_value(tag: &NbtTag) -> serde_json::Value {
         NbtTag::Float(v) => serde_json::json!(*v),
         NbtTag::Double(v) => serde_json::json!(*v),
         NbtTag::String(s) => serde_json::Value::String(s.clone()),
-        NbtTag::ByteArray(arr) => serde_json::Value::Array(
-            arr.iter().map(|&v| serde_json::Value::from(v)).collect(),
-        ),
-        NbtTag::IntArray(arr) => serde_json::Value::Array(
-            arr.iter().map(|&v| serde_json::Value::from(v)).collect(),
-        ),
-        NbtTag::LongArray(arr) => serde_json::Value::Array(
-            arr.iter().map(|&v| serde_json::Value::from(v)).collect(),
-        ),
+        NbtTag::ByteArray(arr) => {
+            serde_json::Value::Array(arr.iter().map(|&v| serde_json::Value::from(v)).collect())
+        }
+        NbtTag::IntArray(arr) => {
+            serde_json::Value::Array(arr.iter().map(|&v| serde_json::Value::from(v)).collect())
+        }
+        NbtTag::LongArray(arr) => {
+            serde_json::Value::Array(arr.iter().map(|&v| serde_json::Value::from(v)).collect())
+        }
         NbtTag::List(items) => {
             serde_json::Value::Array(items.iter().map(nbt_to_json_value).collect())
         }
@@ -1266,11 +1273,7 @@ fn svd_3x3(a: Mat3) -> (Mat3, Vec3, Mat3) {
         [g.x_axis.y, g.y_axis.y, g.z_axis.y],
         [g.x_axis.z, g.y_axis.z, g.z_axis.z],
     ];
-    let mut v_arr = [
-        [1.0f32, 0.0, 0.0],
-        [0.0, 1.0, 0.0],
-        [0.0, 0.0, 1.0],
-    ];
+    let mut v_arr = [[1.0f32, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
 
     // Cyclic Jacobi diagonalization of 3x3 symmetric G (10 sweeps converges to f32 precision).
     for _ in 0..10 {
@@ -1325,11 +1328,7 @@ fn svd_3x3(a: Mat3) -> (Mat3, Vec3, Mat3) {
 
     // B = A * V = U * diag(S). Columns of B are scaled orthonormal columns of U.
     let b = a * v;
-    let mut s = Vec3::new(
-        b.x_axis.length(),
-        b.y_axis.length(),
-        b.z_axis.length(),
-    );
+    let mut s = Vec3::new(b.x_axis.length(), b.y_axis.length(), b.z_axis.length());
 
     let mut u0 = if s.x > 1e-6 { b.x_axis / s.x } else { Vec3::X };
     let mut u1 = if s.y > 1e-6 {

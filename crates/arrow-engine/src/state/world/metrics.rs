@@ -1,4 +1,8 @@
-use std::{collections::BTreeMap, mem::size_of, sync::{Arc, Weak}};
+use std::{
+    collections::BTreeMap,
+    mem::size_of,
+    sync::{Arc, Weak},
+};
 
 use super::ChunkSection;
 
@@ -68,11 +72,13 @@ pub(super) struct SectionLedger {
 impl SectionLedger {
     pub(super) fn retain(&mut self, owner: SectionUse, section: &Arc<ChunkSection>) {
         let id = section_address(section);
-        self.allocations.entry(id).or_insert_with(|| SectionAccount {
-            _identity: Arc::downgrade(section),
-            bytes: section_payload(section),
-            members: [0; 3],
-        });
+        self.allocations
+            .entry(id)
+            .or_insert_with(|| SectionAccount {
+                _identity: Arc::downgrade(section),
+                bytes: section_payload(section),
+                members: [0; 3],
+            });
         self.retain_existing(owner, id);
     }
 
@@ -84,15 +90,31 @@ impl SectionLedger {
             if account.members[kind] == 0 {
                 let fits = self.bytes[kind].checked_add(account.bytes).is_some();
                 debug_assert!(fits, "section byte total exhausted");
-                if !fits { tracing::error!(section_id = id, category = kind, "section byte total exhausted"); }
+                if !fits {
+                    tracing::error!(
+                        section_id = id,
+                        category = kind,
+                        "section byte total exhausted"
+                    );
+                }
                 self.bytes[kind] = self.bytes[kind].saturating_add(account.bytes);
             }
             let fits = account.members[kind] != usize::MAX;
             debug_assert!(fits, "section membership exhausted");
-            if !fits { tracing::error!(section_id = id, category = kind, "section membership exhausted"); }
+            if !fits {
+                tracing::error!(
+                    section_id = id,
+                    category = kind,
+                    "section membership exhausted"
+                );
+            }
             account.members[kind] = account.members[kind].saturating_add(1);
         } else {
-            tracing::error!(section_id = id, category = kind, "missing accounted section identity");
+            tracing::error!(
+                section_id = id,
+                category = kind,
+                "missing accounted section identity"
+            );
         }
     }
 
@@ -104,23 +126,39 @@ impl SectionLedger {
             let present = account.members[kind] != 0;
             debug_assert!(present, "missing section membership");
             if !present {
-                tracing::error!(section_id = id, category = kind, "missing section membership");
+                tracing::error!(
+                    section_id = id,
+                    category = kind,
+                    "missing section membership"
+                );
                 return;
             }
             account.members[kind] = account.members[kind].saturating_sub(1);
             if account.members[kind] == 0 {
                 let charged = self.bytes[kind] >= account.bytes;
                 debug_assert!(charged, "missing section byte charge");
-                if !charged { tracing::error!(section_id = id, category = kind, "missing section byte charge"); }
+                if !charged {
+                    tracing::error!(
+                        section_id = id,
+                        category = kind,
+                        "missing section byte charge"
+                    );
+                }
                 self.bytes[kind] = self.bytes[kind].saturating_sub(account.bytes);
             }
             if account.members.iter().all(|&count| count == 0) {
                 self.allocations.remove(&id);
             }
         } else {
-            tracing::error!(section_id = id, category = kind, "missing accounted section identity");
+            tracing::error!(
+                section_id = id,
+                category = kind,
+                "missing accounted section identity"
+            );
         }
     }
 
-    pub(super) fn bytes(&self, owner: SectionUse) -> usize { self.bytes[owner as usize] }
+    pub(super) fn bytes(&self, owner: SectionUse) -> usize {
+        self.bytes[owner as usize]
+    }
 }

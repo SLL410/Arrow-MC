@@ -1256,52 +1256,32 @@ impl PlayServerbound {
     pub fn decode(packet_id: i32, payload: Bytes) -> ProtocolResult<Self> {
         let mut r = PacketReader::new(&payload);
         let decoded: ProtocolResult<Self> = match packet_id {
-            AcceptTeleportation::PACKET_ID => {
-                Ok(Self::AcceptTeleportation(AcceptTeleportation::decode(
-                    &mut r,
-                )?))
-            }
-            ChatCommand::PACKET_ID => {
-                Ok(Self::ChatCommand(ChatCommand::decode(&mut r)?))
-            }
+            AcceptTeleportation::PACKET_ID => Ok(Self::AcceptTeleportation(
+                AcceptTeleportation::decode(&mut r)?,
+            )),
+            ChatCommand::PACKET_ID => Ok(Self::ChatCommand(ChatCommand::decode(&mut r)?)),
             ChangeGameModeC2S::PACKET_ID => {
                 Ok(Self::ChangeGameMode(ChangeGameModeC2S::decode(&mut r)?))
             }
-            ChunkBatchReceived::PACKET_ID => {
-                Ok(Self::ChunkBatchReceived(ChunkBatchReceived::decode(
-                    &mut r,
-                )?))
-            }
-            PlayClientInformation::PACKET_ID => {
-                Ok(Self::ClientInformation(PlayClientInformation::decode(
-                    &mut r,
-                )?))
-            }
-            PlayCustomClickAction::PACKET_ID => {
-                Ok(Self::CustomClickAction(PlayCustomClickAction::decode(
-                    &mut r,
-                )?))
-            }
-            PlayKeepAliveC2S::PACKET_ID => {
-                Ok(Self::KeepAlive(PlayKeepAliveC2S::decode(&mut r)?))
-            }
-            MovePlayerPos::PACKET_ID => {
-                Ok(Self::MovePlayerPos(MovePlayerPos::decode(&mut r)?))
-            }
+            ChunkBatchReceived::PACKET_ID => Ok(Self::ChunkBatchReceived(
+                ChunkBatchReceived::decode(&mut r)?,
+            )),
+            PlayClientInformation::PACKET_ID => Ok(Self::ClientInformation(
+                PlayClientInformation::decode(&mut r)?,
+            )),
+            PlayCustomClickAction::PACKET_ID => Ok(Self::CustomClickAction(
+                PlayCustomClickAction::decode(&mut r)?,
+            )),
+            PlayKeepAliveC2S::PACKET_ID => Ok(Self::KeepAlive(PlayKeepAliveC2S::decode(&mut r)?)),
+            MovePlayerPos::PACKET_ID => Ok(Self::MovePlayerPos(MovePlayerPos::decode(&mut r)?)),
             MovePlayerPosRot::PACKET_ID => {
                 Ok(Self::MovePlayerPosRot(MovePlayerPosRot::decode(&mut r)?))
             }
-            MovePlayerRot::PACKET_ID => {
-                Ok(Self::MovePlayerRot(MovePlayerRot::decode(&mut r)?))
-            }
-            MovePlayerStatusOnly::PACKET_ID => {
-                Ok(Self::MovePlayerStatusOnly(MovePlayerStatusOnly::decode(
-                    &mut r,
-                )?))
-            }
-            PingRequestC2S::PACKET_ID => {
-                Ok(Self::PingRequest(PingRequestC2S::decode(&mut r)?))
-            }
+            MovePlayerRot::PACKET_ID => Ok(Self::MovePlayerRot(MovePlayerRot::decode(&mut r)?)),
+            MovePlayerStatusOnly::PACKET_ID => Ok(Self::MovePlayerStatusOnly(
+                MovePlayerStatusOnly::decode(&mut r)?,
+            )),
+            PingRequestC2S::PACKET_ID => Ok(Self::PingRequest(PingRequestC2S::decode(&mut r)?)),
             PlayerAbilitiesC2S::PACKET_ID => {
                 let packet = PlayerAbilitiesC2S::decode(&mut r)?;
                 // Only the client flying bit is authoritative as a request. Reject
@@ -1309,28 +1289,21 @@ impl PlayServerbound {
                 packet.validate_request()?;
                 Ok(Self::PlayerAbilities(packet))
             }
-            PlayerAction::PACKET_ID => {
-                Ok(Self::PlayerAction(PlayerAction::decode(&mut r)?))
-            }
-            PlayerInput::PACKET_ID => {
-                Ok(Self::PlayerInput(PlayerInput::decode(&mut r)?))
-            }
-            PlayerLoaded::PACKET_ID => {
-                Ok(Self::PlayerLoaded(PlayerLoaded::decode(&mut r)?))
-            }
-            PlayResourcePackResponse::PACKET_ID => {
-                Ok(Self::ResourcePack(PlayResourcePackResponse::decode(
-                    &mut r,
-                )?))
-            }
-            UseItemOn::PACKET_ID => {
-                Ok(Self::UseItemOn(UseItemOn::decode(&mut r)?))
-            }
+            PlayerAction::PACKET_ID => Ok(Self::PlayerAction(PlayerAction::decode(&mut r)?)),
+            PlayerInput::PACKET_ID => Ok(Self::PlayerInput(PlayerInput::decode(&mut r)?)),
+            PlayerLoaded::PACKET_ID => Ok(Self::PlayerLoaded(PlayerLoaded::decode(&mut r)?)),
+            PlayResourcePackResponse::PACKET_ID => Ok(Self::ResourcePack(
+                PlayResourcePackResponse::decode(&mut r)?,
+            )),
+            UseItemOn::PACKET_ID => Ok(Self::UseItemOn(UseItemOn::decode(&mut r)?)),
             id => return Ok(Self::Unknown { id, payload }),
         };
         let decoded = decoded?;
         if !r.is_empty() {
-            return Err(ProtocolError::TrailingBytes { packet_id, remaining: r.remaining() });
+            return Err(ProtocolError::TrailingBytes {
+                packet_id,
+                remaining: r.remaining(),
+            });
         }
         Ok(decoded)
     }
@@ -1343,28 +1316,53 @@ mod native_play_authority_codec_tests {
 
     #[test]
     fn play_serverbound_authority_packets_exact_fields_and_rejection() {
-        assert_eq!([ChangeGameModeC2S::PACKET_ID, PingRequestC2S::PACKET_ID,
-            PlayerAbilitiesC2S::PACKET_ID], [5, 38, 40]);
-        let mode = ChangeGameModeC2S { mode: GameMode::Creative };
-        let ping = PingRequestC2S { time: -0x0102030405060708 };
+        assert_eq!(
+            [
+                ChangeGameModeC2S::PACKET_ID,
+                PingRequestC2S::PACKET_ID,
+                PlayerAbilitiesC2S::PACKET_ID
+            ],
+            [5, 38, 40]
+        );
+        let mode = ChangeGameModeC2S {
+            mode: GameMode::Creative,
+        };
+        let ping = PingRequestC2S {
+            time: -0x0102030405060708,
+        };
         let ability = PlayerAbilitiesC2S::new(true);
         let mut body = BytesMut::new();
         mode.encode_body(&mut body).unwrap();
         assert_eq!(&body[..], &[1]);
-        assert_eq!(PlayServerbound::decode(5, body.split().freeze()).unwrap(), PlayServerbound::ChangeGameMode(mode));
+        assert_eq!(
+            PlayServerbound::decode(5, body.split().freeze()).unwrap(),
+            PlayServerbound::ChangeGameMode(mode)
+        );
         ping.encode_body(&mut body).unwrap();
         assert_eq!(&body[..], &ping.time.to_be_bytes());
-        assert_eq!(PlayServerbound::decode(38, body.split().freeze()).unwrap(), PlayServerbound::PingRequest(ping));
+        assert_eq!(
+            PlayServerbound::decode(38, body.split().freeze()).unwrap(),
+            PlayServerbound::PingRequest(ping)
+        );
         ability.encode_body(&mut body).unwrap();
         assert_eq!(&body[..], &[2]);
-        assert_eq!(PlayServerbound::decode(40, body.split().freeze()).unwrap(), PlayServerbound::PlayerAbilities(ability));
+        assert_eq!(
+            PlayServerbound::decode(40, body.split().freeze()).unwrap(),
+            PlayServerbound::PlayerAbilities(ability)
+        );
 
         for (id, bad) in [
-            (5, &[4][..]), (5, &[1, 0][..]),
-            (38, &[0; 7][..]), (38, &[0; 9][..]),
-            (40, &[0x04][..]), (40, &[0x02, 0][..]),
+            (5, &[4][..]),
+            (5, &[1, 0][..]),
+            (38, &[0; 7][..]),
+            (38, &[0; 9][..]),
+            (40, &[0x04][..]),
+            (40, &[0x02, 0][..]),
         ] {
-            assert!(PlayServerbound::decode(id, Bytes::copy_from_slice(bad)).is_err(), "id {id}, body {bad:?}");
+            assert!(
+                PlayServerbound::decode(id, Bytes::copy_from_slice(bad)).is_err(),
+                "id {id}, body {bad:?}"
+            );
         }
     }
 }

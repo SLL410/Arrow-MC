@@ -151,7 +151,11 @@ fn condition_matches(
         MiningLootCondition::Always => Ok(true),
         MiningLootCondition::SilkTouch => Ok(enchantments.silk_touch),
         MiningLootCondition::FortuneChance(chances) => {
-            if chances.is_empty() || chances.iter().any(|v| !v.is_finite() || !(0.0..=1.0).contains(v)) {
+            if chances.is_empty()
+                || chances
+                    .iter()
+                    .any(|v| !v.is_finite() || !(0.0..=1.0).contains(v))
+            {
                 return Err(MiningLootError::InvalidRule);
             }
             let index = usize::from(enchantments.fortune).min(chances.len() - 1);
@@ -171,7 +175,11 @@ fn evaluate_entry(
     rng: &mut DeterministicRng,
 ) -> Result<LootSelection, MiningLootError> {
     match entry {
-        MiningLootEntry::Item { item, condition, count } => {
+        MiningLootEntry::Item {
+            item,
+            condition,
+            count,
+        } => {
             if !condition_matches(condition, enchantments, rng)? {
                 return Ok(LootSelection::Skipped);
             }
@@ -179,13 +187,22 @@ fn evaluate_entry(
                 MiningLootCount::Fixed(base) => u32::from(*base),
                 MiningLootCount::OreFortune(base) => {
                     let level = u32::from(enchantments.fortune);
-                    let bonus = if level == 0 { 0 } else { rng.gen_range_u32(level + 2).saturating_sub(1) };
-                    u32::from(*base).checked_mul(bonus + 1).ok_or(MiningLootError::InvalidRule)?
+                    let bonus = if level == 0 {
+                        0
+                    } else {
+                        rng.gen_range_u32(level + 2).saturating_sub(1)
+                    };
+                    u32::from(*base)
+                        .checked_mul(bonus + 1)
+                        .ok_or(MiningLootError::InvalidRule)?
                 }
             };
             Ok(LootSelection::Selected(Some((*item, amount))))
         }
-        MiningLootEntry::Alternatives { condition, children } => {
+        MiningLootEntry::Alternatives {
+            condition,
+            children,
+        } => {
             if !condition_matches(condition, enchantments, rng)? {
                 return Ok(LootSelection::Skipped);
             }
@@ -234,7 +251,9 @@ pub fn evaluate_mining_loot(
                 else {
                     continue;
                 };
-                let max_stack = read.max_stack_size(item).filter(|count| *count != 0)
+                let max_stack = read
+                    .max_stack_size(item)
+                    .filter(|count| *count != 0)
                     .ok_or(MiningLootError::UnknownItem)?;
                 while amount != 0 {
                     let count = amount.min(u32::from(max_stack)) as u16;

@@ -1,22 +1,22 @@
 //! Single engine delivery surface; ordered outbound, initial Play, chunks, drops and corrections.
 
-mod initial;
-pub(in crate::engine) mod container;
 mod chunks;
-mod drops;
+pub(in crate::engine) mod container;
 mod correction;
+mod drops;
+mod initial;
 mod outbound;
 
-pub(super) use initial::{inventory_content, game_mode_id, wire_pos, position_packet};
-pub(super) use chunks::{chunk_of, within_view, ChunkView};
-pub(super) use drops::{DropVisibility, DropWireOwners};
+pub(super) use chunks::{ChunkView, chunk_of, within_view};
 pub(super) use correction::MiningCorrection;
-pub(super) use outbound::{critical, DeliveryObservations};
+pub(super) use drops::{DropVisibility, DropWireOwners};
+pub(super) use initial::{game_mode_id, inventory_content, position_packet, wire_pos};
+pub(super) use outbound::{DeliveryObservations, critical};
 
-use arrow_protocol::ProtocolError;
 use crate::features::inventory::ItemWireError;
 use crate::features::mining::MiningPublishError;
 use crate::publish::PublishError;
+use arrow_protocol::ProtocolError;
 use thiserror::Error;
 
 #[derive(Debug, Error)]

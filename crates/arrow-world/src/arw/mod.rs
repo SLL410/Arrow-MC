@@ -6,5 +6,5 @@ pub mod container;
 pub(crate) mod crc;
 pub mod display_scene;
 pub mod section_codec;
-pub mod wal;
 pub mod v2;
+pub mod wal;

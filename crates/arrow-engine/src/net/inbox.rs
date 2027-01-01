@@ -27,7 +27,9 @@ impl WaitHistogram {
     }
 
     fn insert(&mut self, wait: u64) {
-        if let Ok(index) = usize::try_from(wait) && index < SMALL_WAIT_BUCKETS {
+        if let Ok(index) = usize::try_from(wait)
+            && index < SMALL_WAIT_BUCKETS
+        {
             let slot = &mut self.small[index];
             if *slot == 0 {
                 self.small_bitmap[index >> 6] |= 1u64 << (index & 63);
@@ -40,27 +42,39 @@ impl WaitHistogram {
     }
 
     fn remove(&mut self, wait: u64) {
-        if let Ok(index) = usize::try_from(wait) && index < SMALL_WAIT_BUCKETS {
+        if let Ok(index) = usize::try_from(wait)
+            && index < SMALL_WAIT_BUCKETS
+        {
             let slot = &mut self.small[index];
-            debug_assert!(*slot > 0, "evicted wait sample missing from small histogram");
+            debug_assert!(
+                *slot > 0,
+                "evicted wait sample missing from small histogram"
+            );
             *slot = slot.saturating_sub(1);
             if *slot == 0 {
                 self.small_bitmap[index >> 6] &= !(1u64 << (index & 63));
             }
         } else if let Entry::Occupied(mut entry) = self.overflow.entry(wait) {
-            if *entry.get() == 1 { entry.remove(); }
-            else { *entry.get_mut() -= 1; }
+            if *entry.get() == 1 {
+                entry.remove();
+            } else {
+                *entry.get_mut() -= 1;
+            }
             self.overflow_count = self.overflow_count.saturating_sub(1);
         }
     }
 
     fn p99(&self, len: usize) -> u64 {
-        if len == 0 { return 0; }
+        if len == 0 {
+            return 0;
+        }
         let mut from_top = len - (len * 99).div_ceil(100);
         if from_top < self.overflow_count {
             for (&wait, &count) in self.overflow.iter().rev() {
                 let count = count as usize;
-                if from_top < count { return wait; }
+                if from_top < count {
+                    return wait;
+                }
                 from_top -= count;
             }
         }
@@ -71,7 +85,9 @@ impl WaitHistogram {
                 let bit = 63 - word.leading_zeros() as usize;
                 let index = (word_index << 6) | bit;
                 let count = self.small[index] as usize;
-                if from_top < count { return index as u64; }
+                if from_top < count {
+                    return index as u64;
+                }
                 from_top -= count;
                 word &= !(1u64 << bit);
             }
@@ -102,7 +118,10 @@ pub enum OverloadAction {
 #[derive(Debug, PartialEq, Eq)]
 pub enum EnqueueFailure {
     UnknownConnection(InboundPacket),
-    Overloaded { action: OverloadAction, packet: InboundPacket },
+    Overloaded {
+        action: OverloadAction,
+        packet: InboundPacket,
+    },
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -142,7 +161,10 @@ pub struct ConnectionInbox {
 
 impl ConnectionInbox {
     pub fn new(capacity: usize) -> Self {
-        Self { capacity, packets: VecDeque::new() }
+        Self {
+            capacity,
+            packets: VecDeque::new(),
+        }
     }
 
     pub fn try_push(&mut self, packet: InboundPacket) -> Result<(), InboundPacket> {
@@ -201,23 +223,40 @@ pub struct InboxScheduler {
 
 impl InboxScheduler {
     pub fn new(config: InboxConfig) -> Self {
-        assert!(config.capacity_per_connection > 0 && config.max_per_conn_per_tick > 0 && config.max_global_per_tick > 0,
-            "network inbox budgets must be positive");
+        assert!(
+            config.capacity_per_connection > 0
+                && config.max_per_conn_per_tick > 0
+                && config.max_global_per_tick > 0,
+            "network inbox budgets must be positive"
+        );
         Self {
-            config, inboxes: BTreeMap::new(), non_empty: BTreeSet::new(), active_ids: Vec::new(),
-            cursor: None, ids: Vec::new(), next_start: 0, waits: Vec::new(),
+            config,
+            inboxes: BTreeMap::new(),
+            non_empty: BTreeSet::new(),
+            active_ids: Vec::new(),
+            cursor: None,
+            ids: Vec::new(),
+            next_start: 0,
+            waits: Vec::new(),
             recent_wait_us: VecDeque::with_capacity(WAIT_US_WINDOW_CAPACITY),
-            wait_hist: WaitHistogram::new(), cached_wait_p99_us: 0,
-            wait_us_samples: 0, max_wait_us: 0,
-            queued_packets: 0, metrics: InboxMetrics::default(),
+            wait_hist: WaitHistogram::new(),
+            cached_wait_p99_us: 0,
+            wait_us_samples: 0,
+            max_wait_us: 0,
+            queued_packets: 0,
+            metrics: InboxMetrics::default(),
         }
     }
 
     // Lifecycle changes may insert before the cursor or remove its ID.
     // Keep the original strict successor + wrap rule in either case.
     fn refresh_start(&mut self) {
-        self.next_start = self.cursor.map_or(0, |cursor| self.ids.partition_point(|&id| id <= cursor));
-        if self.next_start == self.ids.len() { self.next_start = 0; }
+        self.next_start = self
+            .cursor
+            .map_or(0, |cursor| self.ids.partition_point(|&id| id <= cursor));
+        if self.next_start == self.ids.len() {
+            self.next_start = 0;
+        }
     }
 
     /// Registers an empty inbox, without replacing one containing packets.
@@ -248,7 +287,9 @@ impl InboxScheduler {
     }
 
     pub fn remaining_capacity(&self, id: ConnId) -> Option<usize> {
-        self.inboxes.get(&id).map(ConnectionInbox::remaining_capacity)
+        self.inboxes
+            .get(&id)
+            .map(ConnectionInbox::remaining_capacity)
     }
 
     /// Pull available packets from one live transport queue into its registered
@@ -274,7 +315,9 @@ impl InboxScheduler {
             remaining -= 1;
         }
         if pushed != 0 {
-            if was_empty { self.non_empty.insert(id); }
+            if was_empty {
+                self.non_empty.insert(id);
+            }
             self.queued_packets += pushed;
         }
         Some(pushed)
@@ -292,7 +335,9 @@ impl InboxScheduler {
         let was_empty = inbox.is_empty();
         match inbox.try_push(packet) {
             Ok(()) => {
-                if was_empty { self.non_empty.insert(id); }
+                if was_empty {
+                    self.non_empty.insert(id);
+                }
                 self.queued_packets += 1;
                 Ok(())
             }
@@ -316,7 +361,11 @@ impl InboxScheduler {
             // Exactly the full traversal's cursor advance, even when no
             // packets are visited; lifetime max and deferred count stay put.
             self.cursor = self.ids.get(start).copied();
-            self.next_start = if start + 1 < self.ids.len() { start + 1 } else { 0 };
+            self.next_start = if start + 1 < self.ids.len() {
+                start + 1
+            } else {
+                0
+            };
             self.metrics.p99_wait_ticks = 0;
             return Vec::new();
         }
@@ -324,8 +373,12 @@ impl InboxScheduler {
         let mut small_tick_waits = [0u32; 64];
         let start_id = self.ids[start];
         self.active_ids.clear();
-        self.active_ids.extend(self.non_empty.range(start_id..).copied()
-            .chain(self.non_empty.range(..start_id).copied()));
+        self.active_ids.extend(
+            self.non_empty
+                .range(start_id..)
+                .copied()
+                .chain(self.non_empty.range(..start_id).copied()),
+        );
         debug_assert!(!self.active_ids.is_empty());
         let mut last = start_id;
         for &id in &self.active_ids {
@@ -334,16 +387,23 @@ impl InboxScheduler {
             }
             last = id;
             let inbox = self.inboxes.get_mut(&id).expect("id from inbox map");
-            let budget = self.config.max_per_conn_per_tick.min(self.config.max_global_per_tick - drained.len());
+            let budget = self
+                .config
+                .max_per_conn_per_tick
+                .min(self.config.max_global_per_tick - drained.len());
             for _ in 0..budget {
-                let Some((packet, enqueued_at)) = inbox.pop_timed() else { break };
+                let Some((packet, enqueued_at)) = inbox.pop_timed() else {
+                    break;
+                };
                 let wait_us = enqueued_at.elapsed().as_micros().min(u64::MAX as u128) as u64;
                 record_wait_us(&mut self.recent_wait_us, &mut self.wait_hist, wait_us);
                 self.wait_us_samples = self.wait_us_samples.saturating_add(1);
                 self.max_wait_us = self.max_wait_us.max(wait_us);
                 let wait = tick.saturating_sub(packet.arrival_tick);
                 self.metrics.max_wait_ticks = self.metrics.max_wait_ticks.max(wait);
-                if let Ok(bucket) = usize::try_from(wait) && bucket < small_tick_waits.len() {
+                if let Ok(bucket) = usize::try_from(wait)
+                    && bucket < small_tick_waits.len()
+                {
                     small_tick_waits[bucket] += 1;
                 } else {
                     self.waits.push(wait);
@@ -351,7 +411,9 @@ impl InboxScheduler {
                 self.queued_packets -= 1;
                 drained.push((id, packet));
             }
-            if inbox.is_empty() { self.non_empty.remove(&id); }
+            if inbox.is_empty() {
+                self.non_empty.remove(&id);
+            }
         }
         self.active_ids.clear();
         // When the cap is not hit, the original loop traverses EVERY ID,
@@ -364,8 +426,11 @@ impl InboxScheduler {
             let Ok(last_index) = self.ids.binary_search(&last) else {
                 unreachable!("active inbox missing from sorted membership");
             };
-            if last_index >= start { last_index - start + 1 }
-            else { self.ids.len() - start + last_index + 1 }
+            if last_index >= start {
+                last_index - start + 1
+            } else {
+                self.ids.len() - start + last_index + 1
+            }
         };
         let full = visited == self.ids.len();
         self.cursor = Some(if full { start_id } else { last });
@@ -378,7 +443,10 @@ impl InboxScheduler {
         if self.queued_packets != 0 {
             for id in &self.non_empty {
                 if let Some((oldest, _)) = self.inboxes[id].packets.front() {
-                    self.metrics.max_wait_ticks = self.metrics.max_wait_ticks.max(tick.saturating_sub(oldest.arrival_tick));
+                    self.metrics.max_wait_ticks = self
+                        .metrics
+                        .max_wait_ticks
+                        .max(tick.saturating_sub(oldest.arrival_tick));
                 }
             }
         }
@@ -410,12 +478,18 @@ impl InboxScheduler {
     /// Exact cached nearest rank of the same bounded FIFO sample window.
     /// No mutation, sorting, sample copy or allocation on the read path.
     pub fn wait_us_summary(&self) -> WaitUsSummary {
-        WaitUsSummary { samples: self.wait_us_samples, p99_us: self.cached_wait_p99_us, max_us: self.max_wait_us }
+        WaitUsSummary {
+            samples: self.wait_us_samples,
+            p99_us: self.cached_wait_p99_us,
+            max_us: self.max_wait_us,
+        }
     }
 
     /// Exact queued packet count in this scheduler, excluding transport and
     /// already-drained engine staging queues.
-    pub fn pending_packets(&self) -> usize { self.queued_packets }
+    pub fn pending_packets(&self) -> usize {
+        self.queued_packets
+    }
 
     pub fn metrics(&self) -> &InboxMetrics {
         &self.metrics
@@ -454,7 +528,9 @@ mod wait_histogram_tests {
         assert_eq!(h.p99(0), 0);
         for (i, &v) in stream.iter().enumerate() {
             record_wait_us(&mut q, &mut h, v);
-            if i >= 100 && i % 100 != 99 && i != 2 * n - 1 { continue; }
+            if i >= 100 && i % 100 != 99 && i != 2 * n - 1 {
+                continue;
+            }
             let want = &stream[(i + 1).saturating_sub(n)..=i];
             assert!(q.iter().copied().eq(want.iter().copied()));
             let mut sorted = want.to_vec();

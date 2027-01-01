@@ -84,7 +84,9 @@ fn synthetic_mca_dual_palettes_and_custom_biome_roundtrip() {
     // Section Y=5 (y=80..=95): Compound palette mixing { Name, Properties }, { id, properties },
     // and 26.3 heterogeneous wrapped string `{ "": "minecraft:barrier" }`!
     let compound_palette = NbtTag::List(vec![
-        NbtTag::Compound(NbtCompound::new().with("Name", NbtTag::String("minecraft:air".to_owned()))),
+        NbtTag::Compound(
+            NbtCompound::new().with("Name", NbtTag::String("minecraft:air".to_owned())),
+        ),
         NbtTag::Compound(
             NbtCompound::new()
                 .with("Name", NbtTag::String("minecraft:oak_stairs".to_owned()))
@@ -103,7 +105,9 @@ fn synthetic_mca_dual_palettes_and_custom_biome_roundtrip() {
                 .with("id", NbtTag::String("minecraft:stone_slab".to_owned()))
                 .with(
                     "properties",
-                    NbtTag::Compound(NbtCompound::new().with("type", NbtTag::String("top".to_owned()))),
+                    NbtTag::Compound(
+                        NbtCompound::new().with("type", NbtTag::String("top".to_owned())),
+                    ),
                 ),
         ),
         NbtTag::Compound(
@@ -168,7 +172,11 @@ fn synthetic_mca_dual_palettes_and_custom_biome_roundtrip() {
         ch.get_block(1, 80, 0),
         state(
             "minecraft:oak_stairs",
-            &[("facing", "east"), ("half", "bottom"), ("shape", "straight")]
+            &[
+                ("facing", "east"),
+                ("half", "bottom"),
+                ("shape", "straight")
+            ]
         )
     );
     assert_eq!(
@@ -178,9 +186,18 @@ fn synthetic_mca_dual_palettes_and_custom_biome_roundtrip() {
     assert_eq!(ch.get_block(3, 80, 0), state("minecraft:barrier", &[]));
 
     // Custom biome identifiers preserved verbatim (both paletted & uniform).
-    assert_eq!(ch.sections[8].biomes.get_biome(0, 0, 0), "sddun:floor01_abyss");
-    assert_eq!(ch.sections[8].biomes.get_biome(1, 0, 0), "sddun:floor02_frost");
-    assert_eq!(ch.sections[9].biomes.get_biome(0, 0, 0), "sddun:floor01_abyss");
+    assert_eq!(
+        ch.sections[8].biomes.get_biome(0, 0, 0),
+        "sddun:floor01_abyss"
+    );
+    assert_eq!(
+        ch.sections[8].biomes.get_biome(1, 0, 0),
+        "sddun:floor02_frost"
+    );
+    assert_eq!(
+        ch.sections[9].biomes.get_biome(0, 0, 0),
+        "sddun:floor01_abyss"
+    );
 }
 
 #[test]
@@ -258,7 +275,9 @@ fn synthetic_entities_mca_extracts_item_text_and_block_displays() {
                                             .with("floats", NbtTag::List(vec![NbtTag::Float(42.0)]))
                                             .with(
                                                 "strings",
-                                                NbtTag::List(vec![NbtTag::String("gold".to_owned())]),
+                                                NbtTag::List(vec![NbtTag::String(
+                                                    "gold".to_owned(),
+                                                )]),
                                             ),
                                     ),
                                 )
@@ -315,7 +334,11 @@ fn synthetic_entities_mca_extracts_item_text_and_block_displays() {
         .with("id", NbtTag::String("minecraft:pig".to_owned()))
         .with(
             "Pos",
-            NbtTag::List(vec![NbtTag::Double(0.0), NbtTag::Double(65.0), NbtTag::Double(0.0)]),
+            NbtTag::List(vec![
+                NbtTag::Double(0.0),
+                NbtTag::Double(65.0),
+                NbtTag::Double(0.0),
+            ]),
         );
 
     let entities_root = NbtCompound::new()
@@ -532,7 +555,11 @@ fn collision_slabs_stairs_mud_snow_barrier_fence_wall_and_step_up() {
     let bottom_slab = state("minecraft:stone_slab", &[("type", "bottom")]);
     let stairs_east = state(
         "minecraft:oak_stairs",
-        &[("facing", "east"), ("half", "bottom"), ("shape", "straight")],
+        &[
+            ("facing", "east"),
+            ("half", "bottom"),
+            ("shape", "straight"),
+        ],
     );
     let mud = state("minecraft:mud", &[]);
     let snow1 = state("minecraft:snow", &[("layers", "1")]);
@@ -614,9 +641,16 @@ fn collision_slabs_stairs_mud_snow_barrier_fence_wall_and_step_up() {
 
     // 7. Wall (1.5 tall): blocks at y=66.2, clears at y=66.6
     let p_wall_low = WorldAabb::from_player_pos(DVec3::new(2.5, 66.2, 13.5));
-    assert!(grid.move_aabb(p_wall_low, DVec3::new(1.0, 0.0, 0.0), 0.0).collided_x);
+    assert!(
+        grid.move_aabb(p_wall_low, DVec3::new(1.0, 0.0, 0.0), 0.0)
+            .collided_x
+    );
     let p_wall_high = WorldAabb::from_player_pos(DVec3::new(2.5, 66.6, 13.5));
-    assert!(!grid.move_aabb(p_wall_high, DVec3::new(1.0, 0.0, 0.0), 0.0).collided_x);
+    assert!(
+        !grid
+            .move_aabb(p_wall_high, DVec3::new(1.0, 0.0, 0.0), 0.0)
+            .collided_x
+    );
 }
 
 #[test]
@@ -677,9 +711,18 @@ fn fluid_contacts_and_raycast_los_wall_occlusion() {
 
 #[test]
 fn block_classifier_covers_all_required_emitters_and_shapes() {
-    assert_eq!(classify_block_state("minecraft:lantern", &[]).light_emission, 15);
-    assert_eq!(classify_block_state("minecraft:soul_lantern", &[]).light_emission, 10);
-    assert_eq!(classify_block_state("minecraft:lava", &[]).light_emission, 15);
+    assert_eq!(
+        classify_block_state("minecraft:lantern", &[]).light_emission,
+        15
+    );
+    assert_eq!(
+        classify_block_state("minecraft:soul_lantern", &[]).light_emission,
+        10
+    );
+    assert_eq!(
+        classify_block_state("minecraft:lava", &[]).light_emission,
+        15
+    );
     assert_eq!(
         classify_block_state("minecraft:campfire", &[("lit", "true")]).light_emission,
         15
@@ -692,28 +735,62 @@ fn block_classifier_covers_all_required_emitters_and_shapes() {
         classify_block_state("minecraft:soul_campfire", &[("lit", "true")]).light_emission,
         10
     );
-    assert_eq!(classify_block_state("minecraft:magma_block", &[]).light_emission, 3);
+    assert_eq!(
+        classify_block_state("minecraft:magma_block", &[]).light_emission,
+        3
+    );
     assert_eq!(
         classify_block_state("minecraft:light", &[("level", "9")]).light_emission,
         9
     );
-    assert_eq!(classify_block_state("minecraft:torch", &[]).light_emission, 14);
-    assert_eq!(classify_block_state("minecraft:soul_torch", &[]).light_emission, 10);
-    assert_eq!(classify_block_state("minecraft:glowstone", &[]).light_emission, 15);
-    assert_eq!(classify_block_state("minecraft:sea_lantern", &[]).light_emission, 15);
-    assert_eq!(classify_block_state("minecraft:shroomlight", &[]).light_emission, 15);
-    assert_eq!(classify_block_state("minecraft:ochre_froglight", &[]).light_emission, 15);
-    assert_eq!(classify_block_state("minecraft:fire", &[]).light_emission, 15);
-    assert_eq!(classify_block_state("minecraft:soul_fire", &[]).light_emission, 10);
+    assert_eq!(
+        classify_block_state("minecraft:torch", &[]).light_emission,
+        14
+    );
+    assert_eq!(
+        classify_block_state("minecraft:soul_torch", &[]).light_emission,
+        10
+    );
+    assert_eq!(
+        classify_block_state("minecraft:glowstone", &[]).light_emission,
+        15
+    );
+    assert_eq!(
+        classify_block_state("minecraft:sea_lantern", &[]).light_emission,
+        15
+    );
+    assert_eq!(
+        classify_block_state("minecraft:shroomlight", &[]).light_emission,
+        15
+    );
+    assert_eq!(
+        classify_block_state("minecraft:ochre_froglight", &[]).light_emission,
+        15
+    );
+    assert_eq!(
+        classify_block_state("minecraft:fire", &[]).light_emission,
+        15
+    );
+    assert_eq!(
+        classify_block_state("minecraft:soul_fire", &[]).light_emission,
+        10
+    );
     assert_eq!(
         classify_block_state("minecraft:redstone_lamp", &[("lit", "true")]).light_emission,
         15
     );
-    assert_eq!(classify_block_state("minecraft:crying_obsidian", &[]).light_emission, 10);
-    assert_eq!(classify_block_state("minecraft:end_rod", &[]).light_emission, 14);
+    assert_eq!(
+        classify_block_state("minecraft:crying_obsidian", &[]).light_emission,
+        10
+    );
+    assert_eq!(
+        classify_block_state("minecraft:end_rod", &[]).light_emission,
+        14
+    );
 
     // Legacy alias `minecraft:chain` resolves cleanly to 26.3 `minecraft:iron_chain`!
-    let chain_id = resolve_block_state_id("minecraft:chain", &[("axis", "y")]).expect("chain alias");
+    let chain_id =
+        resolve_block_state_id("minecraft:chain", &[("axis", "y")]).expect("chain alias");
     assert!(block_meta(chain_id).is_solid());
 }
 
@@ -734,7 +811,9 @@ fn demo_courtyard_encodes_valid_chunk_packets_and_roundtrips_arrowmap() {
     assert!(dim.collision.is_solid(0, 64, 0));
     assert!(!dim.collision.is_solid(0, 65, 0));
     let spawn_box = WorldAabb::from_player_pos(DVec3::new(0.5, 65.0, 0.5));
-    let settle = dim.collision.move_aabb(spawn_box, DVec3::new(0.0, -0.08, 0.0), 0.6);
+    let settle = dim
+        .collision
+        .move_aabb(spawn_box, DVec3::new(0.0, -0.08, 0.0), 0.6);
     assert!(settle.on_ground);
     assert!((settle.position.y - 65.0).abs() < 1e-6);
 
@@ -764,11 +843,20 @@ fn demo_courtyard_encodes_valid_chunk_packets_and_roundtrips_arrowmap() {
         assert_eq!(raw.id, play::clientbound::LEVEL_CHUNK_WITH_LIGHT);
         assert!(buf.is_empty());
         // First 8 bytes of payload are big-endian chunk_x, chunk_z.
-        let pkt_cx = i32::from_be_bytes([raw.payload[0], raw.payload[1], raw.payload[2], raw.payload[3]]);
-        let pkt_cz = i32::from_be_bytes([raw.payload[4], raw.payload[5], raw.payload[6], raw.payload[7]]);
+        let pkt_cx = i32::from_be_bytes([
+            raw.payload[0],
+            raw.payload[1],
+            raw.payload[2],
+            raw.payload[3],
+        ]);
+        let pkt_cz = i32::from_be_bytes([
+            raw.payload[4],
+            raw.payload[5],
+            raw.payload[6],
+            raw.payload[7],
+        ]);
         assert_eq!((pkt_cx, pkt_cz), (cx, cz));
     }
-
 
     // Also smoke-test default build_demo_courtyard(None) uncompressed path.
     let uncompressed = build_demo_courtyard(None);
@@ -841,7 +929,8 @@ fn load_anvil_dimension_from_temp_directory() {
     biome_map.insert("minecraft:plains".to_owned(), 0);
     biome_map.insert("sddun:lobby".to_owned(), 64);
 
-    let loaded = load_anvil_dimension(&tmp_dir, &biome_map, Some(256)).expect("load_anvil_dimension");
+    let loaded =
+        load_anvil_dimension(&tmp_dir, &biome_map, Some(256)).expect("load_anvil_dimension");
     let _ = std::fs::remove_dir_all(&tmp_dir);
 
     assert_eq!(loaded.chunk_count(), 1);
@@ -899,13 +988,22 @@ fn collision_doors_lanterns_chains_and_campfires() {
     // Lantern floor vs hanging heights (9/16 vs 10/16)
     let mut boxes_floor = Vec::new();
     grid.block_aabbs(6, 65, 2, &mut boxes_floor);
-    let max_y_floor = boxes_floor.iter().map(|b| b.max.y).fold(f64::NEG_INFINITY, f64::max);
+    let max_y_floor = boxes_floor
+        .iter()
+        .map(|b| b.max.y)
+        .fold(f64::NEG_INFINITY, f64::max);
     assert!((max_y_floor - (65.0 + 9.0 / 16.0)).abs() < 1e-6);
 
     let mut boxes_hang = Vec::new();
     grid.block_aabbs(6, 65, 5, &mut boxes_hang);
-    let min_y_hang = boxes_hang.iter().map(|b| b.min.y).fold(f64::INFINITY, f64::min);
-    let max_y_hang = boxes_hang.iter().map(|b| b.max.y).fold(f64::NEG_INFINITY, f64::max);
+    let min_y_hang = boxes_hang
+        .iter()
+        .map(|b| b.min.y)
+        .fold(f64::INFINITY, f64::min);
+    let max_y_hang = boxes_hang
+        .iter()
+        .map(|b| b.max.y)
+        .fold(f64::NEG_INFINITY, f64::max);
     assert!((min_y_hang - (65.0 + 1.0 / 16.0)).abs() < 1e-6);
     assert!((max_y_hang - (65.0 + 10.0 / 16.0)).abs() < 1e-6);
 
@@ -960,7 +1058,6 @@ fn skylight_spills_horizontally_under_roof_across_chunk_border() {
     assert_eq!(l0.get_sky_light(10, 66, 8), 9);
 }
 
-
 #[test]
 fn chunk_light_data_is_heap_backed_and_safe_on_small_worker_stacks() {
     assert!(
@@ -986,7 +1083,9 @@ fn chunk_light_data_is_heap_backed_and_safe_on_small_worker_stacks() {
         .stack_size(256 * 1024)
         .spawn(move || bake_world_lighting(&chunks))
         .expect("spawn small-stack thread");
-    let baked = handle.join().expect("lighting bake should not overflow stack");
+    let baked = handle
+        .join()
+        .expect("lighting bake should not overflow stack");
     assert_eq!(baked.len(), 64);
     assert_eq!(baked[&(0, 0)].get_sky_light(8, 65, 8), 15);
 }
@@ -1019,13 +1118,22 @@ fn official_26_3_block_props_table_fixes_flower_pots_and_partial_blocks() {
         assert!(!meta.is_opaque_cube(), "{name} must not be an opaque cube");
     }
 
-    assert_eq!(block_meta(state("minecraft:oak_slab", &[("type", "bottom")])).light_opacity, 0);
+    assert_eq!(
+        block_meta(state("minecraft:oak_slab", &[("type", "bottom")])).light_opacity,
+        0
+    );
     assert!(!block_meta(state("minecraft:oak_slab", &[("type", "bottom")])).is_opaque_cube());
     assert_eq!(block_meta(state("minecraft:stone", &[])).light_opacity, 15);
     assert!(block_meta(state("minecraft:stone", &[])).is_opaque_cube());
-    assert_eq!(block_meta(state("minecraft:tinted_glass", &[])).light_opacity, 15);
+    assert_eq!(
+        block_meta(state("minecraft:tinted_glass", &[])).light_opacity,
+        15
+    );
     assert!(!block_meta(state("minecraft:tinted_glass", &[])).is_opaque_cube());
-    assert_eq!(block_meta(state("minecraft:water", &[("level", "0")])).light_opacity, 1);
+    assert_eq!(
+        block_meta(state("minecraft:water", &[("level", "0")])).light_opacity,
+        1
+    );
     assert_eq!(block_meta(state("minecraft:ice", &[])).light_opacity, 1);
 
     // Bake real voxel lighting with flower_pot and potted_poppy on a lit porch.
@@ -1048,8 +1156,24 @@ fn official_26_3_block_props_table_fixes_flower_pots_and_partial_blocks() {
     let baked = bake_world_lighting(&chunks);
     let light = &baked[&(0, 0)];
 
-    assert_eq!(light.get_sky_light(4, 65, 4), 15, "flower_pot must receive full skylight");
-    assert_eq!(light.get_sky_light(6, 65, 4), 15, "potted_poppy must receive full skylight");
-    assert_eq!(light.get_block_light(4, 65, 4), 13, "torch light must propagate into flower_pot");
-    assert_eq!(light.get_block_light(6, 65, 4), 13, "torch light must propagate into potted_poppy");
+    assert_eq!(
+        light.get_sky_light(4, 65, 4),
+        15,
+        "flower_pot must receive full skylight"
+    );
+    assert_eq!(
+        light.get_sky_light(6, 65, 4),
+        15,
+        "potted_poppy must receive full skylight"
+    );
+    assert_eq!(
+        light.get_block_light(4, 65, 4),
+        13,
+        "torch light must propagate into flower_pot"
+    );
+    assert_eq!(
+        light.get_block_light(6, 65, 4),
+        13,
+        "torch light must propagate into potted_poppy"
+    );
 }

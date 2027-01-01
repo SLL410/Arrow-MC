@@ -7,7 +7,10 @@ pub use ingress::{MovementPacket, decode_movement};
 
 use crate::{
     flow::{CommitExecutor, FlowOutcome, FlowRunner, PostEventHook, PreEventHook},
-    publish::{PublishError, PublishReport, PublishSink, Recipient, RecipientRead, publish_movement, publish_player_position},
+    publish::{
+        PublishError, PublishReport, PublishSink, Recipient, RecipientRead, publish_movement,
+        publish_player_position,
+    },
     state::{player::PlayerRecord, world::SpatialCellGrid},
 };
 use arrow_game::types::{ConnGen, PlayerId};
@@ -53,7 +56,8 @@ pub fn publish_committed_movement(
     if record.conn_gen() != expected_conn_gen {
         return Err(MovementPublishError::StaleRecipient);
     }
-    let entity_id = i32::try_from(record.entity_id().0).map_err(|_| MovementPublishError::InvalidWireEntityId)?;
+    let entity_id = i32::try_from(record.entity_id().0)
+        .map_err(|_| MovementPublishError::InvalidWireEntityId)?;
     let pos = record.position();
     let rot = record.rotation();
     let packet = TeleportEntity {
@@ -62,19 +66,29 @@ pub fn publish_committed_movement(
         delta_movement: DVec3::ZERO,
         yaw: rot.yaw,
         pitch: rot.pitch,
-        flags: PlayerPositionFlags::DELTA_X | PlayerPositionFlags::DELTA_Y | PlayerPositionFlags::DELTA_Z,
+        flags: PlayerPositionFlags::DELTA_X
+            | PlayerPositionFlags::DELTA_Y
+            | PlayerPositionFlags::DELTA_Z,
         on_ground: record.on_ground(),
     };
-    publish_movement(sink, spatial, recipients, player, pos, &packet).map_err(MovementPublishError::Publish)
+    publish_movement(sink, spatial, recipients, player, pos, &packet)
+        .map_err(MovementPublishError::Publish)
 }
 
 /// Build a correction only for the live generation. The connection owner
 /// supplies the reserved/ack-tracked teleport ID; this feature never allocates it.
 /// The packet stays separate from observer movement.
 fn position_correction(
-    player: PlayerId, expected_conn_gen: ConnGen, record: &PlayerRecord, recipient: &Recipient, teleport_id: i32,
+    player: PlayerId,
+    expected_conn_gen: ConnGen,
+    record: &PlayerRecord,
+    recipient: &Recipient,
+    teleport_id: i32,
 ) -> Result<PlayerPosition, MovementPublishError> {
-    if record.conn_gen() != expected_conn_gen || recipient.player != player || recipient.conn_gen != expected_conn_gen {
+    if record.conn_gen() != expected_conn_gen
+        || recipient.player != player
+        || recipient.conn_gen != expected_conn_gen
+    {
         return Err(MovementPublishError::StaleRecipient);
     }
     let pos = record.position();
@@ -85,7 +99,9 @@ fn position_correction(
         delta_movement: DVec3::ZERO,
         yaw: rot.yaw,
         pitch: rot.pitch,
-        flags: PlayerPositionFlags::DELTA_X | PlayerPositionFlags::DELTA_Y | PlayerPositionFlags::DELTA_Z,
+        flags: PlayerPositionFlags::DELTA_X
+            | PlayerPositionFlags::DELTA_Y
+            | PlayerPositionFlags::DELTA_Z,
     })
 }
 
@@ -95,7 +111,11 @@ fn position_correction(
 /// ACK via `ConnectionIo::confirm_teleport_ack`. Retain any pending suffix
 /// with the same reserved ID before enqueueing later frames.
 pub fn publish_position_correction(
-    player: PlayerId, expected_conn_gen: ConnGen, record: &PlayerRecord, recipient: Recipient, teleport_id: i32,
+    player: PlayerId,
+    expected_conn_gen: ConnGen,
+    record: &PlayerRecord,
+    recipient: Recipient,
+    teleport_id: i32,
     sink: &mut impl PublishSink,
 ) -> Result<PublishReport, MovementPublishError> {
     let packet = position_correction(player, expected_conn_gen, record, &recipient, teleport_id)?;

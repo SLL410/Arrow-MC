@@ -11,8 +11,10 @@ use v5_contracts::verify_server_identity;
 
 fn repo() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent().expect("verify directory")
-        .parent().expect("repository root")
+        .parent()
+        .expect("verify directory")
+        .parent()
+        .expect("repository root")
         .to_path_buf()
 }
 
@@ -37,7 +39,8 @@ impl Sandbox {
         fs::copy(
             repo().join("abi/crate_dag.v5.json"),
             fixture.0.join("abi/crate_dag.v5.json"),
-        ).expect("copy actual gate's DAG policy");
+        )
+        .expect("copy actual gate's DAG policy");
         fixture.write(
             "crates/arrow-game/src/lib.rs",
             "#![forbid(unsafe_code)]\n#![deny(clippy::disallowed_types)]\n",
@@ -66,16 +69,22 @@ fn python_executable() -> &'static str {
     let candidates = ["python", "python3"];
     #[cfg(not(windows))]
     let candidates = ["python3", "python"];
-    candidates.into_iter()
-        .find(|candidate| Command::new(candidate).arg("--version").output()
-            .is_ok_and(|output| output.status.success()))
+    candidates
+        .into_iter()
+        .find(|candidate| {
+            Command::new(candidate)
+                .arg("--version")
+                .output()
+                .is_ok_and(|output| output.status.success())
+        })
         .expect("N0c architecture checker requires a working python or python3 executable")
 }
 
 fn gate(root: &Path, skip_dag: bool) -> (Option<i32>, Value) {
     let mut cmd = Command::new(python_executable());
     cmd.arg(repo().join("tools/check_v5_architecture.py"))
-        .arg("--root").arg(root);
+        .arg("--root")
+        .arg(root);
     if skip_dag {
         cmd.arg("--skip-dag");
     }
@@ -96,7 +105,13 @@ fn assert_pass(root: &Path, skip_dag: bool) {
     let (code, report) = gate(root, skip_dag);
     assert_eq!(code, Some(0), "{report}");
     assert_eq!(report["ok"], true, "{report}");
-    assert!(report["errors"].as_array().expect("errors array").is_empty(), "{report}");
+    assert!(
+        report["errors"]
+            .as_array()
+            .expect("errors array")
+            .is_empty(),
+        "{report}"
+    );
 }
 
 fn assert_rejected(root: &Path, skip_dag: bool, path: &str, reason: &str) {
@@ -216,7 +231,12 @@ fn rejects_disallowed_internal_dag_edge() {
         "crates/arrow-game/Cargo.toml",
         "[package]\nname = \"arrow-game\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\narrow-engine = { path = \"../arrow-engine\" }\n",
     );
-    assert_rejected(&fixture.0, false, "arrow-game -> arrow-engine", "DAG violation");
+    assert_rejected(
+        &fixture.0,
+        false,
+        "arrow-game -> arrow-engine",
+        "DAG violation",
+    );
 }
 
 // A real executed CLI fixture (not a server and not a build receipt) checks
@@ -252,15 +272,26 @@ fn identity_accepts_exact_engine_and_records_actual_digest_and_head() {
     let observed = verify_server_identity(&probe, "arrow-engine").expect("exact matching CLI");
     assert_eq!(observed.engine_id, "arrow-engine");
     assert_eq!(observed.expected_engine, "arrow-engine");
-    assert_eq!(observed.binary_path, probe.canonicalize().expect("probe path"));
+    assert_eq!(
+        observed.binary_path,
+        probe.canonicalize().expect("probe path")
+    );
     assert_eq!(
         observed.binary_sha256,
-        hex::encode(Sha256::digest(fs::read(&probe).expect("actual binary bytes")))
+        hex::encode(Sha256::digest(
+            fs::read(&probe).expect("actual binary bytes")
+        ))
     );
-    let head = Command::new("git").args(["rev-parse", "HEAD"]).current_dir(repo())
-        .output().expect("real repository HEAD");
+    let head = Command::new("git")
+        .args(["rev-parse", "HEAD"])
+        .current_dir(repo())
+        .output()
+        .expect("real repository HEAD");
     assert!(head.status.success());
-    assert_eq!(observed.git_commit, String::from_utf8(head.stdout).expect("HEAD UTF-8").trim());
+    assert_eq!(
+        observed.git_commit,
+        String::from_utf8(head.stdout).expect("HEAD UTF-8").trim()
+    );
 }
 
 #[test]

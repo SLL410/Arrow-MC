@@ -1,15 +1,22 @@
 //! Real socket publication and retained ordered suffix ownership.
 
-use std::{collections::{BTreeMap, VecDeque}, ops::Range, sync::Arc};
-use arrow_game::types::{ConnGen, PlayerId, Vec3d};
-use arrow_protocol::{ClientboundPacket, PacketFramer, ProtocolError, ProtocolState};
-use arrow_protocol::packets::{display::TeleportEntity, play::PlayerPositionFlags};
-use glam::DVec3;
-use crate::net::{ConnId, ConnectionIo, InboxMetrics, OutboundError, PreparedCriticalBatch};
-use crate::publish::{DeliveryStop, EnqueueProgress, OutboundFrame, PublishReport, PublishSink, Recipient, RecipientRead, PendingDelivery, VISIBILITY_RADIUS};
-use crate::state::world::SpatialId;
 use super::super::ingress::{ConnectionEntry, ConnectionLifecycle, LifecyclePhase};
 use super::super::{EngineState, connections::ConnectionRead};
+use crate::net::{ConnId, ConnectionIo, InboxMetrics, OutboundError, PreparedCriticalBatch};
+use crate::publish::{
+    DeliveryStop, EnqueueProgress, OutboundFrame, PendingDelivery, PublishReport, PublishSink,
+    Recipient, RecipientRead, VISIBILITY_RADIUS,
+};
+use crate::state::world::SpatialId;
+use arrow_game::types::{ConnGen, PlayerId, Vec3d};
+use arrow_protocol::packets::{display::TeleportEntity, play::PlayerPositionFlags};
+use arrow_protocol::{ClientboundPacket, PacketFramer, ProtocolError, ProtocolState};
+use glam::DVec3;
+use std::{
+    collections::{BTreeMap, VecDeque},
+    ops::Range,
+    sync::Arc,
+};
 
 /// Real ordered enqueue owner. Pending suffixes for an older generation
 /// never target a replacement connection.
@@ -29,7 +36,9 @@ impl PublishSink for ConnectionWrite<'_> {
         frames: &[OutboundFrame],
     ) -> EnqueueProgress {
         let stopped = |reason| EnqueueProgress {
-            consumed: 0, visual_dropped: 0, stop: Some(reason),
+            consumed: 0,
+            visual_dropped: 0,
+            stop: Some(reason),
         };
         let Some(conn) = self.active.get(&player) else {
             return stopped(DeliveryStop::Closed);
@@ -40,12 +49,20 @@ impl PublishSink for ConnectionWrite<'_> {
         let Some(session) = entry.phase.session() else {
             return stopped(DeliveryStop::StaleConnection);
         };
-        if session.player != player || session.generation != conn_gen
-            || !matches!(entry.phase, LifecyclePhase::Ready(_) | LifecyclePhase::ConfigComplete { .. })
+        if session.player != player
+            || session.generation != conn_gen
+            || !matches!(
+                entry.phase,
+                LifecyclePhase::Ready(_) | LifecyclePhase::ConfigComplete { .. }
+            )
         {
             return stopped(DeliveryStop::StaleConnection);
         }
-        if self.pending.get(conn).is_some_and(|pending| !pending.is_empty()) {
+        if self
+            .pending
+            .get(conn)
+            .is_some_and(|pending| !pending.is_empty())
+        {
             // This is an actual retained earlier suffix, not a guessed queue
             // overflow count. Stop before any new frame is accepted.
             return stopped(DeliveryStop::Backpressure);
@@ -71,12 +88,23 @@ pub(in crate::engine) fn enqueue_actual_frames(
 /// A retained suffix already owns the full byte charge; its queue transfer
 /// moves the charge rather than reserving the same encoded bytes again.
 fn enqueue_frames_transferring(
-    io: &mut ConnectionIo, metrics: &mut InboxMetrics, frames: &[OutboundFrame], retained: bool,
+    io: &mut ConnectionIo,
+    metrics: &mut InboxMetrics,
+    frames: &[OutboundFrame],
+    retained: bool,
 ) -> EnqueueProgress {
-    let mut progress = EnqueueProgress { consumed: 0, visual_dropped: 0, stop: None };
+    let mut progress = EnqueueProgress {
+        consumed: 0,
+        visual_dropped: 0,
+        stop: None,
+    };
     for frame in frames {
         let result = if retained {
-            io.try_send_retained(frame.packet().clone(), matches!(frame, OutboundFrame::Visual(_)), metrics)
+            io.try_send_retained(
+                frame.packet().clone(),
+                matches!(frame, OutboundFrame::Visual(_)),
+                metrics,
+            )
         } else {
             match frame {
                 OutboundFrame::Critical(packet) => io.try_send_critical(packet.clone(), metrics),
@@ -108,14 +136,20 @@ fn enqueue_frames_transferring(
 
 impl ConnectionLifecycle {
     pub(in crate::engine) fn read_directory(&self) -> ConnectionRead<'_> {
-        ConnectionRead { entries: &self.entries, active: &self.active_by_player }
+        ConnectionRead {
+            entries: &self.entries,
+            active: &self.active_by_player,
+        }
     }
 
     pub(in crate::engine) fn publish_owners<'a>(
         &'a mut self,
         metrics: &'a mut InboxMetrics,
     ) -> (ConnectionRead<'a>, ConnectionWrite<'a>) {
-        let read = ConnectionRead { entries: &self.entries, active: &self.active_by_player };
+        let read = ConnectionRead {
+            entries: &self.entries,
+            active: &self.active_by_player,
+        };
         let write = ConnectionWrite {
             entries: &self.entries,
             active: &self.active_by_player,
@@ -196,49 +230,90 @@ impl ConnectionLifecycle {
     /// Prove all observer/mover identities and encode before submission.
     /// Pressure is classified per recipient; malformed owner data or mixed
     /// framing profiles still use the exact original publisher.
-    fn prepare_dense_movement(&self, state: &EngineState, positions: &[(PlayerId, Option<ConnGen>)])
-        -> Option<DenseMovementBatch> {
-        if !positions.windows(2).all(|pair| pair[0].0 < pair[1].0) { return None; }
-        let movers: Vec<_> = positions.iter().filter_map(|&(player, generation)| {
-            let record = state.players.get(player)?;
-            (generation == Some(record.conn_gen())).then_some((player, record))
-        }).collect();
-        if movers.len() < 2 { return None; }
+    fn prepare_dense_movement(
+        &self,
+        state: &EngineState,
+        positions: &[(PlayerId, Option<ConnGen>)],
+    ) -> Option<DenseMovementBatch> {
+        if !positions.windows(2).all(|pair| pair[0].0 < pair[1].0) {
+            return None;
+        }
+        let movers: Vec<_> = positions
+            .iter()
+            .filter_map(|&(player, generation)| {
+                let record = state.players.get(player)?;
+                (generation == Some(record.conn_gen())).then_some((player, record))
+            })
+            .collect();
+        if movers.len() < 2 {
+            return None;
+        }
 
         let mut observers = Vec::new();
         for (&player, &conn) in &self.active_by_player {
             let entry = self.entries.get(&conn)?;
-            let LifecyclePhase::Ready(session) = &entry.phase else { continue; };
+            let LifecyclePhase::Ready(session) = &entry.phase else {
+                continue;
+            };
             let record = state.players.get(player)?;
             let io = self.endpoints.get(&conn)?;
-            if session.player != player || session.generation != record.conn_gen()
+            if session.player != player
+                || session.generation != record.conn_gen()
                 || io.compression_threshold() != entry.compression
-            { return None; }
-            observers.push(DenseObserver { conn, recipient: Recipient { player,
-                conn_gen: session.generation, compression_threshold: entry.compression,
-                protocol_state: ProtocolState::Play }, position: record.position(),
-                ranges: MovementRanges::Sparse(Vec::new()), batch_ready: false });
+            {
+                return None;
+            }
+            observers.push(DenseObserver {
+                conn,
+                recipient: Recipient {
+                    player,
+                    conn_gen: session.generation,
+                    compression_threshold: entry.compression,
+                    protocol_state: ProtocolState::Play,
+                },
+                position: record.position(),
+                ranges: MovementRanges::Sparse(Vec::new()),
+                batch_ready: false,
+            });
         }
         let compression = observers.first()?.recipient.compression_threshold;
-        if !observers.iter().all(|observer| observer.recipient.compression_threshold == compression) { return None; }
+        if !observers
+            .iter()
+            .all(|observer| observer.recipient.compression_threshold == compression)
+        {
+            return None;
+        }
 
         // Keep the original O(M+V) proof for a complete cluster, including
         // valid movers which do not themselves have a Ready recipient.
         let center = movers.first()?.1.position();
-        if dense_cluster(center, movers.iter().map(|(_, record)| record.position())
-            .chain(observers.iter().map(|observer| observer.position))) {
-            let query = state.world.spatial().query_radius(center, VISIBILITY_RADIUS).ok()?;
+        if dense_cluster(
+            center,
+            movers
+                .iter()
+                .map(|(_, record)| record.position())
+                .chain(observers.iter().map(|observer| observer.position)),
+        ) {
+            let query = state
+                .world
+                .spatial()
+                .query_radius(center, VISIBILITY_RADIUS)
+                .ok()?;
             let mut remaining = observers.iter();
             let mut next = remaining.next();
             for entry in query.entries {
                 if let SpatialId::Player(id) = entry.id
                     && next.is_some_and(|observer| observer.recipient.player == id)
                 {
-                    if next?.position != entry.position { return None; }
+                    if next?.position != entry.position {
+                        return None;
+                    }
                     next = remaining.next();
                 }
             }
-            if next.is_some() { return None; }
+            if next.is_some() {
+                return None;
+            }
             let count = movers.len();
             let mut next_mover = 0;
             for observer in &mut observers {
@@ -249,27 +324,53 @@ impl ConnectionLifecycle {
                 observer.ranges = MovementRanges::Dense(
                     if movers.get(next_mover).is_some_and(|(id, _)| *id == player) {
                         [0..next_mover, next_mover + 1..count]
-                    } else { [0..count, count..count] });
+                    } else {
+                        [0..count, count..count]
+                    },
+                );
             }
         } else {
             // Non-complete cluster: use the authoritative original forward
             // radius query for each mover. No assumption that querying in
             // reverse across an outlier is equivalent. Accumulate exact
             // contiguous eligible ranges; still encode each mover once.
-            if movers.iter().any(|(_, record)| !valid_radius_position(record.position()))
-                || observers.iter().any(|observer| !valid_radius_position(observer.position))
-            { return None; }
+            if movers
+                .iter()
+                .any(|(_, record)| !valid_radius_position(record.position()))
+                || observers
+                    .iter()
+                    .any(|observer| !valid_radius_position(observer.position))
+            {
+                return None;
+            }
             for (index, &(player, record)) in movers.iter().enumerate() {
-                let query = state.world.spatial().query_radius(record.position(), VISIBILITY_RADIUS).ok()?;
+                let query = state
+                    .world
+                    .spatial()
+                    .query_radius(record.position(), VISIBILITY_RADIUS)
+                    .ok()?;
                 for entry in query.entries {
-                    let SpatialId::Player(id) = entry.id else { continue; };
-                    if id == player { continue; }
-                    let Ok(viewer) = observers.binary_search_by_key(&id, |o| o.recipient.player) else { continue; };
+                    let SpatialId::Player(id) = entry.id else {
+                        continue;
+                    };
+                    if id == player {
+                        continue;
+                    }
+                    let Ok(viewer) = observers.binary_search_by_key(&id, |o| o.recipient.player)
+                    else {
+                        continue;
+                    };
                     let observer = &mut observers[viewer];
-                    if observer.position != entry.position { return None; }
-                    let MovementRanges::Sparse(ranges) = &mut observer.ranges else { return None; };
+                    if observer.position != entry.position {
+                        return None;
+                    }
+                    let MovementRanges::Sparse(ranges) = &mut observer.ranges else {
+                        return None;
+                    };
                     if let Some(last) = ranges.last_mut() {
-                        if last.end > index { return None; }
+                        if last.end > index {
+                            return None;
+                        }
                         if last.end == index {
                             last.end += 1;
                             continue;
@@ -288,13 +389,22 @@ impl ConnectionLifecycle {
             let pos = record.position();
             let rot = record.rotation();
             // Same authoritative absolute pose and velocity-preserving flags.
-            if entity_id < 0 || !pos.is_finite() || !rot.yaw.is_finite() || !rot.pitch.is_finite() { return None; }
-            let frame = framer.encode_tagged(&TeleportEntity {
-                entity_id, position: DVec3::new(pos.x, pos.y, pos.z), delta_movement: DVec3::ZERO,
-                yaw: rot.yaw, pitch: rot.pitch,
-                flags: PlayerPositionFlags::DELTA_X | PlayerPositionFlags::DELTA_Y | PlayerPositionFlags::DELTA_Z,
-                on_ground: record.on_ground(),
-            }).ok()?;
+            if entity_id < 0 || !pos.is_finite() || !rot.yaw.is_finite() || !rot.pitch.is_finite() {
+                return None;
+            }
+            let frame = framer
+                .encode_tagged(&TeleportEntity {
+                    entity_id,
+                    position: DVec3::new(pos.x, pos.y, pos.z),
+                    delta_movement: DVec3::ZERO,
+                    yaw: rot.yaw,
+                    pitch: rot.pitch,
+                    flags: PlayerPositionFlags::DELTA_X
+                        | PlayerPositionFlags::DELTA_Y
+                        | PlayerPositionFlags::DELTA_Z,
+                    on_ground: record.on_ground(),
+                })
+                .ok()?;
             frames.push(frame);
         }
 
@@ -308,54 +418,97 @@ impl ConnectionLifecycle {
             }
             // Credit/byte readiness is only a hint; the socket can release
             // credits, but this sole tick producer owns all new admissions.
-            observer.batch_ready = self.pending_frames.get(&observer.conn).is_none_or(VecDeque::is_empty)
-                && self.endpoints.get(&observer.conn)?.can_send_critical_batch(count, bytes);
+            observer.batch_ready = self
+                .pending_frames
+                .get(&observer.conn)
+                .is_none_or(VecDeque::is_empty)
+                && self
+                    .endpoints
+                    .get(&observer.conn)?
+                    .can_send_critical_batch(count, bytes);
         }
         Some(DenseMovementBatch { observers, frames })
     }
 
     /// None is permitted only before publication. Each fast recipient
     /// receives exact shared ranges; slow peers use cached per-frame sends.
-    pub(in crate::engine) fn try_publish_dense_movement(&mut self, state: &EngineState,
-        positions: &[(PlayerId, Option<ConnGen>)], metrics: &mut InboxMetrics, cap: usize)
-        -> Option<DeliveryObservations> {
+    pub(in crate::engine) fn try_publish_dense_movement(
+        &mut self,
+        state: &EngineState,
+        positions: &[(PlayerId, Option<ConnGen>)],
+        metrics: &mut InboxMetrics,
+        cap: usize,
+    ) -> Option<DeliveryObservations> {
         self.movement_dispatch.attempts += 1;
         self.movement_dispatch.position_hints += positions.len();
         let Some(batch) = self.prepare_dense_movement(state, positions) else {
             self.movement_dispatch.fallback_runs += 1;
             return None;
         };
-        if batch.observers.first().is_some_and(|o| matches!(o.ranges, MovementRanges::Sparse(_))) {
+        if batch
+            .observers
+            .first()
+            .is_some_and(|o| matches!(o.ranges, MovementRanges::Sparse(_)))
+        {
             self.movement_dispatch.sparse_runs += 1;
         }
         let mut observed = DeliveryObservations::default();
         let mut deferred = Vec::new();
         for observer in &batch.observers {
-            let Some(first) = observer.ranges.as_slice().iter().find(|range| !range.is_empty()).map(|range| range.start) else { continue; };
+            let Some(first) = observer
+                .ranges
+                .as_slice()
+                .iter()
+                .find(|range| !range.is_empty())
+                .map(|range| range.start)
+            else {
+                continue;
+            };
             if !observer.batch_ready {
-                if self.pending_frames.get(&observer.conn).is_some_and(|q| !q.is_empty()) {
+                if self
+                    .pending_frames
+                    .get(&observer.conn)
+                    .is_some_and(|q| !q.is_empty())
+                {
                     self.movement_dispatch.pending_viewers += 1;
                 } else {
                     self.movement_dispatch.capacity_limited_viewers += 1;
                 }
-                deferred.push(DeferredMovement { observer, failure: None, next_range: 0 });
+                deferred.push(DeferredMovement {
+                    observer,
+                    failure: None,
+                    next_range: 0,
+                });
                 continue;
             }
             self.movement_dispatch.batch_viewers += 1;
             let Some(io) = self.endpoints.get_mut(&observer.conn) else {
-                deferred.push(DeferredMovement { observer, next_range: 0,
-                    failure: Some(DenseFailure { first, stop: DeliveryStop::Closed, ambiguous_end: None }) });
+                deferred.push(DeferredMovement {
+                    observer,
+                    next_range: 0,
+                    failure: Some(DenseFailure {
+                        first,
+                        stop: DeliveryStop::Closed,
+                        ambiguous_end: None,
+                    }),
+                });
                 continue;
             };
             let mut failure = None;
             for range in observer.ranges.as_slice() {
-                if range.is_empty() { continue; }
+                if range.is_empty() {
+                    continue;
+                }
                 let start = range.start;
                 let count = range.len();
-                let (accepted, error) = io.try_send_critical_shared_batch(&batch.frames, range.clone(), metrics);
+                let (accepted, error) =
+                    io.try_send_critical_shared_batch(&batch.frames, range.clone(), metrics);
                 if accepted > count || error.is_none() != (accepted == count) {
-                    failure = Some(DenseFailure { first: start, stop: DeliveryStop::InvalidProgress,
-                        ambiguous_end: Some(range.end) });
+                    failure = Some(DenseFailure {
+                        first: start,
+                        stop: DeliveryStop::InvalidProgress,
+                        ambiguous_end: Some(range.end),
+                    });
                     break;
                 }
                 observed.queued_frames += accepted;
@@ -365,15 +518,25 @@ impl ConnectionLifecycle {
                         OutboundError::Closed => DeliveryStop::Closed,
                         OutboundError::VisualDropped => DeliveryStop::InvalidProgress,
                     };
-                    failure = Some(DenseFailure { first: start + accepted, stop, ambiguous_end: None });
+                    failure = Some(DenseFailure {
+                        first: start + accepted,
+                        stop,
+                        ambiguous_end: None,
+                    });
                     break;
                 }
             }
             if let Some(failure) = failure {
-                deferred.push(DeferredMovement { observer, failure: Some(failure), next_range: 0 });
+                deferred.push(DeferredMovement {
+                    observer,
+                    failure: Some(failure),
+                    next_range: 0,
+                });
             }
         }
-        if deferred.is_empty() { return Some(observed); }
+        if deferred.is_empty() {
+            return Some(observed);
+        }
 
         // Original mover-major order for slow recipients and fast failures.
         // A slow peer with an earlier pending suffix cannot overtake it:
@@ -384,28 +547,56 @@ impl ConnectionLifecycle {
             for lane in &mut deferred {
                 let recipient = lane.observer.recipient;
                 let ranges = lane.observer.ranges.as_slice();
-                while ranges.get(lane.next_range).is_some_and(|range| range.end <= index) {
+                while ranges
+                    .get(lane.next_range)
+                    .is_some_and(|range| range.end <= index)
+                {
                     lane.next_range += 1;
                 }
-                if !ranges.get(lane.next_range).is_some_and(|range| range.contains(&index))
+                if !ranges
+                    .get(lane.next_range)
+                    .is_some_and(|range| range.contains(&index))
                     || self.read_directory().recipient(recipient.player) != Some(recipient)
-                { continue; }
+                {
+                    continue;
+                }
                 if let Some(failure) = &lane.failure {
                     if index < failure.first
                         || (index > failure.first && failure.stop != DeliveryStop::Backpressure)
-                    { continue; }
-                    let reason = if index == failure.first { failure.stop } else { DeliveryStop::Backpressure };
+                    {
+                        continue;
+                    }
+                    let reason = if index == failure.first {
+                        failure.stop
+                    } else {
+                        DeliveryStop::Backpressure
+                    };
                     let unaccepted = if let Some(end) = failure.ambiguous_end {
                         // Only the attempted contiguous slice is uncertain;
                         // never replay it or a previously accepted range.
-                        batch.frames.frames()[index..end].iter().map(|frame| OutboundFrame::Critical(frame.packet().clone())).collect()
-                    } else { vec![OutboundFrame::Critical(frame.packet().clone())] };
-                    let report = PublishReport { pending: vec![PendingDelivery { recipient,
-                        frames: unaccepted, reason }], ..PublishReport::default() };
+                        batch.frames.frames()[index..end]
+                            .iter()
+                            .map(|frame| OutboundFrame::Critical(frame.packet().clone()))
+                            .collect()
+                    } else {
+                        vec![OutboundFrame::Critical(frame.packet().clone())]
+                    };
+                    let report = PublishReport {
+                        pending: vec![PendingDelivery {
+                            recipient,
+                            frames: unaccepted,
+                            reason,
+                        }],
+                        ..PublishReport::default()
+                    };
                     observed.merge(self.retain_publication(report, cap));
                 } else {
-                    observed.merge(self.publish_critical_frames(recipient,
-                        vec![OutboundFrame::Critical(frame.packet().clone())], metrics, cap));
+                    observed.merge(self.publish_critical_frames(
+                        recipient,
+                        vec![OutboundFrame::Critical(frame.packet().clone())],
+                        metrics,
+                        cap,
+                    ));
                 }
             }
         }
@@ -446,7 +637,9 @@ impl ConnectionLifecycle {
             match delivery.reason {
                 DeliveryStop::Backpressure => {
                     let existing = self.pending_frames.get(&conn).map_or(0, VecDeque::len);
-                    if existing.checked_add(count).is_none_or(|total| total > capacity)
+                    if existing
+                        .checked_add(count)
+                        .is_none_or(|total| total > capacity)
                         || !self.endpoints.contains_key(&conn)
                     {
                         self.closed_unsent_frames = self.closed_unsent_frames.saturating_add(count);
@@ -458,7 +651,10 @@ impl ConnectionLifecycle {
                     let mut dropped = 0;
                     let mut overflow = false;
                     {
-                        let io = self.endpoints.get_mut(&conn).expect("actual checked endpoint");
+                        let io = self
+                            .endpoints
+                            .get_mut(&conn)
+                            .expect("actual checked endpoint");
                         let pending = self.pending_frames.entry(conn).or_default();
                         for frame in delivery.frames {
                             let visual = matches!(&frame, OutboundFrame::Visual(_));
@@ -481,12 +677,17 @@ impl ConnectionLifecycle {
                         // endpoint owns the charge for prior retained entries;
                         // disconnect drops the queue and releases that charge.
                         let unretained = count - retained - dropped;
-                        self.closed_unsent_frames = self.closed_unsent_frames.saturating_add(unretained);
+                        self.closed_unsent_frames =
+                            self.closed_unsent_frames.saturating_add(unretained);
                         observed.closed_frames += unretained + self.disconnected(conn);
                         observed.closed_connections += 1;
                     } else {
                         observed.retained_frames += retained;
-                        if self.pending_frames.get(&conn).is_some_and(VecDeque::is_empty) {
+                        if self
+                            .pending_frames
+                            .get(&conn)
+                            .is_some_and(VecDeque::is_empty)
+                        {
                             self.pending_frames.remove(&conn);
                         }
                     }
@@ -508,18 +709,24 @@ impl ConnectionLifecycle {
     /// Retry the exact previous suffix before any later publication. Actual
     /// queue results preserve critical order; only explicitly dropped visual
     /// frames are counted as visual losses.
-    pub(in crate::engine) fn flush_publication(&mut self, metrics: &mut InboxMetrics) -> DeliveryObservations {
+    pub(in crate::engine) fn flush_publication(
+        &mut self,
+        metrics: &mut InboxMetrics,
+    ) -> DeliveryObservations {
         let mut observed = DeliveryObservations::default();
         let connections = self.pending_frames.keys().copied().collect::<Vec<_>>();
         for conn in connections {
-            let Some(mut pending) = self.pending_frames.remove(&conn) else { continue };
+            let Some(mut pending) = self.pending_frames.remove(&conn) else {
+                continue;
+            };
             let Some(io) = self.endpoints.get_mut(&conn) else {
                 self.closed_unsent_frames = self.closed_unsent_frames.saturating_add(pending.len());
                 observed.closed_frames += pending.len() + self.disconnected(conn);
                 observed.closed_connections += 1;
                 continue;
             };
-            let progress = enqueue_frames_transferring(io, metrics, pending.make_contiguous(), true);
+            let progress =
+                enqueue_frames_transferring(io, metrics, pending.make_contiguous(), true);
             observed.queued_frames += progress.consumed - progress.visual_dropped;
             observed.visual_drops += progress.visual_dropped;
             pending.drain(..progress.consumed);
@@ -530,7 +737,8 @@ impl ConnectionLifecycle {
                     self.pending_frames.insert(conn, pending);
                 }
                 Some(DeliveryStop::Closed | DeliveryStop::StaleConnection) => {
-                    self.closed_unsent_frames = self.closed_unsent_frames.saturating_add(pending.len());
+                    self.closed_unsent_frames =
+                        self.closed_unsent_frames.saturating_add(pending.len());
                     observed.closed_frames += pending.len() + self.disconnected(conn);
                     observed.closed_connections += 1;
                 }
@@ -544,15 +752,20 @@ impl ConnectionLifecycle {
     }
 }
 pub(in crate::engine) fn critical<P: ClientboundPacket>(
-    framer: &PacketFramer, frames: &mut Vec<OutboundFrame>, packet: &P,
+    framer: &PacketFramer,
+    frames: &mut Vec<OutboundFrame>,
+    packet: &P,
 ) -> Result<(), ProtocolError> {
     frames.push(OutboundFrame::Critical(framer.encode_to_encoded(packet)?));
     Ok(())
 }
 impl ConnectionLifecycle {
     pub(in crate::engine) fn publish_critical_frames(
-        &mut self, recipient: Recipient, frames: Vec<OutboundFrame>,
-        metrics: &mut InboxMetrics, cap: usize,
+        &mut self,
+        recipient: Recipient,
+        frames: Vec<OutboundFrame>,
+        metrics: &mut InboxMetrics,
+        cap: usize,
     ) -> DeliveryObservations {
         let progress = {
             let (_, mut sink) = self.publish_owners(metrics);
@@ -564,7 +777,11 @@ impl ConnectionLifecycle {
             ..PublishReport::default()
         };
         if let Some(reason) = progress.stop {
-            report.pending.push(PendingDelivery { recipient, frames: frames[progress.consumed..].to_vec(), reason });
+            report.pending.push(PendingDelivery {
+                recipient,
+                frames: frames[progress.consumed..].to_vec(),
+                reason,
+            });
         }
         self.retain_publication(report, cap)
     }

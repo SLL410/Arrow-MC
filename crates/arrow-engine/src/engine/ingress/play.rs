@@ -3,8 +3,8 @@
 use std::collections::BTreeMap;
 
 use arrow_game::change::{
-    IndeterminateTicket, MutationCause, PlannedTx, PlannedTxBuilder,
-    Precondition, Reject, ResyncHint, ScheduleTicket, StateOp, UnchangedEvidence,
+    IndeterminateTicket, MutationCause, PlannedTx, PlannedTxBuilder, Precondition, Reject,
+    ResyncHint, ScheduleTicket, StateOp, UnchangedEvidence,
 };
 use arrow_game::drops::player_toss_velocity;
 use arrow_game::item::{InventoryError, InventoryRead};
@@ -12,16 +12,16 @@ use arrow_game::types::{ConnGen, DeterministicRng, PlayerId, Vec3d};
 use arrow_protocol::ProtocolState;
 use thiserror::Error;
 
-use crate::features::inventory::{effective_max_stack, ItemWireError};
+use crate::features::inventory::{ItemWireError, effective_max_stack};
 use crate::flow::{CommitExecutor, FlowOutcome, FlowRunner, PostEventHook, PreEventHook};
 use crate::net::{ConnId, DisconnectReason};
 use crate::official::OfficialData;
 use crate::publish::{Recipient, RecipientRead};
 use crate::state::player::PlayerRecord;
 
-use super::{ConnectionLifecycle, LifecyclePhase};
 use super::super::ArrowEngine;
 use super::super::fault::{ActionFault, EngineFault};
+use super::{ConnectionLifecycle, LifecyclePhase};
 
 #[derive(Debug, Error)]
 pub(in crate::engine) enum CursorReturnError {
@@ -57,7 +57,10 @@ pub(in crate::engine) enum CursorReturn {
 }
 
 #[derive(Clone, Copy)]
-enum CursorReturnMode { FinalSave, LiveClose }
+enum CursorReturnMode {
+    FinalSave,
+    LiveClose,
+}
 
 struct ReturnPlan {
     plan: PlannedTx,
@@ -112,9 +115,18 @@ fn plan_cursor_return(
         CursorReturnMode::LiveClose => MutationCause::PlayerAction,
     };
     let mut builder = PlannedTxBuilder::new(cause);
-    builder.require(Precondition::ConnGenIs { player, expected: generation });
-    builder.require(Precondition::InventoryRevIs { player, expected: inventory.revision() });
-    builder.require(Precondition::PlayerCursorIs { player, expected: Some(cursor.clone()) });
+    builder.require(Precondition::ConnGenIs {
+        player,
+        expected: generation,
+    });
+    builder.require(Precondition::InventoryRevIs {
+        player,
+        expected: inventory.revision(),
+    });
+    builder.require(Precondition::PlayerCursorIs {
+        player,
+        expected: Some(cursor.clone()),
+    });
     builder.resync(ResyncHint::PlayerInventory(player));
     builder
         .push(StateOp::SetPlayerCursor { player, item: None })
@@ -125,21 +137,31 @@ fn plan_cursor_return(
         // The actual W1 GivePlayerItem stage rejects any remainder. Supply
         // only the portion the shared pure inventory planner proved fits.
         builder
-            .push(StateOp::GivePlayerItem { player, item: to_inventory, max_stack })
+            .push(StateOp::GivePlayerItem {
+                player,
+                item: to_inventory,
+                max_stack,
+            })
             .map_err(CursorReturnError::Plan)?;
     }
 
     let mut trial_rng = rng.clone();
     if let Some(mut remainder) = remainder {
         let mut position = current.position();
-        let chunk = super::super::delivery::chunk_of(position).map_err(|_| CursorReturnError::InvalidDropPose)?;
+        let chunk = super::super::delivery::chunk_of(position)
+            .map_err(|_| CursorReturnError::InvalidDropPose)?;
         if world.chunk(chunk).is_none() {
-            if matches!(mode, CursorReturnMode::LiveClose) { return Err(CursorReturnError::InvalidDropPose); }
+            if matches!(mode, CursorReturnMode::LiveClose) {
+                return Err(CursorReturnError::InvalidDropPose);
+            }
             // The cursor must not disappear when a player disconnects after
             // walking beyond the loaded world. Keep the whole atomic return.
             position = Vec3d::new(0.5, 65.0, 0.5);
-            let fallback = super::super::delivery::chunk_of(position).map_err(|_| CursorReturnError::InvalidDropPose)?;
-            if world.chunk(fallback).is_none() { return Err(CursorReturnError::InvalidDropPose); }
+            let fallback = super::super::delivery::chunk_of(position)
+                .map_err(|_| CursorReturnError::InvalidDropPose)?;
+            if world.chunk(fallback).is_none() {
+                return Err(CursorReturnError::InvalidDropPose);
+            }
         }
         while remainder.count > 0 {
             let count = remainder.count.min(max_stack);
@@ -180,7 +202,15 @@ pub(in crate::engine) fn return_cursor_before_final_save<H: PreEventHook + PostE
     rng: &mut DeterministicRng,
     hooks: &mut H,
 ) -> Result<CursorReturn, CursorReturnError> {
-    return_cursor(executor, official, player, generation, rng, hooks, CursorReturnMode::FinalSave)
+    return_cursor(
+        executor,
+        official,
+        player,
+        generation,
+        rng,
+        hooks,
+        CursorReturnMode::FinalSave,
+    )
 }
 
 fn return_cursor<H: PreEventHook + PostEventHook>(
@@ -194,13 +224,20 @@ fn return_cursor<H: PreEventHook + PostEventHook>(
 ) -> Result<CursorReturn, CursorReturnError> {
     let planned = {
         let view = executor.read();
-        let current = view.players.get(player).ok_or(CursorReturnError::StaleGeneration)?;
+        let current = view
+            .players
+            .get(player)
+            .ok_or(CursorReturnError::StaleGeneration)?;
         plan_cursor_return(official, player, generation, current, view.world, rng, mode)?
     };
     let Some(planned) = planned else {
         return Ok(CursorReturn::AlreadyEmpty);
     };
-    let ReturnPlan { plan, spawned_drops, rng: trial_rng } = planned;
+    let ReturnPlan {
+        plan,
+        spawned_drops,
+        rng: trial_rng,
+    } = planned;
     match FlowRunner::run(executor, Ok(plan), hooks) {
         FlowOutcome::Applied(_) => {
             *rng = trial_rng;
@@ -235,22 +272,36 @@ impl ArrowEngine {
                 continue;
             }
             if self.inbox.remaining_capacity(conn).is_none() && !self.inbox.register(conn) {
-                faults.push(ActionFault::protocol(conn, "inbox registration inconsistent"));
+                faults.push(ActionFault::protocol(
+                    conn,
+                    "inbox registration inconsistent",
+                ));
                 continue;
             }
             // Only this owner can enqueue into the scheduler, and no drain
             // happens until this collection pass finishes.
-            if self.inbox.enqueue_available(conn, || io.try_recv_packet().ok()).is_none() {
-                faults.push(ActionFault::protocol(conn, "inbox registration inconsistent"));
+            if self
+                .inbox
+                .enqueue_available(conn, || io.try_recv_packet().ok())
+                .is_none()
+            {
+                faults.push(ActionFault::protocol(
+                    conn,
+                    "inbox registration inconsistent",
+                ));
             }
         }
-        for fault in faults { self.dispose_action_fault(fault)?; }
+        for fault in faults {
+            self.dispose_action_fault(fault)?;
+        }
         // Always drain: queued packets may remain even with empty socket
         // queues. The scheduler's empty path advances its fair cursor and
         // resets wait telemetry without allocating a packet buffer.
         let was_empty = self.inputs.is_empty();
         let drained = self.inbox.drain_tick(tick);
-        if drained.is_empty() && self.inputs.is_empty() { return Ok(dropped); }
+        if drained.is_empty() && self.inputs.is_empty() {
+            return Ok(dropped);
+        }
         // Still account for any staged FIFO from a previous tick even when
         // the scheduler delivered nothing new.
         self.inputs.extend(drained);
@@ -268,8 +319,11 @@ impl ArrowEngine {
         // FIFO in the bounded staging queue; one stalled socket cannot grow
         // without limit or block unrelated connections.
         let mut counts = BTreeMap::<ConnId, usize>::new();
-        for (conn, _) in &self.inputs { *counts.entry(*conn).or_default() += 1; }
-        let overflowed = counts.into_iter()
+        for (conn, _) in &self.inputs {
+            *counts.entry(*conn).or_default() += 1;
+        }
+        let overflowed = counts
+            .into_iter()
             .filter(|&(_, count)| count > self.config.network.per_conn_inbox)
             .collect::<BTreeMap<_, _>>();
         if !overflowed.is_empty() {
@@ -277,8 +331,14 @@ impl ArrowEngine {
             self.inputs.retain(|(id, _)| !overflowed.contains_key(id));
             dropped += before - self.inputs.len();
             for (conn, count) in overflowed {
-                tracing::warn!(?conn, count, "disconnecting bounded deferred input overflow");
-                if let Some(inbox) = self.inbox.remove(conn) { dropped += inbox.len(); }
+                tracing::warn!(
+                    ?conn,
+                    count,
+                    "disconnecting bounded deferred input overflow"
+                );
+                if let Some(inbox) = self.inbox.remove(conn) {
+                    dropped += inbox.len();
+                }
                 let unsent = self.connections.disconnected(conn);
                 tracing::debug!(?conn, unsent, "discarded exact closed connection suffix");
                 self.inbox.metrics_mut().kicked_flood_count += 1;
@@ -286,11 +346,14 @@ impl ArrowEngine {
         }
         Ok(dropped)
     }
-
 }
 
 impl ConnectionLifecycle {
-    pub(in crate::engine) fn fault_disconnect(&mut self, conn: ConnId, reason: DisconnectReason) -> usize {
+    pub(in crate::engine) fn fault_disconnect(
+        &mut self,
+        conn: ConnId,
+        reason: DisconnectReason,
+    ) -> usize {
         let unsent = self.disconnected(conn);
         tracing::warn!(?conn, ?reason, unsent, "connection-only fault disposed");
         unsent
@@ -302,25 +365,48 @@ impl ConnectionLifecycle {
     pub(in crate::engine) fn play_recipient(&self, conn: ConnId) -> Option<Recipient> {
         let entry = self.entries.get(&conn)?;
         let session = match &entry.phase {
-            LifecyclePhase::ConfigComplete { session, initial_teleport: Some(_), .. } | LifecyclePhase::Ready(session) => session,
+            LifecyclePhase::ConfigComplete {
+                session,
+                initial_teleport: Some(_),
+                ..
+            }
+            | LifecyclePhase::Ready(session) => session,
             _ => return None,
         };
-        if self.active_by_player.get(&session.player) != Some(&conn) || !self.endpoints.contains_key(&conn) { return None; }
-        Some(Recipient { player: session.player, conn_gen: session.generation,
-            compression_threshold: entry.compression, protocol_state: ProtocolState::Play })
+        if self.active_by_player.get(&session.player) != Some(&conn)
+            || !self.endpoints.contains_key(&conn)
+        {
+            return None;
+        }
+        Some(Recipient {
+            player: session.player,
+            conn_gen: session.generation,
+            compression_threshold: entry.compression,
+            protocol_state: ProtocolState::Play,
+        })
     }
 }
 
 impl ConnectionLifecycle {
     pub(in crate::engine) fn ready_recipient(&self, conn: ConnId) -> Option<Recipient> {
         let entry = self.entries.get(&conn)?;
-        let LifecyclePhase::Ready(session) = &entry.phase else { return None; };
+        let LifecyclePhase::Ready(session) = &entry.phase else {
+            return None;
+        };
         let recipient = self.read_directory().recipient(session.player)?;
         (recipient.conn_gen == session.generation).then_some(recipient)
     }
 
     pub(in crate::engine) fn awaiting_initial_play(&self, conn: ConnId) -> bool {
-        self.entries.get(&conn).is_some_and(|entry| matches!(entry.phase, LifecyclePhase::ConfigComplete { initial_teleport: None, .. }))
+        self.entries.get(&conn).is_some_and(|entry| {
+            matches!(
+                entry.phase,
+                LifecyclePhase::ConfigComplete {
+                    initial_teleport: None,
+                    ..
+                }
+            )
+        })
     }
 
     pub(in crate::engine) fn has_pending_action_correction(&self, conn: ConnId) -> bool {
@@ -332,44 +418,94 @@ impl ArrowEngine {
     /// Return the actual cursor before closing a live nonzero window. The
     /// final-save owner retains unresolved scheduled/indeterminate work.
     pub(in crate::engine) fn close_active_menu(
-        &mut self, conn: ConnId, recipient: Recipient, tick: u64,
+        &mut self,
+        conn: ConnId,
+        recipient: Recipient,
+        tick: u64,
     ) -> Result<(), ActionFault> {
-        let Some(menu) = self.connections.menus().active(recipient.player, recipient.conn_gen).copied() else {
+        let Some(menu) = self
+            .connections
+            .menus()
+            .active(recipient.player, recipient.conn_gen)
+            .copied()
+        else {
             return Ok(());
         };
         if self.connections.play_recipient(conn) != Some(recipient) {
             return Err(ActionFault::protocol(conn, "menu close recipient stale"));
         }
-        let seed = self.action_sequences.next_seed(self.config.world_seed, tick, recipient.player)
+        let seed = self
+            .action_sequences
+            .next_seed(self.config.world_seed, tick, recipient.player)
             .map_err(ActionFault::from)?;
         let mut rng = DeterministicRng::from_seed(seed);
         let mut hooks = super::super::packets::EventFreeHooks::default();
         let result = {
-            let mut executor = CommitExecutor::new_with_official(&mut self.state.world, &mut self.state.players,
-                &mut self.state.entities, &mut self.state.shared, &mut self.post_commit, &self.official);
-            return_cursor(&mut executor, &self.official, recipient.player, recipient.conn_gen, &mut rng,
-                &mut hooks, CursorReturnMode::LiveClose)
+            let mut executor = CommitExecutor::new_with_official(
+                &mut self.state.world,
+                &mut self.state.players,
+                &mut self.state.entities,
+                &mut self.state.shared,
+                &mut self.post_commit,
+                &self.official,
+            );
+            return_cursor(
+                &mut executor,
+                &self.official,
+                recipient.player,
+                recipient.conn_gen,
+                &mut rng,
+                &mut hooks,
+                CursorReturnMode::LiveClose,
+            )
         };
         if let Some(reason) = hooks.into_fault() {
-            self.connections.fault_disconnect(conn, DisconnectReason::Protocol(reason.clone()));
+            self.connections
+                .fault_disconnect(conn, DisconnectReason::Protocol(reason.clone()));
             return Err(ActionFault::plugin("live cursor-return hook", reason));
         }
         match result {
             Ok(CursorReturn::AlreadyEmpty | CursorReturn::Returned { .. }) => {}
             Err(CursorReturnError::Scheduled(ticket)) => {
-                self.connections.fence_scheduled_final_save(recipient.player, recipient.conn_gen, ticket.id());
-                return Err(ActionFault::transport(conn, "cursor return scheduled; final-save owner must not replay"));
+                self.connections.fence_scheduled_final_save(
+                    recipient.player,
+                    recipient.conn_gen,
+                    ticket.id(),
+                );
+                return Err(ActionFault::transport(
+                    conn,
+                    "cursor return scheduled; final-save owner must not replay",
+                ));
             }
             Err(CursorReturnError::Indeterminate(ticket)) => {
-                self.connections.fault_disconnect(conn, DisconnectReason::Transport("indeterminate cursor return".into()));
+                self.connections.fault_disconnect(
+                    conn,
+                    DisconnectReason::Transport("indeterminate cursor return".into()),
+                );
                 return Err(ActionFault::indeterminate(ticket.id(), &self.post_commit));
             }
-            Err(CursorReturnError::Postcondition) =>
-                return Err(ActionFault::InvariantFault("committed live cursor return postcondition failed; no replay".into())),
+            Err(CursorReturnError::Postcondition) => {
+                return Err(ActionFault::InvariantFault(
+                    "committed live cursor return postcondition failed; no replay".into(),
+                ));
+            }
             Err(error) => return Err(ActionFault::input(error.to_string())),
         }
-        self.connections.menus_mut().close(&self.state.players, recipient.player, recipient.conn_gen, menu.window_id)
-            .map_err(|error| ActionFault::InvariantFault(format!("live close preimage lost after cursor disposition: {error}")))?;
-        self.menu_delivery().close(recipient, menu).map_err(|error| ActionFault::transport(conn, error))
+        self.connections
+            .menus_mut()
+            .close(
+                &self.state.players,
+                recipient.player,
+                recipient.conn_gen,
+                menu.window_id,
+            )
+            .map_err(|error| {
+                ActionFault::InvariantFault(format!(
+                    "live close preimage lost after cursor disposition: {error}"
+                ))
+            })?;
+        self.menu_delivery()
+            .close(recipient, menu)
+            .map_err(|error| ActionFault::transport(conn, error))
     }
 }

@@ -11,7 +11,10 @@ use crate::{
     state::player::PlayerRecord,
 };
 use arrow_game::types::ConnGen;
-use arrow_protocol::{NbtTag, packets::{chat_commands::ChatMessage, play::SystemChat}};
+use arrow_protocol::{
+    NbtTag,
+    packets::{chat_commands::ChatMessage, play::SystemChat},
+};
 use arrow_sdk::{ChatText, EventAction, PlayerChat, PlayerName, PlayerRef};
 
 #[derive(Debug)]
@@ -55,7 +58,12 @@ pub fn handle_chat(
     recipients: &[Recipient],
     sink: &mut impl PublishSink,
 ) -> ChatOutcome {
-    let ChatInput { sender, conn_gen, offline_login, message } = input;
+    let ChatInput {
+        sender,
+        conn_gen,
+        offline_login,
+        message,
+    } = input;
     if sender.conn_gen() != conn_gen {
         return ChatOutcome::Rejected(ChatReject::StaleConnection);
     }
@@ -70,8 +78,13 @@ pub fn handle_chat(
     // Matches the checked wire decoder's length and fixed-bitset bounds, also
     // when called with a typed packet directly by another engine feature.
     if message.message.encode_utf16().count() > 256
-        || message.message_count < 0 || message.acknowledged[2] & 0xf0 != 0
-        || message.message.chars().any(|c| c == '\u{a7}' || c < '\u{20}' || c == '\u{7f}') {
+        || message.message_count < 0
+        || message.acknowledged[2] & 0xf0 != 0
+        || message
+            .message
+            .chars()
+            .any(|c| c == '\u{a7}' || c < '\u{20}' || c == '\u{7f}')
+    {
         return ChatOutcome::Rejected(ChatReject::InvalidInput);
     }
     if let Some(command) = message.message.strip_prefix('/') {
@@ -89,7 +102,8 @@ pub fn handle_chat(
     };
     let event = PlayerChat {
         player: PlayerRef::from_host(*sender.uuid().as_bytes(), conn_gen.0),
-        name, message: text,
+        name,
+        message: text,
     };
     let dispatch = match sdk.dispatch_player_chat(event, snapshot) {
         Ok(dispatch) => dispatch,
@@ -99,5 +113,8 @@ pub fn handle_chat(
         return ChatOutcome::Cancelled(dispatch);
     }
     let publication = publish_system_chat(sink, recipients, &packet);
-    ChatOutcome::Broadcast { sdk: dispatch, publication }
+    ChatOutcome::Broadcast {
+        sdk: dispatch,
+        publication,
+    }
 }

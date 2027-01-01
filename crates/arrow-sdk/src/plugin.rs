@@ -6,7 +6,10 @@ use std::cell::Cell;
 use std::fmt;
 
 use crate::abi::codec::EncodeError;
-use crate::abi::{GetPlayer, GetPlayerReply, HostCommand, HostCommandBatch, HostEvent, HostQuery, HostReply, SendMessage, Teleport};
+use crate::abi::{
+    GetPlayer, GetPlayerReply, HostCommand, HostCommandBatch, HostEvent, HostQuery, HostReply,
+    SendMessage, Teleport,
+};
 use crate::types::{ChatText, EventContextState, EventDispatchPolicy, Location, PlayerRef};
 
 /// What the host should do with an event after the plugin has seen it.
@@ -69,7 +72,11 @@ pub trait PluginEntry: Send {
         if bytes.is_empty() {
             return Ok(());
         }
-        Err(format!("`{}` does not import state, but {} bytes were saved", self.id(), bytes.len()))
+        Err(format!(
+            "`{}` does not import state, but {} bytes were saved",
+            self.id(),
+            bytes.len()
+        ))
     }
 }
 
@@ -112,7 +119,12 @@ impl<'a> PluginContext<'a> {
     /// For the host side of a callback; a plugin receives its context.
     #[must_use]
     pub fn new(host: &'a dyn HostQueryPort) -> Self {
-        Self { host, batch: HostCommandBatch::default(), fault: Cell::new(None), observation_only: false }
+        Self {
+            host,
+            batch: HostCommandBatch::default(),
+            fault: Cell::new(None),
+            observation_only: false,
+        }
     }
 
     /// Host-only construction for Monitor observation. The query view never overlays attempted
@@ -120,7 +132,10 @@ impl<'a> PluginContext<'a> {
     #[cfg(feature = "host")]
     #[must_use]
     pub fn new_observer(host: &'a dyn HostQueryPort) -> Self {
-        Self { observation_only: true, ..Self::new(host) }
+        Self {
+            observation_only: true,
+            ..Self::new(host)
+        }
     }
 
     /// The online player with this account UUID, or `None`.
@@ -138,7 +153,8 @@ impl<'a> PluginContext<'a> {
                 player
             }),
             Ok(_) => {
-                self.fault.set(Some(ContextFault::Query(crate::c_abi::ARROW_ERR_CODEC)));
+                self.fault
+                    .set(Some(ContextFault::Query(crate::c_abi::ARROW_ERR_CODEC)));
                 None
             }
             Err(fault) => {
@@ -150,7 +166,10 @@ impl<'a> PluginContext<'a> {
 
     /// Queues a system chat message. Monitor observations cannot apply queued mutations.
     pub fn send_message(&mut self, player: PlayerRef, text: ChatText) {
-        if let Err(e) = self.batch.push(HostCommand::SendMessage(SendMessage { player, text })) {
+        if let Err(e) = self
+            .batch
+            .push(HostCommand::SendMessage(SendMessage { player, text }))
+        {
             self.fault.set(Some(ContextFault::Encode(e)));
         }
     }
@@ -185,7 +204,8 @@ impl<'a> PluginContext<'a> {
     /// # Errors
     /// [`EncodeError::NotFinite`] for a NaN or infinite target; nothing is queued then.
     pub fn teleport(&mut self, player: PlayerRef, to: Location) -> Result<(), EncodeError> {
-        self.batch.push(HostCommand::Teleport(Teleport { player, to }))
+        self.batch
+            .push(HostCommand::Teleport(Teleport { player, to }))
     }
 
     /// Commands queued so far.

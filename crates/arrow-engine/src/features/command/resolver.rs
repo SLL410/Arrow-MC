@@ -43,12 +43,18 @@ impl CommandMetadata {
     }
 
     pub fn effect_is_instant(&self, official: &OfficialData, effect: MobEffectId) -> Option<bool> {
-        official.effect_name(effect).map(|_| self.instantaneous.contains(&effect))
+        official
+            .effect_name(effect)
+            .map(|_| self.instantaneous.contains(&effect))
     }
 }
 
 use crate::features::mining::MiningTables;
-use crate::state::{player::PlayerStore, shared::{GameRuleValue, SharedStore}, world::WorldState};
+use crate::state::{
+    player::PlayerStore,
+    shared::{GameRuleValue, SharedStore},
+    world::WorldState,
+};
 use arrow_game::types::{
     BlockPos, BlockRead, BlockStateId, ConnGen, GameMode, PlayerId, PlayerRead, Rotation, Vec3d,
 };
@@ -75,7 +81,15 @@ impl<'a> EngineCommandResolver<'a> {
         loot: &'a MiningTables,
         command_seed: u64,
     ) -> Self {
-        Self { official, world, players, shared, metadata, loot, command_seed }
+        Self {
+            official,
+            world,
+            players,
+            shared,
+            metadata,
+            loot,
+            command_seed,
+        }
     }
 
     /// Resolve the actual destruction loot before constructing a world change.
@@ -89,7 +103,11 @@ impl<'a> EngineCommandResolver<'a> {
         rng: &mut DeterministicRng,
     ) -> Result<Vec<ItemStack>, Reject> {
         let reject = |message: &str| {
-            Reject::new(RejectCode::RuleViolation, message, Some(ResyncHint::Block(pos)))
+            Reject::new(
+                RejectCode::RuleViolation,
+                message,
+                Some(ResyncHint::Block(pos)),
+            )
         };
         if self.world.block_state(pos) != Some(state) {
             return Err(Reject::new(
@@ -98,19 +116,29 @@ impl<'a> EngineCommandResolver<'a> {
                 Some(ResyncHint::Block(pos)),
             ));
         }
-        let block = self.official.block_id(state)
+        let block = self
+            .official
+            .block_id(state)
             .ok_or_else(|| reject("Destroy target has unknown official block classification"))?;
         if self.official.block_name(block).is_none() {
-            return Err(reject("Destroy target has unknown official block classification"));
+            return Err(reject(
+                "Destroy target has unknown official block classification",
+            ));
         }
         if self.official.block_drops_experience(block) {
             return Err(reject("Destroy target requires an XP-orb owner"));
         }
-        let local = pos.local_pos().ok_or_else(|| reject("Destroy target position unavailable"))?;
-        let chunk = self.world.chunk(pos.chunk_pos())
+        let local = pos
+            .local_pos()
+            .ok_or_else(|| reject("Destroy target position unavailable"))?;
+        let chunk = self
+            .world
+            .chunk(pos.chunk_pos())
             .ok_or_else(|| reject("Destroy target chunk unavailable"))?;
         if chunk.block_entities().contains_key(&local) {
-            return Err(reject("Destroy target requires block-entity loot authority"));
+            return Err(reject(
+                "Destroy target requires block-entity loot authority",
+            ));
         }
         match self.shared.game_rule("minecraft:block_drops") {
             Some(GameRuleValue::Bool(false)) => return Ok(Vec::new()),
@@ -122,13 +150,20 @@ impl<'a> EngineCommandResolver<'a> {
         evaluate_mining_loot(
             &self.loot.read(self.official),
             state,
-            MiningEnchantments { silk_touch: false, fortune: 0, unbreaking: 0 },
+            MiningEnchantments {
+                silk_touch: false,
+                fortune: 0,
+                unbreaking: 0,
+            },
             rng,
-        ).map_err(|error| Reject::new(
-            RejectCode::RuleViolation,
-            format!("Official destroy loot unavailable: {error:?}"),
-            Some(ResyncHint::Block(pos)),
-        ))
+        )
+        .map_err(|error| {
+            Reject::new(
+                RejectCode::RuleViolation,
+                format!("Official destroy loot unavailable: {error:?}"),
+                Some(ResyncHint::Block(pos)),
+            )
+        })
     }
 }
 
@@ -198,15 +233,22 @@ impl CommandResolver for EngineCommandResolver<'_> {
         Some(self.official.tag_contains("minecraft:air", block))
     }
 
-    fn destroyed_block_drops(&self, pos: BlockPos, state: BlockStateId) -> Result<Vec<CommandDrop>, Reject> {
+    fn destroyed_block_drops(
+        &self,
+        pos: BlockPos,
+        state: BlockStateId,
+    ) -> Result<Vec<CommandDrop>, Reject> {
         let mut rng = DeterministicRng::from_seed(self.command_seed);
         let items = self.destroyed_block_items(pos, state, &mut rng)?;
-        Ok(items.into_iter().map(|item| CommandDrop {
-            item,
-            position: block_drop_position(pos, &mut rng),
-            velocity: block_drop_velocity(&mut rng),
-            pickup_delay_ticks: 10,
-        }).collect())
+        Ok(items
+            .into_iter()
+            .map(|item| CommandDrop {
+                item,
+                position: block_drop_position(pos, &mut rng),
+                velocity: block_drop_velocity(&mut rng),
+                pickup_delay_ticks: 10,
+            })
+            .collect())
     }
 
     fn resolve_item(&self, name: &str) -> Option<(ItemId, u16)> {
@@ -226,27 +268,60 @@ impl CommandResolver for EngineCommandResolver<'_> {
         self.players.get(player).map(|record| record.inventory())
     }
 
-    fn give_overflow_drop(&self, player: PlayerId, item: &ItemStack) -> Result<CommandDrop, Reject> {
+    fn give_overflow_drop(
+        &self,
+        player: PlayerId,
+        item: &ItemStack,
+    ) -> Result<CommandDrop, Reject> {
         let record = self.players.get(player).ok_or_else(|| {
-            Reject::new(RejectCode::StalePrecondition, "Give target no longer connected", Some(ResyncHint::PlayerInventory(player)))
+            Reject::new(
+                RejectCode::StalePrecondition,
+                "Give target no longer connected",
+                Some(ResyncHint::PlayerInventory(player)),
+            )
         })?;
         let max = self.official.max_stack_size(item.item).ok_or_else(|| {
-            Reject::new(RejectCode::RuleViolation, "Give drop item data unavailable", None)
+            Reject::new(
+                RejectCode::RuleViolation,
+                "Give drop item data unavailable",
+                None,
+            )
         })?;
         if item.count == 0 || item.count > max {
-            return Err(Reject::new(RejectCode::InvalidInput, "Invalid give overflow stack", None));
+            return Err(Reject::new(
+                RejectCode::InvalidInput,
+                "Invalid give overflow stack",
+                None,
+            ));
         }
         let source = record.position();
-        let position = Vec3d { x: source.x, y: record.eye_y() - f64::from(0.3_f32), z: source.z };
+        let position = Vec3d {
+            x: source.x,
+            y: record.eye_y() - f64::from(0.3_f32),
+            z: source.z,
+        };
         let mut rng = DeterministicRng::from_seed(self.command_seed);
         let velocity = player_toss_velocity(record.rotation(), &mut rng).ok_or_else(|| {
-            Reject::new(RejectCode::RuleViolation, "Give drop rotation unavailable", None)
+            Reject::new(
+                RejectCode::RuleViolation,
+                "Give drop rotation unavailable",
+                None,
+            )
         })?;
         if !position.is_finite() {
-            return Err(Reject::new(RejectCode::RuleViolation, "Give drop position unavailable", None));
+            return Err(Reject::new(
+                RejectCode::RuleViolation,
+                "Give drop position unavailable",
+                None,
+            ));
         }
         // N2 intentionally uses same-input deterministic motion. Owner affinity
         // belongs to the actual ChangeTx@v3 pure planner migration, not this view.
-        Ok(CommandDrop { item: item.clone(), position, velocity, pickup_delay_ticks: 0 })
+        Ok(CommandDrop {
+            item: item.clone(),
+            position,
+            velocity,
+            pickup_delay_ticks: 0,
+        })
     }
 }

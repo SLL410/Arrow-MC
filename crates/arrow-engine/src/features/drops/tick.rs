@@ -1,24 +1,27 @@
 use std::collections::BTreeMap;
 
-use arrow_game::change::{
-    MutationCause, PlannedTx, PlannedTxBuilder, Precondition, Reject, RejectCode, ResyncHint, StateOp,
-};
-use arrow_game::drops::{DropEntitySnapshot, DropPickupInput, plan_drop_merge, plan_drop_pickup};
-use arrow_game::types::{EntityKey, GameMode, PlayerId, Vec3d};
-use arrow_protocol::{ProtocolError, ProtocolState};
-use arrow_protocol::packets::play_s2c_combat_effects::TakeItemEntityS2C;
-use arrow_game::item::InventoryRead;
-use arrow_world::collision::WorldAabb;
-use glam::DVec3;
 use crate::features::inventory::{ItemWireError, effective_max_stack, game_to_wire_stack};
-use crate::flow::{CommitExecutor, FlowApplied, FlowOutcome, FlowReadView, FlowRunner, PostEventHook, PreEventHook};
+use crate::flow::{
+    CommitExecutor, FlowApplied, FlowOutcome, FlowReadView, FlowRunner, PostEventHook, PreEventHook,
+};
 use crate::official::OfficialData;
 use crate::publish::{
     PublishError, PublishReport, PublishSink, Recipient, RecipientRead, SpatialPublishStats,
     VISIBILITY_RADIUS, publish_pickup_animation,
 };
-use crate::state::{entity::DropEntityRecord, player::PlayerRecord};
 use crate::state::world::{SpatialCellGrid, SpatialError, SpatialId};
+use crate::state::{entity::DropEntityRecord, player::PlayerRecord};
+use arrow_game::change::{
+    MutationCause, PlannedTx, PlannedTxBuilder, Precondition, Reject, RejectCode, ResyncHint,
+    StateOp,
+};
+use arrow_game::drops::{DropEntitySnapshot, DropPickupInput, plan_drop_merge, plan_drop_pickup};
+use arrow_game::item::InventoryRead;
+use arrow_game::types::{EntityKey, GameMode, PlayerId, Vec3d};
+use arrow_protocol::packets::play_s2c_combat_effects::TakeItemEntityS2C;
+use arrow_protocol::{ProtocolError, ProtocolState};
+use arrow_world::collision::WorldAabb;
+use glam::DVec3;
 
 /// Called with fresh snapshots during DropTickAndMerge, immediately before the
 /// transaction is run. R-074 forbids retaining/replaying this plan across
@@ -33,7 +36,9 @@ fn plan_merge_transaction(
     };
     let mut tx = PlannedTxBuilder::new(MutationCause::Tick);
     for before in [&plan.survivor_before, &plan.donor_before] {
-        tx.require(Precondition::EntityAlive { entity: before.entity });
+        tx.require(Precondition::EntityAlive {
+            entity: before.entity,
+        });
         tx.require(Precondition::DropStackIs {
             entity: before.entity,
             expected: before.stack.clone(),
@@ -55,7 +60,9 @@ fn plan_merge_transaction(
             })?;
         }
         None => {
-            tx.push(StateOp::DespawnEntity { entity: plan.donor_before.entity })?;
+            tx.push(StateOp::DespawnEntity {
+                entity: plan.donor_before.entity,
+            })?;
         }
     }
     Ok(Some(tx.build()))
@@ -96,7 +103,11 @@ fn plan_owner_merge(
         return Ok(None);
     }
     if first.age_ticks < 0 || second.age_ticks < 0 {
-        return Err(Reject::new(RejectCode::InvalidInput, "invalid drop age", None));
+        return Err(Reject::new(
+            RejectCode::InvalidInput,
+            "invalid drop age",
+            None,
+        ));
     }
     let (Some(first), Some(second)) = (first.snapshot(), second.snapshot()) else {
         return Err(Reject::new(
@@ -162,9 +173,7 @@ const ITEM_HEIGHT: f64 = 0.25;
 const PICKUP_INFLATION: DVec3 = DVec3::new(1.0, 0.5, 1.0);
 
 fn valid_bounds(bounds: WorldAabb) -> bool {
-    bounds.min.is_finite()
-        && bounds.max.is_finite()
-        && bounds.min.cmplt(bounds.max).all()
+    bounds.min.is_finite() && bounds.max.is_finite() && bounds.min.cmplt(bounds.max).all()
 }
 
 fn pickup_volume(player: WorldAabb) -> WorldAabb {
@@ -213,25 +222,33 @@ fn pickup_candidates(
 enum DropTimerStep {
     Expire,
     InvalidTimer,
-    Keep { age_ticks: i32, pickup_delay_ticks: u16 },
+    Keep {
+        age_ticks: i32,
+        pickup_delay_ticks: u16,
+    },
 }
 
 fn advance_drop_timers(age_ticks: i32, pickup_delay_ticks: u16) -> DropTimerStep {
-    if (age_ticks != -32768 && !(0..=6000).contains(&age_ticks))
-        || pickup_delay_ticks > 32767
-    {
+    if (age_ticks != -32768 && !(0..=6000).contains(&age_ticks)) || pickup_delay_ticks > 32767 {
         return DropTimerStep::InvalidTimer;
     }
     if age_ticks >= 5999 {
         return DropTimerStep::Expire;
     }
-    let age_ticks = if age_ticks == -32768 { age_ticks } else { age_ticks + 1 };
+    let age_ticks = if age_ticks == -32768 {
+        age_ticks
+    } else {
+        age_ticks + 1
+    };
     let pickup_delay_ticks = if pickup_delay_ticks == 32767 {
         pickup_delay_ticks
     } else {
         pickup_delay_ticks.saturating_sub(1)
     };
-    DropTimerStep::Keep { age_ticks, pickup_delay_ticks }
+    DropTimerStep::Keep {
+        age_ticks,
+        pickup_delay_ticks,
+    }
 }
 
 /// R-206/R-210 special case: the signed infinite owner age must never be
@@ -258,12 +275,15 @@ fn plan_infinite_pickup(
         ));
     }
     let inventory = record.inventory();
-    let (changes, remainder) = inventory.plan_give_item(drop.stack.clone(), max_stack)
-        .map_err(|error| Reject::new(
-            RejectCode::RuleViolation,
-            format!("cannot plan infinite-age pickup: {error:?}"),
-            Some(resync.clone()),
-        ))?;
+    let (changes, remainder) = inventory
+        .plan_give_item(drop.stack.clone(), max_stack)
+        .map_err(|error| {
+            Reject::new(
+                RejectCode::RuleViolation,
+                format!("cannot plan infinite-age pickup: {error:?}"),
+                Some(resync.clone()),
+            )
+        })?;
     let remaining = remainder.as_ref().map_or(0, |item| item.count);
     // Full inventory is an ordinary contact no-op, for both finite and
     // infinite-age drops. No transaction (or resync hint) is produced.
@@ -278,7 +298,9 @@ fn plan_infinite_pickup(
         ));
     }
     if let Some(item) = &remainder
-        && (item.count == 0 || item.item != drop.stack.item || item.components != drop.stack.components)
+        && (item.count == 0
+            || item.item != drop.stack.item
+            || item.components != drop.stack.components)
     {
         return Err(Reject::new(
             RejectCode::InvalidInput,
@@ -288,12 +310,25 @@ fn plan_infinite_pickup(
     }
     let mut tx = PlannedTxBuilder::new(MutationCause::Tick);
     tx.resync(resync)
-        .require(Precondition::ConnGenIs { player, expected: record.conn_gen() })
-        .require(Precondition::InventoryRevIs { player, expected: inventory.revision() })
+        .require(Precondition::ConnGenIs {
+            player,
+            expected: record.conn_gen(),
+        })
+        .require(Precondition::InventoryRevIs {
+            player,
+            expected: inventory.revision(),
+        })
         .require(Precondition::EntityAlive { entity: drop.key })
-        .require(Precondition::DropStackIs { entity: drop.key, expected: drop.stack.clone() });
+        .require(Precondition::DropStackIs {
+            entity: drop.key,
+            expected: drop.stack.clone(),
+        });
     for (slot, item) in changes {
-        tx.push(StateOp::SetPlayerSlot { player, slot, item: Some(item) })?;
+        tx.push(StateOp::SetPlayerSlot {
+            player,
+            slot,
+            item: Some(item),
+        })?;
     }
     match remainder {
         Some(item) => {
@@ -310,7 +345,6 @@ fn plan_infinite_pickup(
     }
     Ok(Some(tx.build()))
 }
-
 
 /// An operational interruption is distinct from isolated item conversion
 /// failures or an ordinary full-inventory contact. Never retry an uncertain op.
@@ -360,7 +394,8 @@ impl DropTickReport {
     }
 
     pub(super) fn is_isolated(&self, key: EntityKey) -> bool {
-        self.invalid_drop_errors.contains_key(&key) || self.isolated_drop_rejections.contains_key(&key)
+        self.invalid_drop_errors.contains_key(&key)
+            || self.isolated_drop_rejections.contains_key(&key)
     }
 
     fn isolate_invalid_drop(&mut self, key: EntityKey, error: ItemWireError) {
@@ -369,16 +404,22 @@ impl DropTickReport {
             self.invalid_drop_errors.entry(key)
         {
             entry.insert(error);
-            if first { self.skipped_invalid_drops += 1; }
+            if first {
+                self.skipped_invalid_drops += 1;
+            }
         }
     }
 
     pub(super) fn isolate_rejected_drop(&mut self, key: EntityKey, reject: Reject) {
         let first = !self.is_isolated(key);
-        if let std::collections::btree_map::Entry::Vacant(entry) = self.isolated_drop_rejections.entry(key) {
+        if let std::collections::btree_map::Entry::Vacant(entry) =
+            self.isolated_drop_rejections.entry(key)
+        {
             tracing::warn!(?key, ?reject, "isolated rejected drop tick");
             entry.insert(reject);
-            if first { self.skipped_invalid_drops += 1; }
+            if first {
+                self.skipped_invalid_drops += 1;
+            }
         }
     }
 }
@@ -399,22 +440,44 @@ struct TimerBatch {
 }
 
 fn plan_timer_batch(
-    executor: &CommitExecutor<'_>, keys: &[EntityKey], report: &mut DropTickReport,
+    executor: &CommitExecutor<'_>,
+    keys: &[EntityKey],
+    report: &mut DropTickReport,
 ) -> Result<Option<TimerBatch>, DropTickInterruption> {
     let mut tx = PlannedTxBuilder::new(MutationCause::Tick);
     let mut expected = Vec::with_capacity(keys.len());
     for key in keys {
-        if report.is_isolated(*key) { continue; }
-        let Some(drop) = executor.entities().get(*key) else { continue };
-        let (operation, timers) = match advance_drop_timers(drop.age_ticks, drop.pickup_delay_ticks) {
+        if report.is_isolated(*key) {
+            continue;
+        }
+        let Some(drop) = executor.entities().get(*key) else {
+            continue;
+        };
+        let (operation, timers) = match advance_drop_timers(drop.age_ticks, drop.pickup_delay_ticks)
+        {
             DropTimerStep::InvalidTimer => {
-                report.isolate_rejected_drop(*key, Reject::new(RejectCode::InvalidInput, "invalid live drop timer", None));
+                report.isolate_rejected_drop(
+                    *key,
+                    Reject::new(RejectCode::InvalidInput, "invalid live drop timer", None),
+                );
                 continue;
             }
             DropTimerStep::Expire => (StateOp::DespawnEntity { entity: *key }, None),
-            DropTimerStep::Keep { age_ticks, pickup_delay_ticks } => {
-                if age_ticks == drop.age_ticks && pickup_delay_ticks == drop.pickup_delay_ticks { continue; }
-                (StateOp::TickDropTimers { entity: *key, age_ticks, pickup_delay_ticks }, Some((age_ticks, pickup_delay_ticks)))
+            DropTimerStep::Keep {
+                age_ticks,
+                pickup_delay_ticks,
+            } => {
+                if age_ticks == drop.age_ticks && pickup_delay_ticks == drop.pickup_delay_ticks {
+                    continue;
+                }
+                (
+                    StateOp::TickDropTimers {
+                        entity: *key,
+                        age_ticks,
+                        pickup_delay_ticks,
+                    },
+                    Some((age_ticks, pickup_delay_ticks)),
+                )
             }
         };
         tx.push(operation).map_err(DropTickInterruption::Plan)?;
@@ -424,41 +487,64 @@ fn plan_timer_batch(
         // evolution (the backend still owns its atomic staged-record copy).
         tx.require(Precondition::EntityAlive { entity: *key });
         if timers.is_none() {
-            tx.require(Precondition::DropStackIs { entity: *key, expected: drop.stack.clone() });
+            tx.require(Precondition::DropStackIs {
+                entity: *key,
+                expected: drop.stack.clone(),
+            });
         }
         expected.push(TimerPostimage { key: *key, timers });
     }
-    Ok((!expected.is_empty()).then(|| TimerBatch { plan: tx.build(), expected }))
+    Ok((!expected.is_empty()).then(|| TimerBatch {
+        plan: tx.build(),
+        expected,
+    }))
 }
 
 /// A rejected transaction has no installed postimage. Only explicitly local
 /// typed rejections qualify for per-drop re-planning/isolation; untyped
 /// backend/reservation/invariant faults still take the original fatal path.
 pub(super) fn local_drop_rejection(reject: &Reject) -> bool {
-    matches!(reject.code, RejectCode::InvalidInput | RejectCode::StalePrecondition | RejectCode::IsolatedFootprint)
+    matches!(
+        reject.code,
+        RejectCode::InvalidInput | RejectCode::StalePrecondition | RejectCode::IsolatedFootprint
+    )
 }
 
 fn account_timer_postimages(
-    executor: &CommitExecutor<'_>, applied: FlowApplied, expected: &[TimerPostimage], report: &mut DropTickReport,
+    executor: &CommitExecutor<'_>,
+    applied: FlowApplied,
+    expected: &[TimerPostimage],
+    report: &mut DropTickReport,
 ) -> Result<(), DropTickInterruption> {
-    let mut valid = applied.cause() == MutationCause::Tick && applied.footprint().entities().len() == expected.len();
+    let mut valid = applied.cause() == MutationCause::Tick
+        && applied.footprint().entities().len() == expected.len();
     for postimage in expected {
         let key = postimage.key;
         let observed = match postimage.timers {
-            Some((age, delay)) => executor.entities().get(key).is_some_and(|drop|
-                drop.age_ticks == age && drop.pickup_delay_ticks == delay),
+            Some((age, delay)) => executor
+                .entities()
+                .get(key)
+                .is_some_and(|drop| drop.age_ticks == age && drop.pickup_delay_ticks == delay),
             None => !executor.entities().is_alive(key),
         };
         // An Applied receipt consumes real owner work, not a per-op receipt.
         // Verify the exact postimages before counting each changed drop.
         if observed && applied.footprint().contains_entity(key.id) {
-            if postimage.timers.is_none() { report.expired += 1; } else { report.timer_updates += 1; }
+            if postimage.timers.is_none() {
+                report.expired += 1;
+            } else {
+                report.timer_updates += 1;
+            }
         } else {
             tracing::error!(?key, "applied drop timer postimage mismatch");
             valid = false;
         }
     }
-    if valid { Ok(()) } else { Err(DropTickInterruption::InvalidCommittedTimer) }
+    if valid {
+        Ok(())
+    } else {
+        Err(DropTickInterruption::InvalidCommittedTimer)
+    }
 }
 
 fn apply_drop_timers<H: PreEventHook + PostEventHook>(
@@ -468,9 +554,13 @@ fn apply_drop_timers<H: PreEventHook + PostEventHook>(
     report: &mut DropTickReport,
 ) -> Result<(), DropTickInterruption> {
     for keys in keys.chunks(TIMER_BATCH_KEYS) {
-        let Some(TimerBatch { plan, expected }) = plan_timer_batch(executor, keys, report)? else { continue };
+        let Some(TimerBatch { plan, expected }) = plan_timer_batch(executor, keys, report)? else {
+            continue;
+        };
         match FlowRunner::run(executor, Ok(plan), hooks) {
-            FlowOutcome::Applied(applied) => account_timer_postimages(executor, applied, &expected, report)?,
+            FlowOutcome::Applied(applied) => {
+                account_timer_postimages(executor, applied, &expected, report)?
+            }
             FlowOutcome::Rejected(reject) if local_drop_rejection(&reject) => {
                 if let [only] = expected.as_slice() {
                     report.isolate_rejected_drop(only.key, reject);
@@ -479,12 +569,21 @@ fn apply_drop_timers<H: PreEventHook + PostEventHook>(
                 // Only a known non-applied rejection reaches this branch.
                 // Reread each original candidate from the live owner; never
                 // replay a previously Applied/Indeterminate transaction.
-                tracing::debug!(members = expected.len(), ?reject, "drop timer batch rejected; isolate individual plans");
+                tracing::debug!(
+                    members = expected.len(),
+                    ?reject,
+                    "drop timer batch rejected; isolate individual plans"
+                );
                 for candidate in expected {
                     let Some(TimerBatch { plan, expected }) =
-                        plan_timer_batch(executor, std::slice::from_ref(&candidate.key), report)? else { continue };
+                        plan_timer_batch(executor, std::slice::from_ref(&candidate.key), report)?
+                    else {
+                        continue;
+                    };
                     match FlowRunner::run(executor, Ok(plan), hooks) {
-                        FlowOutcome::Applied(applied) => account_timer_postimages(executor, applied, &expected, report)?,
+                        FlowOutcome::Applied(applied) => {
+                            account_timer_postimages(executor, applied, &expected, report)?
+                        }
                         FlowOutcome::Rejected(reject) if local_drop_rejection(&reject) => {
                             report.isolate_rejected_drop(candidate.key, reject);
                         }
@@ -506,18 +605,32 @@ fn merge_live_drops<H: PreEventHook + PostEventHook>(
     report: &mut DropTickReport,
 ) -> Result<(), DropTickInterruption> {
     for key in keys {
-        if report.is_isolated(*key) { continue; }
-        let Some(drop) = executor.entities().get(*key) else { continue };
-        let Some(snapshot) = drop.snapshot() else { continue }; // infinite age never merges
+        if report.is_isolated(*key) {
+            continue;
+        }
+        let Some(drop) = executor.entities().get(*key) else {
+            continue;
+        };
+        let Some(snapshot) = drop.snapshot() else {
+            continue;
+        }; // infinite age never merges
         let candidates = merge_candidates(executor.world().spatial(), &snapshot)
             .map_err(DropTickInterruption::Spatial)?;
         for other in candidates {
-            if report.is_isolated(other) { continue; }
+            if report.is_isolated(other) {
+                continue;
+            }
             // Every pair is reread from the unique owner after earlier
             // same-tick merges; no plan or postimage survives another commit.
-            let Some(first) = executor.entities().get(*key) else { break };
-            let Some(second) = executor.entities().get(other) else { continue };
-            if !first.stack.can_stack_with(&second.stack) || first.pickup_owner != second.pickup_owner {
+            let Some(first) = executor.entities().get(*key) else {
+                break;
+            };
+            let Some(second) = executor.entities().get(other) else {
+                continue;
+            };
+            if !first.stack.can_stack_with(&second.stack)
+                || first.pickup_owner != second.pickup_owner
+            {
                 continue;
             }
             let limit = match effective_max_stack(&first.stack, official) {
@@ -527,8 +640,11 @@ fn merge_live_drops<H: PreEventHook + PostEventHook>(
                     break;
                 }
             };
-            let Some(plan) = plan_owner_merge(first, second, limit)
-                .map_err(DropTickInterruption::Plan)? else { continue };
+            let Some(plan) =
+                plan_owner_merge(first, second, limit).map_err(DropTickInterruption::Plan)?
+            else {
+                continue;
+            };
             // Rev 5 §9.1.1: classify item conversion failures at the entity
             // boundary. The survivor's failure ends only its candidate loop;
             // a donor's failure skips only that donor, not another valid pair.
@@ -557,7 +673,10 @@ fn publish_committed_pickup(
     sink: &mut impl PublishSink,
     faults: &mut Vec<(Recipient, PublishError)>,
 ) -> Result<PublishReport, PublishError> {
-    let query = view.world.spatial().query_radius(pos, VISIBILITY_RADIUS)
+    let query = view
+        .world
+        .spatial()
+        .query_radius(pos, VISIBILITY_RADIUS)
         .map_err(|error| PublishError::Spatial(format!("{error:?}")))?;
     let stats = SpatialPublishStats {
         visited_buckets: query.visited_buckets,
@@ -567,22 +686,34 @@ fn publish_committed_pickup(
     let mut recipients = Vec::new();
     let mut unavailable = Vec::new();
     for entry in query.entries {
-        let SpatialId::Player(id) = entry.id else { continue };
+        let SpatialId::Player(id) = entry.id else {
+            continue;
+        };
         let Some(player) = view.players.get(id) else {
-            return Err(PublishError::InvalidInput("spatial player missing from owner"));
+            return Err(PublishError::InvalidInput(
+                "spatial player missing from owner",
+            ));
         };
         match read.recipient(id) {
             Some(recipient) if recipient.player != id => {
-                return Err(PublishError::InvalidInput("recipient owner returned a different player"));
+                return Err(PublishError::InvalidInput(
+                    "recipient owner returned a different player",
+                ));
             }
-            Some(recipient) if recipient.protocol_state == ProtocolState::Play
-                && recipient.conn_gen == player.conn_gen() => recipients.push(recipient),
+            Some(recipient)
+                if recipient.protocol_state == ProtocolState::Play
+                    && recipient.conn_gen == player.conn_gen() =>
+            {
+                recipients.push(recipient)
+            }
             _ => unavailable.push(id),
         }
     }
     let mut report = match publish_pickup_animation(sink, &recipients, packet) {
         Ok(report) => report,
-        Err(PublishError::Protocol(ProtocolError::Compression(_) | ProtocolError::FrameTooLarge { .. })) => {
+        Err(PublishError::Protocol(
+            ProtocolError::Compression(_) | ProtocolError::FrameTooLarge { .. },
+        )) => {
             // Grouped encoding fails before any frame is enqueued. Retry
             // those same valid recipients individually only on actual
             // framing failure, preserving successful peer publications.
@@ -594,8 +725,11 @@ fn publish_committed_pickup(
                         report.dropped_visual_frames += part.dropped_visual_frames;
                         report.pending.append(&mut part.pending);
                     }
-                    Err(error @ PublishError::Protocol(ProtocolError::Compression(_) | ProtocolError::FrameTooLarge { .. })) =>
-                        faults.push((recipient, error)),
+                    Err(
+                        error @ PublishError::Protocol(
+                            ProtocolError::Compression(_) | ProtocolError::FrameTooLarge { .. },
+                        ),
+                    ) => faults.push((recipient, error)),
                     Err(error) => return Err(error),
                 }
             }
@@ -616,21 +750,34 @@ fn contact_live_players<H: PreEventHook + PostEventHook>(
     sink: &mut impl PublishSink,
     report: &mut DropTickReport,
 ) -> Result<(), DropTickInterruption> {
-    if executor.entities().is_empty() { return Ok(()); }
+    if executor.entities().is_empty() {
+        return Ok(());
+    }
     let players: Vec<_> = executor.players().iter().map(|(id, _)| id).collect();
     for player in players {
-        let Some(record) = executor.players().get(player) else { continue };
-        if record.mode() == GameMode::Spectator { continue; }
+        let Some(record) = executor.players().get(player) else {
+            continue;
+        };
+        if record.mode() == GameMode::Spectator {
+            continue;
+        }
         let candidates = pickup_candidates(executor.world().spatial(), record.world_aabb())
             .map_err(DropTickInterruption::Spatial)?;
         for key in candidates {
-            if report.is_isolated(key) { continue; }
-            let Some(record) = executor.players().get(player) else { break };
-            let Some(drop) = executor.entities().get(key) else { continue };
+            if report.is_isolated(key) {
+                continue;
+            }
+            let Some(record) = executor.players().get(player) else {
+                break;
+            };
+            let Some(drop) = executor.entities().get(key) else {
+                continue;
+            };
             // Do not even ask the item/inventory planner about a forbidden
             // owner or non-contacted, still-delayed or expired drop.
             if drop.pickup_owner.is_some_and(|owner| owner != player)
-                || drop.pickup_delay_ticks != 0 || drop.age_ticks >= 6000
+                || drop.pickup_delay_ticks != 0
+                || drop.age_ticks >= 6000
                 || !pickup_contact(record.world_aabb(), drop.pos)
             {
                 continue;
@@ -648,9 +795,17 @@ fn contact_live_players<H: PreEventHook + PostEventHook>(
             }
             let before = drop.stack.clone();
             let pos = drop.pos;
-            let item_id = i32::try_from(key.id.0).map_err(|_| DropTickInterruption::InvalidCommittedPickup)?;
-            let player_id = i32::try_from(record.entity_id().0).map_err(|_| DropTickInterruption::InvalidCommittedPickup)?;
-            let planned = match plan_contact_pickup(player, record, drop, max_stack, ResyncHint::PlayerInventory(player)) {
+            let item_id = i32::try_from(key.id.0)
+                .map_err(|_| DropTickInterruption::InvalidCommittedPickup)?;
+            let player_id = i32::try_from(record.entity_id().0)
+                .map_err(|_| DropTickInterruption::InvalidCommittedPickup)?;
+            let planned = match plan_contact_pickup(
+                player,
+                record,
+                drop,
+                max_stack,
+                ResyncHint::PlayerInventory(player),
+            ) {
                 Ok(Some(plan)) => Ok(plan),
                 // Full inventory returns None from either planner; no
                 // FlowRunner invocation means no rejection-resync traffic.
@@ -660,22 +815,38 @@ fn contact_live_players<H: PreEventHook + PostEventHook>(
             match FlowRunner::run(executor, planned, hooks) {
                 FlowOutcome::Applied(_) => {
                     let remaining = match executor.entities().get(key) {
-                        Some(after) if after.stack.item == before.item
-                            && after.stack.components == before.components => after.stack.count,
+                        Some(after)
+                            if after.stack.item == before.item
+                                && after.stack.components == before.components =>
+                        {
+                            after.stack.count
+                        }
                         Some(_) => return Err(DropTickInterruption::InvalidCommittedPickup),
                         None => 0,
                     };
-                    let amount = before.count.checked_sub(remaining).filter(|count| *count > 0)
+                    let amount = before
+                        .count
+                        .checked_sub(remaining)
+                        .filter(|count| *count > 0)
                         .ok_or(DropTickInterruption::InvalidCommittedPickup)?;
                     report.pickups += 1;
                     report.items_picked_up += u64::from(amount);
                     // The only visual packet is emitted from the real Applied
                     // owner postimage. Generic receipt dispatch remains the
                     // sole owner of inventory/drop metadata/critical removal.
-                    let packet = TakeItemEntityS2C { item_id, player_id, amount: i32::from(amount) };
-                    report.pickup_publications.push(
-                        publish_committed_pickup(executor.read(), pos, &packet, read, sink, &mut report.pickup_recipient_faults),
-                    );
+                    let packet = TakeItemEntityS2C {
+                        item_id,
+                        player_id,
+                        amount: i32::from(amount),
+                    };
+                    report.pickup_publications.push(publish_committed_pickup(
+                        executor.read(),
+                        pos,
+                        &packet,
+                        read,
+                        sink,
+                        &mut report.pickup_recipient_faults,
+                    ));
                 }
                 FlowOutcome::Rejected(reject) => report.rejected_pickups.push(reject),
                 outcome => return Err(DropTickInterruption::Flow(Box::new(outcome))),
@@ -696,11 +867,15 @@ pub fn run_drop_tick<H: PreEventHook + PostEventHook>(
     read: &impl RecipientRead,
     sink: &mut impl PublishSink,
 ) -> DropTickReport {
-    if executor.entities().is_empty() { return DropTickReport::default(); }
+    if executor.entities().is_empty() {
+        return DropTickReport::default();
+    }
     let mut report = DropTickReport::default();
     let keys: Vec<_> = executor.entities().iter().map(|drop| drop.key).collect();
     report.interrupted = apply_drop_timers(executor, &keys, hooks, &mut report)
-        .and_then(|()| super::motion::apply_drop_motion(executor, &keys, official, hooks, &mut report))
+        .and_then(|()| {
+            super::motion::apply_drop_motion(executor, &keys, official, hooks, &mut report)
+        })
         .and_then(|()| merge_live_drops(executor, &keys, official, hooks, &mut report))
         .and_then(|()| contact_live_players(executor, official, hooks, read, sink, &mut report))
         .err();

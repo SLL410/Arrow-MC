@@ -449,14 +449,22 @@ impl ResourcePackPush {
         let forced = reader.read_bool()?;
         let prompt_message = if reader.read_bool()? {
             Some(NbtTag::decode_network(reader)?)
-        } else { None };
+        } else {
+            None
+        };
         if !reader.is_empty() {
             return Err(ProtocolError::TrailingBytes {
                 packet_id: configuration::clientbound::RESOURCE_PACK_PUSH,
                 remaining: reader.remaining(),
             });
         }
-        Ok(Self { uuid, url, hash, forced, prompt_message })
+        Ok(Self {
+            uuid,
+            url,
+            hash,
+            forced,
+            prompt_message,
+        })
     }
 
     pub fn encode_body(&self, buf: &mut BytesMut) -> ProtocolResult<()> {
@@ -672,7 +680,10 @@ impl ClientInformation {
         Ok(())
     }
 
-    fn decode_fields(reader: &mut PacketReader<'_>, require_particle_status: bool) -> ProtocolResult<Self> {
+    fn decode_fields(
+        reader: &mut PacketReader<'_>,
+        require_particle_status: bool,
+    ) -> ProtocolResult<Self> {
         let locale = reader.read_string(16)?;
         let view_distance = reader.read_i8()?;
         let chat_mode = reader.read_varint()?;
@@ -691,8 +702,15 @@ impl ClientInformation {
         // LEFT=0, RIGHT=1. Preserve legacy inspection's raw integers, but
         // give native protocol-777 consumers the actual resolved values.
         let (chat_mode, main_hand, particle_status) = if require_particle_status {
-            (chat_mode.rem_euclid(3), if (0..=1).contains(&main_hand) { main_hand } else { 0 },
-                particle_status.rem_euclid(3))
+            (
+                chat_mode.rem_euclid(3),
+                if (0..=1).contains(&main_hand) {
+                    main_hand
+                } else {
+                    0
+                },
+                particle_status.rem_euclid(3),
+            )
         } else {
             (chat_mode, main_hand, particle_status)
         };
@@ -788,7 +806,10 @@ pub enum ConfigServerbound {
 impl ConfigServerbound {
     pub fn decode(packet_id: i32, payload: Bytes) -> ProtocolResult<Self> {
         if payload.len() > DEFAULT_MAX_ARRAY_LEN {
-            return Err(ProtocolError::LengthExceedsLimit {len:payload.len(),max:DEFAULT_MAX_ARRAY_LEN});
+            return Err(ProtocolError::LengthExceedsLimit {
+                len: payload.len(),
+                max: DEFAULT_MAX_ARRAY_LEN,
+            });
         }
         let mut r = PacketReader::new(&payload);
         let decoded: ProtocolResult<Self> = match packet_id {
@@ -804,11 +825,9 @@ impl ConfigServerbound {
             ConfigKeepAliveC2S::PACKET_ID => {
                 Ok(Self::KeepAlive(ConfigKeepAliveC2S::decode(&mut r)?))
             }
-            ConfigurationAcknowledged::PACKET_ID => {
-                Ok(Self::ConfigurationAcknowledged(
-                    ConfigurationAcknowledged::decode(&mut r)?,
-                ))
-            }
+            ConfigurationAcknowledged::PACKET_ID => Ok(Self::ConfigurationAcknowledged(
+                ConfigurationAcknowledged::decode(&mut r)?,
+            )),
             CustomClickAction::PACKET_ID => {
                 Ok(Self::CustomClickAction(CustomClickAction::decode(&mut r)?))
             }
@@ -816,7 +835,10 @@ impl ConfigServerbound {
         };
         let decoded = decoded?;
         if !r.is_empty() {
-            return Err(ProtocolError::TrailingBytes { packet_id, remaining: r.remaining() });
+            return Err(ProtocolError::TrailingBytes {
+                packet_id,
+                remaining: r.remaining(),
+            });
         }
         Ok(decoded)
     }
@@ -829,30 +851,66 @@ mod login_config_777_tests {
 
     #[test]
     fn configuration_packet_ids_and_roundtrip() {
-        assert_eq!(crate::state::PROTOCOL_VERSION,777);
-        let report_path=std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../generated/reports/packets.json");
-        let official:serde_json::Value=serde_json::from_str(&std::fs::read_to_string(report_path).expect("pinned official packet report")).unwrap();
-        let phase=&official["configuration"];
-        assert_eq!(phase["clientbound"].as_object().unwrap().len(),21);
-        assert_eq!(phase["serverbound"].as_object().unwrap().len(),10);
-        let audit=phase_wire_matrix_report().expect("existing real body/frame witness matrix");
-        let cases:Vec<_>=audit.cases.iter().filter(|c|c.packet.state==ProtocolState::Configuration).collect();
-        assert_eq!(cases.len(),31);
+        assert_eq!(crate::state::PROTOCOL_VERSION, 777);
+        let report_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../generated/reports/packets.json");
+        let official: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(report_path).expect("pinned official packet report"),
+        )
+        .unwrap();
+        let phase = &official["configuration"];
+        assert_eq!(phase["clientbound"].as_object().unwrap().len(), 21);
+        assert_eq!(phase["serverbound"].as_object().unwrap().len(), 10);
+        let audit = phase_wire_matrix_report().expect("existing real body/frame witness matrix");
+        let cases: Vec<_> = audit
+            .cases
+            .iter()
+            .filter(|c| c.packet.state == ProtocolState::Configuration)
+            .collect();
+        assert_eq!(cases.len(), 31);
         for c in cases {
-            assert_eq!(phase[c.packet.direction][c.packet.name]["protocol_id"].as_i64(),Some(i64::from(c.packet.id)),"{}",c.packet.name);
-            assert!(c.checks.body_samples>0,"{}",c.packet.name);
-            assert!(c.checks.frame_roundtrips>=3*c.checks.body_samples,"{}",c.packet.name);
-            assert_eq!(c.checks.frame_roundtrips,c.checks.incomplete_frame_holds,"{}",c.packet.name);
-            println!("{} {} {} {:?} {:?}",c.packet.direction,c.packet.id,c.packet.name,c.coverage,c.checks);
+            assert_eq!(
+                phase[c.packet.direction][c.packet.name]["protocol_id"].as_i64(),
+                Some(i64::from(c.packet.id)),
+                "{}",
+                c.packet.name
+            );
+            assert!(c.checks.body_samples > 0, "{}", c.packet.name);
+            assert!(
+                c.checks.frame_roundtrips >= 3 * c.checks.body_samples,
+                "{}",
+                c.packet.name
+            );
+            assert_eq!(
+                c.checks.frame_roundtrips, c.checks.incomplete_frame_holds,
+                "{}",
+                c.packet.name
+            );
+            println!(
+                "{} {} {} {:?} {:?}",
+                c.packet.direction, c.packet.id, c.packet.name, c.coverage, c.checks
+            );
         }
 
-        let info=ClientInformation{locale:"ko_kr".into(),view_distance:12,chat_mode:1,chat_colors:true,
-            displayed_skin_parts:0x7f,main_hand:1,enable_text_filtering:false,allow_server_listings:true,particle_status:2};
-        let mut wire=BytesMut::new();info.encode(&mut wire).unwrap();
-        let mut r=PacketReader::new(&wire);
-        assert_eq!(ClientInformation::decode_777(&mut r).unwrap(),info);
+        let info = ClientInformation {
+            locale: "ko_kr".into(),
+            view_distance: 12,
+            chat_mode: 1,
+            chat_colors: true,
+            displayed_skin_parts: 0x7f,
+            main_hand: 1,
+            enable_text_filtering: false,
+            allow_server_listings: true,
+            particle_status: 2,
+        };
+        let mut wire = BytesMut::new();
+        info.encode(&mut wire).unwrap();
+        let mut r = PacketReader::new(&wire);
+        assert_eq!(ClientInformation::decode_777(&mut r).unwrap(), info);
         assert!(r.is_empty());
-        assert!(ClientInformation::decode_777(&mut PacketReader::new(&wire[..wire.len()-1])).is_err(),
-            "26.3 requires ParticleStatus, even though the legacy inspection decoder tolerates omission");
+        assert!(
+            ClientInformation::decode_777(&mut PacketReader::new(&wire[..wire.len() - 1])).is_err(),
+            "26.3 requires ParticleStatus, even though the legacy inspection decoder tolerates omission"
+        );
     }
 }

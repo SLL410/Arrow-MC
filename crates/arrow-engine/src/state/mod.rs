@@ -1,7 +1,7 @@
 pub mod world;
 
-pub mod player;
 pub mod entity;
+pub mod player;
 pub mod shared;
 
 #[cfg(test)]

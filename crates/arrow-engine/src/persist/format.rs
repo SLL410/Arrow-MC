@@ -1,17 +1,22 @@
 //! Versioned snapshots at the persistence boundary. No live game-state owner.
 
-use std::{collections::{BTreeMap, BTreeSet}, fs::{self, File, OpenOptions}, num::NonZeroU64, path::{Path, PathBuf}};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs::{self, File, OpenOptions},
+    num::NonZeroU64,
+    path::{Path, PathBuf},
+};
 
 use arrow_game::{
     item::ItemStack,
     types::{
-        BlockEntityGen, BlockStateId, ChunkPos, EntityKey, GameMode, LocalPos, MobEffectId, Rotation, SaveGen,
-        Vec3d,
+        BlockEntityGen, BlockStateId, ChunkPos, EntityKey, GameMode, LocalPos, MobEffectId,
+        Rotation, SaveGen, Vec3d,
     },
 };
-use serde::{Deserialize, Deserializer, Serialize, Serializer, de::DeserializeOwned};
 use arrow_world::{arw::wal::DirectorySync, nbt::TypedNbtCompound};
-use sha2::{Digest,Sha256};
+use serde::{Deserialize, Deserializer, Serialize, Serializer, de::DeserializeOwned};
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use super::worker::{PersistError, PersistKey, PersistRecord};
@@ -97,7 +102,10 @@ impl PlayerSaveRecord {
             return Err(invalid("non-finite player position or rotation"));
         }
         if self.held_slot >= 9
-            || self.slots.iter().any(|(&slot, item)| slot >= 41 || item.count == 0)
+            || self
+                .slots
+                .iter()
+                .any(|(&slot, item)| slot >= 41 || item.count == 0)
         {
             return Err(invalid("invalid held slot or inventory snapshot"));
         }
@@ -122,7 +130,11 @@ impl ChunkDeltaRecord {
         // Public LocalPos fields and serde can bypass its constructor; use the
         // same absolute-Y storage envelope as live chunk indexing. The world
         // storage key is an identity, not a dimension height profile.
-        if self.blocks.keys().any(|pos| LocalPos::new(pos.x, pos.y, pos.z).is_none()) {
+        if self
+            .blocks
+            .keys()
+            .any(|pos| LocalPos::new(pos.x, pos.y, pos.z).is_none())
+        {
             return Err(invalid("out-of-chunk block position"));
         }
         Ok(())
@@ -163,50 +175,73 @@ impl ArwChunkDeltaRecord {
     }
     /// Exact original input identity, including no-op SaveGen, explicit
     /// revert and deletion. No dependence on current durable terrain.
-    pub fn content_hash(&self) -> Result<[u8;32],PersistError> {
+    pub fn content_hash(&self) -> Result<[u8; 32], PersistError> {
         validate_version(self.schema_version)?;
-        if self.save_gen.0==0 || self.blocks.len()>98_304 || self.block_entities.len()>98_304 {
+        if self.save_gen.0 == 0 || self.blocks.len() > 98_304 || self.block_entities.len() > 98_304
+        {
             return Err(invalid("invalid ARW chunk generation or count"));
         }
-        let mut digest=Sha256::new();
+        let mut digest = Sha256::new();
         digest.update(b"ARW-CHUNK-INPUT-v1\0");
         digest.update(self.schema_version.to_le_bytes());
-        digest.update(self.chunk.x.to_le_bytes());digest.update(self.chunk.z.to_le_bytes());
+        digest.update(self.chunk.x.to_le_bytes());
+        digest.update(self.chunk.z.to_le_bytes());
         digest.update(self.save_gen.0.to_le_bytes());
         digest.update((self.blocks.len() as u32).to_le_bytes());
-        for (pos,state) in &self.blocks {
+        for (pos, state) in &self.blocks {
             check_arw_pos(*pos)?;
-            digest.update([pos.x]);digest.update(pos.y.to_le_bytes());digest.update([pos.z]);
+            digest.update([pos.x]);
+            digest.update(pos.y.to_le_bytes());
+            digest.update([pos.z]);
             digest.update(state.0.to_le_bytes());
         }
         digest.update((self.block_entities.len() as u32).to_le_bytes());
-        let mut payload_bytes=0usize;
-        for (pos,be) in &self.block_entities {
+        let mut payload_bytes = 0usize;
+        for (pos, be) in &self.block_entities {
             check_arw_pos(*pos)?;
-            digest.update([pos.x]);digest.update(pos.y.to_le_bytes());digest.update([pos.z]);
-            if let Some(be)=be {
-                let bytes=be.encode_payload()?;
-                payload_bytes=payload_bytes.checked_add(bytes.len()).ok_or(invalid("ARW input payload bound"))?;
-                if payload_bytes>arrow_world::arw::wal::MAX_PAYLOAD { return Err(invalid("ARW input payload bound")); }
-                digest.update([1]);digest.update((bytes.len() as u32).to_le_bytes());digest.update(&bytes);
-            } else { digest.update([0]); }
+            digest.update([pos.x]);
+            digest.update(pos.y.to_le_bytes());
+            digest.update([pos.z]);
+            if let Some(be) = be {
+                let bytes = be.encode_payload()?;
+                payload_bytes = payload_bytes
+                    .checked_add(bytes.len())
+                    .ok_or(invalid("ARW input payload bound"))?;
+                if payload_bytes > arrow_world::arw::wal::MAX_PAYLOAD {
+                    return Err(invalid("ARW input payload bound"));
+                }
+                digest.update([1]);
+                digest.update((bytes.len() as u32).to_le_bytes());
+                digest.update(&bytes);
+            } else {
+                digest.update([0]);
+            }
         }
         Ok(digest.finalize().into())
     }
 }
-fn check_arw_pos(pos:LocalPos)->Result<(),PersistError>{
-    LocalPos::new(pos.x,pos.y,pos.z).map(|_|()).ok_or(invalid("out-of-chunk ARW position"))
+fn check_arw_pos(pos: LocalPos) -> Result<(), PersistError> {
+    LocalPos::new(pos.x, pos.y, pos.z)
+        .map(|_| ())
+        .ok_or(invalid("out-of-chunk ARW position"))
 }
 mod be_entries {
     use super::*;
     use serde::de;
-    pub fn serialize<S:Serializer>(entries:&BTreeMap<LocalPos,Option<PersistedBlockEntity>>,s:S)->Result<S::Ok,S::Error>{
+    pub fn serialize<S: Serializer>(
+        entries: &BTreeMap<LocalPos, Option<PersistedBlockEntity>>,
+        s: S,
+    ) -> Result<S::Ok, S::Error> {
         s.collect_seq(entries)
     }
-    pub fn deserialize<'de,D:Deserializer<'de>>(d:D)->Result<BTreeMap<LocalPos,Option<PersistedBlockEntity>>,D::Error>{
-        let mut out=BTreeMap::new();
-        for (pos,be) in Vec::<(LocalPos,Option<PersistedBlockEntity>)>::deserialize(d)?{
-            if out.insert(pos,be).is_some(){return Err(de::Error::custom("duplicate ARW BE position"));}
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        d: D,
+    ) -> Result<BTreeMap<LocalPos, Option<PersistedBlockEntity>>, D::Error> {
+        let mut out = BTreeMap::new();
+        for (pos, be) in Vec::<(LocalPos, Option<PersistedBlockEntity>)>::deserialize(d)? {
+            if out.insert(pos, be).is_some() {
+                return Err(de::Error::custom("duplicate ARW BE position"));
+            }
         }
         Ok(out)
     }
@@ -241,8 +276,10 @@ impl DropSaveRecord {
         validate_version(self.schema_version)?;
         let mut ids = BTreeSet::new();
         for drop in &self.drops {
-            if !drop.pos.is_finite() || !drop.velocity.is_finite()
-                || drop.item.count == 0 || drop.pickup_delay_ticks > 32767
+            if !drop.pos.is_finite()
+                || !drop.velocity.is_finite()
+                || drop.item.count == 0
+                || drop.pickup_delay_ticks > 32767
             {
                 return Err(invalid("invalid ground-item snapshot"));
             }
@@ -272,43 +309,86 @@ pub enum WorldDeltaRecord {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum CoupledSaveOp {
     Player(PlayerSaveRecord),
-    Chunk { world: WorldStorageKey, record: ChunkDeltaRecord },
-    Drops { world: WorldStorageKey, record: DropSaveRecord },
-    ArwChunk { world: WorldStorageKey, record: ArwChunkDeltaRecord },
+    Chunk {
+        world: WorldStorageKey,
+        record: ChunkDeltaRecord,
+    },
+    Drops {
+        world: WorldStorageKey,
+        record: DropSaveRecord,
+    },
+    ArwChunk {
+        world: WorldStorageKey,
+        record: ArwChunkDeltaRecord,
+    },
 }
 
 impl CoupledSaveOp {
     pub(super) fn info(&self) -> (PersistKey, SaveGen) {
         match self {
             Self::Player(r) => (PersistKey::Player(r.uuid), r.save_gen),
-            Self::Chunk { world, record } => (PersistKey::Chunk { world: world.clone(), chunk: record.chunk }, record.save_gen),
-            Self::ArwChunk { world, record } => (PersistKey::Chunk { world: world.clone(), chunk: record.chunk }, record.save_gen),
-            Self::Drops { world, record } => (PersistKey::Drops { world: world.clone() }, record.save_gen),
+            Self::Chunk { world, record } => (
+                PersistKey::Chunk {
+                    world: world.clone(),
+                    chunk: record.chunk,
+                },
+                record.save_gen,
+            ),
+            Self::ArwChunk { world, record } => (
+                PersistKey::Chunk {
+                    world: world.clone(),
+                    chunk: record.chunk,
+                },
+                record.save_gen,
+            ),
+            Self::Drops { world, record } => (
+                PersistKey::Drops {
+                    world: world.clone(),
+                },
+                record.save_gen,
+            ),
         }
     }
     pub(super) fn validate(&self) -> Result<(), PersistError> {
-        match self { Self::Player(r) => r.validate(), Self::Chunk { record, .. } => record.validate(), Self::Drops { record, .. } => record.validate(), Self::ArwChunk { record, .. } => record.validate() }
+        match self {
+            Self::Player(r) => r.validate(),
+            Self::Chunk { record, .. } => record.validate(),
+            Self::Drops { record, .. } => record.validate(),
+            Self::ArwChunk { record, .. } => record.validate(),
+        }
     }
     /// Canonical serialization, not floating point PartialEq (e.g. -0.0).
     pub(super) fn matches(&self, disk: &PersistRecord) -> Result<bool, PersistError> {
-        let compare = |a: Result<Vec<u8>, serde_json::Error>, b: Result<Vec<u8>, serde_json::Error>| {
-            Ok(a.map_err(|e| invalid(&e.to_string()))? == b.map_err(|e| invalid(&e.to_string()))?)
-        };
+        let compare =
+            |a: Result<Vec<u8>, serde_json::Error>, b: Result<Vec<u8>, serde_json::Error>| {
+                Ok(a.map_err(|e| invalid(&e.to_string()))?
+                    == b.map_err(|e| invalid(&e.to_string()))?)
+            };
         match (self, disk) {
-            (Self::Player(a), PersistRecord::Player(b)) => compare(serde_json::to_vec(a), serde_json::to_vec(b)),
-            (Self::Chunk { record: a, .. }, PersistRecord::Chunk(b)) => compare(serde_json::to_vec(a), serde_json::to_vec(b)),
-            (Self::Drops { record: a, .. }, PersistRecord::Drops(b)) => compare(serde_json::to_vec(a), serde_json::to_vec(b)),
+            (Self::Player(a), PersistRecord::Player(b)) => {
+                compare(serde_json::to_vec(a), serde_json::to_vec(b))
+            }
+            (Self::Chunk { record: a, .. }, PersistRecord::Chunk(b)) => {
+                compare(serde_json::to_vec(a), serde_json::to_vec(b))
+            }
+            (Self::Drops { record: a, .. }, PersistRecord::Drops(b)) => {
+                compare(serde_json::to_vec(a), serde_json::to_vec(b))
+            }
             _ => Ok(false),
         }
     }
-    pub(super) fn write_durable(&self, root: &Path, sync: &dyn DirectorySync) -> Result<(), PersistError> {
+    pub(super) fn write_durable(
+        &self,
+        root: &Path,
+        sync: &dyn DirectorySync,
+    ) -> Result<(), PersistError> {
         let path = self.info().0.path(root);
         match self {
             Self::Player(record) => write_json_with(&path, record, Some(sync)),
             Self::Chunk { record, .. } => {
                 reject_arw_only_chunk_json(root)?;
                 write_json_with(&path, record, Some(sync))
-            },
+            }
             Self::ArwChunk { .. } => Err(invalid("ARW-only chunks have no JSON writer")),
             Self::Drops { record, .. } => write_json_with(&path, record, Some(sync)),
         }
@@ -340,7 +420,9 @@ mod block_entries {
         serializer.collect_seq(blocks)
     }
 
-    pub fn deserialize<'de, D>(deserializer: D) -> Result<BTreeMap<LocalPos, BlockStateId>, D::Error>
+    pub fn deserialize<'de, D>(
+        deserializer: D,
+    ) -> Result<BTreeMap<LocalPos, BlockStateId>, D::Error>
     where
         D: Deserializer<'de>,
     {
@@ -372,7 +454,6 @@ impl PersistKey {
     }
 }
 
-
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct WorldIncarnationRecord {
@@ -386,7 +467,10 @@ struct WorldIncarnationRecord {
 pub(super) fn check_regular_or_absent(path: &Path) -> Result<(), PersistError> {
     match fs::symlink_metadata(path) {
         Ok(metadata) if metadata.is_file() => Ok(()),
-        Ok(_) => Err(PersistError::InvalidRecord(format!("nonregular persistence path {}", path.display()))),
+        Ok(_) => Err(PersistError::InvalidRecord(format!(
+            "nonregular persistence path {}",
+            path.display()
+        ))),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(io_error(path, error)),
     }
@@ -398,8 +482,13 @@ pub(super) fn allocate_world_incarnation(root: &Path) -> Result<NonZeroU64, Pers
     // allocations as well as the single-worker/exclusive-root contract.
     let lock_path = root.join("world_incarnation.lock");
     check_regular_or_absent(&lock_path)?;
-    let lock = OpenOptions::new().create(true).truncate(false).read(true).write(true)
-        .open(&lock_path).map_err(|source| io_error(&lock_path, source))?;
+    let lock = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .map_err(|source| io_error(&lock_path, source))?;
     lock.lock().map_err(|source| io_error(&lock_path, source))?;
     let path = root.join("world_incarnation.json");
     check_regular_or_absent(&path)?;
@@ -410,40 +499,59 @@ pub(super) fn allocate_world_incarnation(root: &Path) -> Result<NonZeroU64, Pers
             if previous.schema_version != PERSIST_SCHEMA_VERSION {
                 return Err(PersistError::UnsupportedSchema(previous.schema_version));
             }
-            previous.world_incarnation.checked_add(1).ok_or_else(|| {
-                PersistError::InvalidRecord("world incarnation exhausted".into())
-            })?
+            previous
+                .world_incarnation
+                .checked_add(1)
+                .ok_or_else(|| PersistError::InvalidRecord("world incarnation exhausted".into()))?
         }
     };
     // Existing atomic writer syncs temp file, renames, and syncs the parent
     // directory on Unix before returning. Hold the lock through that boundary.
-    write_json(&path, &WorldIncarnationRecord {
-        schema_version: PERSIST_SCHEMA_VERSION, world_incarnation: next,
-    })?;
+    write_json(
+        &path,
+        &WorldIncarnationRecord {
+            schema_version: PERSIST_SCHEMA_VERSION,
+            world_incarnation: next,
+        },
+    )?;
     Ok(next)
 }
 
 /// Marker existence is sufficient to reject chunk JSON access, even on a
 /// partial or damaged bootstrap. Never consult legacy file content in ARW mode.
-fn reject_arw_only_chunk_json(root:&Path)->Result<(),PersistError>{
-    for name in ["arw_v2.mode","arw_v2.ready"]{
-        let path=root.join(name);
-        match fs::symlink_metadata(&path){
-            Ok(_)=>return Err(PersistError::InvalidFormat("ARW-only chunk reads require the typed region owner".into())),
-            Err(error) if error.kind()==std::io::ErrorKind::NotFound=>{},
-            Err(error)=>return Err(io_error(&path,error)),
+fn reject_arw_only_chunk_json(root: &Path) -> Result<(), PersistError> {
+    for name in ["arw_v2.mode", "arw_v2.ready"] {
+        let path = root.join(name);
+        match fs::symlink_metadata(&path) {
+            Ok(_) => {
+                return Err(PersistError::InvalidFormat(
+                    "ARW-only chunk reads require the typed region owner".into(),
+                ));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(io_error(&path, error)),
         }
     }
     Ok(())
 }
 
-pub(super) fn list_primary_chunk_deltas(root: &Path) -> Result<Vec<ChunkDeltaRecord>, PersistError> {
+pub(super) fn list_primary_chunk_deltas(
+    root: &Path,
+) -> Result<Vec<ChunkDeltaRecord>, PersistError> {
     reject_arw_only_chunk_json(root)?;
     let world = WorldStorageKey::new("minecraft:overworld")?;
-    let directory = root.join("worlds").join(world.directory_name()).join("chunks");
+    let directory = root
+        .join("worlds")
+        .join(world.directory_name())
+        .join("chunks");
     match fs::symlink_metadata(&directory) {
-        Ok(metadata) if metadata.is_dir() => {},
-        Ok(_) => return Err(PersistError::InvalidRecord(format!("non-directory chunk storage {}", directory.display()))),
+        Ok(metadata) if metadata.is_dir() => {}
+        Ok(_) => {
+            return Err(PersistError::InvalidRecord(format!(
+                "non-directory chunk storage {}",
+                directory.display()
+            )));
+        }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(error) => return Err(io_error(&directory, error)),
     }
@@ -453,52 +561,90 @@ pub(super) fn list_primary_chunk_deltas(root: &Path) -> Result<Vec<ChunkDeltaRec
         let entry = entry.map_err(|source| io_error(&directory, source))?;
         let path = entry.path();
         // Only committed .json files are records; .json.tmp is never a receipt.
-        if path.extension().and_then(|ext| ext.to_str()) != Some("json") { continue; }
-        let file_type = entry.file_type().map_err(|source| io_error(&path, source))?;
-        if !file_type.is_file() {
-            return Err(PersistError::InvalidRecord(format!("nonregular chunk snapshot {}", path.display())));
+        if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+            continue;
         }
-        let malformed = || PersistError::InvalidRecord(format!("invalid chunk snapshot filename {}", path.display()));
-        let stem = path.file_stem().and_then(|stem| stem.to_str()).ok_or_else(malformed)?;
-        let (x,z) = stem.split_once('_').ok_or_else(malformed)?;
+        let file_type = entry
+            .file_type()
+            .map_err(|source| io_error(&path, source))?;
+        if !file_type.is_file() {
+            return Err(PersistError::InvalidRecord(format!(
+                "nonregular chunk snapshot {}",
+                path.display()
+            )));
+        }
+        let malformed = || {
+            PersistError::InvalidRecord(format!(
+                "invalid chunk snapshot filename {}",
+                path.display()
+            ))
+        };
+        let stem = path
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .ok_or_else(malformed)?;
+        let (x, z) = stem.split_once('_').ok_or_else(malformed)?;
         let chunk = ChunkPos {
             x: x.parse().map_err(|_| malformed())?,
             z: z.parse().map_err(|_| malformed())?,
         };
-        let key = PersistKey::Chunk { world: world.clone(), chunk };
-        if path != key.path(root) { return Err(malformed()); }
+        let key = PersistKey::Chunk {
+            world: world.clone(),
+            chunk,
+        };
+        if path != key.path(root) {
+            return Err(malformed());
+        }
         let Some(PersistRecord::Chunk(record)) = read_record(root, &key)? else {
-            return Err(PersistError::InvalidRecord(format!("chunk snapshot disappeared {}", path.display())));
+            return Err(PersistError::InvalidRecord(format!(
+                "chunk snapshot disappeared {}",
+                path.display()
+            )));
         };
         if chunks.insert(chunk, record).is_some() {
-            return Err(PersistError::InvalidRecord("duplicate chunk snapshot position".into()));
+            return Err(PersistError::InvalidRecord(
+                "duplicate chunk snapshot position".into(),
+            ));
         }
     }
     Ok(chunks.into_values().collect())
 }
 
-pub(super) fn read_record(root: &Path, key: &PersistKey) -> Result<Option<PersistRecord>, PersistError> {
+pub(super) fn read_record(
+    root: &Path,
+    key: &PersistKey,
+) -> Result<Option<PersistRecord>, PersistError> {
     let path = key.path(root);
     match key {
         PersistKey::Player(uuid) => {
-            let Some(record) = read_json::<PlayerSaveRecord>(&path)? else { return Ok(None) };
+            let Some(record) = read_json::<PlayerSaveRecord>(&path)? else {
+                return Ok(None);
+            };
             record.validate()?;
             if record.uuid != *uuid {
-                return Err(PersistError::InvalidRecord("player snapshot UUID mismatch".into()));
+                return Err(PersistError::InvalidRecord(
+                    "player snapshot UUID mismatch".into(),
+                ));
             }
             Ok(Some(PersistRecord::Player(record)))
         }
         PersistKey::Chunk { chunk, .. } => {
             reject_arw_only_chunk_json(root)?;
-            let Some(record) = read_json::<ChunkDeltaRecord>(&path)? else { return Ok(None) };
+            let Some(record) = read_json::<ChunkDeltaRecord>(&path)? else {
+                return Ok(None);
+            };
             record.validate()?;
             if record.chunk != *chunk {
-                return Err(PersistError::InvalidRecord("chunk snapshot position mismatch".into()));
+                return Err(PersistError::InvalidRecord(
+                    "chunk snapshot position mismatch".into(),
+                ));
             }
             Ok(Some(PersistRecord::Chunk(record)))
         }
         PersistKey::Drops { .. } => {
-            let Some(record) = read_json::<DropSaveRecord>(&path)? else { return Ok(None) };
+            let Some(record) = read_json::<DropSaveRecord>(&path)? else {
+                return Ok(None);
+            };
             record.validate()?;
             Ok(Some(PersistRecord::Drops(record)))
         }
@@ -506,11 +652,17 @@ pub(super) fn read_record(root: &Path, key: &PersistKey) -> Result<Option<Persis
 }
 
 pub(super) fn io_error(path: &Path, source: std::io::Error) -> PersistError {
-    PersistError::Io { path: path.to_owned(), source }
+    PersistError::Io {
+        path: path.to_owned(),
+        source,
+    }
 }
 
 fn json_error(path: &Path, source: serde_json::Error) -> PersistError {
-    PersistError::Json { path: path.to_owned(), source }
+    PersistError::Json {
+        path: path.to_owned(),
+        source,
+    }
 }
 
 fn read_json<T: DeserializeOwned>(path: &Path) -> Result<Option<T>, PersistError> {
@@ -527,10 +679,14 @@ fn read_json<T: DeserializeOwned>(path: &Path) -> Result<Option<T>, PersistError
 pub(super) fn write_json<T: Serialize>(path: &Path, record: &T) -> Result<(), PersistError> {
     write_json_with(path, record, None)
 }
-fn write_json_with<T: Serialize>(path: &Path, record: &T, strict: Option<&dyn DirectorySync>) -> Result<(), PersistError> {
-    let parent = path.parent().ok_or_else(|| {
-        PersistError::InvalidRecord("save path has no parent directory".into())
-    })?;
+fn write_json_with<T: Serialize>(
+    path: &Path,
+    record: &T,
+    strict: Option<&dyn DirectorySync>,
+) -> Result<(), PersistError> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| PersistError::InvalidRecord("save path has no parent directory".into()))?;
     let temp = path.with_extension("json.tmp");
     if let Some(sync) = strict {
         ensure_durable_directory(parent, sync)?;
@@ -548,7 +704,10 @@ fn write_json_with<T: Serialize>(path: &Path, record: &T, strict: Option<&dyn Di
     let mut writer = std::io::BufWriter::new(file);
     serde_json::to_writer(&mut writer, record).map_err(|source| json_error(&temp, source))?;
     std::io::Write::flush(&mut writer).map_err(|source| io_error(&temp, source))?;
-    writer.get_ref().sync_all().map_err(|source| io_error(&temp, source))?;
+    writer
+        .get_ref()
+        .sync_all()
+        .map_err(|source| io_error(&temp, source))?;
     drop(writer);
     fs::rename(&temp, path).map_err(|source| io_error(path, source))?;
     // Linux directory fsync seals the rename. A failure is surfaced, never
@@ -557,24 +716,36 @@ fn write_json_with<T: Serialize>(path: &Path, record: &T, strict: Option<&dyn Di
         sync.sync_dir(parent).map_err(PersistError::Wal)?;
     } else {
         #[cfg(unix)]
-        File::open(parent).and_then(|directory| directory.sync_all()).map_err(|source| io_error(parent, source))?;
+        File::open(parent)
+            .and_then(|directory| directory.sync_all())
+            .map_err(|source| io_error(parent, source))?;
     }
     Ok(())
 }
 
-pub(super) fn ensure_durable_directory(path: &Path, sync: &dyn DirectorySync) -> Result<(), PersistError> {
+pub(super) fn ensure_durable_directory(
+    path: &Path,
+    sync: &dyn DirectorySync,
+) -> Result<(), PersistError> {
     match fs::symlink_metadata(path) {
         Ok(meta) if meta.is_dir() => {
             if let Some(parent) = path.parent() {
-                sync.sync_dir(if parent.as_os_str().is_empty() { Path::new(".") } else { parent })?;
+                sync.sync_dir(if parent.as_os_str().is_empty() {
+                    Path::new(".")
+                } else {
+                    parent
+                })?;
             }
             return sync.sync_dir(path).map_err(PersistError::Wal);
         }
         Ok(_) => return Err(invalid("non-directory durable persistence path")),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {},
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(io_error(path, error)),
     }
-    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
     ensure_durable_directory(parent, sync)?;
     fs::create_dir(path).map_err(|e| io_error(path, e))?;
     sync.sync_dir(parent).map_err(PersistError::Wal)?;
@@ -586,13 +757,20 @@ fn ensure_directory(path: &Path) -> Result<(), PersistError> {
     if path.is_dir() {
         return Ok(());
     }
-    if let Some(parent) = path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
         ensure_directory(parent)?;
     }
     fs::create_dir(path).map_err(|source| io_error(path, source))?;
     #[cfg(unix)]
     if let Some(parent) = path.parent() {
-        let parent = if parent.as_os_str().is_empty() { Path::new(".") } else { parent };
+        let parent = if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        };
         File::open(parent)
             .and_then(|directory| directory.sync_all())
             .map_err(|source| io_error(parent, source))?;

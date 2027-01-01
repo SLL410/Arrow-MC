@@ -10,7 +10,13 @@ fn distinct_ids_round_trip_and_revisions_advance_only_by_one() {
     let encoded = serde_json::to_string(&key).unwrap();
     let decoded: EntityKey = serde_json::from_str(&encoded).unwrap();
     assert_eq!(decoded, key);
-    assert_ne!(key, EntityKey { r#gen: EntityGen(18), ..key });
+    assert_ne!(
+        key,
+        EntityKey {
+            r#gen: EntityGen(18),
+            ..key
+        }
+    );
 
     assert_eq!(ChunkRev(7).next(), ChunkRev(8));
     assert_eq!(WorldRev(7).next(), WorldRev(8));
@@ -105,8 +111,14 @@ fn counted_reads_include_unloaded_positions_without_conflating_them_with_air() {
     let world = OneBlockView;
     let mut reader = CountingBlockRead::new(&world);
     assert_eq!(reader.lookups(), 0);
-    assert_eq!(reader.block_state(BlockPos::new(0, 0, 0)), Some(BlockStateId(11)));
-    assert_eq!(reader.block_state(BlockPos::new(1, 0, 0)), Some(BlockStateId::AIR));
+    assert_eq!(
+        reader.block_state(BlockPos::new(0, 0, 0)),
+        Some(BlockStateId(11))
+    );
+    assert_eq!(
+        reader.block_state(BlockPos::new(1, 0, 0)),
+        Some(BlockStateId::AIR)
+    );
     assert_eq!(reader.block_state(BlockPos::new(2, 0, 0)), None);
     assert_eq!(reader.lookups(), 3);
 }
@@ -114,8 +126,16 @@ fn counted_reads_include_unloaded_positions_without_conflating_them_with_air() {
 #[test]
 fn tool_info_preserves_copper_and_tierless_tools() {
     for expected in [
-        ToolInfo { kind: ToolKind::Pickaxe, tier: Some(ToolTier::Copper), speed: 5.0 },
-        ToolInfo { kind: ToolKind::Shears, tier: None, speed: 15.0 },
+        ToolInfo {
+            kind: ToolKind::Pickaxe,
+            tier: Some(ToolTier::Copper),
+            speed: 5.0,
+        },
+        ToolInfo {
+            kind: ToolKind::Shears,
+            tier: None,
+            speed: 15.0,
+        },
     ] {
         let encoded = serde_json::to_string(&expected).unwrap();
         let decoded: ToolInfo = serde_json::from_str(&encoded).unwrap();

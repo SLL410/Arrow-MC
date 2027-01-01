@@ -35,7 +35,11 @@ pub struct EventDispatchPolicy {
 
 impl Default for EventDispatchPolicy {
     fn default() -> Self {
-        Self { priority: EventPriority::Normal, phase: EventPhase::PreCommit, ignore_cancelled: false }
+        Self {
+            priority: EventPriority::Normal,
+            phase: EventPhase::PreCommit,
+            ignore_cancelled: false,
+        }
     }
 }
 
@@ -110,13 +114,21 @@ pub struct Location {
 impl Location {
     #[must_use]
     pub const fn new(x: f64, y: f64, z: f64, yaw: f32, pitch: f32) -> Self {
-        Self { x, y, z, yaw, pitch }
+        Self {
+            x,
+            y,
+            z,
+            yaw,
+            pitch,
+        }
     }
 
     /// NaN and infinities cannot cross the ABI.
     #[must_use]
     pub fn is_finite(&self) -> bool {
-        [self.x, self.y, self.z].iter().all(|v| v.is_finite()) && self.yaw.is_finite() && self.pitch.is_finite()
+        [self.x, self.y, self.z].iter().all(|v| v.is_finite())
+            && self.yaw.is_finite()
+            && self.pitch.is_finite()
     }
 }
 
@@ -129,7 +141,11 @@ pub struct TextTooLong {
 
 impl fmt::Display for TextTooLong {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "text is {} bytes, at most {} are allowed", self.bytes, self.max)
+        write!(
+            f,
+            "text is {} bytes, at most {} are allowed",
+            self.bytes, self.max
+        )
     }
 }
 
@@ -462,20 +478,41 @@ mod tests {
 
     #[test]
     fn text_is_bounded_in_bytes_not_characters() {
-        assert_eq!(ChatText::new("가".repeat(1365)).unwrap().as_str().len(), 4095);
-        assert_eq!(ChatText::new("가".repeat(1366)), Err(TextTooLong { bytes: 4098, max: 4096 }));
-        assert_eq!(PlayerName::new("a".repeat(65)), Err(TextTooLong { bytes: 65, max: 64 }));
+        assert_eq!(
+            ChatText::new("가".repeat(1365)).unwrap().as_str().len(),
+            4095
+        );
+        assert_eq!(
+            ChatText::new("가".repeat(1366)),
+            Err(TextTooLong {
+                bytes: 4098,
+                max: 4096
+            })
+        );
+        assert_eq!(
+            PlayerName::new("a".repeat(65)),
+            Err(TextTooLong { bytes: 65, max: 64 })
+        );
     }
 
     /// These numbers are part of the ABI: changing one breaks every compiled plugin.
     #[test]
     fn wire_constants_are_frozen() {
         use super::constants::*;
-        assert_eq!((server_control_action::STOP, server_control_action::WITHDRAW), (0, 3));
+        assert_eq!(
+            (server_control_action::STOP, server_control_action::WITHDRAW),
+            (0, 3)
+        );
         assert_eq!((command_arg_kind::WORD, command_arg_kind::BLOCK), (0, 8));
         assert_eq!((http_method::GET, http_method::PATCH), (0, 4));
-        assert_eq!((moderation_action::KICK, moderation_action::SET_OP_LEVEL), (0, 3));
-        assert_eq!((demo_effect_kind::RAIN_LEVEL, demo_effect_kind::MAX), (7, 13));
+        assert_eq!(
+            (moderation_action::KICK, moderation_action::SET_OP_LEVEL),
+            (0, 3)
+        );
+        assert_eq!(
+            (demo_effect_kind::RAIN_LEVEL, demo_effect_kind::MAX),
+            (7, 13)
+        );
         assert_eq!((log_level::ERROR, log_level::TRACE), (0, 4));
         assert_eq!((work_kind::COMPUTE, work_kind::IO), (0, 1));
     }

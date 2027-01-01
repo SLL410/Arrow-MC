@@ -14,7 +14,9 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr;
 
 use crate::abi::codec::{self, HEADER_LEN, MAX_PAYLOAD};
-use crate::abi::{ABI_MAJOR, ABI_MINOR, EventReply, FrameBuffer, HostQuery, HostReply, SCHEMA_HASH};
+use crate::abi::{
+    ABI_MAJOR, ABI_MINOR, EventReply, FrameBuffer, HostQuery, HostReply, SCHEMA_HASH,
+};
 use crate::plugin::{ContextFault, EventAction, HostQueryPort, PluginContext, PluginEntry};
 use crate::types::{EventContextState, EventPhase, EventPriority};
 
@@ -43,16 +45,20 @@ pub const HOST_EVENT_ABI_MINOR: u16 = 0;
 
 // Shape checks are not provenance checks: native callers remain responsible
 // for valid readable/writable allocations and exclusive callback lifetimes.
-fn range_end(addr:usize,len:usize)->Option<usize>{
-    if len>isize::MAX as usize{return None;}
+fn range_end(addr: usize, len: usize) -> Option<usize> {
+    if len > isize::MAX as usize {
+        return None;
+    }
     addr.checked_add(len)
 }
-fn ranges_disjoint(a:usize,a_len:usize,b:usize,b_len:usize)->bool{
-    let (Some(a_end),Some(b_end))=(range_end(a,a_len),range_end(b,b_len)) else{return false;};
-    a_len==0||b_len==0||a_end<=b||b_end<=a
+fn ranges_disjoint(a: usize, a_len: usize, b: usize, b_len: usize) -> bool {
+    let (Some(a_end), Some(b_end)) = (range_end(a, a_len), range_end(b, b_len)) else {
+        return false;
+    };
+    a_len == 0 || b_len == 0 || a_end <= b || b_end <= a
 }
-fn valid_typed_ptr<T>(p:*const T)->bool{
-    !p.is_null()&&p.is_aligned()&&range_end(p.addr(),size_of::<T>()).is_some()
+fn valid_typed_ptr<T>(p: *const T) -> bool {
+    !p.is_null() && p.is_aligned() && range_end(p.addr(), size_of::<T>()).is_some()
 }
 
 /// Borrowed bytes.
@@ -66,7 +72,10 @@ pub struct ArrowSlice {
 impl ArrowSlice {
     #[must_use]
     pub const fn new(bytes: &[u8]) -> Self {
-        Self { ptr: bytes.as_ptr(), len: bytes.len() }
+        Self {
+            ptr: bytes.as_ptr(),
+            len: bytes.len(),
+        }
     }
 
     /// The bytes, or `None` for a null pointer with a length or an impossible length.
@@ -78,7 +87,7 @@ impl ArrowSlice {
         if self.len == 0 {
             return Some(&[]);
         }
-        if self.ptr.is_null() || range_end(self.ptr.addr(),self.len).is_none() {
+        if self.ptr.is_null() || range_end(self.ptr.addr(), self.len).is_none() {
             return None;
         }
         // SAFETY: non-null and small enough; the caller vouches for the rest.
@@ -90,8 +99,12 @@ impl ArrowSlice {
 pub type ArrowWriteFn = extern "C" fn(ctx: *mut c_void, ptr: *const u8, len: usize) -> i32;
 
 /// Answers the query frame `req` by writing one reply frame.
-pub type ArrowHostQueryFn =
-    extern "C" fn(ctx: *mut c_void, req: ArrowSlice, write_cb: ArrowWriteFn, write_ctx: *mut c_void) -> i32;
+pub type ArrowHostQueryFn = extern "C" fn(
+    ctx: *mut c_void,
+    req: ArrowSlice,
+    write_cb: ArrowWriteFn,
+    write_ctx: *mut c_void,
+) -> i32;
 
 /// Fixed legacy prefix of the vtable export. It lives as long as the library is loaded.
 ///
@@ -117,7 +130,12 @@ pub struct ArrowPluginVTable {
     pub export_state: Option<ArrowExportFn>,
     /// Reads exported state. With [`ARROW_ERR_REFUSED`] it has written the reason.
     pub import_state: Option<
-        extern "C" fn(instance: *mut c_void, state: ArrowSlice, write_cb: ArrowWriteFn, write_ctx: *mut c_void) -> i32,
+        extern "C" fn(
+            instance: *mut c_void,
+            state: ArrowSlice,
+            write_cb: ArrowWriteFn,
+            write_ctx: *mut c_void,
+        ) -> i32,
     >,
     /// Writes the plugin id as UTF-8.
     pub id: Option<ArrowExportFn>,
@@ -140,7 +158,8 @@ pub type ArrowEventFn = extern "C" fn(
     write_ctx: *mut c_void,
 ) -> i32;
 
-pub type ArrowExportFn = extern "C" fn(instance: *mut c_void, write_cb: ArrowWriteFn, write_ctx: *mut c_void) -> i32;
+pub type ArrowExportFn =
+    extern "C" fn(instance: *mut c_void, write_cb: ArrowWriteFn, write_ctx: *mut c_void) -> i32;
 
 /// Writes validated priority, phase and boolean bytes to distinct caller-owned outputs.
 pub type ArrowEventPolicyFn = extern "C" fn(
@@ -199,10 +218,18 @@ pub struct ArrowPluginVTableExtended {
 
 const _: () = {
     assert!(std::mem::offset_of!(ArrowPluginVTableExtended, legacy) == 0);
-    assert!(std::mem::offset_of!(ArrowPluginVTableExtended, event_policy) == size_of::<ArrowPluginVTable>());
-    assert!(std::mem::offset_of!(ArrowPluginVTableExtended, on_event_with_state)
-        == size_of::<ArrowPluginVTable>() + size_of::<Option<ArrowEventPolicyFn>>());
-    assert!(std::mem::align_of::<ArrowPluginVTableExtended>() == std::mem::align_of::<ArrowPluginVTable>());
+    assert!(
+        std::mem::offset_of!(ArrowPluginVTableExtended, event_policy)
+            == size_of::<ArrowPluginVTable>()
+    );
+    assert!(
+        std::mem::offset_of!(ArrowPluginVTableExtended, on_event_with_state)
+            == size_of::<ArrowPluginVTable>() + size_of::<Option<ArrowEventPolicyFn>>()
+    );
+    assert!(
+        std::mem::align_of::<ArrowPluginVTableExtended>()
+            == std::mem::align_of::<ArrowPluginVTable>()
+    );
 };
 
 impl ArrowPluginVTableExtended {
@@ -224,15 +251,23 @@ impl ArrowPluginVTableExtended {
 #[must_use]
 pub fn decode_event_priority(raw: u8) -> Option<EventPriority> {
     const VALUES: [EventPriority; 6] = [
-        EventPriority::Lowest, EventPriority::Low, EventPriority::Normal,
-        EventPriority::High, EventPriority::Highest, EventPriority::Monitor,
+        EventPriority::Lowest,
+        EventPriority::Low,
+        EventPriority::Normal,
+        EventPriority::High,
+        EventPriority::Highest,
+        EventPriority::Monitor,
     ];
     VALUES.get(usize::from(raw)).copied()
 }
 
 #[must_use]
 pub fn decode_event_phase(raw: u8) -> Option<EventPhase> {
-    const VALUES: [EventPhase; 3] = [EventPhase::PreCommit, EventPhase::PostCommit, EventPhase::Monitor];
+    const VALUES: [EventPhase; 3] = [
+        EventPhase::PreCommit,
+        EventPhase::PostCommit,
+        EventPhase::Monitor,
+    ];
     VALUES.get(usize::from(raw)).copied()
 }
 
@@ -263,7 +298,10 @@ impl ArrowPluginVTable {
 #[macro_export]
 macro_rules! export_native_plugin {
     ($plugin:ty) => {
-        const _: () = assert!(cfg!(panic = "unwind"), "an Arrow plugin must be built with panic = \"unwind\"");
+        const _: () = assert!(
+            cfg!(panic = "unwind"),
+            "an Arrow plugin must be built with panic = \"unwind\""
+        );
 
         #[unsafe(no_mangle)]
         pub extern "C" fn arrow_plugin_vtable() -> *const $crate::c_abi::ArrowPluginVTable {
@@ -283,21 +321,28 @@ impl WriteSink {
     pub fn collect<R>(f: impl FnOnce(ArrowWriteFn, *mut c_void) -> R) -> (R, Vec<u8>) {
         extern "C" fn append(ctx: *mut c_void, ptr: *const u8, len: usize) -> i32 {
             // Reject malformed lengths/ranges before constructing any reference.
-            let sink_ptr=ctx.cast::<WriteSink>();
-            if !valid_typed_ptr(sink_ptr)||len>MAX_OUTPUT
-                || !ranges_disjoint(sink_ptr.addr(),size_of::<WriteSink>(),ptr.addr(),len)
+            let sink_ptr = ctx.cast::<WriteSink>();
+            if !valid_typed_ptr(sink_ptr)
+                || len > MAX_OUTPUT
+                || !ranges_disjoint(sink_ptr.addr(), size_of::<WriteSink>(), ptr.addr(), len)
             {
                 return ARROW_ERR_INVALID;
             }
             // SAFETY: the caller of this callback supplies the live sink
             // from collect, and a valid non-overlapping readable input.
-            let sink=unsafe{&mut *sink_ptr};
-            if sink.0.len().checked_add(len).is_none_or(|total|total>MAX_OUTPUT)
-                || !ranges_disjoint(sink.0.as_ptr().addr(),sink.0.capacity(),ptr.addr(),len)
+            let sink = unsafe { &mut *sink_ptr };
+            if sink
+                .0
+                .len()
+                .checked_add(len)
+                .is_none_or(|total| total > MAX_OUTPUT)
+                || !ranges_disjoint(sink.0.as_ptr().addr(), sink.0.capacity(), ptr.addr(), len)
             {
                 return ARROW_ERR_INVALID;
             }
-            let Some(bytes)=(unsafe{ArrowSlice{ptr,len}.bytes()}) else{return ARROW_ERR_INVALID;};
+            let Some(bytes) = (unsafe { ArrowSlice { ptr, len }.bytes() }) else {
+                return ARROW_ERR_INVALID;
+            };
             sink.0.extend_from_slice(bytes);
             ARROW_OK
         }
@@ -333,18 +378,26 @@ impl HostQueryPort for RemoteHost<'_> {
         const REQUEST: u32 = 1;
         let frame = codec::encode_query(query, REQUEST).map_err(ContextFault::Encode)?;
         let (code, reply) = WriteSink::collect(|write, write_ctx| {
-            (self.query)(self.ctx, ArrowSlice::new(frame.as_bytes()), write, write_ctx)
+            (self.query)(
+                self.ctx,
+                ArrowSlice::new(frame.as_bytes()),
+                write,
+                write_ctx,
+            )
         });
         if code != ARROW_OK {
             return Err(ContextFault::Query(code));
         }
-        codec::decode_reply(&reply, query.opcode(), REQUEST).map_err(|_| ContextFault::Query(ARROW_ERR_CODEC))
+        codec::decode_reply(&reply, query.opcode(), REQUEST)
+            .map_err(|_| ContextFault::Query(ARROW_ERR_CODEC))
     }
 }
 
 /// Runs `f` on the instance behind `ptr`.
 fn with<P>(ptr: *mut c_void, f: impl FnOnce(&mut P) -> i32) -> i32 {
-    if !valid_typed_ptr(ptr.cast::<P>()){return ARROW_ERR_INVALID;}
+    if !valid_typed_ptr(ptr.cast::<P>()) {
+        return ARROW_ERR_INVALID;
+    }
     guard(|| {
         // SAFETY: `ptr` came from `create::<P>`, and the host calls one function at a time.
         unsafe { ptr.cast::<P>().as_mut() }.map_or(ARROW_ERR_INVALID, f)
@@ -352,7 +405,9 @@ fn with<P>(ptr: *mut c_void, f: impl FnOnce(&mut P) -> i32) -> i32 {
 }
 
 fn write(bytes: &[u8], write_cb: ArrowWriteFn, write_ctx: *mut c_void) -> i32 {
-    if bytes.len()>MAX_OUTPUT{return ARROW_ERR_INVALID;}
+    if bytes.len() > MAX_OUTPUT {
+        return ARROW_ERR_INVALID;
+    }
     write_cb(write_ctx, bytes.as_ptr(), bytes.len())
 }
 
@@ -367,7 +422,9 @@ fn callback<R>(
     let mut ctx = PluginContext::new(host);
     let result = run(&mut ctx);
     match ctx.finish() {
-        Ok(batch) => encode(result, batch).map_or(ARROW_ERR_CODEC, |f| write(f.as_bytes(), write_cb, write_ctx)),
+        Ok(batch) => encode(result, batch).map_or(ARROW_ERR_CODEC, |f| {
+            write(f.as_bytes(), write_cb, write_ctx)
+        }),
         Err(ContextFault::Query(_)) => ARROW_ERR_HOST,
         Err(ContextFault::Encode(_)) => ARROW_ERR_CODEC,
     }
@@ -379,7 +436,11 @@ extern "C" fn create<P: PluginEntry + Default>() -> *mut c_void {
         instance = Box::into_raw(Box::new(P::default())).cast();
         ARROW_OK
     });
-    if code == ARROW_OK { instance } else { ptr::null_mut() }
+    if code == ARROW_OK {
+        instance
+    } else {
+        ptr::null_mut()
+    }
 }
 
 extern "C" fn destroy<P: PluginEntry>(instance: *mut c_void) -> i32 {
@@ -402,8 +463,18 @@ extern "C" fn on_enable<P: PluginEntry>(
     write_ctx: *mut c_void,
 ) -> i32 {
     with::<P>(instance, |plugin| {
-        let host = RemoteHost { query, ctx: query_ctx, call: PhantomData };
-        callback(&host, |ctx| plugin.on_enable(ctx), |(), batch| codec::encode_batch(&batch), write_cb, write_ctx)
+        let host = RemoteHost {
+            query,
+            ctx: query_ctx,
+            call: PhantomData,
+        };
+        callback(
+            &host,
+            |ctx| plugin.on_enable(ctx),
+            |(), batch| codec::encode_batch(&batch),
+            write_cb,
+            write_ctx,
+        )
     })
 }
 
@@ -422,7 +493,9 @@ extern "C" fn on_event<P: PluginEntry>(
     write_cb: ArrowWriteFn,
     write_ctx: *mut c_void,
 ) -> i32 {
-    if event.len>MAX_OUTPUT||!ranges_disjoint(instance.addr(),size_of::<P>(),event.ptr.addr(),event.len){
+    if event.len > MAX_OUTPUT
+        || !ranges_disjoint(instance.addr(), size_of::<P>(), event.ptr.addr(), event.len)
+    {
         return ARROW_ERR_INVALID;
     }
     with::<P>(instance, |plugin| {
@@ -433,11 +506,17 @@ extern "C" fn on_event<P: PluginEntry>(
         let Ok(event) = codec::decode_event(frame) else {
             return ARROW_ERR_CODEC;
         };
-        let host = RemoteHost { query, ctx: query_ctx, call: PhantomData };
+        let host = RemoteHost {
+            query,
+            ctx: query_ctx,
+            call: PhantomData,
+        };
         callback(
             &host,
             |ctx| plugin.on_event(&event, ctx),
-            |action, batch| codec::encode_event_reply(&EventReply { action, batch }, event.opcode()),
+            |action, batch| {
+                codec::encode_event_reply(&EventReply { action, batch }, event.opcode())
+            },
             write_cb,
             write_ctx,
         )
@@ -453,9 +532,14 @@ extern "C" fn event_policy<P: PluginEntry>(
 ) -> i32 {
     // The caller provides three distinct, writable bytes. Initialize all valid outputs before
     // entering user code; no policy returned on error is usable.
-    if ![out_priority,out_phase,out_ignore_cancelled].into_iter().all(|out|valid_typed_ptr(out)
-        &&ranges_disjoint(out.addr(),1,instance.addr(),size_of::<P>()))
-        ||out_priority==out_phase||out_priority==out_ignore_cancelled||out_phase==out_ignore_cancelled
+    if ![out_priority, out_phase, out_ignore_cancelled]
+        .into_iter()
+        .all(|out| {
+            valid_typed_ptr(out) && ranges_disjoint(out.addr(), 1, instance.addr(), size_of::<P>())
+        })
+        || out_priority == out_phase
+        || out_priority == out_ignore_cancelled
+        || out_phase == out_ignore_cancelled
     {
         return ARROW_ERR_INVALID;
     }
@@ -465,8 +549,7 @@ extern "C" fn event_policy<P: PluginEntry>(
         out_phase.write(0);
         out_ignore_cancelled.write(0);
     }
-    if !valid_typed_ptr(instance.cast::<P>())
-    {
+    if !valid_typed_ptr(instance.cast::<P>()) {
         return ARROW_ERR_INVALID;
     }
     with::<P>(instance, |plugin| {
@@ -494,8 +577,10 @@ unsafe fn read_event_host(host: *const ArrowHostVTable) -> Option<ArrowHostVTabl
     }
     // SAFETY: the host declares enough bytes for this version's known fields.
     let table = unsafe { host.read() };
-    if table.abi_major != HOST_EVENT_ABI_MAJOR || table.abi_minor > HOST_EVENT_ABI_MINOR
-        || table.query.is_none() || table.reserve_batch.is_none()
+    if table.abi_major != HOST_EVENT_ABI_MAJOR
+        || table.abi_minor > HOST_EVENT_ABI_MINOR
+        || table.query.is_none()
+        || table.reserve_batch.is_none()
     {
         return None;
     }
@@ -504,10 +589,10 @@ unsafe fn read_event_host(host: *const ArrowHostVTable) -> Option<ArrowHostVTabl
 
 /// Reject overlapping output regions before initializing them.
 fn disjoint_event_outputs(action: *mut u8, batch: *mut *mut u8, len: *mut usize) -> bool {
-    let (a,b,l)=(action.addr(),batch.addr(),len.addr());
-    ranges_disjoint(a,size_of::<u8>(),b,size_of::<*mut u8>())
-        &&ranges_disjoint(a,size_of::<u8>(),l,size_of::<usize>())
-        &&ranges_disjoint(b,size_of::<*mut u8>(),l,size_of::<usize>())
+    let (a, b, l) = (action.addr(), batch.addr(), len.addr());
+    ranges_disjoint(a, size_of::<u8>(), b, size_of::<*mut u8>())
+        && ranges_disjoint(a, size_of::<u8>(), l, size_of::<usize>())
+        && ranges_disjoint(b, size_of::<*mut u8>(), l, size_of::<usize>())
 }
 
 extern "C" fn on_event_with_state<P: PluginEntry>(
@@ -523,12 +608,23 @@ extern "C" fn on_event_with_state<P: PluginEntry>(
     out_batch_ptr: *mut *mut u8,
     out_batch_len: *mut usize,
 ) -> i32 {
-    let outputs=[(out_action.addr(),size_of::<u8>()),(out_batch_ptr.addr(),size_of::<*mut u8>()),
-        (out_batch_len.addr(),size_of::<usize>())];
-    let inputs=[(instance.addr(),size_of::<P>()),(host.addr(),size_of::<ArrowHostVTable>()),(event_ptr.addr(),event_len)];
-    if !valid_typed_ptr(out_action)||!valid_typed_ptr(out_batch_ptr)||!valid_typed_ptr(out_batch_len)
-        ||!disjoint_event_outputs(out_action,out_batch_ptr,out_batch_len)
-        ||outputs.iter().any(|&(a,n)|inputs.iter().any(|&(b,m)|!ranges_disjoint(a,n,b,m)))
+    let outputs = [
+        (out_action.addr(), size_of::<u8>()),
+        (out_batch_ptr.addr(), size_of::<*mut u8>()),
+        (out_batch_len.addr(), size_of::<usize>()),
+    ];
+    let inputs = [
+        (instance.addr(), size_of::<P>()),
+        (host.addr(), size_of::<ArrowHostVTable>()),
+        (event_ptr.addr(), event_len),
+    ];
+    if !valid_typed_ptr(out_action)
+        || !valid_typed_ptr(out_batch_ptr)
+        || !valid_typed_ptr(out_batch_len)
+        || !disjoint_event_outputs(out_action, out_batch_ptr, out_batch_len)
+        || outputs
+            .iter()
+            .any(|&(a, n)| inputs.iter().any(|&(b, m)| !ranges_disjoint(a, n, b, m)))
     {
         return ARROW_ERR_INVALID;
     }
@@ -538,14 +634,24 @@ extern "C" fn on_event_with_state<P: PluginEntry>(
         out_batch_ptr.write(ptr::null_mut());
         out_batch_len.write(0);
     }
-    if !valid_typed_ptr(instance.cast::<P>()) || host_ctx.is_null()
-        || event_ptr.is_null() || !(HEADER_LEN..=MAX_OUTPUT).contains(&event_len) || cancelled > 1
-        || !ranges_disjoint(instance.addr(),size_of::<P>(),event_ptr.addr(),event_len)
-        || !ranges_disjoint(instance.addr(),size_of::<P>(),host.addr(),size_of::<ArrowHostVTable>())
+    if !valid_typed_ptr(instance.cast::<P>())
+        || host_ctx.is_null()
+        || event_ptr.is_null()
+        || !(HEADER_LEN..=MAX_OUTPUT).contains(&event_len)
+        || cancelled > 1
+        || !ranges_disjoint(instance.addr(), size_of::<P>(), event_ptr.addr(), event_len)
+        || !ranges_disjoint(
+            instance.addr(),
+            size_of::<P>(),
+            host.addr(),
+            size_of::<ArrowHostVTable>(),
+        )
     {
         return ARROW_ERR_INVALID;
     }
-    let (Some(phase), Some(priority)) = (decode_event_phase(phase), decode_event_priority(priority)) else {
+    let (Some(phase), Some(priority)) =
+        (decode_event_phase(phase), decode_event_priority(priority))
+    else {
         return ARROW_ERR_INVALID;
     };
     if priority == EventPriority::Monitor && phase != EventPhase::Monitor {
@@ -559,7 +665,14 @@ extern "C" fn on_event_with_state<P: PluginEntry>(
     with::<P>(instance, |plugin| {
         // SAFETY: the host owns the interface and event allocation for this callback.
         let (Some(table), Some(frame)) = (unsafe {
-            (read_event_host(host), ArrowSlice { ptr: event_ptr, len: event_len }.bytes())
+            (
+                read_event_host(host),
+                ArrowSlice {
+                    ptr: event_ptr,
+                    len: event_len,
+                }
+                .bytes(),
+            )
         }) else {
             return ARROW_ERR_INVALID;
         };
@@ -569,9 +682,17 @@ extern "C" fn on_event_with_state<P: PluginEntry>(
         let Ok(event) = codec::decode_event(frame) else {
             return ARROW_ERR_CODEC;
         };
-        let remote = RemoteHost { query, ctx: host_ctx, call: PhantomData };
+        let remote = RemoteHost {
+            query,
+            ctx: host_ctx,
+            call: PhantomData,
+        };
         let mut ctx = PluginContext::new(&remote);
-        let state = EventContextState { cancelled: cancelled == 1, phase, priority };
+        let state = EventContextState {
+            cancelled: cancelled == 1,
+            phase,
+            priority,
+        };
         let action = plugin.on_event_with_state(&event, state, &mut ctx);
         let batch = match ctx.finish() {
             Ok(batch) => batch,
@@ -583,9 +704,18 @@ extern "C" fn on_event_with_state<P: PluginEntry>(
         };
         let bytes = frame.as_bytes();
         let reserved = reserve_batch(host_ctx, bytes.len());
-        if reserved.is_null()||range_end(reserved.addr(),bytes.len()).is_none()
-            || !ranges_disjoint(reserved.addr(),bytes.len(),bytes.as_ptr().addr(),bytes.len())
-            || outputs.iter().chain(inputs.iter()).any(|&(a,n)|!ranges_disjoint(reserved.addr(),bytes.len(),a,n))
+        if reserved.is_null()
+            || range_end(reserved.addr(), bytes.len()).is_none()
+            || !ranges_disjoint(
+                reserved.addr(),
+                bytes.len(),
+                bytes.as_ptr().addr(),
+                bytes.len(),
+            )
+            || outputs
+                .iter()
+                .chain(inputs.iter())
+                .any(|&(a, n)| !ranges_disjoint(reserved.addr(), bytes.len(), a, n))
         {
             return ARROW_ERR_HOST;
         }
@@ -606,8 +736,14 @@ extern "C" fn on_event_with_state<P: PluginEntry>(
     })
 }
 
-extern "C" fn export_state<P: PluginEntry>(instance: *mut c_void, write_cb: ArrowWriteFn, write_ctx: *mut c_void) -> i32 {
-    with::<P>(instance, |plugin| write(&plugin.export_state(), write_cb, write_ctx))
+extern "C" fn export_state<P: PluginEntry>(
+    instance: *mut c_void,
+    write_cb: ArrowWriteFn,
+    write_ctx: *mut c_void,
+) -> i32 {
+    with::<P>(instance, |plugin| {
+        write(&plugin.export_state(), write_cb, write_ctx)
+    })
 }
 
 extern "C" fn import_state<P: PluginEntry>(
@@ -616,7 +752,9 @@ extern "C" fn import_state<P: PluginEntry>(
     write_cb: ArrowWriteFn,
     write_ctx: *mut c_void,
 ) -> i32 {
-    if state.len>MAX_OUTPUT||!ranges_disjoint(instance.addr(),size_of::<P>(),state.ptr.addr(),state.len){
+    if state.len > MAX_OUTPUT
+        || !ranges_disjoint(instance.addr(), size_of::<P>(), state.ptr.addr(), state.len)
+    {
         return ARROW_ERR_INVALID;
     }
     with::<P>(instance, |plugin| {
@@ -634,14 +772,20 @@ extern "C" fn import_state<P: PluginEntry>(
     })
 }
 
-extern "C" fn id<P: PluginEntry>(instance: *mut c_void, write_cb: ArrowWriteFn, write_ctx: *mut c_void) -> i32 {
-    with::<P>(instance, |plugin| write(plugin.id().as_bytes(), write_cb, write_ctx))
+extern "C" fn id<P: PluginEntry>(
+    instance: *mut c_void,
+    write_cb: ArrowWriteFn,
+    write_ctx: *mut c_void,
+) -> i32 {
+    with::<P>(instance, |plugin| {
+        write(plugin.id().as_bytes(), write_cb, write_ctx)
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{ChatText, EventAction, HostEvent, PlayerJoin, PlayerName, PlayerRef, Location};
+    use crate::{ChatText, EventAction, HostEvent, Location, PlayerJoin, PlayerName, PlayerRef};
 
     #[derive(Default)]
     struct Fussy {
@@ -655,8 +799,13 @@ mod tests {
 
         fn on_event(&mut self, event: &HostEvent, ctx: &mut PluginContext<'_>) -> EventAction {
             self.calls += 1;
-            let HostEvent::PlayerJoin(join) = event else { return EventAction::Cancel };
-            ctx.send_message(join.player, ChatText::new(format!("call {}", self.calls)).unwrap());
+            let HostEvent::PlayerJoin(join) = event else {
+                return EventAction::Cancel;
+            };
+            ctx.send_message(
+                join.player,
+                ChatText::new(format!("call {}", self.calls)).unwrap(),
+            );
             assert_ne!(join.name.as_str(), "boom", "asked to panic");
             if join.name.as_str() == "ask" {
                 assert_eq!(ctx.get_player(join.player.uuid()), None);
@@ -677,10 +826,21 @@ mod tests {
         })
     }
 
-    fn send(vtable: &ArrowPluginVTable, instance: *mut c_void, event: &HostEvent) -> (i32, Vec<u8>) {
+    fn send(
+        vtable: &ArrowPluginVTable,
+        instance: *mut c_void,
+        event: &HostEvent,
+    ) -> (i32, Vec<u8>) {
         let frame = codec::encode_event(event).unwrap();
         WriteSink::collect(|write, ctx| {
-            vtable.on_event.unwrap()(instance, ArrowSlice::new(frame.as_bytes()), no_host, ptr::null_mut(), write, ctx)
+            vtable.on_event.unwrap()(
+                instance,
+                ArrowSlice::new(frame.as_bytes()),
+                no_host,
+                ptr::null_mut(),
+                write,
+                ctx,
+            )
         })
     }
 
@@ -688,13 +848,22 @@ mod tests {
     fn a_panicking_callback_returns_a_code_without_output_and_the_plugin_lives_on() {
         let vtable = ArrowPluginVTable::of::<Fussy>();
         let instance = vtable.create.unwrap()();
-        assert_eq!(send(&vtable, instance, &join("boom")), (ARROW_ERR_PANIC, Vec::new()));
+        assert_eq!(
+            send(&vtable, instance, &join("boom")),
+            (ARROW_ERR_PANIC, Vec::new())
+        );
         let (code, frame) = send(&vtable, instance, &join("calm"));
         assert_eq!(code, ARROW_OK);
         let reply = codec::decode_event_reply(&frame, join("calm").opcode()).unwrap();
         assert_eq!(reply.action, EventAction::Continue);
-        let expected = crate::SendMessage { player: PlayerRef::new([7; 16], 3), text: ChatText::new("call 2").unwrap() };
-        assert_eq!(reply.batch.commands(), [crate::HostCommand::SendMessage(expected)]);
+        let expected = crate::SendMessage {
+            player: PlayerRef::new([7; 16], 3),
+            text: ChatText::new("call 2").unwrap(),
+        };
+        assert_eq!(
+            reply.batch.commands(),
+            [crate::HostCommand::SendMessage(expected)]
+        );
         assert_eq!(vtable.destroy.unwrap()(instance), ARROW_OK);
     }
 
@@ -702,7 +871,10 @@ mod tests {
     fn a_failed_host_query_discards_the_callback() {
         let vtable = ArrowPluginVTable::of::<Fussy>();
         let instance = vtable.create.unwrap()();
-        assert_eq!(send(&vtable, instance, &join("ask")), (ARROW_ERR_HOST, Vec::new()));
+        assert_eq!(
+            send(&vtable, instance, &join("ask")),
+            (ARROW_ERR_HOST, Vec::new())
+        );
         assert_eq!(vtable.destroy.unwrap()(instance), ARROW_OK);
     }
 
@@ -710,13 +882,20 @@ mod tests {
     fn unexpected_state_is_refused_with_a_reason_and_null_is_invalid() {
         let vtable = ArrowPluginVTable::of::<Fussy>();
         let instance = vtable.create.unwrap()();
-        let (code, reason) =
-            WriteSink::collect(|write, ctx| vtable.import_state.unwrap()(instance, ArrowSlice::new(b"old"), write, ctx));
+        let (code, reason) = WriteSink::collect(|write, ctx| {
+            vtable.import_state.unwrap()(instance, ArrowSlice::new(b"old"), write, ctx)
+        });
         assert_eq!(code, ARROW_ERR_REFUSED);
-        assert_eq!(String::from_utf8(reason).unwrap(), "`fussy` does not import state, but 3 bytes were saved");
+        assert_eq!(
+            String::from_utf8(reason).unwrap(),
+            "`fussy` does not import state, but 3 bytes were saved"
+        );
         assert_eq!(vtable.destroy.unwrap()(instance), ARROW_OK);
         assert_eq!(vtable.destroy.unwrap()(ptr::null_mut()), ARROW_ERR_INVALID);
-        assert_eq!(vtable.on_disable.unwrap()(ptr::null_mut()), ARROW_ERR_INVALID);
+        assert_eq!(
+            vtable.on_disable.unwrap()(ptr::null_mut()),
+            ARROW_ERR_INVALID
+        );
     }
 
     #[test]
@@ -729,7 +908,10 @@ mod tests {
         assert_eq!(offset_of!(ArrowPluginVTable, schema_hash), word + 4);
         assert_eq!(offset_of!(ArrowPluginVTable, create), word + 8);
         assert_eq!(size_of::<ArrowPluginVTable>(), word + 8 + 8 * word);
-        assert_eq!(size_of::<ArrowPluginVTableExtended>(), size_of::<ArrowPluginVTable>() + 2 * word);
+        assert_eq!(
+            size_of::<ArrowPluginVTableExtended>(),
+            size_of::<ArrowPluginVTable>() + 2 * word
+        );
     }
 
     #[derive(Default)]
@@ -781,11 +963,21 @@ mod tests {
                 return EventAction::Continue;
             };
             assert_ne!(chat.message.as_str(), "boom", "state callback panic");
-            let found = ctx.get_player(chat.player.uuid()).expect("host answers GetPlayer");
+            let found = ctx
+                .get_player(chat.player.uuid())
+                .expect("host answers GetPlayer");
             assert_eq!(found.location, START_LOC);
-            ctx.teleport(found.player, TARGET_LOC).expect("finite location");
-            ctx.send_message(found.player, ChatText::new(format!("call {}", self.calls)).unwrap());
-            self.last_seen_location = Some(ctx.get_player(chat.player.uuid()).expect("overlay").location);
+            ctx.teleport(found.player, TARGET_LOC)
+                .expect("finite location");
+            ctx.send_message(
+                found.player,
+                ChatText::new(format!("call {}", self.calls)).unwrap(),
+            );
+            self.last_seen_location = Some(
+                ctx.get_player(chat.player.uuid())
+                    .expect("overlay")
+                    .location,
+            );
             if chat.message.as_str() == "cancel" {
                 EventAction::Cancel
             } else {
@@ -832,7 +1024,10 @@ mod tests {
         // SAFETY: test passes a live `&mut TestHostCtx`.
         let host = unsafe { &mut *host_ctx.cast::<TestHostCtx>() };
         host.reserve_calls += 1;
-        if host.fail_reserve || host.reservation.is_some() || !(HEADER_LEN..=MAX_OUTPUT).contains(&len) {
+        if host.fail_reserve
+            || host.reservation.is_some()
+            || !(HEADER_LEN..=MAX_OUTPUT).contains(&len)
+        {
             return ptr::null_mut();
         }
         let mut buf = vec![0u8; len];
@@ -852,27 +1047,75 @@ mod tests {
     #[test]
     fn extended_vtable_event_policy_and_on_event_with_state_roundtrip() {
         let ext = ArrowPluginVTableExtended::of::<Stateful>();
-        assert_eq!(ext.legacy.struct_size, size_of::<ArrowPluginVTableExtended>());
+        assert_eq!(
+            ext.legacy.struct_size,
+            size_of::<ArrowPluginVTableExtended>()
+        );
         let instance = ext.legacy.create.unwrap()();
         let policy_fn = ext.event_policy.unwrap();
         let state_fn = ext.on_event_with_state.unwrap();
 
         // event_policy normalizes Monitor priority -> Monitor phase and preserves High/PreCommit.
         let (mut prio, mut phase, mut ign) = (u8::MAX, u8::MAX, u8::MAX);
-        assert_eq!(policy_fn(instance, crate::abi::opcode::PLAYER_JOIN, &mut prio, &mut phase, &mut ign), ARROW_OK);
-        assert_eq!((prio, phase, ign), (EventPriority::Monitor as u8, EventPhase::Monitor as u8, 1));
+        assert_eq!(
+            policy_fn(
+                instance,
+                crate::abi::opcode::PLAYER_JOIN,
+                &mut prio,
+                &mut phase,
+                &mut ign
+            ),
+            ARROW_OK
+        );
+        assert_eq!(
+            (prio, phase, ign),
+            (EventPriority::Monitor as u8, EventPhase::Monitor as u8, 1)
+        );
 
-        assert_eq!(policy_fn(instance, crate::abi::opcode::PLAYER_CHAT, &mut prio, &mut phase, &mut ign), ARROW_OK);
-        assert_eq!((prio, phase, ign), (EventPriority::High as u8, EventPhase::PreCommit as u8, 1));
+        assert_eq!(
+            policy_fn(
+                instance,
+                crate::abi::opcode::PLAYER_CHAT,
+                &mut prio,
+                &mut phase,
+                &mut ign
+            ),
+            ARROW_OK
+        );
+        assert_eq!(
+            (prio, phase, ign),
+            (EventPriority::High as u8, EventPhase::PreCommit as u8, 1)
+        );
 
         // Panicking event_policy is caught and returns ARROW_ERR_PANIC with zeroed outputs.
         (prio, phase, ign) = (9, 9, 9);
-        assert_eq!(policy_fn(instance, 0xFFFF, &mut prio, &mut phase, &mut ign), ARROW_ERR_PANIC);
+        assert_eq!(
+            policy_fn(instance, 0xFFFF, &mut prio, &mut phase, &mut ign),
+            ARROW_ERR_PANIC
+        );
         assert_eq!((prio, phase, ign), (0, 0, 0));
 
         // Aliased / null output pointers are rejected before touching plugin state.
-        assert_eq!(policy_fn(instance, crate::abi::opcode::PLAYER_CHAT, &mut prio, &mut prio, &mut ign), ARROW_ERR_INVALID);
-        assert_eq!(policy_fn(instance, crate::abi::opcode::PLAYER_CHAT, ptr::null_mut(), &mut phase, &mut ign), ARROW_ERR_INVALID);
+        assert_eq!(
+            policy_fn(
+                instance,
+                crate::abi::opcode::PLAYER_CHAT,
+                &mut prio,
+                &mut prio,
+                &mut ign
+            ),
+            ARROW_ERR_INVALID
+        );
+        assert_eq!(
+            policy_fn(
+                instance,
+                crate::abi::opcode::PLAYER_CHAT,
+                ptr::null_mut(),
+                &mut phase,
+                &mut ign
+            ),
+            ARROW_ERR_INVALID
+        );
 
         // Full state-aware roundtrip with HostQuery + pending teleport overlay + reserve_batch.
         let host_vtable = ArrowHostVTable {
@@ -883,7 +1126,11 @@ mod tests {
             reserve_batch: Some(test_reserve_batch),
         };
         let frame = codec::encode_event(&chat("cancel")).unwrap();
-        let mut host_ctx = TestHostCtx { reserve_calls: 0, fail_reserve: false, reservation: None };
+        let mut host_ctx = TestHostCtx {
+            reserve_calls: 0,
+            fail_reserve: false,
+            reservation: None,
+        };
         let (mut out_action, mut out_ptr, mut out_len) = (99u8, ptr::dangling_mut(), 999usize);
         let code = state_fn(
             instance,
@@ -922,13 +1169,21 @@ mod tests {
         let state_ref = unsafe { &*instance.cast::<Stateful>() };
         assert_eq!(
             state_ref.last_state,
-            Some(EventContextState { cancelled: true, phase: EventPhase::PreCommit, priority: EventPriority::High })
+            Some(EventContextState {
+                cancelled: true,
+                phase: EventPhase::PreCommit,
+                priority: EventPriority::High
+            })
         );
         assert_eq!(state_ref.last_seen_location, Some(TARGET_LOC));
 
         // Panic inside on_event_with_state returns ARROW_ERR_PANIC, never reserves, and plugin survives.
         let boom = codec::encode_event(&chat("boom")).unwrap();
-        let mut host_ctx = TestHostCtx { reserve_calls: 0, fail_reserve: false, reservation: None };
+        let mut host_ctx = TestHostCtx {
+            reserve_calls: 0,
+            fail_reserve: false,
+            reservation: None,
+        };
         (out_action, out_ptr, out_len) = (7, ptr::dangling_mut(), 123);
         let code = state_fn(
             instance,
@@ -944,11 +1199,23 @@ mod tests {
             &mut out_len,
         );
         assert_eq!(code, ARROW_ERR_PANIC);
-        assert_eq!((out_action, out_ptr.is_null(), out_len, host_ctx.reserve_calls), (0, true, 0, 0));
+        assert_eq!(
+            (
+                out_action,
+                out_ptr.is_null(),
+                out_len,
+                host_ctx.reserve_calls
+            ),
+            (0, true, 0, 0)
+        );
 
         // reserve_batch returning null fails closed with ARROW_ERR_HOST and zeroed outputs.
         let ok_frame = codec::encode_event(&chat("hi")).unwrap();
-        let mut host_ctx = TestHostCtx { reserve_calls: 0, fail_reserve: true, reservation: None };
+        let mut host_ctx = TestHostCtx {
+            reserve_calls: 0,
+            fail_reserve: true,
+            reservation: None,
+        };
         let code = state_fn(
             instance,
             &host_vtable,
@@ -963,7 +1230,15 @@ mod tests {
             &mut out_len,
         );
         assert_eq!(code, ARROW_ERR_HOST);
-        assert_eq!((out_action, out_ptr.is_null(), out_len, host_ctx.reserve_calls), (0, true, 0, 1));
+        assert_eq!(
+            (
+                out_action,
+                out_ptr.is_null(),
+                out_len,
+                host_ctx.reserve_calls
+            ),
+            (0, true, 0, 1)
+        );
         assert_eq!(ext.legacy.destroy.unwrap()(instance), ARROW_OK);
     }
 
@@ -980,7 +1255,11 @@ mod tests {
             reserve_batch: Some(test_reserve_batch),
         };
         let frame = codec::encode_event(&chat("observe")).unwrap();
-        let mut host_ctx = TestHostCtx { reserve_calls: 0, fail_reserve: false, reservation: None };
+        let mut host_ctx = TestHostCtx {
+            reserve_calls: 0,
+            fail_reserve: false,
+            reservation: None,
+        };
         let (mut out_action, mut out_ptr, mut out_len) = (5u8, ptr::dangling_mut(), 77usize);
 
         // Monitor phase fails closed with ARROW_ERR_REFUSED before invoking plugin or reserve_batch.
@@ -998,7 +1277,15 @@ mod tests {
             &mut out_len,
         );
         assert_eq!(code, ARROW_ERR_REFUSED);
-        assert_eq!((out_action, out_ptr.is_null(), out_len, host_ctx.reserve_calls), (0, true, 0, 0));
+        assert_eq!(
+            (
+                out_action,
+                out_ptr.is_null(),
+                out_len,
+                host_ctx.reserve_calls
+            ),
+            (0, true, 0, 0)
+        );
 
         // Priority::Monitor paired with PreCommit is rejected as invalid.
         let code = state_fn(
@@ -1027,7 +1314,11 @@ mod tests {
     fn event_enum_decoders_reject_every_out_of_range_raw_byte() {
         assert_eq!(decode_event_priority(5), Some(EventPriority::Monitor));
         for raw in 6..=u8::MAX {
-            assert_eq!(decode_event_priority(raw), None, "invalid event priority {raw}");
+            assert_eq!(
+                decode_event_priority(raw),
+                None,
+                "invalid event priority {raw}"
+            );
         }
         assert_eq!(decode_event_phase(2), Some(EventPhase::Monitor));
         for raw in 3..=u8::MAX {

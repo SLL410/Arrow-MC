@@ -63,7 +63,9 @@ fn packed_set(words: &mut [u64], bits: u8, index: usize, value: usize) {
 
 impl ChunkSection {
     pub fn filled(state: BlockStateId) -> Self {
-        Self { storage: SectionStorage::Uniform(state) }
+        Self {
+            storage: SectionStorage::Uniform(state),
+        }
     }
 
     pub fn from_blocks(blocks: Box<[BlockStateId; SECTION_VOLUME]>) -> Self {
@@ -86,22 +88,33 @@ impl ChunkSection {
             }
         }
         if overflow {
-            return Self { storage: SectionStorage::Direct(blocks) };
+            return Self {
+                storage: SectionStorage::Direct(blocks),
+            };
         }
         let bits_per_entry = (usize::BITS - (palette.len() - 1).leading_zeros()) as u8;
         let mut words = vec![0; packed_word_count(bits_per_entry)].into_boxed_slice();
         for (index, state) in blocks.iter().enumerate() {
             packed_set(&mut words, bits_per_entry, index, indices[state]);
         }
-        Self { storage: SectionStorage::Paletted { palette, bits_per_entry, words } }
+        Self {
+            storage: SectionStorage::Paletted {
+                palette,
+                bits_per_entry,
+                words,
+            },
+        }
     }
 
     pub fn get(&self, index: usize) -> BlockStateId {
         assert!(index < SECTION_VOLUME, "section index out of bounds");
         match &self.storage {
             SectionStorage::Uniform(state) => *state,
-            SectionStorage::Paletted { palette, bits_per_entry, words } =>
-                palette[packed_get(words, *bits_per_entry, index)],
+            SectionStorage::Paletted {
+                palette,
+                bits_per_entry,
+                words,
+            } => palette[packed_get(words, *bits_per_entry, index)],
             SectionStorage::Direct(blocks) => blocks[index],
         }
     }
@@ -121,8 +134,10 @@ impl ChunkSection {
     pub fn heap_bytes(&self) -> usize {
         match &self.storage {
             SectionStorage::Uniform(_) => 0,
-            SectionStorage::Paletted { palette, words, .. } =>
-                palette.capacity() * std::mem::size_of::<BlockStateId>() + std::mem::size_of_val(words.as_ref()),
+            SectionStorage::Paletted { palette, words, .. } => {
+                palette.capacity() * std::mem::size_of::<BlockStateId>()
+                    + std::mem::size_of_val(words.as_ref())
+            }
             SectionStorage::Direct(blocks) => std::mem::size_of_val(blocks.as_ref()),
         }
     }
@@ -139,13 +154,23 @@ impl ChunkSection {
         assert!(index < SECTION_VOLUME, "section index out of bounds");
         match &mut self.storage {
             SectionStorage::Uniform(current) => {
-                if *current == state { return; }
+                if *current == state {
+                    return;
+                }
                 let palette = vec![*current, state];
                 let mut words = vec![0; packed_word_count(1)].into_boxed_slice();
                 packed_set(&mut words, 1, index, 1);
-                self.storage = SectionStorage::Paletted { palette, bits_per_entry: 1, words };
+                self.storage = SectionStorage::Paletted {
+                    palette,
+                    bits_per_entry: 1,
+                    words,
+                };
             }
-            SectionStorage::Paletted { palette, bits_per_entry, words } => {
+            SectionStorage::Paletted {
+                palette,
+                bits_per_entry,
+                words,
+            } => {
                 if let Some(value) = palette.iter().position(|&entry| entry == state) {
                     packed_set(words, *bits_per_entry, index, value);
                     return;
@@ -162,7 +187,9 @@ impl ChunkSection {
                 // index) can be safely reused without allocation or widening.
                 let mut live = [false; 256];
                 for cell in 0..SECTION_VOLUME {
-                    if cell != index { live[packed_get(words, bits, cell)] = true; }
+                    if cell != index {
+                        live[packed_get(words, bits, cell)] = true;
+                    }
                 }
                 if let Some(dead) = live[..value].iter().position(|&used| !used) {
                     palette[dead] = state;
@@ -173,7 +200,11 @@ impl ChunkSection {
                     let new_bits = bits + 1;
                     let mut repacked = vec![0; packed_word_count(new_bits)].into_boxed_slice();
                     for cell in 0..SECTION_VOLUME {
-                        let entry = if cell == index { value } else { packed_get(words, bits, cell) };
+                        let entry = if cell == index {
+                            value
+                        } else {
+                            packed_get(words, bits, cell)
+                        };
                         packed_set(&mut repacked, new_bits, cell, entry);
                     }
                     palette.push(state);
@@ -184,7 +215,11 @@ impl ChunkSection {
                 // All 256 existing states still occur outside this cell.
                 // The new distinct state requires a genuine Direct allocation.
                 self.storage = SectionStorage::Direct(Box::new(std::array::from_fn(|cell| {
-                    if cell == index { state } else { palette[packed_get(words, bits, cell)] }
+                    if cell == index {
+                        state
+                    } else {
+                        palette[packed_get(words, bits, cell)]
+                    }
                 })));
             }
             SectionStorage::Direct(blocks) => blocks[index] = state,
@@ -203,11 +238,28 @@ pub struct BlockEntityData {
 
 impl BlockEntityData {
     pub fn new(kind: String, r#gen: BlockEntityGen, nbt: TypedNbtCompound) -> Self {
-        Self { kind, r#gen, nbt, container: None, container_rev: 0 }
+        Self {
+            kind,
+            r#gen,
+            nbt,
+            container: None,
+            container_rev: 0,
+        }
     }
 
-    pub fn with_container(kind: String, r#gen: BlockEntityGen, nbt: TypedNbtCompound, container: SlotBox) -> Self {
-        Self { kind, r#gen, nbt, container: Some(container), container_rev: 0 }
+    pub fn with_container(
+        kind: String,
+        r#gen: BlockEntityGen,
+        nbt: TypedNbtCompound,
+        container: SlotBox,
+    ) -> Self {
+        Self {
+            kind,
+            r#gen,
+            nbt,
+            container: Some(container),
+            container_rev: 0,
+        }
     }
 
     /// Preserve the actual persisted generation and both container revisions.
@@ -219,13 +271,20 @@ impl BlockEntityData {
         container: Option<SlotBox>,
         container_rev: u64,
     ) -> Result<Self, WorldError> {
-        let data = Self { kind, r#gen: generation, nbt, container, container_rev };
+        let data = Self {
+            kind,
+            r#gen: generation,
+            nbt,
+            container,
+            container_rev,
+        };
         data.validate_restored()?;
         Ok(data)
     }
 
     fn validate_restored(&self) -> Result<(), WorldError> {
-        if self.kind.is_empty() || self.r#gen.0 == 0
+        if self.kind.is_empty()
+            || self.r#gen.0 == 0
             || (self.container.is_none() && self.container_rev != 0)
         {
             return Err(WorldError::InvalidPersistenceSchema);
@@ -233,34 +292,53 @@ impl BlockEntityData {
         Ok(())
     }
 
-    pub fn container(&self) -> Option<&SlotBox> { self.container.as_ref() }
-    pub fn container_rev(&self) -> u64 { self.container_rev }
+    pub fn container(&self) -> Option<&SlotBox> {
+        self.container.as_ref()
+    }
+    pub fn container_rev(&self) -> u64 {
+        self.container_rev
+    }
 
     /// Check both revision fences before any change or live-record clone.
     /// The slot owner still validates and applies the actual mutation.
     pub(super) fn container_slot_would_change(
-        &self, slot: usize, item: Option<&ItemStack>,
+        &self,
+        slot: usize,
+        item: Option<&ItemStack>,
     ) -> Result<bool, WorldError> {
         let container = self.container.as_ref().ok_or(WorldError::NotAContainer)?;
         let current = container.get(slot).map_err(container_slot_error)?;
         if item.is_some_and(|stack| stack.count == 0) {
             return Err(WorldError::InvalidContainerSlot);
         }
-        if current == item { return Ok(false); }
+        if current == item {
+            return Ok(false);
+        }
         if self.container_rev == u64::MAX || container.revision() == u64::MAX {
             return Err(WorldError::RevisionExhausted);
         }
         Ok(true)
     }
 
-    pub(super) fn set_container_slot(&mut self, slot: usize, item: Option<ItemStack>) -> Result<bool, WorldError> {
+    pub(super) fn set_container_slot(
+        &mut self,
+        slot: usize,
+        item: Option<ItemStack>,
+    ) -> Result<bool, WorldError> {
         if !self.container_slot_would_change(slot, item.as_ref())? {
             return Ok(false);
         }
-        let revision = self.container_rev.checked_add(1).ok_or(WorldError::RevisionExhausted)?;
+        let revision = self
+            .container_rev
+            .checked_add(1)
+            .ok_or(WorldError::RevisionExhausted)?;
         let container = self.container.as_mut().ok_or(WorldError::NotAContainer)?;
-        let changed = container.set_slot(slot, item).map_err(container_slot_error)?;
-        if changed { self.container_rev = revision; }
+        let changed = container
+            .set_slot(slot, item)
+            .map_err(container_slot_error)?;
+        if changed {
+            self.container_rev = revision;
+        }
         Ok(changed)
     }
 }
@@ -274,15 +352,28 @@ fn container_slot_error(error: SlotBoxError) -> WorldError {
 
 // Observable retained heap payloads (R416): count owned buffer capacity and
 // logical BTreeMap entry payloads, not private allocation/node headers.
-fn vector_heap_payload<T>(capacity: usize) -> usize { capacity * size_of::<T>() }
-fn nested_vector_heap_payload<T>(values: &[T], capacity: usize, child: impl FnMut(&T) -> usize) -> usize {
+fn vector_heap_payload<T>(capacity: usize) -> usize {
+    capacity * size_of::<T>()
+}
+fn nested_vector_heap_payload<T>(
+    values: &[T],
+    capacity: usize,
+    child: impl FnMut(&T) -> usize,
+) -> usize {
     vector_heap_payload::<T>(capacity) + values.iter().map(child).sum::<usize>()
 }
 
 fn typed_nbt_compound_heap_payload(compound: &TypedNbtCompound) -> usize {
-    compound.entries().iter().map(|(key, value)| {
-        size_of::<String>() + size_of::<TypedNbtValue>() + key.capacity() + typed_nbt_heap_payload(value)
-    }).sum()
+    compound
+        .entries()
+        .iter()
+        .map(|(key, value)| {
+            size_of::<String>()
+                + size_of::<TypedNbtValue>()
+                + key.capacity()
+                + typed_nbt_heap_payload(value)
+        })
+        .sum()
 }
 
 fn typed_nbt_heap_payload(value: &TypedNbtValue) -> usize {
@@ -308,12 +399,20 @@ fn typed_nbt_list_heap_payload(list: &TypedNbtList) -> usize {
         L::Long(v) => vector_heap_payload::<i64>(v.capacity()),
         L::FloatBits(v) => vector_heap_payload::<u32>(v.capacity()),
         L::DoubleBits(v) => vector_heap_payload::<u64>(v.capacity()),
-        L::ByteArray(v) => nested_vector_heap_payload(v, v.capacity(), |a| vector_heap_payload::<i8>(a.capacity())),
-        L::IntArray(v) => nested_vector_heap_payload(v, v.capacity(), |a| vector_heap_payload::<i32>(a.capacity())),
-        L::LongArray(v) => nested_vector_heap_payload(v, v.capacity(), |a| vector_heap_payload::<i64>(a.capacity())),
+        L::ByteArray(v) => {
+            nested_vector_heap_payload(v, v.capacity(), |a| vector_heap_payload::<i8>(a.capacity()))
+        }
+        L::IntArray(v) => nested_vector_heap_payload(v, v.capacity(), |a| {
+            vector_heap_payload::<i32>(a.capacity())
+        }),
+        L::LongArray(v) => nested_vector_heap_payload(v, v.capacity(), |a| {
+            vector_heap_payload::<i64>(a.capacity())
+        }),
         L::String(v) => nested_vector_heap_payload(v, v.capacity(), String::capacity),
         L::List(v) => nested_vector_heap_payload(v, v.capacity(), typed_nbt_list_heap_payload),
-        L::Compound(v) => nested_vector_heap_payload(v, v.capacity(), typed_nbt_compound_heap_payload),
+        L::Compound(v) => {
+            nested_vector_heap_payload(v, v.capacity(), typed_nbt_compound_heap_payload)
+        }
     }
 }
 
@@ -323,10 +422,18 @@ fn item_json_heap_payload(value: &serde_json::Value) -> usize {
     use serde_json::Value;
     match value {
         Value::String(value) => value.capacity(),
-        Value::Array(values) => nested_vector_heap_payload(values, values.capacity(), item_json_heap_payload),
-        Value::Object(entries) => entries.iter().map(|(key, value)| {
-            size_of::<String>() + size_of::<Value>() + key.capacity() + item_json_heap_payload(value)
-        }).sum(),
+        Value::Array(values) => {
+            nested_vector_heap_payload(values, values.capacity(), item_json_heap_payload)
+        }
+        Value::Object(entries) => entries
+            .iter()
+            .map(|(key, value)| {
+                size_of::<String>()
+                    + size_of::<Value>()
+                    + key.capacity()
+                    + item_json_heap_payload(value)
+            })
+            .sum(),
         Value::Null | Value::Bool(_) | Value::Number(_) => 0,
     }
 }
@@ -343,20 +450,31 @@ fn item_components_heap_payload(item: &ItemStack) -> usize {
         Add(levels) => levels.0.len() * (size_of::<EnchantId>() + size_of::<u16>()),
         _ => 0,
     };
-    let unknown = components.unknown_raw.iter().map(|(key, value)| {
-        size_of::<String>() + size_of::<serde_json::Value>() + key.capacity() + item_json_heap_payload(value)
-    }).sum::<usize>();
+    let unknown = components
+        .unknown_raw
+        .iter()
+        .map(|(key, value)| {
+            size_of::<String>()
+                + size_of::<serde_json::Value>()
+                + key.capacity()
+                + item_json_heap_payload(value)
+        })
+        .sum::<usize>();
     name + enchantments + unknown
 }
 
 fn slot_box_heap_payload(container: &SlotBox) -> usize {
     // SlotBox's private boxed slice retains one element per capacity.
     container.capacity() * size_of::<Option<ItemStack>>()
-        + container.iter().map(|(_, item)| item_components_heap_payload(item)).sum::<usize>()
+        + container
+            .iter()
+            .map(|(_, item)| item_components_heap_payload(item))
+            .sum::<usize>()
 }
 
 fn block_entity_heap_payload(data: &BlockEntityData) -> usize {
-    data.kind.capacity() + typed_nbt_compound_heap_payload(&data.nbt)
+    data.kind.capacity()
+        + typed_nbt_compound_heap_payload(&data.nbt)
         + data.container().map_or(0, slot_box_heap_payload)
 }
 
@@ -376,9 +494,12 @@ pub struct LightResult {
 
 impl LightResult {
     pub(super) fn is_valid(&self) -> bool {
-        [&self.sky_light, &self.block_light].into_iter().all(|sections| {
-            sections.len() == SECTION_COUNT && sections.iter().all(|section| section.len() == LIGHT_BYTES)
-        })
+        [&self.sky_light, &self.block_light]
+            .into_iter()
+            .all(|sections| {
+                sections.len() == SECTION_COUNT
+                    && sections.iter().all(|section| section.len() == LIGHT_BYTES)
+            })
     }
 }
 
@@ -394,11 +515,19 @@ pub struct ChunkSnapshot {
 }
 
 impl ChunkSnapshot {
-    pub fn revision(&self) -> ChunkRev { self.revision }
+    pub fn revision(&self) -> ChunkRev {
+        self.revision
+    }
     /// Runtime lighting/wire stamp; the full persistence revision is unchanged.
-    pub fn light_wire_revision(&self) -> ChunkRev { self.light_wire_revision }
-    pub fn uniform_biome_registry_id(&self) -> Option<u32> { self.uniform_biome_registry_id }
-    pub fn section_count(&self) -> usize { self.sections.len() }
+    pub fn light_wire_revision(&self) -> ChunkRev {
+        self.light_wire_revision
+    }
+    pub fn uniform_biome_registry_id(&self) -> Option<u32> {
+        self.uniform_biome_registry_id
+    }
+    pub fn section_count(&self) -> usize {
+        self.sections.len()
+    }
     pub fn section(&self, index: usize) -> Option<&ChunkSection> {
         self.sections.get(index).map(Arc::as_ref)
     }
@@ -429,7 +558,10 @@ impl Chunk {
         if sections.len() != SECTION_COUNT {
             return Err(WorldError::InvalidSectionCount);
         }
-        if block_entities.keys().any(|pos| pos.section_block_index().is_none()) {
+        if block_entities
+            .keys()
+            .any(|pos| pos.section_block_index().is_none())
+        {
             return Err(WorldError::InvalidBlockPosition);
         }
         Ok(Self {
@@ -464,20 +596,32 @@ impl Chunk {
         if self.sections.len() != SECTION_COUNT {
             return Err(WorldError::InvalidSectionCount);
         }
-        if self.block_entities.keys().any(|pos| pos.section_block_index().is_none()) {
+        if self
+            .block_entities
+            .keys()
+            .any(|pos| pos.section_block_index().is_none())
+        {
             return Err(WorldError::InvalidBlockPosition);
         }
         if self.revision.0 == 0 {
             return Err(WorldError::InvalidPersistenceSchema);
         }
-        let biome = self.uniform_biome_registry_id.ok_or(WorldError::InvalidBiomeRegistryId)?;
+        let biome = self
+            .uniform_biome_registry_id
+            .ok_or(WorldError::InvalidBiomeRegistryId)?;
         i32::try_from(biome).map_err(|_| WorldError::InvalidBiomeRegistryId)?;
-        self.block_entities.values().try_for_each(BlockEntityData::validate_restored)
+        self.block_entities
+            .values()
+            .try_for_each(BlockEntityData::validate_restored)
     }
 
     pub fn filled(state: BlockStateId) -> Self {
         // Keep each section's allocation distinct for existing CoW fixtures.
-        Self::filled_sections((0..SECTION_COUNT).map(|_| Arc::new(ChunkSection::filled(state))).collect())
+        Self::filled_sections(
+            (0..SECTION_COUNT)
+                .map(|_| Arc::new(ChunkSection::filled(state)))
+                .collect(),
+        )
     }
 
     pub fn filled_shared(section: &Arc<ChunkSection>) -> Self {
@@ -502,14 +646,24 @@ impl Chunk {
     /// private BTreeMap node/Arc reference-count headers are excluded.
     pub fn heap_bytes(&self) -> usize {
         let mut unique = BTreeSet::new();
-        let sections = self.sections.iter()
+        let sections = self
+            .sections
+            .iter()
             .filter(|section| unique.insert(Arc::as_ptr(section)))
             .map(|section| size_of::<ChunkSection>() + section.heap_bytes())
             .sum::<usize>();
-        let entities = self.block_entities.values().map(|data| {
-            size_of::<LocalPos>() + size_of::<BlockEntityData>() + block_entity_heap_payload(data)
-        }).sum::<usize>();
-        size_of_val(self.sections.as_ref()) + sections + entities
+        let entities = self
+            .block_entities
+            .values()
+            .map(|data| {
+                size_of::<LocalPos>()
+                    + size_of::<BlockEntityData>()
+                    + block_entity_heap_payload(data)
+            })
+            .sum::<usize>();
+        size_of_val(self.sections.as_ref())
+            + sections
+            + entities
             + light_heap_payload(&self.sky_light, self.sky_light.capacity())
             + light_heap_payload(&self.block_light, self.block_light.capacity())
     }

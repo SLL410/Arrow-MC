@@ -15,7 +15,9 @@ pub use arrow_game::change::Reject as TxBuildError;
 pub fn plan_player_effect_ticks(players: &PlayerStore) -> Result<Vec<PlannedTx>, TxBuildError> {
     let mut plans = Vec::new();
     for id in players.active_effect_players() {
-        let Some(player) = players.get(id) else { continue };
+        let Some(player) = players.get(id) else {
+            continue;
+        };
         let before = player.effects();
         if before.is_empty() {
             continue;

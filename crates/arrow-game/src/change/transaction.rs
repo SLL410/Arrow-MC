@@ -1,7 +1,7 @@
 use super::ops::*;
 use super::receipt::*;
 use super::reservation::*;
-use super::validation::{verify, PreconditionVerifier};
+use super::validation::{PreconditionVerifier, verify};
 use crate::types::{BlockPos, Footprint};
 use std::collections::BTreeSet;
 
@@ -45,7 +45,11 @@ impl PlanData {
     fn reservation_request(&self) -> ReservationRequest {
         ReservationRequest {
             neighbor_slots: self.work.neighbor_updates.len(),
-            drop_slots: self.operations.iter().filter(|op| matches!(op, StateOp::SpawnItemDrop { .. })).count(),
+            drop_slots: self
+                .operations
+                .iter()
+                .filter(|op| matches!(op, StateOp::SpawnItemDrop { .. }))
+                .count(),
         }
     }
 }
@@ -59,10 +63,16 @@ impl PlannedTxBuilder {
     pub fn new(cause: MutationCause) -> Self {
         Self {
             data: PlanData {
-                cause, operations: Vec::new(), overridable_drops: BTreeSet::new(),
-                preconditions: Vec::new(), footprint: Footprint::new(),
-                pre_event: None, resync: None, feature_work: PostCommitWork::default(),
-                work: PostCommitWork::default(), neighbor_sources: BTreeSet::new(),
+                cause,
+                operations: Vec::new(),
+                overridable_drops: BTreeSet::new(),
+                preconditions: Vec::new(),
+                footprint: Footprint::new(),
+                pre_event: None,
+                resync: None,
+                feature_work: PostCommitWork::default(),
+                work: PostCommitWork::default(),
+                neighbor_sources: BTreeSet::new(),
             },
         }
     }
@@ -79,20 +89,31 @@ impl PlannedTxBuilder {
 
     pub fn push_drop(&mut self, op: StateOp) -> Result<&mut Self, Reject> {
         if !matches!(op, StateOp::SpawnItemDrop { .. }) {
-            return Err(Reject::new(RejectCode::InvalidInput, "only spawn drops support drop override", self.data.resync.clone()));
+            return Err(Reject::new(
+                RejectCode::InvalidInput,
+                "only spawn drops support drop override",
+                self.data.resync.clone(),
+            ));
         }
         self.push_inner(op, true)
     }
 
     fn push_inner(&mut self, op: StateOp, conditional: bool) -> Result<&mut Self, Reject> {
-        op.record(&mut self.data.footprint, &mut self.data.work, &mut self.data.neighbor_sources).map_err(|mut reject| {
+        op.record(
+            &mut self.data.footprint,
+            &mut self.data.work,
+            &mut self.data.neighbor_sources,
+        )
+        .map_err(|mut reject| {
             if reject.resync.is_none() {
                 reject.resync = self.data.resync.clone();
             }
             reject
         })?;
         if conditional {
-            self.data.overridable_drops.insert(self.data.operations.len());
+            self.data
+                .overridable_drops
+                .insert(self.data.operations.len());
         }
         self.data.operations.push(op);
         Ok(self)
@@ -153,11 +174,19 @@ impl PlannedTx {
         match decision {
             PreEventDecision::Continue => {}
             PreEventDecision::Cancel => {
-                return Err(Reject::new(RejectCode::Cancelled, "pre-event cancelled", self.data.resync));
+                return Err(Reject::new(
+                    RejectCode::Cancelled,
+                    "pre-event cancelled",
+                    self.data.resync,
+                ));
             }
             PreEventDecision::OverrideDrop(keep) => {
                 if self.data.pre_event.is_none() {
-                    return Err(Reject::new(RejectCode::InvalidInput, "drop override requires a pre-event", self.data.resync));
+                    return Err(Reject::new(
+                        RejectCode::InvalidInput,
+                        "drop override requires a pre-event",
+                        self.data.resync,
+                    ));
                 }
                 if !keep {
                     let mut index = 0;
@@ -183,7 +212,11 @@ pub struct ApprovedTx {
 
 impl ApprovedTx {
     pub fn validate(self, verifier: &dyn PreconditionVerifier) -> Result<ValidatedTx, Reject> {
-        verify(&self.data.preconditions, verifier, self.data.resync.as_ref())?;
+        verify(
+            &self.data.preconditions,
+            verifier,
+            self.data.resync.as_ref(),
+        )?;
         Ok(ValidatedTx { data: self.data })
     }
 }
@@ -210,12 +243,21 @@ impl ValidatedTx {
     /// the allocating backend. Prefer prepare_with for automatic release.
     pub fn prepare(self, reservations: Reservations) -> Result<PreparedTx, PrepareError> {
         if reservations.request() != self.reservation_request() {
-            return Err(PrepareError { reject: self.reservation_reject(), reservations });
+            return Err(PrepareError {
+                reject: self.reservation_reject(),
+                reservations,
+            });
         }
-        Ok(PreparedTx { data: self.data, reservations })
+        Ok(PreparedTx {
+            data: self.data,
+            reservations,
+        })
     }
 
-    pub fn prepare_with<B: TransactionBackend>(self, backend: &mut B) -> Result<PreparedTx, Reject> {
+    pub fn prepare_with<B: TransactionBackend>(
+        self,
+        backend: &mut B,
+    ) -> Result<PreparedTx, Reject> {
         let request = self.reservation_request();
         let reservations = backend.reserve(request).map_err(|mut reject| {
             if reject.resync.is_none() {
@@ -233,7 +275,11 @@ impl ValidatedTx {
     }
 
     fn reservation_reject(&self) -> Reject {
-        Reject::new(RejectCode::ReservationFailed, "reservation grant does not match plan", self.data.resync.clone())
+        Reject::new(
+            RejectCode::ReservationFailed,
+            "reservation grant does not match plan",
+            self.data.resync.clone(),
+        )
     }
 }
 
@@ -269,9 +315,18 @@ impl PreparedTx {
             backend.release(self.reservations);
             return CommitOutcome::Rejected(reject);
         }
-        if self.data.operations.iter().any(|op| !op.fits_footprint(&self.data.footprint)) {
+        if self
+            .data
+            .operations
+            .iter()
+            .any(|op| !op.fits_footprint(&self.data.footprint))
+        {
             backend.release(self.reservations);
-            return CommitOutcome::Rejected(Reject::new(RejectCode::RuleViolation, "operation outside declared footprint", self.data.resync));
+            return CommitOutcome::Rejected(Reject::new(
+                RejectCode::RuleViolation,
+                "operation outside declared footprint",
+                self.data.resync,
+            ));
         }
         let mint = CommitMint::new();
         let result = backend.apply(&self, &mint);
@@ -286,19 +341,23 @@ impl PreparedTx {
                 work.packet_hints.extend(actual.packet_hints);
                 let mut seen = BTreeSet::new();
                 work.packet_hints.retain(|hint| seen.insert(hint.clone()));
-                CommitOutcome::Applied(CommitReceipt::mint(
-                    self.data.cause, footprint, work, &mint,
-                ))
+                CommitOutcome::Applied(CommitReceipt::mint(self.data.cause, footprint, work, &mint))
             }
-            BackendOutcome::Unchanged => CommitOutcome::Unchanged(UnchangedEvidence::mint(self.data.footprint, &mint)),
-            BackendOutcome::Scheduled(id) => CommitOutcome::Scheduled(ScheduleTicket::mint(id, &mint)),
+            BackendOutcome::Unchanged => {
+                CommitOutcome::Unchanged(UnchangedEvidence::mint(self.data.footprint, &mint))
+            }
+            BackendOutcome::Scheduled(id) => {
+                CommitOutcome::Scheduled(ScheduleTicket::mint(id, &mint))
+            }
             BackendOutcome::Rejected(mut reject) => {
                 if reject.resync.is_none() {
                     reject.resync = self.data.resync;
                 }
                 CommitOutcome::Rejected(reject)
             }
-            BackendOutcome::Indeterminate(id) => CommitOutcome::Indeterminate(IndeterminateTicket::mint(id, &mint)),
+            BackendOutcome::Indeterminate(id) => {
+                CommitOutcome::Indeterminate(IndeterminateTicket::mint(id, &mint))
+            }
         }
     }
 }

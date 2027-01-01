@@ -7,15 +7,15 @@
 #![forbid(unsafe_code)]
 #![deny(clippy::disallowed_types, clippy::disallowed_methods)]
 
-pub mod types;
-pub mod item;
-pub mod container;
 pub mod change;
-pub mod neighbor;
-pub mod movement;
-pub mod flight;
+pub mod command;
+pub mod container;
 pub mod drops;
 pub mod effects;
-pub mod test_support;
+pub mod flight;
+pub mod item;
 pub mod mining;
-pub mod command;
+pub mod movement;
+pub mod neighbor;
+pub mod test_support;
+pub mod types;

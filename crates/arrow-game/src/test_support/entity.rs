@@ -38,7 +38,10 @@ impl MemoryEntityStore {
             || (drop.age_ticks != -32768 && !(0..=6000).contains(&drop.age_ticks))
             || drop.pickup_delay_ticks > 32767
             || self.drops.contains_key(&id)
-            || self.retired.get(&id).is_some_and(|old| drop.entity.r#gen <= *old)
+            || self
+                .retired
+                .get(&id)
+                .is_some_and(|old| drop.entity.r#gen <= *old)
         {
             return false;
         }

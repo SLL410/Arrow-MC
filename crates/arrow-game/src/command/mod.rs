@@ -1,9 +1,11 @@
 //! Hierarchical, single-source registration of the N2 command plans.
 mod spec;
-pub use spec::{CommandDrop, CommandFeedback, CommandInput, CommandPlan, CommandResolver, CommandSpec};
 use crate::change::{PlannedTx, Reject, RejectCode};
 use crate::types::PlayerId;
 use spec::command_groups;
+pub use spec::{
+    CommandDrop, CommandFeedback, CommandInput, CommandPlan, CommandResolver, CommandSpec,
+};
 
 command_groups! { player, world }
 
@@ -48,18 +50,28 @@ pub fn dispatch_with_feedback(
 ) -> Result<CommandPlan, Reject> {
     let line = line.trim();
     let mut tokens = line.strip_prefix('/').unwrap_or(line).split_whitespace();
-    let entry = tokens.next().and_then(lookup_registration).ok_or_else(|| {
-        Reject::new(RejectCode::InvalidInput, "Unknown or missing command", None)
-    })?;
+    let entry = tokens
+        .next()
+        .and_then(lookup_registration)
+        .ok_or_else(|| Reject::new(RejectCode::InvalidInput, "Unknown or missing command", None))?;
     if !resolver.has_permission(issuer, entry.spec.permission) {
-        return Err(Reject::new(RejectCode::PermissionDenied, "Command permission denied", None));
+        return Err(Reject::new(
+            RejectCode::PermissionDenied,
+            "Command permission denied",
+            None,
+        ));
     }
     let args: Vec<_> = tokens.collect();
-    let input = CommandInput { issuer, args: &args };
+    let input = CommandInput {
+        issuer,
+        args: &args,
+    };
     let tx = (entry.spec.execute)(&input, resolver)?;
-    let feedback = entry.feedback.map_or_else(CommandFeedback::default, |format| {
-        format(&input, resolver, &tx)
-    });
+    let feedback = entry
+        .feedback
+        .map_or_else(CommandFeedback::default, |format| {
+            format(&input, resolver, &tx)
+        });
     Ok(CommandPlan { tx, feedback })
 }
 

@@ -45,7 +45,11 @@ pub fn plan_drop_pickup(
     let (slot_changes, remainder) = inventory
         .plan_give_item(drop.stack.clone(), input.max_stack)
         .map_err(|error| {
-            Reject::new(RejectCode::RuleViolation, format!("cannot plan pickup: {error:?}"), Some(resync.clone()))
+            Reject::new(
+                RejectCode::RuleViolation,
+                format!("cannot plan pickup: {error:?}"),
+                Some(resync.clone()),
+            )
         })?;
     let remaining = remainder.as_ref().map_or(0, |stack| stack.count);
     if slot_changes.is_empty() && remainder.as_ref() == Some(&drop.stack) {
@@ -59,7 +63,9 @@ pub fn plan_drop_pickup(
         ));
     }
     if let Some(ref stack) = remainder
-        && (stack.count == 0 || stack.item != drop.stack.item || stack.components != drop.stack.components)
+        && (stack.count == 0
+            || stack.item != drop.stack.item
+            || stack.components != drop.stack.components)
     {
         return Err(Reject::new(
             RejectCode::InvalidInput,
@@ -69,12 +75,27 @@ pub fn plan_drop_pickup(
     }
     let mut tx = PlannedTxBuilder::new(MutationCause::Tick);
     tx.resync(resync)
-        .require(Precondition::ConnGenIs { player: input.player, expected: input.conn_gen })
-        .require(Precondition::InventoryRevIs { player: input.player, expected: revision })
-        .require(Precondition::EntityAlive { entity: drop.entity })
-        .require(Precondition::DropStackIs { entity: drop.entity, expected: drop.stack.clone() });
+        .require(Precondition::ConnGenIs {
+            player: input.player,
+            expected: input.conn_gen,
+        })
+        .require(Precondition::InventoryRevIs {
+            player: input.player,
+            expected: revision,
+        })
+        .require(Precondition::EntityAlive {
+            entity: drop.entity,
+        })
+        .require(Precondition::DropStackIs {
+            entity: drop.entity,
+            expected: drop.stack.clone(),
+        });
     for (slot, item) in slot_changes {
-        tx.push(StateOp::SetPlayerSlot { player: input.player, slot, item: Some(item) })?;
+        tx.push(StateOp::SetPlayerSlot {
+            player: input.player,
+            slot,
+            item: Some(item),
+        })?;
     }
     match remainder {
         Some(item) => tx.push(StateOp::SetDropStack {
@@ -84,7 +105,9 @@ pub fn plan_drop_pickup(
             pickup_delay_ticks: None,
             age_ticks: None,
         })?,
-        None => tx.push(StateOp::DespawnEntity { entity: drop.entity })?,
+        None => tx.push(StateOp::DespawnEntity {
+            entity: drop.entity,
+        })?,
     };
     Ok(Some(tx.build()))
 }

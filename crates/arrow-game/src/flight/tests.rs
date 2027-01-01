@@ -9,12 +9,28 @@ const CONNECTION: ConnGen = ConnGen(1);
 
 fn fixture(mode: GameMode, allow_flight: bool) -> MemoryTxRunner {
     let mut runner = MemoryTxRunner::default();
-    runner.players.insert(PLAYER, MemoryPlayer::new(CONNECTION, Vec3d::new(0.0, 64.0, 0.0), Rotation { yaw: 0.0, pitch: 0.0 }, mode, allow_flight));
+    runner.players.insert(
+        PLAYER,
+        MemoryPlayer::new(
+            CONNECTION,
+            Vec3d::new(0.0, 64.0, 0.0),
+            Rotation {
+                yaw: 0.0,
+                pitch: 0.0,
+            },
+            mode,
+            allow_flight,
+        ),
+    );
     runner
 }
 
 fn toggle(want_flying: bool) -> FlightToggleInput {
-    FlightToggleInput { player: PLAYER, conn_gen: CONNECTION, want_flying }
+    FlightToggleInput {
+        player: PLAYER,
+        conn_gen: CONNECTION,
+        want_flying,
+    }
 }
 
 #[test]
@@ -37,7 +53,10 @@ fn creative_and_spectator_can_start_flying() {
 fn allowed_survival_can_start_flying() {
     let mut runner = fixture(GameMode::Survival, true);
     let plan = plan_flight_toggle(toggle(true), &runner.players).expect("explicit permission");
-    assert!(matches!(runner.run(plan, PreEventDecision::Continue), CommitOutcome::Applied(_)));
+    assert!(matches!(
+        runner.run(plan, PreEventDecision::Continue),
+        CommitOutcome::Applied(_)
+    ));
     let actual = runner.players.get(PLAYER).expect("player");
     assert!(actual.flying);
     assert!(actual.allow_flight);
@@ -47,7 +66,8 @@ fn allowed_survival_can_start_flying() {
 fn disallowed_survival_rejects_with_abilities_resync() {
     for mode in [GameMode::Survival, GameMode::Adventure] {
         let runner = fixture(mode, false);
-        let reject = plan_flight_toggle(toggle(true), &runner.players).expect_err("unauthorized flight");
+        let reject =
+            plan_flight_toggle(toggle(true), &runner.players).expect_err("unauthorized flight");
         assert_eq!(reject.code, RejectCode::PermissionDenied);
         assert_eq!(reject.resync, Some(ResyncHint::PlayerAbilities(PLAYER)));
         let actual = runner.players.get(PLAYER).expect("player");
@@ -76,7 +96,10 @@ fn flight_can_stop_without_permission() {
     let mut runner = fixture(GameMode::Survival, false);
     runner.players.get_mut(PLAYER).expect("player").flying = true;
     let plan = plan_flight_toggle(toggle(false), &runner.players).expect("stop always allowed");
-    assert!(matches!(runner.run(plan, PreEventDecision::Continue), CommitOutcome::Applied(_)));
+    assert!(matches!(
+        runner.run(plan, PreEventDecision::Continue),
+        CommitOutcome::Applied(_)
+    ));
     let actual = runner.players.get(PLAYER).expect("player");
     assert!(!actual.flying);
     assert!(!actual.allow_flight);

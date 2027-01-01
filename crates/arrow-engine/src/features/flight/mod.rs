@@ -45,19 +45,29 @@ pub fn publish_current_abilities(
     recipient: Recipient,
     sink: &mut impl PublishSink,
 ) -> Result<PublishReport, FlightPublishError> {
-    if record.conn_gen() != expected_conn_gen || recipient.player != player || recipient.conn_gen != expected_conn_gen {
+    if record.conn_gen() != expected_conn_gen
+        || recipient.player != player
+        || recipient.conn_gen != expected_conn_gen
+    {
         return Err(FlightPublishError::StaleRecipient);
     }
     // D-008: N1/N2 uses the official defaults until a speed owner exists.
     // Creative/spectator authority comes from the actual current game mode.
     let mode = record.mode();
     let mut flags = PlayerAbilityFlags::empty();
-    flags.set(PlayerAbilityFlags::INVULNERABLE, matches!(mode, GameMode::Creative | GameMode::Spectator));
-    flags.set(PlayerAbilityFlags::CREATIVE_MODE, mode == GameMode::Creative);
+    flags.set(
+        PlayerAbilityFlags::INVULNERABLE,
+        matches!(mode, GameMode::Creative | GameMode::Spectator),
+    );
+    flags.set(
+        PlayerAbilityFlags::CREATIVE_MODE,
+        mode == GameMode::Creative,
+    );
     flags.set(PlayerAbilityFlags::ALLOW_FLYING, record.allow_flight());
     flags.set(PlayerAbilityFlags::FLYING, record.flying());
     let packet = PlayerAbilities {
-        flags, ..PlayerAbilities::default()
+        flags,
+        ..PlayerAbilities::default()
     };
     publish_abilities(sink, &[recipient], &packet).map_err(FlightPublishError::Publish)
 }

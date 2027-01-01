@@ -9,7 +9,7 @@
 
 use std::env;
 use std::fs;
-use std::path::{Path,PathBuf};
+use std::path::{Path, PathBuf};
 
 const MAGIC: &[u8; 4] = b"AWBL";
 const FORMAT_VERSION: u16 = 1;
@@ -21,11 +21,17 @@ fn main() {
     println!("cargo:rerun-if-env-changed=ARROW_REPORTS_DIR");
 
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
-    let block_report=resolve_reports(&manifest_dir).join("blocks.json");
-    println!("cargo:rerun-if-changed={}",block_report.display());
-    assert_eq!(fs::metadata(&block_report).expect("official blocks report missing").len(),7_330_564,"official blocks report length mismatch");
-    let report=fs::read(&block_report).expect("read official blocks report");
-    check_sha(&report,REPORT_SHA,"official blocks.json");
+    let block_report = resolve_reports(&manifest_dir).join("blocks.json");
+    println!("cargo:rerun-if-changed={}", block_report.display());
+    assert_eq!(
+        fs::metadata(&block_report)
+            .expect("official blocks report missing")
+            .len(),
+        7_330_564,
+        "official blocks report length mismatch"
+    );
+    let report = fs::read(&block_report).expect("read official blocks report");
+    check_sha(&report, REPORT_SHA, "official blocks.json");
     let bin_path = manifest_dir.join("data/block_light_26_3.bin");
     let raw = fs::read(&bin_path).unwrap_or_else(|err| {
         panic!(
@@ -34,7 +40,7 @@ fn main() {
         )
     });
 
-    check_sha(&raw,LIGHT_SHA,"official block light table");
+    check_sha(&raw, LIGHT_SHA, "official block light table");
     assert!(
         raw.len() >= HEADER_LEN,
         "pinned block_light_26_3.bin too short: {} bytes",
@@ -51,7 +57,10 @@ fn main() {
         "unsupported block_light_26_3.bin format version: {version}"
     );
     let state_count = u32::from_le_bytes([raw[6], raw[7], raw[8], raw[9]]) as usize;
-    assert_eq!(state_count,STATE_COUNT,"official lighting/physics state count mismatch");
+    assert_eq!(
+        state_count, STATE_COUNT,
+        "official lighting/physics state count mismatch"
+    );
     let expected_len = HEADER_LEN + state_count * 2;
     assert_eq!(
         raw.len(),
@@ -144,7 +153,6 @@ fn main() {
         .expect("failed to write generated_block_light_26_3.rs");
 }
 
-
 /*
  * Canonical vanilla 26.3 physics extraction, not collision heuristics.
  * Nested server-26.3.jar SHA256 a362163eec5d1612d520772bc16e5b39c09e3b234fdc045f56bf544284ee8ae6
@@ -185,65 +193,106 @@ fn main() {
  * canonical 179254-byte LUT SHA256; never runs Java in Cargo or invents defaults.
  */
 
-const STATE_COUNT:usize=35723;
-const MATERIAL_COUNT:usize=71;
-const REPORT_SHA:&str="7a0de8aaf7b04d00c40b8ffdc4cfe75184cff2e821d336a020573201867105a4";
-const LIGHT_SHA:&str="6dfb1f4ffc4ba6cefeb591d4f3993be8db14391d9c782c3b0c347508e2d00db8";
-const PHYSICS_SHA:&str="b2e517af230d21102b8dcdf37133853abaf00aecf8785bdad6c157641737f119";
-const STATE_DICTIONARY:[u32;146]=[
-    0x00000000,0x00000220,0x00000400,0x00000410,0x00000411,0x000004c0,
-    0x000004c4,0x000004d0,0x000004d2,0x000004d4,0x00000552,0x00000620,
-    0x000006e4,0x00000c28,0x00000cec,0x00040220,0x000402e4,0x00040400,
-    0x000404c4,0x00040620,0x000406e4,0x00040c00,0x00080220,0x000802e4,
-    0x00080400,0x00080620,0x000806e4,0x000c0220,0x000c02e4,0x000c0400,
-    0x000c0620,0x000c06e4,0x00140620,0x001406e4,0x001c0620,0x001c06e4,
-    0x00240620,0x002406e4,0x002c0620,0x002c06e4,0x003c0620,0x003c06e4,
-    0x00440620,0x004406e4,0x004c0620,0x004c06e4,0x005c0220,0x005c02e4,
-    0x005c0620,0x005c06e4,0x006c0620,0x006c06e4,0x007c0620,0x007c06e4,
-    0x00840620,0x008406e4,0x008c0620,0x008c06e4,0x009c0620,0x009c06e4,
-    0x00ac0620,0x00ac06e4,0x00bc0620,0x00bc06e4,0x00cc0620,0x00cc06e4,
-    0x00dc0620,0x00dc06e4,0x00ec0620,0x00ec06e4,0x00fc0620,0x00fc06e4,
-    0x01041400,0x01041410,0x01041620,0x010416e4,0x010c1620,0x01f41410,
-    0x01f41620,0x01fc1620,0x02000620,0x02040620,0x02082000,0x020820c4,
-    0x02082620,0x020826e4,0x020c2400,0x020c2620,0x04104400,0x041044c4,
-    0x04104620,0x041046e4,0x04dc4620,0x05145620,0x051456e4,0x06186620,
-    0x061866e4,0x08208400,0x082084c4,0x08208620,0x082086e4,0x08ec8620,
-    0x09249620,0x092496e4,0x0a28a620,0x0a28a6e4,0x10410400,0x104104c4,
-    0x10410620,0x104106e4,0x107d0620,0x11451620,0x114516e4,0x12492620,
-    0x124926e4,0x15555620,0x155556e4,0x16596620,0x165966e4,0x19659620,
-    0x196596e4,0x1a69a620,0x1a69a6e4,0x20820400,0x208204c4,0x20820620,
-    0x208206e4,0x20be0620,0x21861620,0x218616e4,0x228a2620,0x228a26e4,
-    0x25965620,0x259656e4,0x269a6620,0x269a66e4,0x29a69620,0x29a696e4,
-    0x2aaaa620,0x2aaaa6e4,0x3ff7d620,0x3ffff410,0x3ffff620,0x3ffffa20,
-    0x3ffffe20,0x3ffffee4,
+const STATE_COUNT: usize = 35723;
+const MATERIAL_COUNT: usize = 71;
+const REPORT_SHA: &str = "7a0de8aaf7b04d00c40b8ffdc4cfe75184cff2e821d336a020573201867105a4";
+const LIGHT_SHA: &str = "6dfb1f4ffc4ba6cefeb591d4f3993be8db14391d9c782c3b0c347508e2d00db8";
+const PHYSICS_SHA: &str = "b2e517af230d21102b8dcdf37133853abaf00aecf8785bdad6c157641737f119";
+const STATE_DICTIONARY: [u32; 146] = [
+    0x00000000, 0x00000220, 0x00000400, 0x00000410, 0x00000411, 0x000004c0, 0x000004c4, 0x000004d0,
+    0x000004d2, 0x000004d4, 0x00000552, 0x00000620, 0x000006e4, 0x00000c28, 0x00000cec, 0x00040220,
+    0x000402e4, 0x00040400, 0x000404c4, 0x00040620, 0x000406e4, 0x00040c00, 0x00080220, 0x000802e4,
+    0x00080400, 0x00080620, 0x000806e4, 0x000c0220, 0x000c02e4, 0x000c0400, 0x000c0620, 0x000c06e4,
+    0x00140620, 0x001406e4, 0x001c0620, 0x001c06e4, 0x00240620, 0x002406e4, 0x002c0620, 0x002c06e4,
+    0x003c0620, 0x003c06e4, 0x00440620, 0x004406e4, 0x004c0620, 0x004c06e4, 0x005c0220, 0x005c02e4,
+    0x005c0620, 0x005c06e4, 0x006c0620, 0x006c06e4, 0x007c0620, 0x007c06e4, 0x00840620, 0x008406e4,
+    0x008c0620, 0x008c06e4, 0x009c0620, 0x009c06e4, 0x00ac0620, 0x00ac06e4, 0x00bc0620, 0x00bc06e4,
+    0x00cc0620, 0x00cc06e4, 0x00dc0620, 0x00dc06e4, 0x00ec0620, 0x00ec06e4, 0x00fc0620, 0x00fc06e4,
+    0x01041400, 0x01041410, 0x01041620, 0x010416e4, 0x010c1620, 0x01f41410, 0x01f41620, 0x01fc1620,
+    0x02000620, 0x02040620, 0x02082000, 0x020820c4, 0x02082620, 0x020826e4, 0x020c2400, 0x020c2620,
+    0x04104400, 0x041044c4, 0x04104620, 0x041046e4, 0x04dc4620, 0x05145620, 0x051456e4, 0x06186620,
+    0x061866e4, 0x08208400, 0x082084c4, 0x08208620, 0x082086e4, 0x08ec8620, 0x09249620, 0x092496e4,
+    0x0a28a620, 0x0a28a6e4, 0x10410400, 0x104104c4, 0x10410620, 0x104106e4, 0x107d0620, 0x11451620,
+    0x114516e4, 0x12492620, 0x124926e4, 0x15555620, 0x155556e4, 0x16596620, 0x165966e4, 0x19659620,
+    0x196596e4, 0x1a69a620, 0x1a69a6e4, 0x20820400, 0x208204c4, 0x20820620, 0x208206e4, 0x20be0620,
+    0x21861620, 0x218616e4, 0x228a2620, 0x228a26e4, 0x25965620, 0x259656e4, 0x269a6620, 0x269a66e4,
+    0x29a69620, 0x29a696e4, 0x2aaaa620, 0x2aaaa6e4, 0x3ff7d620, 0x3ffff410, 0x3ffff620, 0x3ffffa20,
+    0x3ffffe20, 0x3ffffee4,
 ];
-const MATERIAL_DICTIONARY:[(u32,u32,u8);MATERIAL_COUNT]=[
-    (0x00000000,0x00000000,0),(0x00000000,0x00000000,1),(0x3dcccccd,0x3dcccccd,0),
-    (0x3dcccccd,0x3dcccccd,1),(0x3e4ccccd,0x3e4ccccd,0),(0x3e4ccccd,0x3e4ccccd,1),
-    (0x3e4ccccd,0x40400000,0),(0x3e800000,0x3e800000,0),(0x3e99999a,0x3e99999a,0),
-    (0x3ecccccd,0x3ecccccd,0),(0x3ecccccd,0x3ecccccd,1),(0x3f000000,0x3f000000,0),
-    (0x3f000000,0x3f000000,1),(0x3f000000,0x40200000,0),(0x3f19999a,0x3f19999a,0),
-    (0x3f266666,0x3f266666,0),(0x3f333333,0x3f333333,0),(0x3f400000,0x3f400000,0),
-    (0x3f400000,0x3f400000,1),(0x3f4ccccd,0x3f4ccccd,0),(0x3f4ccccd,0x3f4ccccd,1),
-    (0x3f800000,0x3f400000,0),(0x3f800000,0x3f800000,0),(0x3f800000,0x40400000,0),
-    (0x3fa00000,0x40866666,1),(0x3fb33333,0x3fb33333,1),(0x3fc00000,0x3f400000,0),
-    (0x3fc00000,0x3f800000,1),(0x3fc00000,0x3fc00000,0),(0x3fc00000,0x3fc00000,1),
-    (0x3fc00000,0x40400000,0),(0x3fc00000,0x40400000,1),(0x3fc00000,0x40600000,0),
-    (0x3fc00000,0x40c00000,1),(0x3fe66666,0x3fe66666,1),(0x40000000,0x3f4ccccd,1),
-    (0x40000000,0x40000000,0),(0x40000000,0x40000000,1),(0x40000000,0x40400000,0),
-    (0x40000000,0x40c00000,0),(0x40000000,0x40c00000,1),(0x40200000,0x40200000,0),
-    (0x40333333,0x40333333,0),(0x40400000,0x40400000,0),(0x40400000,0x40400000,1),
-    (0x40400000,0x4099999a,1),(0x40400000,0x40c00000,0),(0x40400000,0x40c00000,1),
-    (0x40400000,0x41100000,0),(0x40400000,0x41100000,1),(0x40600000,0x40600000,0),
-    (0x40600000,0x40600000,1),(0x40600000,0x40c00000,1),(0x40800000,0x40800000,1),
-    (0x40900000,0x40400000,1),(0x40a00000,0x40a00000,0),(0x40a00000,0x40a00000,1),
-    (0x40a00000,0x40c00000,1),(0x40a00000,0x44960000,1),(0x41200000,0x41200000,0),
-    (0x41200000,0x44960000,0),(0x41b40000,0x44160000,0),(0x41f00000,0x44960000,1),
-    (0x42480000,0x42480000,0),(0x42480000,0x44960000,1),(0x425c0000,0x44960000,0),
-    (0x42c80000,0x42c80000,0),(0xbf800000,0x00000000,0),(0xbf800000,0x4a5bba00,0),
-    (0xbf800000,0x4a5bba00,1),(0xbf800000,0x4a5bba03,0),
+const MATERIAL_DICTIONARY: [(u32, u32, u8); MATERIAL_COUNT] = [
+    (0x00000000, 0x00000000, 0),
+    (0x00000000, 0x00000000, 1),
+    (0x3dcccccd, 0x3dcccccd, 0),
+    (0x3dcccccd, 0x3dcccccd, 1),
+    (0x3e4ccccd, 0x3e4ccccd, 0),
+    (0x3e4ccccd, 0x3e4ccccd, 1),
+    (0x3e4ccccd, 0x40400000, 0),
+    (0x3e800000, 0x3e800000, 0),
+    (0x3e99999a, 0x3e99999a, 0),
+    (0x3ecccccd, 0x3ecccccd, 0),
+    (0x3ecccccd, 0x3ecccccd, 1),
+    (0x3f000000, 0x3f000000, 0),
+    (0x3f000000, 0x3f000000, 1),
+    (0x3f000000, 0x40200000, 0),
+    (0x3f19999a, 0x3f19999a, 0),
+    (0x3f266666, 0x3f266666, 0),
+    (0x3f333333, 0x3f333333, 0),
+    (0x3f400000, 0x3f400000, 0),
+    (0x3f400000, 0x3f400000, 1),
+    (0x3f4ccccd, 0x3f4ccccd, 0),
+    (0x3f4ccccd, 0x3f4ccccd, 1),
+    (0x3f800000, 0x3f400000, 0),
+    (0x3f800000, 0x3f800000, 0),
+    (0x3f800000, 0x40400000, 0),
+    (0x3fa00000, 0x40866666, 1),
+    (0x3fb33333, 0x3fb33333, 1),
+    (0x3fc00000, 0x3f400000, 0),
+    (0x3fc00000, 0x3f800000, 1),
+    (0x3fc00000, 0x3fc00000, 0),
+    (0x3fc00000, 0x3fc00000, 1),
+    (0x3fc00000, 0x40400000, 0),
+    (0x3fc00000, 0x40400000, 1),
+    (0x3fc00000, 0x40600000, 0),
+    (0x3fc00000, 0x40c00000, 1),
+    (0x3fe66666, 0x3fe66666, 1),
+    (0x40000000, 0x3f4ccccd, 1),
+    (0x40000000, 0x40000000, 0),
+    (0x40000000, 0x40000000, 1),
+    (0x40000000, 0x40400000, 0),
+    (0x40000000, 0x40c00000, 0),
+    (0x40000000, 0x40c00000, 1),
+    (0x40200000, 0x40200000, 0),
+    (0x40333333, 0x40333333, 0),
+    (0x40400000, 0x40400000, 0),
+    (0x40400000, 0x40400000, 1),
+    (0x40400000, 0x4099999a, 1),
+    (0x40400000, 0x40c00000, 0),
+    (0x40400000, 0x40c00000, 1),
+    (0x40400000, 0x41100000, 0),
+    (0x40400000, 0x41100000, 1),
+    (0x40600000, 0x40600000, 0),
+    (0x40600000, 0x40600000, 1),
+    (0x40600000, 0x40c00000, 1),
+    (0x40800000, 0x40800000, 1),
+    (0x40900000, 0x40400000, 1),
+    (0x40a00000, 0x40a00000, 0),
+    (0x40a00000, 0x40a00000, 1),
+    (0x40a00000, 0x40c00000, 1),
+    (0x40a00000, 0x44960000, 1),
+    (0x41200000, 0x41200000, 0),
+    (0x41200000, 0x44960000, 0),
+    (0x41b40000, 0x44160000, 0),
+    (0x41f00000, 0x44960000, 1),
+    (0x42480000, 0x42480000, 0),
+    (0x42480000, 0x44960000, 1),
+    (0x425c0000, 0x44960000, 0),
+    (0x42c80000, 0x42c80000, 0),
+    (0xbf800000, 0x00000000, 0),
+    (0xbf800000, 0x4a5bba00, 0),
+    (0xbf800000, 0x4a5bba00, 1),
+    (0xbf800000, 0x4a5bba03, 0),
 ];
-const STATE_INDEX_HEX:&str=concat!(
+const STATE_INDEX_HEX: &str = concat!(
     "01049099010000028c01000006a4020003020290088c0100000a8c01009a78009001000091ad3100ae0100010e0dff02",
     "00ff0200ff0200dee901ff0100ff0100ff0100ff0100ff0100ff0100ff0100ff0100ff0100e50100000bff0100fa0100",
     "004a8c0100a5d00885020005656e5c7f4e54834c0101020383010002070707891700175a5a5a5a7d7d7d7d636363636c",
@@ -286,7 +335,7 @@ const STATE_INDEX_HEX:&str=concat!(
     "01ff9b01ff9b01ff9b01ff9b01ff9b01ff9b01c2d11c820728860b000102908d8c69a65728b001000112118e4b51be01",
     "00b4ed079b010002111102",
 );
-const MATERIAL_INDEX_HEX:&str=concat!(
+const MATERIAL_INDEX_HEX: &str = concat!(
     "010021830100070e0e0b0b0b0b2826830100022424248208000000b601000144429c0100060b070707070b0e81060001",
     "2c3682020000249a010000108101009b2300bc01000004ff0100ff0100ff010007040e0e082c362c3388010003141414",
     "13ff0100ff0100ff0100ff0100ff0100ff0100ff0100ff0100ff0100ff0100ae0100ffdd05ff0100890100825508a801",
@@ -323,135 +372,257 @@ const MATERIAL_INDEX_HEX:&str=concat!(
     "39398828680100418d98060020ac0100003fa80100013c3cd8d722c50100840801",
 );
 
-fn resolve_reports(manifest:&Path)->PathBuf {
-    let root=manifest.parent().and_then(Path::parent).expect("repository root");
-    if let Some(custom)=env::var_os("ARROW_REPORTS_DIR"){
-        assert!(!custom.is_empty(),"empty ARROW_REPORTS_DIR");
-        let path=PathBuf::from(custom);
-        assert!(path.is_absolute(),"ARROW_REPORTS_DIR must be absolute");
-        return path.canonicalize().expect("explicit official report directory unavailable");
+fn resolve_reports(manifest: &Path) -> PathBuf {
+    let root = manifest
+        .parent()
+        .and_then(Path::parent)
+        .expect("repository root");
+    if let Some(custom) = env::var_os("ARROW_REPORTS_DIR") {
+        assert!(!custom.is_empty(), "empty ARROW_REPORTS_DIR");
+        let path = PathBuf::from(custom);
+        assert!(path.is_absolute(), "ARROW_REPORTS_DIR must be absolute");
+        return path
+            .canonicalize()
+            .expect("explicit official report directory unavailable");
     }
-    let direct=root.join("generated/reports");
-    println!("cargo:rerun-if-changed={}",direct.display());
-    if direct.exists(){return direct.canonicalize().expect("invalid local reports directory");}
-    let marker=root.join(".git");
-    println!("cargo:rerun-if-changed={}",marker.display());
-    if marker.is_file(){
-        let raw=fs::read_to_string(&marker).expect("read linked worktree marker");
-        let path=PathBuf::from(raw.trim().strip_prefix("gitdir:").expect("malformed worktree gitdir").trim());
-        assert!(!path.as_os_str().is_empty(),"empty gitdir");
-        let gitdir=if path.is_absolute(){path}else{root.join(path)}.canonicalize().expect("worktree gitdir");
-        let common_marker=gitdir.join("commondir");
-        println!("cargo:rerun-if-changed={}",common_marker.display());
-        let raw=fs::read_to_string(&common_marker).expect("linked worktree commondir");
-        let path=PathBuf::from(raw.trim());
-        assert!(!path.as_os_str().is_empty(),"empty commondir");
-        let common=if path.is_absolute(){path}else{gitdir.join(path)}.canonicalize().expect("shared gitdir");
-        let main=common.parent().expect("main repository root");
-        assert_eq!(main.join(".git").canonicalize().expect("main .git"),common,"invalid shared git directory");
-        return main.join("generated/reports").canonicalize().expect("linked main official reports missing");
+    let direct = root.join("generated/reports");
+    println!("cargo:rerun-if-changed={}", direct.display());
+    if direct.exists() {
+        return direct
+            .canonicalize()
+            .expect("invalid local reports directory");
     }
-    panic!("official generated/reports missing; set ARROW_REPORTS_DIR to the pinned official report directory");
+    let marker = root.join(".git");
+    println!("cargo:rerun-if-changed={}", marker.display());
+    if marker.is_file() {
+        let raw = fs::read_to_string(&marker).expect("read linked worktree marker");
+        let path = PathBuf::from(
+            raw.trim()
+                .strip_prefix("gitdir:")
+                .expect("malformed worktree gitdir")
+                .trim(),
+        );
+        assert!(!path.as_os_str().is_empty(), "empty gitdir");
+        let gitdir = if path.is_absolute() {
+            path
+        } else {
+            root.join(path)
+        }
+        .canonicalize()
+        .expect("worktree gitdir");
+        let common_marker = gitdir.join("commondir");
+        println!("cargo:rerun-if-changed={}", common_marker.display());
+        let raw = fs::read_to_string(&common_marker).expect("linked worktree commondir");
+        let path = PathBuf::from(raw.trim());
+        assert!(!path.as_os_str().is_empty(), "empty commondir");
+        let common = if path.is_absolute() {
+            path
+        } else {
+            gitdir.join(path)
+        }
+        .canonicalize()
+        .expect("shared gitdir");
+        let main = common.parent().expect("main repository root");
+        assert_eq!(
+            main.join(".git").canonicalize().expect("main .git"),
+            common,
+            "invalid shared git directory"
+        );
+        return main
+            .join("generated/reports")
+            .canonicalize()
+            .expect("linked main official reports missing");
+    }
+    panic!(
+        "official generated/reports missing; set ARROW_REPORTS_DIR to the pinned official report directory"
+    );
 }
 
-fn nibble(b:u8)->u8{match b{
-    b'0'..=b'9'=>b-b'0',b'a'..=b'f'=>b-b'a'+10,
-    invalid=>panic!("invalid compact physics hex digit {invalid}"),
-}}
-fn unhex(s:&str)->Vec<u8>{
-    assert_eq!(s.len()%2,0,"invalid compact physics hex length");
-    s.as_bytes().as_chunks::<2>().0.iter().map(|x|(nibble(x[0])<<4)|nibble(x[1])).collect()
+fn nibble(b: u8) -> u8 {
+    match b {
+        b'0'..=b'9' => b - b'0',
+        b'a'..=b'f' => b - b'a' + 10,
+        invalid => panic!("invalid compact physics hex digit {invalid}"),
+    }
 }
-fn decompress_index(hex:&str,dictionary_len:usize)->Vec<u8>{
-    let data=unhex(hex);
-    let mut out=Vec::with_capacity(STATE_COUNT);let mut i=0;
-    while i<data.len(){
-        let token=data[i];i+=1;
-        if token<128{
-            let n=usize::from(token)+1;
-            let end=i.checked_add(n).expect("literal end overflow");
-            assert!(end<=data.len()&&n<=STATE_COUNT-out.len(),"invalid compact physics literal");
-            out.extend_from_slice(&data[i..end]);i=end;
-        }else{
-            let n=usize::from(token&127)+3;
-            let end=i.checked_add(2).expect("distance cursor overflow");
-            assert!(end<=data.len()&&n<=STATE_COUNT-out.len(),"invalid compact physics match length");
-            let previous=usize::from(u16::from_le_bytes([data[i],data[i+1]]));i=end;
-            assert!(previous>0&&previous<=out.len(),"invalid compact physics backreference");
-            for _ in 0..n{let value=out[out.len()-previous];out.push(value);}
+fn unhex(s: &str) -> Vec<u8> {
+    assert_eq!(s.len() % 2, 0, "invalid compact physics hex length");
+    s.as_bytes()
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|x| (nibble(x[0]) << 4) | nibble(x[1]))
+        .collect()
+}
+fn decompress_index(hex: &str, dictionary_len: usize) -> Vec<u8> {
+    let data = unhex(hex);
+    let mut out = Vec::with_capacity(STATE_COUNT);
+    let mut i = 0;
+    while i < data.len() {
+        let token = data[i];
+        i += 1;
+        if token < 128 {
+            let n = usize::from(token) + 1;
+            let end = i.checked_add(n).expect("literal end overflow");
+            assert!(
+                end <= data.len() && n <= STATE_COUNT - out.len(),
+                "invalid compact physics literal"
+            );
+            out.extend_from_slice(&data[i..end]);
+            i = end;
+        } else {
+            let n = usize::from(token & 127) + 3;
+            let end = i.checked_add(2).expect("distance cursor overflow");
+            assert!(
+                end <= data.len() && n <= STATE_COUNT - out.len(),
+                "invalid compact physics match length"
+            );
+            let previous = usize::from(u16::from_le_bytes([data[i], data[i + 1]]));
+            i = end;
+            assert!(
+                previous > 0 && previous <= out.len(),
+                "invalid compact physics backreference"
+            );
+            for _ in 0..n {
+                let value = out[out.len() - previous];
+                out.push(value);
+            }
         }
     }
-    assert_eq!(out.len(),STATE_COUNT,"incomplete compact physics stream");
-    assert!(out.iter().all(|&v|usize::from(v)<dictionary_len),"invalid physics dictionary index");
+    assert_eq!(out.len(), STATE_COUNT, "incomplete compact physics stream");
+    assert!(
+        out.iter().all(|&v| usize::from(v) < dictionary_len),
+        "invalid physics dictionary index"
+    );
     out
 }
 
-fn build_physics(out_dir:&Path){
-    assert!(STATE_DICTIONARY.windows(2).all(|v|v[0]<v[1]),"invalid canonical state dictionary");
-    assert!(MATERIAL_DICTIONARY.windows(2).all(|v|v[0]<v[1]),"invalid canonical material dictionary");
-    let ids=decompress_index(STATE_INDEX_HEX,STATE_DICTIONARY.len());
-    let mats=decompress_index(MATERIAL_INDEX_HEX,MATERIAL_DICTIONARY.len());
-    let mut out=Vec::with_capacity(STATE_COUNT*5+MATERIAL_COUNT*9);
-    for id in ids{
-        let value=STATE_DICTIONARY[usize::from(id)];
-        assert!(value<(1<<30),"unexpected physics flags");
+fn build_physics(out_dir: &Path) {
+    assert!(
+        STATE_DICTIONARY.windows(2).all(|v| v[0] < v[1]),
+        "invalid canonical state dictionary"
+    );
+    assert!(
+        MATERIAL_DICTIONARY.windows(2).all(|v| v[0] < v[1]),
+        "invalid canonical material dictionary"
+    );
+    let ids = decompress_index(STATE_INDEX_HEX, STATE_DICTIONARY.len());
+    let mats = decompress_index(MATERIAL_INDEX_HEX, MATERIAL_DICTIONARY.len());
+    let mut out = Vec::with_capacity(STATE_COUNT * 5 + MATERIAL_COUNT * 9);
+    for id in ids {
+        let value = STATE_DICTIONARY[usize::from(id)];
+        assert!(value < (1 << 30), "unexpected physics flags");
         out.extend_from_slice(&value.to_le_bytes());
     }
     out.extend_from_slice(&mats);
-    for &(hardness,resistance,tool) in &MATERIAL_DICTIONARY{
-        let h=f32::from_bits(hardness);let r=f32::from_bits(resistance);
-        assert!(h.is_finite()&&h>= -1.0&&r.is_finite()&&r>=0.0&&tool<=1,"invalid official material tuple");
-        out.extend_from_slice(&hardness.to_le_bytes());out.extend_from_slice(&resistance.to_le_bytes());out.push(tool);
+    for &(hardness, resistance, tool) in &MATERIAL_DICTIONARY {
+        let h = f32::from_bits(hardness);
+        let r = f32::from_bits(resistance);
+        assert!(
+            h.is_finite() && h >= -1.0 && r.is_finite() && r >= 0.0 && tool <= 1,
+            "invalid official material tuple"
+        );
+        out.extend_from_slice(&hardness.to_le_bytes());
+        out.extend_from_slice(&resistance.to_le_bytes());
+        out.push(tool);
     }
-    assert_eq!(out.len(),STATE_COUNT*5+MATERIAL_COUNT*9,"physics table length");
-    check_sha(&out,PHYSICS_SHA,"decoded official physics table");
-    fs::write(out_dir.join("generated_block_physics_26_3.bin"),out).expect("write official physics lookup table");
+    assert_eq!(
+        out.len(),
+        STATE_COUNT * 5 + MATERIAL_COUNT * 9,
+        "physics table length"
+    );
+    check_sha(&out, PHYSICS_SHA, "decoded official physics table");
+    fs::write(out_dir.join("generated_block_physics_26_3.bin"), out)
+        .expect("write official physics lookup table");
 }
 
 // Dependency-free exact SHA-256 for pinned input and decoded production data.
 // The world crate has no Cargo build-dependencies; do not silently trust a
 // different report or invoke a platform-specific hashing executable.
-fn check_sha(bytes:&[u8],hex:&str,label:&str){
-    assert_eq!(sha256(bytes).as_slice(),unhex(hex).as_slice(),"{label} SHA256 mismatch");
+fn check_sha(bytes: &[u8], hex: &str, label: &str) {
+    assert_eq!(
+        sha256(bytes).as_slice(),
+        unhex(hex).as_slice(),
+        "{label} SHA256 mismatch"
+    );
 }
-fn sha256(bytes:&[u8])->[u8;32]{
-    const K:[u32;64]=[
-        0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
-        0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
-        0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,
-        0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,
-        0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,
-        0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,
-        0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,
-        0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2,
+fn sha256(bytes: &[u8]) -> [u8; 32] {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
     ];
-    let mut hash=[0x6a09e667u32,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19];
-    let bit_len=u64::try_from(bytes.len()).expect("input length").checked_mul(8).expect("SHA bit length");
-    let mut padded=Vec::with_capacity(bytes.len().checked_add(72).expect("SHA padded length"));
-    padded.extend_from_slice(bytes);padded.push(0x80);
-    while padded.len()%64!=56{padded.push(0);}
-    padded.extend_from_slice(&bit_len.to_be_bytes());
-    for chunk in padded.as_chunks::<64>().0{
-        let mut w=[0u32;64];
-        for(i,word)in chunk.as_chunks::<4>().0.iter().enumerate(){w[i]=u32::from_be_bytes(*word);}
-        for i in 16..64{
-            let a=w[i-15];let b=w[i-2];
-            let s0=a.rotate_right(7)^a.rotate_right(18)^(a>>3);
-            let s1=b.rotate_right(17)^b.rotate_right(19)^(b>>10);
-            w[i]=w[i-16].wrapping_add(s0).wrapping_add(w[i-7]).wrapping_add(s1);
-        }
-        let [mut a,mut b,mut c,mut d,mut e,mut f,mut g,mut h]=hash;
-        for i in 0..64{
-            let big1=e.rotate_right(6)^e.rotate_right(11)^e.rotate_right(25);
-            let choose=(e&f)^(!e&g);
-            let t1=h.wrapping_add(big1).wrapping_add(choose).wrapping_add(K[i]).wrapping_add(w[i]);
-            let big0=a.rotate_right(2)^a.rotate_right(13)^a.rotate_right(22);
-            let maj=(a&b)^(a&c)^(b&c);
-            let t2=big0.wrapping_add(maj);
-            h=g;g=f;f=e;e=d.wrapping_add(t1);d=c;c=b;b=a;a=t1.wrapping_add(t2);
-        }
-        for (slot,value) in hash.iter_mut().zip([a,b,c,d,e,f,g,h]){*slot=slot.wrapping_add(value);}
+    let mut hash = [
+        0x6a09e667u32,
+        0xbb67ae85,
+        0x3c6ef372,
+        0xa54ff53a,
+        0x510e527f,
+        0x9b05688c,
+        0x1f83d9ab,
+        0x5be0cd19,
+    ];
+    let bit_len = u64::try_from(bytes.len())
+        .expect("input length")
+        .checked_mul(8)
+        .expect("SHA bit length");
+    let mut padded = Vec::with_capacity(bytes.len().checked_add(72).expect("SHA padded length"));
+    padded.extend_from_slice(bytes);
+    padded.push(0x80);
+    while padded.len() % 64 != 56 {
+        padded.push(0);
     }
-    let mut result=[0;32];for (slot,word) in result.as_chunks_mut::<4>().0.iter_mut().zip(hash){slot.copy_from_slice(&word.to_be_bytes());}
+    padded.extend_from_slice(&bit_len.to_be_bytes());
+    for chunk in padded.as_chunks::<64>().0 {
+        let mut w = [0u32; 64];
+        for (i, word) in chunk.as_chunks::<4>().0.iter().enumerate() {
+            w[i] = u32::from_be_bytes(*word);
+        }
+        for i in 16..64 {
+            let a = w[i - 15];
+            let b = w[i - 2];
+            let s0 = a.rotate_right(7) ^ a.rotate_right(18) ^ (a >> 3);
+            let s1 = b.rotate_right(17) ^ b.rotate_right(19) ^ (b >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = hash;
+        for i in 0..64 {
+            let big1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let choose = (e & f) ^ (!e & g);
+            let t1 = h
+                .wrapping_add(big1)
+                .wrapping_add(choose)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let big0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = big0.wrapping_add(maj);
+            h = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+        for (slot, value) in hash.iter_mut().zip([a, b, c, d, e, f, g, h]) {
+            *slot = slot.wrapping_add(value);
+        }
+    }
+    let mut result = [0; 32];
+    for (slot, word) in result.as_chunks_mut::<4>().0.iter_mut().zip(hash) {
+        slot.copy_from_slice(&word.to_be_bytes());
+    }
     result
 }

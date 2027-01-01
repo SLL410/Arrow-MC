@@ -10,20 +10,21 @@ mod packets;
 mod persistence;
 mod sdk;
 mod startup;
+#[cfg(test)]
+mod tests;
 mod tick;
 mod world_wire;
-#[cfg(test)] mod tests;
 
 use std::collections::{BTreeMap, VecDeque};
-use std::num::NonZeroU64;
 use std::io;
 use std::net::SocketAddr;
+use std::num::NonZeroU64;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use arrow_game::types::BlockRead;
-use arrow_sdk::abi::{EncodeError, WorldRef};
 use arrow_sdk::HostCommandBatch;
+use arrow_sdk::abi::{EncodeError, WorldRef};
 use thiserror::Error;
 
 use crate::config::EngineConfig;
@@ -39,13 +40,13 @@ use crate::state::shared::SharedStore;
 use crate::state::world::WorldState;
 use crate::tick::TickScheduler;
 
+use connections::{PlayerStateWire, PlayerVisibility};
+use delivery::DropVisibility;
 pub use fault::EngineFault;
 use ingress::ConnectionLifecycle;
 use persistence::PersistenceQueue;
 use startup::{PreparedRuntime, RestoredStartupWorld, StartupError};
 use world_wire::{InitialChunkFrames, WorldWireQueue};
-use delivery::DropVisibility;
-use connections::{PlayerVisibility, PlayerStateWire};
 
 const PRIMARY_WORLD: &str = "minecraft:overworld";
 
@@ -176,8 +177,15 @@ impl ArrowEngine {
 
         let bound_addr = match listener.local_addr() {
             Ok(addr) => addr,
-            Err(error) => return Err(startup::abort_prepared_start(StartupError::Listener(error),
-                Some(sdk), &mut persist, Duration::from_millis(config.runtime.stop_timeout_ms)).into()),
+            Err(error) => {
+                return Err(startup::abort_prepared_start(
+                    StartupError::Listener(error),
+                    Some(sdk),
+                    &mut persist,
+                    Duration::from_millis(config.runtime.stop_timeout_ms),
+                )
+                .into());
+            }
         };
         let RestoredStartupWorld {
             state,
@@ -245,14 +253,24 @@ impl ArrowEngine {
         self.registry.world_ref(dimension)
     }
 
-    pub fn world_be_gen_high_water(&self) -> u64 { self.state.world.be_gen_high_water() }
-    pub fn world_block_state(&self, pos: arrow_game::types::BlockPos) -> Option<arrow_game::types::BlockStateId> {
+    pub fn world_be_gen_high_water(&self) -> u64 {
+        self.state.world.be_gen_high_water()
+    }
+    pub fn world_block_state(
+        &self,
+        pos: arrow_game::types::BlockPos,
+    ) -> Option<arrow_game::types::BlockStateId> {
         self.state.world.block_state(pos)
     }
-    pub fn world_block_entity(&self, pos: arrow_game::types::BlockPos) -> Option<&crate::state::world::BlockEntityData> {
+    pub fn world_block_entity(
+        &self,
+        pos: arrow_game::types::BlockPos,
+    ) -> Option<&crate::state::world::BlockEntityData> {
         self.state.world.block_entity(pos)
     }
-    pub fn persistence_arw_only(&self) -> bool { self.persistence.arw_only() }
+    pub fn persistence_arw_only(&self) -> bool {
+        self.persistence.arw_only()
+    }
 }
 
 pub type EngineRunError = EngineFault;
@@ -281,12 +299,24 @@ pub struct DedicatedRunReport {
 
 impl ArrowEngine {
     pub fn step_one_tick(&mut self) -> Result<crate::tick::TickReport, EngineRunError> {
-        if self.failed_tick { return Err(EngineFault::InvariantFault("prior tick failed; no replay".into())); }
-        if let Err(error) = self.execute_startup_batches() { self.failed_tick = true; return Err(error); }
+        if self.failed_tick {
+            return Err(EngineFault::InvariantFault(
+                "prior tick failed; no replay".into(),
+            ));
+        }
+        if let Err(error) = self.execute_startup_batches() {
+            self.failed_tick = true;
+            return Err(error);
+        }
         let tick = self.next_tick;
-        let next = tick.checked_add(1).ok_or_else(|| EngineFault::InvariantFault("tick index exhausted".into()))?;
+        let next = tick
+            .checked_add(1)
+            .ok_or_else(|| EngineFault::InvariantFault("tick index exhausted".into()))?;
         self.state.world.begin_tick();
-        let mut scheduler = self.scheduler.take().ok_or_else(|| EngineFault::InvariantFault("tick scheduler unavailable".into()))?;
+        let mut scheduler = self
+            .scheduler
+            .take()
+            .ok_or_else(|| EngineFault::InvariantFault("tick scheduler unavailable".into()))?;
         let before_inbox = self.inbox.metrics().clone();
         let before_persist = self.persistence.metrics();
         let before_snapshot = self.sdk.snapshot_metrics();
@@ -295,9 +325,20 @@ impl ArrowEngine {
         let before_completed_reservations = self.post_commit.completed_reservation_slots();
         let before_spawned_entities = self.state.entities.spawned_entities_total();
         let mut phases = tick::RuntimePhases {
-            engine: self, tick, dropped: 0, processed: 0, neighbors: 0, encodes: 0, lighting: 0,
-            before_inbox, before_persist, before_snapshot, before_closed_inputs, before_abnormal_disconnects,
-            before_completed_reservations, before_spawned_entities,
+            engine: self,
+            tick,
+            dropped: 0,
+            processed: 0,
+            neighbors: 0,
+            encodes: 0,
+            lighting: 0,
+            before_inbox,
+            before_persist,
+            before_snapshot,
+            before_closed_inputs,
+            before_abnormal_disconnects,
+            before_completed_reservations,
+            before_spawned_entities,
             world_substeps: None,
             failure: None,
         };
@@ -322,7 +363,10 @@ impl ArrowEngine {
     /// after successful startup and a complete real tick, with the kernel
     /// assigned bind address. A failing phase never emits a successful stop.
     pub async fn run_until_signal(mut self) -> Result<(), EngineRunError> {
-        let listener = self.listener.take().ok_or_else(|| EngineFault::InvariantFault("listener already started".into()))?;
+        let listener = self
+            .listener
+            .take()
+            .ok_or_else(|| EngineFault::InvariantFault("listener already started".into()))?;
         let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
         let mut network = tokio::spawn(listener.run(stop_rx));
         let mut cadence = tokio::time::interval(Duration::from_millis(50));
@@ -355,9 +399,16 @@ impl ArrowEngine {
         let network_result = if network_joined {
             Ok(())
         } else {
-            match tokio::time::timeout(Duration::from_millis(self.config.runtime.stop_timeout_ms), &mut network).await {
+            match tokio::time::timeout(
+                Duration::from_millis(self.config.runtime.stop_timeout_ms),
+                &mut network,
+            )
+            .await
+            {
                 Ok(Ok(Ok(()))) => Ok(()),
-                other => Err(EngineFault::InvariantFault(format!("listener shutdown failed: {other:?}"))),
+                other => Err(EngineFault::InvariantFault(format!(
+                    "listener shutdown failed: {other:?}"
+                ))),
             }
         };
         // The shutdown routine consumes the engine. Capture the recorded
@@ -366,19 +417,33 @@ impl ArrowEngine {
         // the existing successful shutdown path. Missing scheduler is not
         // an observed zero-tick run.
         let tick_metrics = self.tick_metrics().map(|metrics| {
-            (metrics.tick_count(), metrics.duration_quantiles_us(), metrics.overrun_count())
+            (
+                metrics.tick_count(),
+                metrics.duration_quantiles_us(),
+                metrics.overrun_count(),
+            )
         });
         let report = self.shutdown().await;
         result?;
         network_result?;
         let report = report?;
-        let (tick_count, [p50, p95, p99, max], overruns) = tick_metrics
-            .ok_or_else(|| EngineFault::InvariantFault("tick scheduler unavailable at shutdown".into()))?;
-        println!("ARROW_TICK_METRICS tick_count={tick_count} tick_p50_us={p50} tick_p95_us={p95} tick_p99_us={p99} tick_max_us={max} overruns={overruns}");
-        println!("ARROW_STOP pending_saves={} unresolved_failed_saves={} critical_overflows={} sdk_snapshot_overflows={} sdk_command_overflows={} sdk_callback_faults={} closed_unsent_frames={} written={}",
-            report.persistence.metrics.pending_saves, report.persistence.metrics.unresolved_failed_saves,
-            report.critical_overflows, report.snapshot_overflows, report.sdk_command_overflows, report.sdk_callback_faults, report.closed_unsent_frames,
-            report.persistence.metrics.written);
+        let (tick_count, [p50, p95, p99, max], overruns) = tick_metrics.ok_or_else(|| {
+            EngineFault::InvariantFault("tick scheduler unavailable at shutdown".into())
+        })?;
+        println!(
+            "ARROW_TICK_METRICS tick_count={tick_count} tick_p50_us={p50} tick_p95_us={p95} tick_p99_us={p99} tick_max_us={max} overruns={overruns}"
+        );
+        println!(
+            "ARROW_STOP pending_saves={} unresolved_failed_saves={} critical_overflows={} sdk_snapshot_overflows={} sdk_command_overflows={} sdk_callback_faults={} closed_unsent_frames={} written={}",
+            report.persistence.metrics.pending_saves,
+            report.persistence.metrics.unresolved_failed_saves,
+            report.critical_overflows,
+            report.snapshot_overflows,
+            report.sdk_command_overflows,
+            report.sdk_callback_faults,
+            report.closed_unsent_frames,
+            report.persistence.metrics.written
+        );
         Ok(())
     }
 }
@@ -386,45 +451,78 @@ impl ArrowEngine {
 impl ArrowEngine {
     /// Boot, tick and shut down the owner on one dedicated OS thread.
     pub async fn run_dedicated_until_signal(config: EngineConfig) -> Result<(), EngineRunError> {
-        Self::run_dedicated(config, shutdown_signal()).await.map(|_| ())
+        Self::run_dedicated(config, shutdown_signal())
+            .await
+            .map(|_| ())
     }
     /// Explicit shutdown receiver for embedders; return the observed tick thread name.
-    pub async fn run_dedicated_with_shutdown(config: EngineConfig, shutdown_rx: tokio::sync::oneshot::Receiver<()>) -> Result<String, EngineRunError> {
-        Self::run_dedicated_with_report(config, shutdown_rx).await.map(|report| report.tick_thread_name)
+    pub async fn run_dedicated_with_shutdown(
+        config: EngineConfig,
+        shutdown_rx: tokio::sync::oneshot::Receiver<()>,
+    ) -> Result<String, EngineRunError> {
+        Self::run_dedicated_with_report(config, shutdown_rx)
+            .await
+            .map(|report| report.tick_thread_name)
     }
 
-    pub async fn run_dedicated_with_report(config: EngineConfig, shutdown: tokio::sync::oneshot::Receiver<()>) -> Result<DedicatedRunReport, EngineError> {
-        Self::run_dedicated(config, async { shutdown.await.map_err(|e| EngineFault::InvariantFault(format!("tick shutdown sender dropped: {e}"))) }).await
+    pub async fn run_dedicated_with_report(
+        config: EngineConfig,
+        shutdown: tokio::sync::oneshot::Receiver<()>,
+    ) -> Result<DedicatedRunReport, EngineError> {
+        Self::run_dedicated(config, async {
+            shutdown.await.map_err(|e| {
+                EngineFault::InvariantFault(format!("tick shutdown sender dropped: {e}"))
+            })
+        })
+        .await
     }
 
-    async fn run_dedicated(config: EngineConfig, shutdown: impl std::future::Future<Output = Result<(), EngineRunError>>) -> Result<DedicatedRunReport, EngineRunError> {
+    async fn run_dedicated(
+        config: EngineConfig,
+        shutdown: impl std::future::Future<Output = Result<(), EngineRunError>>,
+    ) -> Result<DedicatedRunReport, EngineRunError> {
         let rt = tokio::runtime::Handle::current();
         // R2 boundary: dedicated tick OS thread coordination; no owner crosses this boundary.
         let (tick_stop_tx, tick_stop_rx) = crossbeam_channel::bounded(1);
         let (done_tx, mut done_rx) = tokio::sync::oneshot::channel();
-        let tick_handle = std::thread::Builder::new().name("arrow-tick".into()).spawn(move || {
-            let result = Self::dedicated_tick_thread(&rt, config, tick_stop_rx);
-            let _ = done_tx.send(());
-            result
-        }).map_err(|e| EngineFault::InvariantFault(format!("tick thread spawn failed: {e}")))?;
+        let tick_handle = std::thread::Builder::new()
+            .name("arrow-tick".into())
+            .spawn(move || {
+                let result = Self::dedicated_tick_thread(&rt, config, tick_stop_rx);
+                let _ = done_tx.send(());
+                result
+            })
+            .map_err(|e| EngineFault::InvariantFault(format!("tick thread spawn failed: {e}")))?;
         tokio::pin!(shutdown);
         tokio::select! {
             result = &mut shutdown => { let _ = tick_stop_tx.try_send(result); let _ = (&mut done_rx).await; }
             _ = &mut done_rx => {}
         }
         // Wait for owner completion before occupying a blocking-pool thread for the join.
-        tokio::task::spawn_blocking(move || tick_handle.join()).await
+        tokio::task::spawn_blocking(move || tick_handle.join())
+            .await
             .map_err(|e| EngineFault::InvariantFault(format!("tick thread join failed: {e}")))?
             .map_err(|_| EngineFault::InvariantFault("tick thread panicked".into()))?
     }
-    fn dedicated_tick_thread(rt: &tokio::runtime::Handle, config: EngineConfig, tick_stop_rx: crossbeam_channel::Receiver<Result<(), EngineRunError>>) -> Result<DedicatedRunReport, EngineRunError> {
+    fn dedicated_tick_thread(
+        rt: &tokio::runtime::Handle,
+        config: EngineConfig,
+        tick_stop_rx: crossbeam_channel::Receiver<Result<(), EngineRunError>>,
+    ) -> Result<DedicatedRunReport, EngineRunError> {
         // Native SDK instances are !Send: even boot and final shutdown execute here.
-        let mut engine = rt.block_on(Self::boot(config)).map_err(|e| EngineFault::InvariantFault(e.to_string()))?;
+        let mut engine = rt
+            .block_on(Self::boot(config))
+            .map_err(|e| EngineFault::InvariantFault(e.to_string()))?;
         // This owner is a separately spawned OS thread, not a Tokio worker.
         // Its synchronous ticks run outside rt.block_on; retain the actual
         // supplied runtime's worker lanes instead of using try_current().
-        engine.runtime_worker_lanes = u32::try_from(rt.metrics().num_workers()).ok().filter(|&lanes| lanes != 0);
-        let listener = engine.listener.take().ok_or_else(|| EngineFault::InvariantFault("listener already started".into()))?;
+        engine.runtime_worker_lanes = u32::try_from(rt.metrics().num_workers())
+            .ok()
+            .filter(|&lanes| lanes != 0);
+        let listener = engine
+            .listener
+            .take()
+            .ok_or_else(|| EngineFault::InvariantFault("listener already started".into()))?;
         let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
         // R2 boundary: completion (or disconnection on panic) wakes the tick owner promptly.
         let (network_end_tx, network_end_rx) = crossbeam_channel::bounded(1);
@@ -444,18 +542,30 @@ impl ArrowEngine {
                 Err(error) => break Err(error),
             }
             if ready_name.is_none() {
-                if network.is_finished() || !matches!(network_end_rx.try_recv(), Err(crossbeam_channel::TryRecvError::Empty)) {
-                    break Err(EngineFault::InvariantFault("listener stopped before readiness".into()));
+                if network.is_finished()
+                    || !matches!(
+                        network_end_rx.try_recv(),
+                        Err(crossbeam_channel::TryRecvError::Empty)
+                    )
+                {
+                    break Err(EngineFault::InvariantFault(
+                        "listener stopped before readiness".into(),
+                    ));
                 }
                 ready_name = std::thread::current().name().map(str::to_owned);
-                if ready_name.is_none() { break Err(EngineFault::InvariantFault("tick thread unnamed".into())); }
+                if ready_name.is_none() {
+                    break Err(EngineFault::InvariantFault("tick thread unnamed".into()));
+                }
                 println!("ARROW_READY {}", engine.bound_addr);
             }
             next_tick_at += period;
             let now = std::time::Instant::now();
             if now >= next_tick_at {
                 // Advance to the next original cadence boundary without catch-up bursts.
-                next_tick_at = now + period - Duration::from_nanos((now.duration_since(next_tick_at).as_nanos() % period.as_nanos()) as u64);
+                next_tick_at = now + period
+                    - Duration::from_nanos(
+                        (now.duration_since(next_tick_at).as_nanos() % period.as_nanos()) as u64,
+                    );
             }
             crossbeam_channel::select_biased! {
                 recv(network_end_rx) -> _ => {
@@ -467,39 +577,75 @@ impl ArrowEngine {
             }
         };
         let _ = stop_tx.send(());
-        let network_result = if network_joined { Ok(()) } else {
-            match rt.block_on(async { tokio::time::timeout(Duration::from_millis(engine.config.runtime.stop_timeout_ms), &mut network).await }) {
+        let network_result = if network_joined {
+            Ok(())
+        } else {
+            match rt.block_on(async {
+                tokio::time::timeout(
+                    Duration::from_millis(engine.config.runtime.stop_timeout_ms),
+                    &mut network,
+                )
+                .await
+            }) {
                 Ok(Ok(Ok(()))) => Ok(()),
-                other => Err(EngineFault::InvariantFault(format!("listener shutdown failed: {other:?}"))),
+                other => Err(EngineFault::InvariantFault(format!(
+                    "listener shutdown failed: {other:?}"
+                ))),
             }
         };
-        let tick_metrics = engine.tick_metrics().map(|m| (
-            m.tick_count(), m.duration_quantiles_us(), m.overrun_count(), m.export_report(),
-        ));
+        let tick_metrics = engine.tick_metrics().map(|m| {
+            (
+                m.tick_count(),
+                m.duration_quantiles_us(),
+                m.overrun_count(),
+                m.export_report(),
+            )
+        });
         let report = rt.block_on(engine.shutdown());
         result?;
         network_result?;
         let report = report?;
-        let (tick_count, [p50, p95, p99, max], overruns, summary) = tick_metrics.ok_or_else(|| EngineFault::InvariantFault("tick scheduler unavailable at shutdown".into()))?;
-        let name = ready_name.ok_or_else(|| EngineFault::InvariantFault("no successful dedicated tick".into()))?;
-        println!("ARROW_TICK_METRICS tick_count={tick_count} tick_p50_us={p50} tick_p95_us={p95} tick_p99_us={p99} tick_max_us={max} overruns={overruns}");
-        println!("ARROW_STOP pending_saves={} unresolved_failed_saves={} critical_overflows={} sdk_snapshot_overflows={} sdk_command_overflows={} sdk_callback_faults={} closed_unsent_frames={} written={}",
-            report.persistence.metrics.pending_saves, report.persistence.metrics.unresolved_failed_saves,
-            report.critical_overflows, report.snapshot_overflows, report.sdk_command_overflows, report.sdk_callback_faults, report.closed_unsent_frames,
-            report.persistence.metrics.written);
-        Ok(DedicatedRunReport { tick_thread_name: name, summary: Some(summary), last_tick, stop: report })
+        let (tick_count, [p50, p95, p99, max], overruns, summary) =
+            tick_metrics.ok_or_else(|| {
+                EngineFault::InvariantFault("tick scheduler unavailable at shutdown".into())
+            })?;
+        let name = ready_name
+            .ok_or_else(|| EngineFault::InvariantFault("no successful dedicated tick".into()))?;
+        println!(
+            "ARROW_TICK_METRICS tick_count={tick_count} tick_p50_us={p50} tick_p95_us={p95} tick_p99_us={p99} tick_max_us={max} overruns={overruns}"
+        );
+        println!(
+            "ARROW_STOP pending_saves={} unresolved_failed_saves={} critical_overflows={} sdk_snapshot_overflows={} sdk_command_overflows={} sdk_callback_faults={} closed_unsent_frames={} written={}",
+            report.persistence.metrics.pending_saves,
+            report.persistence.metrics.unresolved_failed_saves,
+            report.critical_overflows,
+            report.snapshot_overflows,
+            report.sdk_command_overflows,
+            report.sdk_callback_faults,
+            report.closed_unsent_frames,
+            report.persistence.metrics.written
+        );
+        Ok(DedicatedRunReport {
+            tick_thread_name: name,
+            summary: Some(summary),
+            last_tick,
+            stop: report,
+        })
     }
 }
 async fn shutdown_signal() -> Result<(), EngineRunError> {
     #[cfg(unix)]
     {
-        let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-            .map_err(|e| EngineFault::InvariantFault(e.to_string()))?;
+        let mut terminate =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                .map_err(|e| EngineFault::InvariantFault(e.to_string()))?;
         tokio::select! {
             result = tokio::signal::ctrl_c() => result.map_err(|e| EngineFault::InvariantFault(e.to_string())),
             _ = terminate.recv() => Ok(()),
         }
     }
     #[cfg(not(unix))]
-    tokio::signal::ctrl_c().await.map_err(|e| EngineFault::InvariantFault(e.to_string()))
+    tokio::signal::ctrl_c()
+        .await
+        .map_err(|e| EngineFault::InvariantFault(e.to_string()))
 }

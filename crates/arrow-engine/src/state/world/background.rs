@@ -1,12 +1,18 @@
 //! Owned background jobs, revision fences and bounded snapshot telemetry.
 
-use std::{collections::{BTreeMap, BTreeSet}, ops::Index};
-use std::sync::{Arc, Weak};
 use arrow_game::types::{ChunkPos, ChunkRev};
 use arrow_world::{light::ChunkLightData, types::LIGHT_SECTION_COUNT};
+use std::sync::{Arc, Weak};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ops::Index,
+};
 
-use super::{Chunk, ChunkSection, ChunkSnapshot, LightResult, LightRevisionStamp, WorldError, WorldState, chunk::LIGHT_BYTES};
 use super::metrics::{SectionUse, section_address, section_payload};
+use super::{
+    Chunk, ChunkSection, ChunkSnapshot, LightResult, LightRevisionStamp, WorldError, WorldState,
+    chunk::LIGHT_BYTES,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum BackgroundKind {
@@ -17,7 +23,11 @@ pub enum BackgroundKind {
 
 impl BackgroundKind {
     const fn index(self) -> usize {
-        match self { Self::Lighting => 0, Self::Encode => 1, Self::Save => 2 }
+        match self {
+            Self::Lighting => 0,
+            Self::Encode => 1,
+            Self::Save => 2,
+        }
     }
 }
 
@@ -36,8 +46,12 @@ pub struct BackgroundTicket {
 }
 
 impl BackgroundTicket {
-    pub fn chunk(self) -> ChunkPos { self.chunk }
-    pub fn kind(self) -> BackgroundKind { self.kind }
+    pub fn chunk(self) -> ChunkPos {
+        self.chunk
+    }
+    pub fn kind(self) -> BackgroundKind {
+        self.kind
+    }
     pub fn light_stamp(self) -> Option<LightRevisionStamp> {
         match self.revision {
             BackgroundRevision::Lighting(stamp) => Some(stamp),
@@ -53,8 +67,12 @@ pub struct BackgroundJob {
 }
 
 impl BackgroundJob {
-    pub fn ticket(&self) -> BackgroundTicket { *self.ticket }
-    pub fn snapshots(&self) -> &[(ChunkPos, ChunkSnapshot)] { &self.snapshots }
+    pub fn ticket(&self) -> BackgroundTicket {
+        *self.ticket
+    }
+    pub fn snapshots(&self) -> &[(ChunkPos, ChunkSnapshot)] {
+        &self.snapshots
+    }
 }
 
 #[derive(Debug)]
@@ -67,9 +85,16 @@ pub enum BackgroundRequest {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BackgroundCompletion {
-    Completed { current: bool, refresh_required: bool },
-    LightAccepted { refresh_required: bool },
-    LightDiscarded { refresh_required: bool },
+    Completed {
+        current: bool,
+        refresh_required: bool,
+    },
+    LightAccepted {
+        refresh_required: bool,
+    },
+    LightDiscarded {
+        refresh_required: bool,
+    },
     InvalidLightData,
     WrongKind,
 }
@@ -99,15 +124,18 @@ pub enum LightSection {
 }
 
 static UNIFORM_LIGHT_BYTES: [u8; 16] = [
-    0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77,
-    0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff,
+    0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff,
 ];
 
 impl LightSection {
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, WorldError> {
-        let bytes: &[u8; LIGHT_BYTES] = bytes.try_into().map_err(|_| WorldError::InvalidLightData)?;
+        let bytes: &[u8; LIGHT_BYTES] =
+            bytes.try_into().map_err(|_| WorldError::InvalidLightData)?;
         let nibble = bytes[0] & 0xf;
-        if bytes.iter().all(|&byte| byte == UNIFORM_LIGHT_BYTES[usize::from(nibble)]) {
+        if bytes
+            .iter()
+            .all(|&byte| byte == UNIFORM_LIGHT_BYTES[usize::from(nibble)])
+        {
             Ok(Self::Uniform(nibble))
         } else {
             Ok(Self::Nibbles(Box::new(*bytes)))
@@ -117,22 +145,35 @@ impl LightSection {
     /// Consume the actual baked allocation instead of copying a dense
     /// nonuniform layer. An absent (validated empty-mask) layer is zero.
     fn from_baked(bytes: Option<Box<[u8; LIGHT_BYTES]>>) -> Self {
-        let Some(bytes) = bytes else { return Self::Uniform(0); };
+        let Some(bytes) = bytes else {
+            return Self::Uniform(0);
+        };
         let nibble = bytes[0] & 0xf;
-        if bytes.iter().all(|&byte| byte == UNIFORM_LIGHT_BYTES[usize::from(nibble)]) {
+        if bytes
+            .iter()
+            .all(|&byte| byte == UNIFORM_LIGHT_BYTES[usize::from(nibble)])
+        {
             Self::Uniform(nibble)
         } else {
             Self::Nibbles(bytes)
         }
     }
 
-    pub fn len(&self) -> usize { LIGHT_BYTES }
-    pub fn is_empty(&self) -> bool { false }
+    pub fn len(&self) -> usize {
+        LIGHT_BYTES
+    }
+    pub fn is_empty(&self) -> bool {
+        false
+    }
 
     /// Minecraft packs the even block index in the low nibble.
     pub fn get_nibble(&self, block_idx: usize) -> u8 {
         let byte = self[block_idx / 2];
-        if block_idx.is_multiple_of(2) { byte & 0xf } else { byte >> 4 }
+        if block_idx.is_multiple_of(2) {
+            byte & 0xf
+        } else {
+            byte >> 4
+        }
     }
 
     pub fn to_vec(&self) -> Vec<u8> {
@@ -144,7 +185,10 @@ impl LightSection {
 
     /// Actual owned byte payload, excluding enum/allocator metadata.
     pub fn heap_bytes(&self) -> usize {
-        match self { Self::Uniform(_) => 0, Self::Nibbles(_) => LIGHT_BYTES }
+        match self {
+            Self::Uniform(_) => 0,
+            Self::Nibbles(_) => LIGHT_BYTES,
+        }
     }
 }
 
@@ -175,7 +219,12 @@ impl WorldState {
                     x: center.x.checked_add(dx)?,
                     z: center.z.checked_add(dz)?,
                 };
-                stamp[index] = (pos, self.chunks.get(&pos).map_or(ChunkRev(0), Chunk::light_wire_revision));
+                stamp[index] = (
+                    pos,
+                    self.chunks
+                        .get(&pos)
+                        .map_or(ChunkRev(0), Chunk::light_wire_revision),
+                );
                 index += 1;
             }
         }
@@ -196,7 +245,8 @@ impl WorldState {
     fn bg_revision(&self, pos: ChunkPos, kind: BackgroundKind) -> Option<BackgroundRevision> {
         match kind {
             BackgroundKind::Lighting => self.light_stamp(pos).map(BackgroundRevision::Lighting),
-            BackgroundKind::Encode | BackgroundKind::Save => self.chunk(pos)
+            BackgroundKind::Encode | BackgroundKind::Save => self
+                .chunk(pos)
                 .map(|chunk| BackgroundRevision::Chunk(chunk.revision())),
         }
     }
@@ -251,19 +301,33 @@ impl WorldState {
         for key in watchers {
             // No section Arc changed on a proven internal-only edit.
             // Keep encode/save watchers on the full revision path.
-            if !wire_changed && key.1 == BackgroundKind::Lighting { continue; }
+            if !wire_changed && key.1 == BackgroundKind::Lighting {
+                continue;
+            }
             let job = self.jobs.get_mut(key).expect("registered snapshot watcher");
             let mut stale_allocations = BTreeSet::new();
-            let stale_sections = job.snapshot_sections.iter().map(|(pos, old)| {
-                let current = chunks.get(pos);
-                old.iter().enumerate().filter(|(index, section)| {
-                    let obsolete = section.strong_count() != 0 && current
-                        .and_then(|chunk| chunk.sections.get(*index))
-                        .is_none_or(|current| !std::ptr::eq(Arc::as_ptr(current), section.as_ptr()));
-                    if obsolete { stale_allocations.insert(section.as_ptr() as usize); }
-                    obsolete
-                }).count()
-            }).sum::<usize>();
+            let stale_sections = job
+                .snapshot_sections
+                .iter()
+                .map(|(pos, old)| {
+                    let current = chunks.get(pos);
+                    old.iter()
+                        .enumerate()
+                        .filter(|(index, section)| {
+                            let obsolete = section.strong_count() != 0
+                                && current
+                                    .and_then(|chunk| chunk.sections.get(*index))
+                                    .is_none_or(|current| {
+                                        !std::ptr::eq(Arc::as_ptr(current), section.as_ptr())
+                                    });
+                            if obsolete {
+                                stale_allocations.insert(section.as_ptr() as usize);
+                            }
+                            obsolete
+                        })
+                        .count()
+                })
+                .sum::<usize>();
             for &id in job.stale_allocations.difference(&stale_allocations) {
                 self.section_ledger.release(SectionUse::Stale, id);
             }
@@ -273,7 +337,10 @@ impl WorldState {
             self.metrics.stale_arc_snapshots -= job.stale_sections;
             self.metrics.stale_arc_snapshots += stale_sections;
             job.stale_sections = stale_sections;
-            job.stale_bytes = stale_allocations.iter().map(|id| job.snapshot_allocations[id]).sum();
+            job.stale_bytes = stale_allocations
+                .iter()
+                .map(|id| job.snapshot_allocations[id])
+                .sum();
             job.stale_allocations = stale_allocations;
         }
         self.refresh_byte_gauges();
@@ -310,33 +377,61 @@ impl WorldState {
         }
         let snapshots: Vec<(ChunkPos, ChunkSnapshot)> = match revision {
             BackgroundRevision::Chunk(_) => vec![(pos, self.chunks[&pos].snapshot())],
-            BackgroundRevision::Lighting(stamp) => stamp.0.into_iter()
-                .filter_map(|(chunk_pos, _)| self.chunks.get(&chunk_pos)
-                    .map(|chunk| (chunk_pos, chunk.snapshot()))).collect(),
+            BackgroundRevision::Lighting(stamp) => stamp
+                .0
+                .into_iter()
+                .filter_map(|(chunk_pos, _)| {
+                    self.chunks
+                        .get(&chunk_pos)
+                        .map(|chunk| (chunk_pos, chunk.snapshot()))
+                })
+                .collect(),
         };
-        self.next_ticket = self.next_ticket.checked_add(1).expect("background ticket exhausted");
-        let ticket = Arc::new(BackgroundTicket { serial: self.next_ticket, chunk: pos, kind, revision });
-        let snapshot_sections: Vec<(ChunkPos, Box<[Weak<ChunkSection>]>)> =
-            snapshots.iter().map(|(pos, snapshot)| {
-                (*pos, snapshot.sections.iter().map(Arc::downgrade).collect())
-            }).collect();
+        self.next_ticket = self
+            .next_ticket
+            .checked_add(1)
+            .expect("background ticket exhausted");
+        let ticket = Arc::new(BackgroundTicket {
+            serial: self.next_ticket,
+            chunk: pos,
+            kind,
+            revision,
+        });
+        let snapshot_sections: Vec<(ChunkPos, Box<[Weak<ChunkSection>]>)> = snapshots
+            .iter()
+            .map(|(pos, snapshot)| (*pos, snapshot.sections.iter().map(Arc::downgrade).collect()))
+            .collect();
         for (chunk_pos, _) in &snapshot_sections {
-            self.jobs_watching_chunk.entry(*chunk_pos).or_default().insert(key);
+            self.jobs_watching_chunk
+                .entry(*chunk_pos)
+                .or_default()
+                .insert(key);
         }
         let mut snapshot_allocations = BTreeMap::new();
         for (_, snapshot) in &snapshots {
             for section in snapshot.sections.iter() {
-                if let std::collections::btree_map::Entry::Vacant(entry) = snapshot_allocations.entry(section_address(section)) {
+                if let std::collections::btree_map::Entry::Vacant(entry) =
+                    snapshot_allocations.entry(section_address(section))
+                {
                     entry.insert(section_payload(section));
                     self.section_ledger.retain(SectionUse::Snapshot, section);
                 }
             }
         }
         let snapshot_bytes = snapshot_allocations.values().sum();
-        self.jobs.insert(key, InFlight {
-            ticket: Arc::clone(&ticket), newer: None, snapshot_sections, stale_sections: 0,
-            snapshot_allocations, snapshot_bytes, stale_allocations: BTreeSet::new(), stale_bytes: 0,
-        });
+        self.jobs.insert(
+            key,
+            InFlight {
+                ticket: Arc::clone(&ticket),
+                newer: None,
+                snapshot_sections,
+                stale_sections: 0,
+                snapshot_allocations,
+                snapshot_bytes,
+                stale_allocations: BTreeSet::new(),
+                stale_bytes: 0,
+            },
+        );
         self.pending_by_kind[kind.index()] += 1;
         self.refresh_pending();
         self.refresh_byte_gauges();
@@ -349,7 +444,11 @@ impl WorldState {
     /// without consuming either owner's in-flight budget.
     fn take_job(&mut self, job: BackgroundJob) -> Result<InFlight, Box<BackgroundJob>> {
         let key = (job.ticket.chunk, job.ticket.kind);
-        if !self.jobs.get(&key).is_some_and(|active| Arc::ptr_eq(&active.ticket, &job.ticket)) {
+        if !self
+            .jobs
+            .get(&key)
+            .is_some_and(|active| Arc::ptr_eq(&active.ticket, &job.ticket))
+        {
             return Err(Box::new(job));
         }
         drop(job); // release snapshot references before freeing capacity
@@ -361,8 +460,18 @@ impl WorldState {
             self.pending_by_kind[kind] -= 1;
         }
         self.metrics.stale_arc_snapshots -= active.stale_sections;
-        debug_assert_eq!(active.snapshot_bytes, active.snapshot_allocations.values().sum::<usize>());
-        debug_assert_eq!(active.stale_bytes, active.stale_allocations.iter().map(|id| active.snapshot_allocations[id]).sum::<usize>());
+        debug_assert_eq!(
+            active.snapshot_bytes,
+            active.snapshot_allocations.values().sum::<usize>()
+        );
+        debug_assert_eq!(
+            active.stale_bytes,
+            active
+                .stale_allocations
+                .iter()
+                .map(|id| active.snapshot_allocations[id])
+                .sum::<usize>()
+        );
         for &id in &active.stale_allocations {
             self.section_ledger.release(SectionUse::Stale, id);
         }
@@ -370,7 +479,10 @@ impl WorldState {
             self.section_ledger.release(SectionUse::Snapshot, id);
         }
         for (pos, _) in &active.snapshot_sections {
-            let watchers = self.jobs_watching_chunk.get_mut(pos).expect("registered snapshot watcher");
+            let watchers = self
+                .jobs_watching_chunk
+                .get_mut(pos)
+                .expect("registered snapshot watcher");
             let removed = watchers.remove(&key);
             debug_assert!(removed);
             if watchers.is_empty() {
@@ -418,10 +530,19 @@ impl WorldState {
         result: LightResult,
     ) -> Result<BackgroundCompletion, Box<BackgroundJob>> {
         self.finish_lighting_with(job, || {
-            if !result.is_valid() { return None; }
-            let compact = |sections: Vec<Vec<u8>>| sections.into_iter()
-                .map(|section| LightSection::from_bytes(&section)).collect::<Result<Vec<_>, _>>();
-            Some((compact(result.sky_light).ok()?, compact(result.block_light).ok()?))
+            if !result.is_valid() {
+                return None;
+            }
+            let compact = |sections: Vec<Vec<u8>>| {
+                sections
+                    .into_iter()
+                    .map(|section| LightSection::from_bytes(&section))
+                    .collect::<Result<Vec<_>, _>>()
+            };
+            Some((
+                compact(result.sky_light).ok()?,
+                compact(result.block_light).ok()?,
+            ))
         })
     }
 
@@ -435,19 +556,34 @@ impl WorldState {
         self.finish_lighting_with(job, || {
             let all = (1u64 << LIGHT_SECTION_COUNT) - 1;
             for (set, empty, sections) in [
-                (result.sky_y_mask, result.empty_sky_y_mask, &result.sky_sections),
-                (result.block_y_mask, result.empty_block_y_mask, &result.block_sections),
+                (
+                    result.sky_y_mask,
+                    result.empty_sky_y_mask,
+                    &result.sky_sections,
+                ),
+                (
+                    result.block_y_mask,
+                    result.empty_block_y_mask,
+                    &result.block_sections,
+                ),
             ] {
-                if (set | empty) != all || set & empty != 0
-                    || sections.iter().enumerate().any(|(index, section)|
-                        section.is_some() != (set & (1 << index) != 0))
+                if (set | empty) != all
+                    || set & empty != 0
+                    || sections
+                        .iter()
+                        .enumerate()
+                        .any(|(index, section)| section.is_some() != (set & (1 << index) != 0))
                 {
                     return None;
                 }
             }
             let compact = |sections: [Option<Box<[u8; LIGHT_BYTES]>>; LIGHT_SECTION_COUNT]| {
-                sections.into_iter().skip(1).take(super::chunk::SECTION_COUNT)
-                    .map(LightSection::from_baked).collect::<Vec<_>>()
+                sections
+                    .into_iter()
+                    .skip(1)
+                    .take(super::chunk::SECTION_COUNT)
+                    .map(LightSection::from_baked)
+                    .collect::<Vec<_>>()
             };
             Some((compact(result.sky_sections), compact(result.block_sections)))
         })
@@ -465,16 +601,23 @@ impl WorldState {
         };
         if self.light_stamp(ticket.chunk) != Some(stamp) {
             self.metrics.revision_mismatch_discards += 1;
-            return Ok(BackgroundCompletion::LightDiscarded { refresh_required: true });
+            return Ok(BackgroundCompletion::LightDiscarded {
+                refresh_required: true,
+            });
         }
         let Some((sky_light, block_light)) = compact() else {
             return Ok(BackgroundCompletion::InvalidLightData);
         };
-        let chunk = self.chunks.get_mut(&ticket.chunk).expect("current nine-chunk stamp");
+        let chunk = self
+            .chunks
+            .get_mut(&ticket.chunk)
+            .expect("current nine-chunk stamp");
         chunk.sky_light = sky_light;
         chunk.block_light = block_light;
         chunk.light_stamp = Some(stamp);
         self.refresh_resident_chunk(ticket.chunk);
-        Ok(BackgroundCompletion::LightAccepted { refresh_required: active.newer.is_some() })
+        Ok(BackgroundCompletion::LightAccepted {
+            refresh_required: active.newer.is_some(),
+        })
     }
 }

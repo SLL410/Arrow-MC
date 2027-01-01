@@ -4,7 +4,9 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use arrow_game::types::{BlockPos, BlockStateId, ChunkPos, EntityId, EntityKey, ItemId, ItemRead, SaveGen};
+use arrow_game::types::{
+    BlockPos, BlockStateId, ChunkPos, EntityId, EntityKey, ItemId, ItemRead, SaveGen,
+};
 use arrow_sdk::HostCommandBatch;
 use thiserror::Error;
 
@@ -21,10 +23,10 @@ use crate::state::player::PlayerStore;
 use crate::state::shared::{SharedStore, StoreError};
 use crate::state::world::{WorldError, WorldIncarnationAllocator};
 
-use super::{EngineState, PRIMARY_WORLD, WorldRegistry};
-use super::connections::{inbox_config, listener_config, AdmissionIds, AdmissionError};
+use super::connections::{AdmissionError, AdmissionIds, inbox_config, listener_config};
 use super::persistence::load_startup_drops;
 use super::world_wire::{InitialChunkFrames, WorldWireQueue};
+use super::{EngineState, PRIMARY_WORLD, WorldRegistry};
 
 mod arw;
 
@@ -59,7 +61,10 @@ pub(super) enum StartupError {
     #[error(transparent)]
     Admission(#[from] AdmissionError),
     #[error("persisted chunk {chunk:?} has unknown official state {state:?}")]
-    UnknownPersistedState { chunk: ChunkPos, state: BlockStateId },
+    UnknownPersistedState {
+        chunk: ChunkPos,
+        state: BlockStateId,
+    },
     #[error("persisted chunk {0:?} cannot advance its exhausted save generation")]
     ChunkSaveGenExhausted(ChunkPos),
     #[error("persisted drop {entity:?} has unknown official item {item:?}")]
@@ -122,7 +127,11 @@ pub(super) async fn prepare_startup_world(
                         state,
                     });
                 }
-                if record.blocks.keys().any(|local| local.section_block_index().is_none()) {
+                if record
+                    .blocks
+                    .keys()
+                    .any(|local| local.section_block_index().is_none())
+                {
                     return Err(StartupError::World(WorldError::InvalidBlockPosition));
                 }
                 // Unknown IDs above are still fatal registry/asset mismatches.
@@ -177,7 +186,9 @@ pub(super) async fn prepare_startup_world(
             if !drop.pos.is_finite()
                 || !(f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(&x)
                 || !(f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(&z)
-                || world.chunk(BlockPos::new(x as i32, 0, z as i32).chunk_pos()).is_none()
+                || world
+                    .chunk(BlockPos::new(x as i32, 0, z as i32).chunk_pos())
+                    .is_none()
             {
                 return Err(StartupError::UnloadedPersistedDrop(drop.entity));
             }
@@ -216,7 +227,6 @@ pub(super) async fn prepare_startup_world(
     })
 }
 
-
 /// All resources which must be prepared before binding a listener. This
 /// value is not a ready server: pending startup SDK commands still belong
 /// to the real command/flow owner before live admission is enabled.
@@ -251,7 +261,9 @@ pub(super) async fn prepare_runtime(config: EngineConfig) -> Result<PreparedRunt
     let inbox_config = inbox_config(&config);
     let world_bakes = WorldWireQueue::new(&official)?;
     let mut persist = match config.storage_format {
-        WorldStorageFormat::JsonBootstrap => PersistHandle::start(&config.world_path, config.runtime.persist_cap)?,
+        WorldStorageFormat::JsonBootstrap => {
+            PersistHandle::start(&config.world_path, config.runtime.persist_cap)?
+        }
         WorldStorageFormat::ArwV2Wal => arw::open(&config, &official)?,
     };
     let deadline = Duration::from_millis(config.runtime.stop_timeout_ms);
@@ -282,7 +294,12 @@ pub(super) async fn prepare_runtime(config: EngineConfig) -> Result<PreparedRunt
         let batch = match sdk.load_approved_native(spec, &snapshot) {
             Ok(batch) => batch,
             Err(error) => {
-                return Err(abort_prepared_start(error.into(), Some(sdk), &mut persist, deadline));
+                return Err(abort_prepared_start(
+                    error.into(),
+                    Some(sdk),
+                    &mut persist,
+                    deadline,
+                ));
             }
         };
         // Do not pretend the callback's commands ran or discard overflow

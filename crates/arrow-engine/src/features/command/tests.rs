@@ -2,16 +2,22 @@ use std::{collections::BTreeMap, path::Path};
 
 use arrow_game::change::{PlannedTx, PostEventSpec, PreEventDecision, PreEventSpec, RejectCode};
 use arrow_game::item::{InventoryRead, SlotIndex};
-use arrow_game::types::{BlockPos, BlockRead, ChunkPos, ConnGen, EntityId, GameMode, ItemRead, PlayerId, Rotation, Vec3d};
+use arrow_game::types::{
+    BlockPos, BlockRead, ChunkPos, ConnGen, EntityId, GameMode, ItemRead, PlayerId, Rotation, Vec3d,
+};
 use arrow_protocol::packets::play::{ChatCommand, SystemChat};
-use arrow_protocol::{ClientboundPacket, NbtTag, PacketFramer, ProtocolState, RawPacket, ServerboundPacket};
 use arrow_protocol::types::PacketReader;
+use arrow_protocol::{
+    ClientboundPacket, NbtTag, PacketFramer, ProtocolState, RawPacket, ServerboundPacket,
+};
 use bytes::BytesMut;
 use uuid::Uuid;
 
 use super::{CommandIngress, CommandMetadata, CommandOwners};
 use crate::features::mining::MiningTables;
-use crate::flow::{FlowOutcome, FlowReadView, PostCommitDispatcher, PostEventDelivery, PostEventHook, PreEventHook};
+use crate::flow::{
+    FlowOutcome, FlowReadView, PostCommitDispatcher, PostEventDelivery, PostEventHook, PreEventHook,
+};
 use crate::official::OfficialData;
 use crate::publish::{EnqueueProgress, OutboundFrame, PublishSink, Recipient};
 use crate::state::{
@@ -33,15 +39,29 @@ impl PublishSink for RecordingSink {
         conn_gen: ConnGen,
         frames: &[OutboundFrame],
     ) -> EnqueueProgress {
-        self.frames.extend(frames.iter().cloned().map(|frame| (player, conn_gen, frame)));
-        EnqueueProgress { consumed: frames.len(), visual_dropped: 0, stop: None }
+        self.frames.extend(
+            frames
+                .iter()
+                .cloned()
+                .map(|frame| (player, conn_gen, frame)),
+        );
+        EnqueueProgress {
+            consumed: frames.len(),
+            visual_dropped: 0,
+            stop: None,
+        }
     }
 }
 
 struct NoEvents;
 
 impl PreEventHook for NoEvents {
-    fn pre_event(&mut self, _: &PreEventSpec, _: Option<&PlannedTx>, _: FlowReadView<'_>) -> PreEventDecision {
+    fn pre_event(
+        &mut self,
+        _: &PreEventSpec,
+        _: Option<&PlannedTx>,
+        _: FlowReadView<'_>,
+    ) -> PreEventDecision {
         PreEventDecision::Continue
     }
 }
@@ -70,14 +90,17 @@ impl Fixture {
     fn new() -> Self {
         let official = OfficialData::load_from_env_or_root(
             Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."),
-        ).expect("pinned official 26.3 data");
+        )
+        .expect("pinned official 26.3 data");
         let metadata = CommandMetadata::from_official(&official).unwrap();
         let loot = MiningTables::compile(&official).unwrap();
         let player = PlayerId(1);
         let generation = ConnGen(1);
         let mut world = WorldState::new(4);
         let air = official.block_state_by_name("minecraft:air").unwrap();
-        world.insert_chunk(ChunkPos::new(0, 0), Chunk::filled(air)).unwrap();
+        world
+            .insert_chunk(ChunkPos::new(0, 0), Chunk::filled(air))
+            .unwrap();
         let mut entities = EntityStore::new(EntityId(1));
         let mut players = PlayerStore::new();
         let record = PlayerRecord::new(
@@ -85,17 +108,27 @@ impl Fixture {
             "CmdTester".to_owned(),
             entities.alloc_entity_id().unwrap(),
             Vec3d::new(0.5, 64.0, 0.5),
-            Rotation { yaw: 0.0, pitch: 0.0 },
+            Rotation {
+                yaw: 0.0,
+                pitch: 0.0,
+            },
             generation,
-        ).unwrap();
+        )
+        .unwrap();
         players.admit(player, record, world.spatial_mut()).unwrap();
         world.finish_startup_restore();
         Self {
-            official, metadata, loot, world, players, entities,
+            official,
+            metadata,
+            loot,
+            world,
+            players,
+            entities,
             shared: SharedStore::with_config(BTreeMap::new(), [player]),
             dispatcher: PostCommitDispatcher::new(64),
             sink: RecordingSink::default(),
-            player, generation,
+            player,
+            generation,
         }
     }
 
@@ -104,20 +137,37 @@ impl Fixture {
     fn run(&mut self, line: &str) -> FlowOutcome {
         let previous = self.sink.frames.len();
         let mut payload = BytesMut::new();
-        ChatCommand { command: line.to_owned() }.encode(&mut payload).unwrap();
+        ChatCommand {
+            command: line.to_owned(),
+        }
+        .encode(&mut payload)
+        .unwrap();
         let packet = RawPacket::new(ChatCommand::PACKET_ID, payload.freeze());
         let recipient = Recipient {
-            player: self.player, conn_gen: self.generation,
-            compression_threshold: None, protocol_state: ProtocolState::Play,
+            player: self.player,
+            conn_gen: self.generation,
+            compression_threshold: None,
+            protocol_state: ProtocolState::Play,
         };
         let ingress = CommandIngress::new(&self.official, &self.metadata, &self.loot, true);
         let mut owners = CommandOwners {
-            world: &mut self.world, players: &mut self.players, entities: &mut self.entities,
-            shared: &mut self.shared, dispatcher: &mut self.dispatcher,
+            world: &mut self.world,
+            players: &mut self.players,
+            entities: &mut self.entities,
+            shared: &mut self.shared,
+            dispatcher: &mut self.dispatcher,
         };
-        let result = ingress.run_packet(
-            &packet, recipient, 123, &mut owners, &mut NoEvents, &mut self.sink,
-        ).unwrap().expect("command recognized");
+        let result = ingress
+            .run_packet(
+                &packet,
+                recipient,
+                123,
+                &mut owners,
+                &mut NoEvents,
+                &mut self.sink,
+            )
+            .unwrap()
+            .expect("command recognized");
         let report = result.feedback.expect("current player feedback").unwrap();
         assert_eq!(report.queued_frames, 1);
         assert_eq!(report.dropped_visual_frames, 0);
@@ -125,9 +175,14 @@ impl Fixture {
         assert_eq!(self.sink.frames.len(), previous + 1);
         let (player, generation, frame) = &self.sink.frames[previous];
         assert_eq!((*player, *generation), (self.player, self.generation));
-        let OutboundFrame::Critical(encoded) = frame else { panic!("command feedback must be critical") };
+        let OutboundFrame::Critical(encoded) = frame else {
+            panic!("command feedback must be critical")
+        };
         let mut wire = BytesMut::from(encoded.0.as_ref());
-        let decoded = PacketFramer::new().try_decode_frame(&mut wire).unwrap().unwrap();
+        let decoded = PacketFramer::new()
+            .try_decode_frame(&mut wire)
+            .unwrap()
+            .unwrap();
         assert!(wire.is_empty());
         assert_eq!(decoded.id, SystemChat::PACKET_ID);
         let mut reader = PacketReader::new(decoded.payload.as_ref());
@@ -149,16 +204,34 @@ fn command_resolver_and_ingress_wire_all_six_n2_commands() {
     let mut fixture = Fixture::new();
     let player = fixture.player;
     let pos = BlockPos::new(1, 64, 1);
-    let dirt = fixture.official.block_state_by_name("minecraft:dirt").unwrap();
-    assert!(matches!(fixture.run("setblock 1 64 1 minecraft:dirt"), FlowOutcome::Applied(_)));
+    let dirt = fixture
+        .official
+        .block_state_by_name("minecraft:dirt")
+        .unwrap();
+    assert!(matches!(
+        fixture.run("setblock 1 64 1 minecraft:dirt"),
+        FlowOutcome::Applied(_)
+    ));
     assert_eq!(fixture.world.block_state(pos), Some(dirt));
 
-    assert!(matches!(fixture.run("tp @s 3.25 64 3.25 90 10"), FlowOutcome::Applied(_)));
+    assert!(matches!(
+        fixture.run("tp @s 3.25 64 3.25 90 10"),
+        FlowOutcome::Applied(_)
+    ));
     let record = fixture.players.get(player).unwrap();
     assert_eq!(record.position(), Vec3d::new(3.25, 64.0, 3.25));
-    assert_eq!(record.rotation(), Rotation { yaw: 90.0, pitch: 10.0 });
+    assert_eq!(
+        record.rotation(),
+        Rotation {
+            yaw: 90.0,
+            pitch: 10.0
+        }
+    );
 
-    assert!(matches!(fixture.run("gamemode creative @s"), FlowOutcome::Applied(_)));
+    assert!(matches!(
+        fixture.run("gamemode creative @s"),
+        FlowOutcome::Applied(_)
+    ));
     let record = fixture.players.get(player).unwrap();
     assert_eq!(record.mode(), GameMode::Creative);
     assert!(record.allow_flight());
@@ -166,7 +239,10 @@ fn command_resolver_and_ingress_wire_all_six_n2_commands() {
 
     let diamond = fixture.official.item_by_name("minecraft:diamond").unwrap();
     let revision = fixture.players.get(player).unwrap().inventory().revision();
-    assert!(matches!(fixture.run("give @s minecraft:diamond 3"), FlowOutcome::Applied(_)));
+    assert!(matches!(
+        fixture.run("give @s minecraft:diamond 3"),
+        FlowOutcome::Applied(_)
+    ));
     let inventory = fixture.players.get(player).unwrap().inventory();
     let item = inventory.slot(SlotIndex(0)).unwrap();
     assert_eq!((item.item, item.count), (diamond, 3));
@@ -176,13 +252,19 @@ fn command_resolver_and_ingress_wire_all_six_n2_commands() {
     // must be a real owner-affine drop, not a fabricated inventory success.
     let max_stack = fixture.official.max_stack_size(diamond).unwrap();
     let capacity = u32::from(max_stack) * 36;
-    assert!(matches!(fixture.run(&format!("give @s minecraft:diamond {capacity}")), FlowOutcome::Applied(_)));
+    assert!(matches!(
+        fixture.run(&format!("give @s minecraft:diamond {capacity}")),
+        FlowOutcome::Applied(_)
+    ));
     let inventory = fixture.players.get(player).unwrap().inventory();
-    let retained: u32 = (0..36).map(SlotIndex).map(|slot| {
-        let stack = inventory.slot(slot).unwrap();
-        assert_eq!(stack.item, diamond);
-        u32::from(stack.count)
-    }).sum();
+    let retained: u32 = (0..36)
+        .map(SlotIndex)
+        .map(|slot| {
+            let stack = inventory.slot(slot).unwrap();
+            assert_eq!(stack.item, diamond);
+            u32::from(stack.count)
+        })
+        .sum();
     assert_eq!(retained, capacity);
     assert_eq!(fixture.entities.len(), 1);
     let overflow = fixture.entities.iter().next().unwrap();
@@ -191,15 +273,38 @@ fn command_resolver_and_ingress_wire_all_six_n2_commands() {
     assert_eq!(overflow.pickup_delay_ticks, 0);
 
     let haste = fixture.official.effect_by_name("minecraft:haste").unwrap();
-    assert!(matches!(fixture.run("effect give @s minecraft:haste 5 0"), FlowOutcome::Applied(_)));
+    assert!(matches!(
+        fixture.run("effect give @s minecraft:haste 5 0"),
+        FlowOutcome::Applied(_)
+    ));
     let effects = fixture.players.get(player).unwrap().effects();
-    assert!(effects.iter().any(|effect| effect.effect == haste && effect.amplifier == 0 && effect.remaining_ticks == 100));
-    assert!(matches!(fixture.run("effect clear @s minecraft:haste"), FlowOutcome::Applied(_)));
-    assert!(fixture.players.get(player).unwrap().effects().iter().all(|effect| effect.effect != haste));
+    assert!(effects.iter().any(|effect| effect.effect == haste
+        && effect.amplifier == 0
+        && effect.remaining_ticks == 100));
+    assert!(matches!(
+        fixture.run("effect clear @s minecraft:haste"),
+        FlowOutcome::Applied(_)
+    ));
+    assert!(
+        fixture
+            .players
+            .get(player)
+            .unwrap()
+            .effects()
+            .iter()
+            .all(|effect| effect.effect != haste)
+    );
 
-    assert!(matches!(fixture.run("clear @s minecraft:diamond"), FlowOutcome::Applied(_)));
+    assert!(matches!(
+        fixture.run("clear @s minecraft:diamond"),
+        FlowOutcome::Applied(_)
+    ));
     let inventory = fixture.players.get(player).unwrap().inventory();
-    assert!((0..41).map(SlotIndex).all(|slot| inventory.slot(slot).is_none()));
+    assert!(
+        (0..41)
+            .map(SlotIndex)
+            .all(|slot| inventory.slot(slot).is_none())
+    );
     assert_eq!(fixture.entities.len(), 1);
 }
 
@@ -207,11 +312,20 @@ fn command_resolver_and_ingress_wire_all_six_n2_commands() {
 fn setblock_destroy_uses_official_loot_and_drop_position() {
     let mut fixture = Fixture::new();
     let pos = BlockPos::new(1, 64, 1);
-    let stone = fixture.official.block_state_by_name("minecraft:stone").unwrap();
+    let stone = fixture
+        .official
+        .block_state_by_name("minecraft:stone")
+        .unwrap();
     let dirt_item = fixture.official.item_by_name("minecraft:dirt").unwrap();
-    assert!(matches!(fixture.run("setblock 1 64 1 minecraft:dirt"), FlowOutcome::Applied(_)));
+    assert!(matches!(
+        fixture.run("setblock 1 64 1 minecraft:dirt"),
+        FlowOutcome::Applied(_)
+    ));
     assert!(fixture.entities.is_empty());
-    assert!(matches!(fixture.run("setblock 1 64 1 minecraft:stone destroy"), FlowOutcome::Applied(_)));
+    assert!(matches!(
+        fixture.run("setblock 1 64 1 minecraft:stone destroy"),
+        FlowOutcome::Applied(_)
+    ));
     assert_eq!(fixture.world.block_state(pos), Some(stone));
     assert_eq!(fixture.entities.len(), 1);
     let drop = fixture.entities.iter().next().unwrap();
@@ -225,16 +339,33 @@ fn setblock_destroy_uses_official_loot_and_drop_position() {
     assert_eq!(drop.velocity.y, 0.2);
     assert!((-0.1..0.1).contains(&drop.velocity.z));
     let query = fixture.world.spatial().query_radius(drop.pos, 0.1).unwrap();
-    assert!(query.entries.iter().any(|entry| entry.id == SpatialId::Entity(drop.key) && entry.position == drop.pos));
+    assert!(
+        query
+            .entries
+            .iter()
+            .any(|entry| entry.id == SpatialId::Entity(drop.key) && entry.position == drop.pos)
+    );
 
     // R-295: a real official XP-bearing block must remain present when no
     // XP-orb owner exists. State revision and actual entity count cannot move.
-    let coal_ore = fixture.official.block_state_by_name("minecraft:coal_ore").unwrap();
-    assert!(fixture.official.block_drops_experience(fixture.official.block_id(coal_ore).unwrap()));
-    assert!(matches!(fixture.run("setblock 1 64 1 minecraft:coal_ore"), FlowOutcome::Applied(_)));
+    let coal_ore = fixture
+        .official
+        .block_state_by_name("minecraft:coal_ore")
+        .unwrap();
+    assert!(
+        fixture
+            .official
+            .block_drops_experience(fixture.official.block_id(coal_ore).unwrap())
+    );
+    assert!(matches!(
+        fixture.run("setblock 1 64 1 minecraft:coal_ore"),
+        FlowOutcome::Applied(_)
+    ));
     let revision = fixture.world.revision();
     let result = fixture.run("setblock 1 64 1 minecraft:stone destroy");
-    assert!(matches!(result, FlowOutcome::Rejected(ref reject) if reject.code == RejectCode::RuleViolation));
+    assert!(
+        matches!(result, FlowOutcome::Rejected(ref reject) if reject.code == RejectCode::RuleViolation)
+    );
     assert_eq!(fixture.world.block_state(pos), Some(coal_ore));
     assert_eq!(fixture.world.revision(), revision);
     assert_eq!(fixture.entities.len(), 1);

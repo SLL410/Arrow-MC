@@ -1,11 +1,11 @@
-use crate::config::DEFAULT_MAX_OUTBOUND_BYTES;
 use super::codec::{ConfigurationPackets, PreparedConfiguration};
 use super::phase::TeleportIds;
 use super::{ConnId, InboundPacket, InboxMetrics};
+use crate::config::DEFAULT_MAX_OUTBOUND_BYTES;
 use arrow_game::types::{ConnGen, PlayerId};
+use arrow_protocol::EncodedPacket;
 use arrow_protocol::packets::config::ClientInformation;
 use arrow_protocol::packets::status::StatusPayload;
-use arrow_protocol::EncodedPacket;
 use crossbeam_channel::{Receiver, Sender, TryRecvError, bounded, unbounded};
 use std::io;
 use std::net::SocketAddr;
@@ -32,8 +32,8 @@ pub(super) use play_io::KeepAliveConfig;
 // Private listener child in the net boundary; avoid a public module export.
 #[path = "outbound_budget.rs"]
 mod outbound_budget;
-pub(crate) use outbound_budget::PreparedCriticalBatch;
 use outbound_budget::ChargedFrame;
+pub(crate) use outbound_budget::PreparedCriticalBatch;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum DisconnectReason {
@@ -53,20 +53,52 @@ pub enum DisconnectReason {
 /// enabled offline login policy; online authentication is not implemented.
 #[derive(Debug)]
 pub enum LoginDecision {
-    Accept { player_id: PlayerId, conn_gen: ConnGen, session_id: Uuid },
-    Deny { reason: String },
+    Accept {
+        player_id: PlayerId,
+        conn_gen: ConnGen,
+        session_id: Uuid,
+    },
+    Deny {
+        reason: String,
+    },
 }
 
 /// Lifecycle/control events never share an input packet queue. Socket tasks
 /// enqueue them synchronously into an unbounded channel; the number of pending
 /// Connected endpoints is bounded by admission permits held by each endpoint.
 pub enum LifecycleEvent {
-    Connected { conn: ConnId, peer: SocketAddr, io: ConnectionIo },
-    StatusRequested { conn: ConnId, respond: oneshot::Sender<StatusPayload> },
-    LoginRequested { conn: ConnId, username: String, uuid: Uuid, respond: oneshot::Sender<LoginDecision> },
-    LoginComplete { conn: ConnId, username: String, uuid: Uuid, player_id: PlayerId, conn_gen: ConnGen },
-    ConfigComplete { conn: ConnId, player_id: PlayerId, conn_gen: ConnGen, information: Option<ClientInformation> },
-    Disconnected { conn: ConnId, reason: DisconnectReason },
+    Connected {
+        conn: ConnId,
+        peer: SocketAddr,
+        io: ConnectionIo,
+    },
+    StatusRequested {
+        conn: ConnId,
+        respond: oneshot::Sender<StatusPayload>,
+    },
+    LoginRequested {
+        conn: ConnId,
+        username: String,
+        uuid: Uuid,
+        respond: oneshot::Sender<LoginDecision>,
+    },
+    LoginComplete {
+        conn: ConnId,
+        username: String,
+        uuid: Uuid,
+        player_id: PlayerId,
+        conn_gen: ConnGen,
+    },
+    ConfigComplete {
+        conn: ConnId,
+        player_id: PlayerId,
+        conn_gen: ConnGen,
+        information: Option<ClientInformation>,
+    },
+    Disconnected {
+        conn: ConnId,
+        reason: DisconnectReason,
+    },
 }
 
 /// These budgets must be explicitly chosen by the server configuration.
@@ -83,13 +115,21 @@ pub struct ListenerConfig {
 
 impl ListenerConfig {
     fn validate(&self) -> io::Result<()> {
-        if self.max_connections == 0 || self.max_connections > Semaphore::MAX_PERMITS
-            || self.packet_capacity == 0 || self.critical_capacity == 0 || self.visual_capacity == 0
+        if self.max_connections == 0
+            || self.max_connections > Semaphore::MAX_PERMITS
+            || self.packet_capacity == 0
+            || self.critical_capacity == 0
+            || self.visual_capacity == 0
             || self.critical_capacity.saturating_add(self.visual_capacity) > Semaphore::MAX_PERMITS
             || self.negotiation_timeout.is_zero()
-            || self.compression_threshold.is_some_and(|n| i32::try_from(n).is_err())
+            || self
+                .compression_threshold
+                .is_some_and(|n| i32::try_from(n).is_err())
         {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid network capacity, timeout, or compression threshold"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid network capacity, timeout, or compression threshold",
+            ));
         }
         Ok(())
     }
@@ -125,15 +165,29 @@ impl NetHandle {
         let floods = self.counters.packet_floods.swap(0, Ordering::Relaxed);
         metrics.rejected_count += floods;
         metrics.kicked_flood_count += floods;
-        metrics.visual_drops = metrics.visual_drops.saturating_add(self.counters.retained_visual_drops.swap(0, Ordering::Relaxed));
-        metrics.critical_overflows = metrics.critical_overflows.saturating_add(self.counters.retained_critical_overflows.swap(0, Ordering::Relaxed));
+        metrics.visual_drops = metrics.visual_drops.saturating_add(
+            self.counters
+                .retained_visual_drops
+                .swap(0, Ordering::Relaxed),
+        );
+        metrics.critical_overflows = metrics.critical_overflows.saturating_add(
+            self.counters
+                .retained_critical_overflows
+                .swap(0, Ordering::Relaxed),
+        );
     }
 }
 
 pub(super) fn lifecycle_channel() -> (Sender<LifecycleEvent>, NetHandle) {
     // R9 lifecycle: non-droppable connection admission/disconnect channel (spec §3.7 / R9)
     let (sender, lifecycle) = unbounded();
-    (sender, NetHandle { lifecycle, counters: Arc::new(BoundaryCounters::default()) })
+    (
+        sender,
+        NetHandle {
+            lifecycle,
+            counters: Arc::new(BoundaryCounters::default()),
+        },
+    )
 }
 
 #[derive(Debug)]
@@ -179,15 +233,30 @@ struct OutboundBudget {
 }
 impl OutboundBudget {
     fn can_reserve(&self, bytes: usize) -> bool {
-        self.used.load(Ordering::Relaxed).checked_add(bytes).is_some_and(|next| next <= self.limit)
+        self.used
+            .load(Ordering::Relaxed)
+            .checked_add(bytes)
+            .is_some_and(|next| next <= self.limit)
     }
 
     fn reserve(&self, bytes: usize) -> bool {
-        if bytes == 0 { return true; }
+        if bytes == 0 {
+            return true;
+        }
         let mut current = self.used.load(Ordering::Relaxed);
         loop {
-            let Some(next) = current.checked_add(bytes).filter(|&next| next <= self.limit) else { return false; };
-            match self.used.compare_exchange_weak(current, next, Ordering::Relaxed, Ordering::Relaxed) {
+            let Some(next) = current
+                .checked_add(bytes)
+                .filter(|&next| next <= self.limit)
+            else {
+                return false;
+            };
+            match self.used.compare_exchange_weak(
+                current,
+                next,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
                 Ok(_) => return true,
                 Err(actual) => current = actual,
             }
@@ -195,11 +264,20 @@ impl OutboundBudget {
     }
 
     fn release(&self, bytes: usize) {
-        if bytes == 0 { return; }
+        if bytes == 0 {
+            return;
+        }
         let mut current = self.used.load(Ordering::Relaxed);
         loop {
-            let next = current.checked_sub(bytes).expect("outbound byte ownership underflow");
-            match self.used.compare_exchange_weak(current, next, Ordering::Relaxed, Ordering::Relaxed) {
+            let next = current
+                .checked_sub(bytes)
+                .expect("outbound byte ownership underflow");
+            match self.used.compare_exchange_weak(
+                current,
+                next,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
                 Ok(_) => return,
                 Err(actual) => current = actual,
             }
@@ -215,21 +293,39 @@ struct FrameCredits {
     used: AtomicUsize,
 }
 impl FrameCredits {
-    fn new(limit: usize) -> Self { Self { limit, used: AtomicUsize::new(0) } }
+    fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            used: AtomicUsize::new(0),
+        }
+    }
 
     fn can_reserve(&self, count: usize) -> bool {
-        self.used.load(Ordering::Relaxed).checked_add(count).is_some_and(|next| next <= self.limit)
+        self.used
+            .load(Ordering::Relaxed)
+            .checked_add(count)
+            .is_some_and(|next| next <= self.limit)
     }
 
     fn reserve(&self, count: usize) -> bool {
-        self.used.try_update(Ordering::Relaxed, Ordering::Relaxed, |used|
-            used.checked_add(count).filter(|&next| next <= self.limit)).is_ok()
+        self.used
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+                used.checked_add(count).filter(|&next| next <= self.limit)
+            })
+            .is_ok()
     }
 
     fn release(&self, count: usize) {
-        if count == 0 { return; }
-        assert!(self.used.try_update(Ordering::Relaxed, Ordering::Relaxed, |used|
-            used.checked_sub(count)).is_ok(), "outbound packet credit underflow");
+        if count == 0 {
+            return;
+        }
+        assert!(
+            self.used
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| used
+                    .checked_sub(count))
+                .is_ok(),
+            "outbound packet credit underflow"
+        );
     }
 }
 
@@ -265,12 +361,22 @@ pub(super) struct SocketQueues {
 }
 
 #[cfg(test)]
-pub(super) fn connection_channels(config: &ListenerConfig, admission: Arc<OwnedSemaphorePermit>) -> (ConnectionIo, SocketQueues) {
-    connection_channels_with_budget(config, admission, DEFAULT_MAX_OUTBOUND_BYTES, Arc::new(BoundaryCounters::default()))
+pub(super) fn connection_channels(
+    config: &ListenerConfig,
+    admission: Arc<OwnedSemaphorePermit>,
+) -> (ConnectionIo, SocketQueues) {
+    connection_channels_with_budget(
+        config,
+        admission,
+        DEFAULT_MAX_OUTBOUND_BYTES,
+        Arc::new(BoundaryCounters::default()),
+    )
 }
 
 fn connection_channels_with_budget(
-    config: &ListenerConfig, admission: Arc<OwnedSemaphorePermit>, max_outbound_bytes: usize,
+    config: &ListenerConfig,
+    admission: Arc<OwnedSemaphorePermit>,
+    max_outbound_bytes: usize,
     counters: Arc<BoundaryCounters>,
 ) -> (ConnectionIo, SocketQueues) {
     // The inbound packet bridge retains its existing crossbeam error API.
@@ -280,27 +386,52 @@ fn connection_channels_with_budget(
     // Exact per-packet FrameCredits remain independent of entry occupancy.
     let (critical, critical_rx) = mpsc::channel(config.critical_capacity);
     let (visual, visual_rx) = mpsc::channel(config.visual_capacity);
-    let (order, order_rx) = mpsc::channel(config.critical_capacity.saturating_add(config.visual_capacity).max(1));
+    let (order, order_rx) = mpsc::channel(
+        config
+            .critical_capacity
+            .saturating_add(config.visual_capacity)
+            .max(1),
+    );
     let delivery = Arc::new(ConnDeliveryCounter::new());
-    let budget = Arc::new(OutboundBudget { limit: max_outbound_bytes, used: AtomicUsize::new(0) });
+    let budget = Arc::new(OutboundBudget {
+        limit: max_outbound_bytes,
+        used: AtomicUsize::new(0),
+    });
     let (budget_closed, closed_rx) = watch::channel(false);
     (
         ConnectionIo {
-            packets, critical, visual, order: Some(order), compression: config.compression_threshold,
+            packets,
+            critical,
+            visual,
+            order: Some(order),
+            compression: config.compression_threshold,
             critical_credits: Arc::new(FrameCredits::new(config.critical_capacity)),
             visual_credits: Arc::new(FrameCredits::new(config.visual_capacity)),
-            budget: Arc::clone(&budget), retained_bytes: 0, budget_closed, counters,
-            teleports: TeleportIds::default(), delivery: Arc::clone(&delivery), _admission: admission,
+            budget: Arc::clone(&budget),
+            retained_bytes: 0,
+            budget_closed,
+            counters,
+            teleports: TeleportIds::default(),
+            delivery: Arc::clone(&delivery),
+            _admission: admission,
         },
-        SocketQueues { packets: packet_tx, critical: critical_rx, visual: visual_rx, order: order_rx,
-            delivery, budget, budget_closed: closed_rx },
+        SocketQueues {
+            packets: packet_tx,
+            critical: critical_rx,
+            visual: visual_rx,
+            order: order_rx,
+            delivery,
+            budget,
+            budget_closed: closed_rx,
+        },
     )
 }
 
 // Resolve the same addresses in the same order as Tokio's default bind.
 // The kernel may cap the requested pending-connection backlog.
 async fn bind_listener_with_backlog(
-    addr: impl ToSocketAddrs, backlog: u32,
+    addr: impl ToSocketAddrs,
+    backlog: u32,
 ) -> io::Result<TcpListener> {
     let mut last_err = None;
     for addr in lookup_host(addr).await? {
@@ -310,12 +441,19 @@ async fn bind_listener_with_backlog(
         }
     }
     Err(last_err.unwrap_or_else(|| {
-        io::Error::new(io::ErrorKind::InvalidInput, "could not resolve to any address")
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "could not resolve to any address",
+        )
     }))
 }
 
 fn bind_listener_addr(addr: SocketAddr, backlog: u32) -> io::Result<TcpListener> {
-    let socket = if addr.is_ipv4() { TcpSocket::new_v4()? } else { TcpSocket::new_v6()? };
+    let socket = if addr.is_ipv4() {
+        TcpSocket::new_v4()?
+    } else {
+        TcpSocket::new_v6()?
+    };
     // Match Mio's Unix reuse behavior, without relaxing Windows bind policy.
     #[cfg(unix)]
     socket.set_reuseaddr(true)?;
@@ -338,7 +476,8 @@ impl TcpServerListener {
         config: ListenerConfig,
         configuration: ConfigurationPackets,
     ) -> io::Result<(Self, NetHandle)> {
-        Self::bind_with_outbound_budget(addr, config, configuration, DEFAULT_MAX_OUTBOUND_BYTES).await
+        Self::bind_with_outbound_budget(addr, config, configuration, DEFAULT_MAX_OUTBOUND_BYTES)
+            .await
     }
 
     pub async fn bind_with_outbound_budget(
@@ -349,21 +488,28 @@ impl TcpServerListener {
     ) -> io::Result<(Self, NetHandle)> {
         config.validate()?;
         if max_outbound_bytes == 0 {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "outbound byte budget must be positive"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "outbound byte budget must be positive",
+            ));
         }
-        let configuration = configuration.prepare(config.compression_threshold)
+        let configuration = configuration
+            .prepare(config.compression_threshold)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))?;
         let backlog = u32::try_from(config.max_connections.clamp(1024, 4096)).unwrap_or(1024);
         let listener = bind_listener_with_backlog(addr, backlog).await?;
         let (events, handle) = lifecycle_channel();
-        Ok((Self {
-            listener,
-            config: Arc::new(config),
-            max_outbound_bytes,
-            configuration: Arc::new(configuration),
-            events,
-            counters: Arc::clone(&handle.counters),
-        }, handle))
+        Ok((
+            Self {
+                listener,
+                config: Arc::new(config),
+                max_outbound_bytes,
+                configuration: Arc::new(configuration),
+                events,
+                counters: Arc::clone(&handle.counters),
+            },
+            handle,
+        ))
     }
 
     pub fn local_addr(&self) -> io::Result<SocketAddr> {

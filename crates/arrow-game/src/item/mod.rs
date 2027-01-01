@@ -5,8 +5,8 @@
 mod components;
 mod contract_tests;
 mod inventory;
-mod stack;
 pub mod slot_box;
+mod stack;
 
 pub use components::{
     ComponentPatchEntry, EnchantmentLevels, ItemComponents, ResourceKey, TextComponent,
@@ -15,5 +15,5 @@ pub use contract_tests::{InventoryContractStore, run_inventory_contract};
 pub use inventory::{
     GiveItemPlan, InventoryBox, InventoryError, InventoryRead, SlotIndex, ToolDamageResult,
 };
-pub use stack::{DamageOutcome, ItemStack};
 pub use slot_box::{SlotBox, SlotBoxError};
+pub use stack::{DamageOutcome, ItemStack};

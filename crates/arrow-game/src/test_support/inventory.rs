@@ -30,7 +30,9 @@ impl MemoryInventory {
 
     /// Temporary copy for atomic staging of just one touched inventory.
     pub(super) fn stage_copy(&self) -> Self {
-        Self { inner: self.inner.clone() }
+        Self {
+            inner: self.inner.clone(),
+        }
     }
 }
 

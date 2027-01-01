@@ -1,13 +1,13 @@
 //! Tick-side endpoint operations and the socket's immutable delivery identity/receipts.
 
-use super::{ConnDeliveryCounter, ConnectionIo, DeliveryIdentity, DisconnectReason};
 use super::super::{ConnId, InboundPacket};
+use super::{ConnDeliveryCounter, ConnectionIo, DeliveryIdentity, DisconnectReason};
 use arrow_game::types::{ConnGen, PlayerId};
 use arrow_protocol::{ClientboundPacket, EncodedPacket, PacketFramer, ProtocolResult};
 use crossbeam_channel::TryRecvError;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 impl ConnDeliveryCounter {
     pub(super) fn new() -> Self {
@@ -20,7 +20,15 @@ impl ConnDeliveryCounter {
     }
 
     pub(super) fn begin_play(&self, conn: ConnId, player: PlayerId, generation: ConnGen) -> bool {
-        if self.identity.set(DeliveryIdentity { conn, player, generation }).is_err() {
+        if self
+            .identity
+            .set(DeliveryIdentity {
+                conn,
+                player,
+                generation,
+            })
+            .is_err()
+        {
             return false;
         }
         self.active.store(true, Ordering::Release);
@@ -55,9 +63,16 @@ impl ConnDeliveryCounter {
 
     /// Private single-writer receipt. Called only after successful write_all
     /// and flush, never on enqueue, visual drop, or failure.
-    pub(super) fn record_flushed_batch(&self, packets: u64, system_chat: u64) -> Result<(), DisconnectReason> {
+    pub(super) fn record_flushed_batch(
+        &self,
+        packets: u64,
+        system_chat: u64,
+    ) -> Result<(), DisconnectReason> {
         let increment = |counter: &AtomicU64, delta| {
-            counter.try_update(Ordering::Release, Ordering::Relaxed, |count| count.checked_add(delta))
+            counter
+                .try_update(Ordering::Release, Ordering::Relaxed, |count| {
+                    count.checked_add(delta)
+                })
                 .map(|_| ())
                 .map_err(|_| DisconnectReason::Transport("delivery counter exhausted".into()))
         };
@@ -83,7 +98,9 @@ impl ConnectionIo {
     /// Consume precisely the current pending ACK from this live socket.
     /// Older, duplicate, foreign or closed-connection ACKs cannot clear it.
     pub fn confirm_teleport_ack(&mut self, conn: ConnId, id: i32) -> bool {
-        self.delivery.active_identity().is_some_and(|identity| identity.conn == conn)
+        self.delivery
+            .active_identity()
+            .is_some_and(|identity| identity.conn == conn)
             && self.teleports.confirm(id)
     }
 
@@ -116,5 +133,4 @@ impl ConnectionIo {
         framer.set_compression_threshold(self.compression);
         framer.encode_to_encoded(packet)
     }
-
 }

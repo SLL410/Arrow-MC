@@ -17,8 +17,8 @@ use bytes::Bytes;
 use glam::DVec3;
 
 use crate::collision::{
-    BlockStateRead, ChunkCollisionData, CollisionSection, FluidContacts, MoveOutcome, RaycastHit, WorldAabb,
-    block_aabbs_in, check_fluid_contacts_in, is_solid_in, move_aabb_in, raycast_los_in,
+    BlockStateRead, ChunkCollisionData, CollisionSection, FluidContacts, MoveOutcome, RaycastHit,
+    WorldAabb, block_aabbs_in, check_fluid_contacts_in, is_solid_in, move_aabb_in, raycast_los_in,
 };
 use crate::map::LoadedDimension;
 use crate::types::{MIN_Y, SECTION_COUNT};
@@ -40,29 +40,53 @@ pub fn block_entity_type_for_block_key(key: &str) -> Option<i32> {
     let key = key.strip_prefix("minecraft:")?;
     let type_key = match key {
         "furnace" => "minecraft:furnace",
-        "chest" | "copper_chest" | "exposed_copper_chest" | "oxidized_copper_chest" | "waxed_copper_chest" |
-            "waxed_exposed_copper_chest" | "waxed_oxidized_copper_chest" | "waxed_weathered_copper_chest" |
-            "weathered_copper_chest" => "minecraft:chest",
+        "chest"
+        | "copper_chest"
+        | "exposed_copper_chest"
+        | "oxidized_copper_chest"
+        | "waxed_copper_chest"
+        | "waxed_exposed_copper_chest"
+        | "waxed_oxidized_copper_chest"
+        | "waxed_weathered_copper_chest"
+        | "weathered_copper_chest" => "minecraft:chest",
         "trapped_chest" => "minecraft:trapped_chest",
         "ender_chest" => "minecraft:ender_chest",
         "jukebox" => "minecraft:jukebox",
         "dispenser" => "minecraft:dispenser",
         "dropper" => "minecraft:dropper",
-        "acacia_sign" | "acacia_wall_sign" | "bamboo_sign" | "bamboo_wall_sign" | "birch_sign" |
-            "birch_wall_sign" | "cherry_sign" | "cherry_wall_sign" | "crimson_sign" | "crimson_wall_sign" |
-            "dark_oak_sign" | "dark_oak_wall_sign" | "jungle_sign" | "jungle_wall_sign" | "mangrove_sign" |
-            "mangrove_wall_sign" | "oak_sign" | "oak_wall_sign" | "pale_oak_sign" | "pale_oak_wall_sign" |
-            "poplar_sign" | "poplar_wall_sign" | "spruce_sign" | "spruce_wall_sign" | "warped_sign" |
-            "warped_wall_sign" => "minecraft:sign",
-        "acacia_hanging_sign" | "acacia_wall_hanging_sign" | "bamboo_hanging_sign" | "bamboo_wall_hanging_sign"
-            | "birch_hanging_sign" | "birch_wall_hanging_sign" | "cherry_hanging_sign" |
-            "cherry_wall_hanging_sign" | "crimson_hanging_sign" | "crimson_wall_hanging_sign" |
-            "dark_oak_hanging_sign" | "dark_oak_wall_hanging_sign" | "jungle_hanging_sign" |
-            "jungle_wall_hanging_sign" | "mangrove_hanging_sign" | "mangrove_wall_hanging_sign" |
-            "oak_hanging_sign" | "oak_wall_hanging_sign" | "pale_oak_hanging_sign" |
-            "pale_oak_wall_hanging_sign" | "poplar_hanging_sign" | "poplar_wall_hanging_sign" |
-            "spruce_hanging_sign" | "spruce_wall_hanging_sign" | "warped_hanging_sign" |
-            "warped_wall_hanging_sign" => "minecraft:hanging_sign",
+        "acacia_sign" | "acacia_wall_sign" | "bamboo_sign" | "bamboo_wall_sign" | "birch_sign"
+        | "birch_wall_sign" | "cherry_sign" | "cherry_wall_sign" | "crimson_sign"
+        | "crimson_wall_sign" | "dark_oak_sign" | "dark_oak_wall_sign" | "jungle_sign"
+        | "jungle_wall_sign" | "mangrove_sign" | "mangrove_wall_sign" | "oak_sign"
+        | "oak_wall_sign" | "pale_oak_sign" | "pale_oak_wall_sign" | "poplar_sign"
+        | "poplar_wall_sign" | "spruce_sign" | "spruce_wall_sign" | "warped_sign"
+        | "warped_wall_sign" => "minecraft:sign",
+        "acacia_hanging_sign"
+        | "acacia_wall_hanging_sign"
+        | "bamboo_hanging_sign"
+        | "bamboo_wall_hanging_sign"
+        | "birch_hanging_sign"
+        | "birch_wall_hanging_sign"
+        | "cherry_hanging_sign"
+        | "cherry_wall_hanging_sign"
+        | "crimson_hanging_sign"
+        | "crimson_wall_hanging_sign"
+        | "dark_oak_hanging_sign"
+        | "dark_oak_wall_hanging_sign"
+        | "jungle_hanging_sign"
+        | "jungle_wall_hanging_sign"
+        | "mangrove_hanging_sign"
+        | "mangrove_wall_hanging_sign"
+        | "oak_hanging_sign"
+        | "oak_wall_hanging_sign"
+        | "pale_oak_hanging_sign"
+        | "pale_oak_wall_hanging_sign"
+        | "poplar_hanging_sign"
+        | "poplar_wall_hanging_sign"
+        | "spruce_hanging_sign"
+        | "spruce_wall_hanging_sign"
+        | "warped_hanging_sign"
+        | "warped_wall_hanging_sign" => "minecraft:hanging_sign",
         "spawner" => "minecraft:mob_spawner",
         "creaking_heart" => "minecraft:creaking_heart",
         "moving_piston" => "minecraft:piston",
@@ -70,26 +94,77 @@ pub fn block_entity_type_for_block_key(key: &str) -> Option<i32> {
         "enchanting_table" => "minecraft:enchanting_table",
         "end_portal" => "minecraft:end_portal",
         "beacon" => "minecraft:beacon",
-        "creeper_head" | "creeper_wall_head" | "dragon_head" | "dragon_wall_head" | "piglin_head" |
-            "piglin_wall_head" | "player_head" | "player_wall_head" | "skeleton_skull" | "skeleton_wall_skull" |
-            "wither_skeleton_skull" | "wither_skeleton_wall_skull" | "zombie_head" | "zombie_wall_head" => "minecraft:skull",
+        "creeper_head"
+        | "creeper_wall_head"
+        | "dragon_head"
+        | "dragon_wall_head"
+        | "piglin_head"
+        | "piglin_wall_head"
+        | "player_head"
+        | "player_wall_head"
+        | "skeleton_skull"
+        | "skeleton_wall_skull"
+        | "wither_skeleton_skull"
+        | "wither_skeleton_wall_skull"
+        | "zombie_head"
+        | "zombie_wall_head" => "minecraft:skull",
         "daylight_detector" => "minecraft:daylight_detector",
         "hopper" => "minecraft:hopper",
         "comparator" => "minecraft:comparator",
-        "black_banner" | "black_wall_banner" | "blue_banner" | "blue_wall_banner" | "brown_banner" |
-            "brown_wall_banner" | "cyan_banner" | "cyan_wall_banner" | "gray_banner" | "gray_wall_banner" |
-            "green_banner" | "green_wall_banner" | "light_blue_banner" | "light_blue_wall_banner" |
-            "light_gray_banner" | "light_gray_wall_banner" | "lime_banner" | "lime_wall_banner" |
-            "magenta_banner" | "magenta_wall_banner" | "orange_banner" | "orange_wall_banner" | "pink_banner" |
-            "pink_wall_banner" | "purple_banner" | "purple_wall_banner" | "red_banner" | "red_wall_banner" |
-            "white_banner" | "white_wall_banner" | "yellow_banner" | "yellow_wall_banner" => "minecraft:banner",
+        "black_banner"
+        | "black_wall_banner"
+        | "blue_banner"
+        | "blue_wall_banner"
+        | "brown_banner"
+        | "brown_wall_banner"
+        | "cyan_banner"
+        | "cyan_wall_banner"
+        | "gray_banner"
+        | "gray_wall_banner"
+        | "green_banner"
+        | "green_wall_banner"
+        | "light_blue_banner"
+        | "light_blue_wall_banner"
+        | "light_gray_banner"
+        | "light_gray_wall_banner"
+        | "lime_banner"
+        | "lime_wall_banner"
+        | "magenta_banner"
+        | "magenta_wall_banner"
+        | "orange_banner"
+        | "orange_wall_banner"
+        | "pink_banner"
+        | "pink_wall_banner"
+        | "purple_banner"
+        | "purple_wall_banner"
+        | "red_banner"
+        | "red_wall_banner"
+        | "white_banner"
+        | "white_wall_banner"
+        | "yellow_banner"
+        | "yellow_wall_banner" => "minecraft:banner",
         "structure_block" => "minecraft:structure_block",
         "end_gateway" => "minecraft:end_gateway",
-        "chain_command_block" | "command_block" | "repeating_command_block" => "minecraft:command_block",
-        "black_shulker_box" | "blue_shulker_box" | "brown_shulker_box" | "cyan_shulker_box" | "gray_shulker_box"
-            | "green_shulker_box" | "light_blue_shulker_box" | "light_gray_shulker_box" | "lime_shulker_box" |
-            "magenta_shulker_box" | "orange_shulker_box" | "pink_shulker_box" | "purple_shulker_box" |
-            "red_shulker_box" | "shulker_box" | "white_shulker_box" | "yellow_shulker_box" => "minecraft:shulker_box",
+        "chain_command_block" | "command_block" | "repeating_command_block" => {
+            "minecraft:command_block"
+        }
+        "black_shulker_box"
+        | "blue_shulker_box"
+        | "brown_shulker_box"
+        | "cyan_shulker_box"
+        | "gray_shulker_box"
+        | "green_shulker_box"
+        | "light_blue_shulker_box"
+        | "light_gray_shulker_box"
+        | "lime_shulker_box"
+        | "magenta_shulker_box"
+        | "orange_shulker_box"
+        | "pink_shulker_box"
+        | "purple_shulker_box"
+        | "red_shulker_box"
+        | "shulker_box"
+        | "white_shulker_box"
+        | "yellow_shulker_box" => "minecraft:shulker_box",
         "conduit" => "minecraft:conduit",
         "barrel" => "minecraft:barrel",
         "smoker" => "minecraft:smoker",
@@ -104,9 +179,9 @@ pub fn block_entity_type_for_block_key(key: &str) -> Option<i32> {
         "sculk_catalyst" => "minecraft:sculk_catalyst",
         "sculk_shrieker" => "minecraft:sculk_shrieker",
         "chiseled_bookshelf" => "minecraft:chiseled_bookshelf",
-        "acacia_shelf" | "bamboo_shelf" | "birch_shelf" | "cherry_shelf" | "crimson_shelf" | "dark_oak_shelf" |
-            "jungle_shelf" | "mangrove_shelf" | "oak_shelf" | "pale_oak_shelf" | "poplar_shelf" | "spruce_shelf"
-            | "warped_shelf" => "minecraft:shelf",
+        "acacia_shelf" | "bamboo_shelf" | "birch_shelf" | "cherry_shelf" | "crimson_shelf"
+        | "dark_oak_shelf" | "jungle_shelf" | "mangrove_shelf" | "oak_shelf" | "pale_oak_shelf"
+        | "poplar_shelf" | "spruce_shelf" | "warped_shelf" => "minecraft:shelf",
         "suspicious_gravel" | "suspicious_sand" => "minecraft:brushable_block",
         "decorated_pot" => "minecraft:decorated_pot",
         "crafter" => "minecraft:crafter",
@@ -114,10 +189,14 @@ pub fn block_entity_type_for_block_key(key: &str) -> Option<i32> {
         "vault" => "minecraft:vault",
         "test_block" => "minecraft:test_block",
         "test_instance_block" => "minecraft:test_instance_block",
-        "copper_golem_statue" | "exposed_copper_golem_statue" | "oxidized_copper_golem_statue" |
-            "waxed_copper_golem_statue" | "waxed_exposed_copper_golem_statue" |
-            "waxed_oxidized_copper_golem_statue" | "waxed_weathered_copper_golem_statue" |
-            "weathered_copper_golem_statue" => "minecraft:copper_golem_statue",
+        "copper_golem_statue"
+        | "exposed_copper_golem_statue"
+        | "oxidized_copper_golem_statue"
+        | "waxed_copper_golem_statue"
+        | "waxed_exposed_copper_golem_statue"
+        | "waxed_oxidized_copper_golem_statue"
+        | "waxed_weathered_copper_golem_statue"
+        | "weathered_copper_golem_statue" => "minecraft:copper_golem_statue",
         "potent_sulfur" => "minecraft:potent_sulfur",
         _ => return None,
     };
@@ -125,7 +204,8 @@ pub fn block_entity_type_for_block_key(key: &str) -> Option<i32> {
 }
 
 pub fn block_entity_type_for_state(state_id: u32) -> Option<i32> {
-    let key = arrow_protocol::generated::blocks::block_name_for_state(i32::try_from(state_id).ok()?)?;
+    let key =
+        arrow_protocol::generated::blocks::block_name_for_state(i32::try_from(state_id).ok()?)?;
     block_entity_type_for_block_key(key)
 }
 
@@ -135,7 +215,9 @@ pub fn block_entity_type_for_state(state_id: u32) -> Option<i32> {
 /// Capture SHA-256 a4d5807d7303ce63f0e5bdbed5f66ce83504d5abee944f6eb0f554d953284ac2.
 /// All 190 default factories agree on one full/update pair per 48 type IDs.
 /// Kept as canonical anonymous network NBT, not a generic placeholder.
-fn default_block_entity_tags(type_id: i32) -> Result<(NbtCompound, Option<NbtCompound>), EditError> {
+fn default_block_entity_tags(
+    type_id: i32,
+) -> Result<(NbtCompound, Option<NbtCompound>), EditError> {
     let key = block_entity_type::by_id(type_id).ok_or(EditError::InvalidBlockEntity)?;
     let (full, update) = match key {
         "minecraft:furnace" => (
@@ -587,12 +669,24 @@ fn is_sign_type(key: &str) -> bool {
 /// with native ContainerHelper.saveAllItems for visible items; they are
 /// deliberately NOT in this family.
 fn private_inventory_type(key: &str) -> bool {
-    matches!(key,
-        "minecraft:chest" | "minecraft:trapped_chest" | "minecraft:barrel" |
-        "minecraft:ender_chest" | "minecraft:hopper" | "minecraft:furnace" |
-        "minecraft:smoker" | "minecraft:blast_furnace" | "minecraft:dispenser" |
-        "minecraft:dropper" | "minecraft:shulker_box" | "minecraft:brewing_stand" |
-        "minecraft:crafter" | "minecraft:lectern" | "minecraft:chiseled_bookshelf")
+    matches!(
+        key,
+        "minecraft:chest"
+            | "minecraft:trapped_chest"
+            | "minecraft:barrel"
+            | "minecraft:ender_chest"
+            | "minecraft:hopper"
+            | "minecraft:furnace"
+            | "minecraft:smoker"
+            | "minecraft:blast_furnace"
+            | "minecraft:dispenser"
+            | "minecraft:dropper"
+            | "minecraft:shulker_box"
+            | "minecraft:brewing_stand"
+            | "minecraft:crafter"
+            | "minecraft:lectern"
+            | "minecraft:chiseled_bookshelf"
+    )
 }
 
 fn sign_messages(tag: &NbtTag) -> bool {
@@ -608,14 +702,18 @@ fn sign_public_tag(full: &NbtCompound, require_complete: bool) -> Option<NbtComp
     for field in ["back_text", "is_waxed", "front_text"] {
         if field == "is_waxed" {
             match full.get(field) {
-                Some(NbtTag::Byte(value)) if matches!(*value, 0 | 1) => out.insert(field, NbtTag::Byte(*value)),
+                Some(NbtTag::Byte(value)) if matches!(*value, 0 | 1) => {
+                    out.insert(field, NbtTag::Byte(*value))
+                }
                 _ if require_complete => return None,
                 _ => {}
             }
             continue;
         }
         let Some(text) = full.get_compound(field) else {
-            if require_complete { return None; }
+            if require_complete {
+                return None;
+            }
             continue;
         };
         let mut public = NbtCompound::new();
@@ -623,9 +721,25 @@ fn sign_public_tag(full: &NbtCompound, require_complete: bool) -> Option<NbtComp
             let value = text.get(key);
             let valid = match (key, value) {
                 ("has_glowing_text", Some(NbtTag::Byte(0 | 1))) => true,
-                ("color", Some(NbtTag::String(color))) => matches!(color.as_str(),
-                    "white" | "orange" | "magenta" | "light_blue" | "yellow" | "lime" | "pink" |
-                    "gray" | "light_gray" | "cyan" | "purple" | "blue" | "brown" | "green" | "red" | "black"),
+                ("color", Some(NbtTag::String(color))) => matches!(
+                    color.as_str(),
+                    "white"
+                        | "orange"
+                        | "magenta"
+                        | "light_blue"
+                        | "yellow"
+                        | "lime"
+                        | "pink"
+                        | "gray"
+                        | "light_gray"
+                        | "cyan"
+                        | "purple"
+                        | "blue"
+                        | "brown"
+                        | "green"
+                        | "red"
+                        | "black"
+                ),
                 ("messages" | "filtered_messages", Some(value)) => sign_messages(value),
                 _ => false,
             };
@@ -635,7 +749,9 @@ fn sign_public_tag(full: &NbtCompound, require_complete: bool) -> Option<NbtComp
                 return None;
             }
         }
-        if !public.is_empty() { out.insert(field, NbtTag::Compound(public)); }
+        if !public.is_empty() {
+            out.insert(field, NbtTag::Compound(public));
+        }
     }
     Some(out)
 }
@@ -658,16 +774,28 @@ pub(crate) fn public_block_entity_row(row: &BlockEntityData) -> BlockEntityData 
         return row;
     };
     if is_sign_type(key) {
-        row.nbt = sign_public_tag(tag, false).filter(|n| !n.is_empty()).map(NbtTag::Compound);
+        row.nbt = sign_public_tag(tag, false)
+            .filter(|n| !n.is_empty())
+            .map(NbtTag::Compound);
         return row;
     }
     let mut public = NbtCompound::new();
     for (field, value) in tag.entries() {
         let visible_items = matches!(key, "minecraft:campfire" | "minecraft:shelf");
-        if matches!(field.as_str(),
-            "LootTable" | "LootTableSeed" | "loot_table" | "loot_table_seed" |
-            "Lock" | "lock" | "Inventory" | "inventory" | "server_data" | "serverData" | "bees")
-            || (matches!(field.as_str(), "Items" | "items") && !visible_items)
+        if matches!(
+            field.as_str(),
+            "LootTable"
+                | "LootTableSeed"
+                | "loot_table"
+                | "loot_table_seed"
+                | "Lock"
+                | "lock"
+                | "Inventory"
+                | "inventory"
+                | "server_data"
+                | "serverData"
+                | "bees"
+        ) || (matches!(field.as_str(), "Items" | "items") && !visible_items)
             || (key == "minecraft:decorated_pot" && field == "item")
         {
             continue;
@@ -689,7 +817,9 @@ pub struct BlockEntityReplacement {
 
 impl BlockEntityReplacement {
     pub fn vanilla_default(state_id: u32, pos: BlockPos) -> Result<Option<Self>, EditError> {
-        let Some(type_id) = block_entity_type_for_state(state_id) else { return Ok(None) };
+        let Some(type_id) = block_entity_type_for_state(state_id) else {
+            return Ok(None);
+        };
         if block_entity_type::by_id(type_id) == Some("minecraft:piston") {
             return Ok(None);
         }
@@ -729,7 +859,11 @@ impl BlockEntityReplacement {
             if self.full != default_full && !private_inventory_type(key) {
                 return Err(EditError::InvalidBlockEntity);
             }
-            if private_inventory_type(key) { None } else { default_update }
+            if private_inventory_type(key) {
+                None
+            } else {
+                default_update
+            }
         };
         if let Some(update) = &update {
             let mut bytes = bytes::BytesMut::new();
@@ -859,9 +993,7 @@ fn section_pos(x: i32, y: i32, z: i32) -> SectionPos {
 
 #[inline]
 fn section_relative(x: i32, y: i32, z: i32) -> u16 {
-    ((x.rem_euclid(16) as u16) << 8)
-        | ((z.rem_euclid(16) as u16) << 4)
-        | y.rem_euclid(16) as u16
+    ((x.rem_euclid(16) as u16) << 8) | ((z.rem_euclid(16) as u16) << 4) | y.rem_euclid(16) as u16
 }
 
 /// Collision kernel interface backed by `arrow-world`'s shared [`BlockStateRead`] physics.
@@ -968,13 +1100,7 @@ where
         (self.solid)(s, x, y, z)
     }
 
-    fn move_aabb(
-        &self,
-        s: &dyn BlockStateRead,
-        a: WorldAabb,
-        d: DVec3,
-        h: f64,
-    ) -> MoveOutcome {
+    fn move_aabb(&self, s: &dyn BlockStateRead, a: WorldAabb, d: DVec3, h: f64) -> MoveOutcome {
         (self.sweep)(s, a, d, h)
     }
 
@@ -1017,7 +1143,9 @@ struct BatchCandidateView<'a> {
 
 impl BlockStateRead for BatchCandidateView<'_> {
     fn get_block_state(&self, x: i32, y: i32, z: i32) -> u32 {
-        self.edits.get(&(x, y, z)).copied()
+        self.edits
+            .get(&(x, y, z))
+            .copied()
             .unwrap_or_else(|| self.layer.get_block_state(x, y, z))
     }
 }
@@ -1105,7 +1233,10 @@ pub struct SectionActivity {
 }
 
 #[derive(Clone, Copy, Default)]
-struct StateActivity { non_air: bool, randomly_ticking: bool }
+struct StateActivity {
+    non_air: bool,
+    randomly_ticking: bool,
+}
 
 fn state_activity(state: u32) -> StateActivity {
     // Build once from the pinned state registry and its real properties.
@@ -1115,28 +1246,40 @@ fn state_activity(state: u32) -> StateActivity {
     // CropBlock.isRandomlyTicking: !isMaxAge (these crops have max age 7).
     // Blocks.FARMLAND registration calls Properties.randomTicks.
     static FLAGS: OnceLock<Box<[StateActivity]>> = OnceLock::new();
-    let flags=FLAGS.get_or_init(|| {
-        use arrow_protocol::generated::blocks::{block_name_for_state,block_state_property};
-        (0..BLOCK_STATE_COUNT).map(|id| {
-            let raw=id as i32;
-            let Some(physics)=crate::block_props::official_block_physics_26_3(id as u32) else {
-                return StateActivity::default();
-            };
-            let randomly_ticking=if physics.is_leaves() {
-                block_state_property(raw,"persistent")==Some("false")
-                    && block_state_property(raw,"distance")==Some("7")
-            } else {
-                match block_name_for_state(raw) {
-                    Some("minecraft:wheat"|"minecraft:carrots"|"minecraft:potatoes") =>
-                        block_state_property(raw,"age").and_then(|v|v.parse::<u8>().ok()).is_some_and(|age|age<7),
-                    Some("minecraft:beetroots") => block_state_property(raw,"age").and_then(|v|v.parse::<u8>().ok()).is_some_and(|age|age<3),
-                    Some("minecraft:ice"|"minecraft:snow") => true,
-                    Some("minecraft:farmland") => true,
-                    _ => false,
+    let flags = FLAGS.get_or_init(|| {
+        use arrow_protocol::generated::blocks::{block_name_for_state, block_state_property};
+        (0..BLOCK_STATE_COUNT)
+            .map(|id| {
+                let raw = id as i32;
+                let Some(physics) = crate::block_props::official_block_physics_26_3(id as u32)
+                else {
+                    return StateActivity::default();
+                };
+                let randomly_ticking = if physics.is_leaves() {
+                    block_state_property(raw, "persistent") == Some("false")
+                        && block_state_property(raw, "distance") == Some("7")
+                } else {
+                    match block_name_for_state(raw) {
+                        Some("minecraft:wheat" | "minecraft:carrots" | "minecraft:potatoes") => {
+                            block_state_property(raw, "age")
+                                .and_then(|v| v.parse::<u8>().ok())
+                                .is_some_and(|age| age < 7)
+                        }
+                        Some("minecraft:beetroots") => block_state_property(raw, "age")
+                            .and_then(|v| v.parse::<u8>().ok())
+                            .is_some_and(|age| age < 3),
+                        Some("minecraft:ice" | "minecraft:snow") => true,
+                        Some("minecraft:farmland") => true,
+                        _ => false,
+                    }
+                };
+                StateActivity {
+                    non_air: !physics.is_air(),
+                    randomly_ticking,
                 }
-            };
-            StateActivity { non_air:!physics.is_air(),randomly_ticking }
-        }).collect::<Vec<_>>().into_boxed_slice()
+            })
+            .collect::<Vec<_>>()
+            .into_boxed_slice()
     });
     flags.get(state as usize).copied().unwrap_or_default()
 }
@@ -1149,26 +1292,36 @@ pub fn is_randomly_ticking_state(state: u32) -> bool {
 }
 
 impl SectionActivity {
-    fn change(&mut self,old:StateActivity,new:StateActivity) {
-        if old.non_air!=new.non_air {
-            if new.non_air { self.non_air+=1; } else { self.non_air-=1; }
+    fn change(&mut self, old: StateActivity, new: StateActivity) {
+        if old.non_air != new.non_air {
+            if new.non_air {
+                self.non_air += 1;
+            } else {
+                self.non_air -= 1;
+            }
         }
-        if old.randomly_ticking!=new.randomly_ticking {
-            if new.randomly_ticking { self.randomly_ticking+=1; } else { self.randomly_ticking-=1; }
+        if old.randomly_ticking != new.randomly_ticking {
+            if new.randomly_ticking {
+                self.randomly_ticking += 1;
+            } else {
+                self.randomly_ticking -= 1;
+            }
         }
     }
 
-    fn from_section(section:&CollisionSection)->Self {
+    fn from_section(section: &CollisionSection) -> Self {
         match section {
-            CollisionSection::Uniform(raw)=>{
-                let flags=state_activity(*raw);
-                Self { non_air: if flags.non_air {4096}else{0},
-                    randomly_ticking: if flags.randomly_ticking {4096}else{0} }
+            CollisionSection::Uniform(raw) => {
+                let flags = state_activity(*raw);
+                Self {
+                    non_air: if flags.non_air { 4096 } else { 0 },
+                    randomly_ticking: if flags.randomly_ticking { 4096 } else { 0 },
+                }
             }
-            _=>{
-                let mut counts=Self::default();
+            _ => {
+                let mut counts = Self::default();
                 for i in 0..4096 {
-                    counts.change(StateActivity::default(),state_activity(section.get(i)));
+                    counts.change(StateActivity::default(), state_activity(section.get(i)));
                 }
                 counts
             }
@@ -1176,10 +1329,10 @@ impl SectionActivity {
     }
 }
 
-type ChunkActivity=[SectionActivity;SECTION_COUNT];
+type ChunkActivity = [SectionActivity; SECTION_COUNT];
 
-fn chunk_activity(column:&ChunkCollisionData)->ChunkActivity{
-    std::array::from_fn(|i|SectionActivity::from_section(&column.sections[i]))
+fn chunk_activity(column: &ChunkCollisionData) -> ChunkActivity {
+    std::array::from_fn(|i| SectionActivity::from_section(&column.sections[i]))
 }
 
 pub struct MutableDimensionLayer {
@@ -1187,7 +1340,7 @@ pub struct MutableDimensionLayer {
     dynamic_chunks: BTreeMap<ChunkPos, (Arc<Bytes>, ChunkCollisionData, Vec<BlockEntityData>)>,
     kernel: Arc<dyn CollisionKernel>,
     overrides: HashMap<ChunkPos, HashMap<u32, u32>>,
-    section_activity: BTreeMap<ChunkPos,ChunkActivity>,
+    section_activity: BTreeMap<ChunkPos, ChunkActivity>,
     pending: VecDeque<PendingBlockEdit>,
     dirty: BTreeMap<SectionPos, BTreeMap<u16, PendingFanout>>,
     // Runtime rows overlay the imported/generated rows at the same native world
@@ -1206,9 +1359,13 @@ impl MutableDimensionLayer {
     }
 
     pub fn new(base: Arc<LoadedDimension>, kernel: Arc<dyn CollisionKernel>) -> Self {
-        let section_activity=base.collision.chunks().iter()
-            .filter(|(pos,_)|base.chunks.contains_key(*pos))
-            .map(|(&pos,column)|(pos,chunk_activity(column))).collect();
+        let section_activity = base
+            .collision
+            .chunks()
+            .iter()
+            .filter(|(pos, _)| base.chunks.contains_key(*pos))
+            .map(|(&pos, column)| (pos, chunk_activity(column)))
+            .collect();
         Self {
             base,
             dynamic_chunks: BTreeMap::new(),
@@ -1259,7 +1416,8 @@ impl MutableDimensionLayer {
         if self.has_chunk(cx, cz) {
             return false;
         }
-        self.section_activity.insert((cx,cz),chunk_activity(&collision));
+        self.section_activity
+            .insert((cx, cz), chunk_activity(&collision));
         self.dynamic_chunks
             .insert((cx, cz), (packet, collision, block_entities));
         true
@@ -1274,15 +1432,15 @@ impl MutableDimensionLayer {
 
     /// One chunk lookup, then O(1) per section, without reading or copying
     /// sparse postimages. Counts reflect current private/committed owner state.
-    pub fn nonempty_or_ticking_sections_for_chunk(&self,cx:i32,cz:i32)->Option<&[SectionActivity;SECTION_COUNT]>{
-        self.section_activity.get(&(cx,cz))
-    }
-
-    pub fn overrides_for_3x3(
+    pub fn nonempty_or_ticking_sections_for_chunk(
         &self,
         cx: i32,
         cz: i32,
-    ) -> Option<OverrideNeighborhood> {
+    ) -> Option<&[SectionActivity; SECTION_COUNT]> {
+        self.section_activity.get(&(cx, cz))
+    }
+
+    pub fn overrides_for_3x3(&self, cx: i32, cz: i32) -> Option<OverrideNeighborhood> {
         let mut map = BTreeMap::new();
         let mut min_y = i32::MAX;
         let mut max_y = i32::MIN;
@@ -1342,33 +1500,48 @@ impl MutableDimensionLayer {
 
     /// Current block-entity wire rows with the same revision as block overrides.
     pub fn block_entities(&self, cx: i32, cz: i32) -> &[BlockEntityData] {
-        self.block_entity_rows.get(&(cx,cz)).map(Vec::as_slice)
-            .unwrap_or_else(||self.initial_block_entities(cx,cz))
+        self.block_entity_rows
+            .get(&(cx, cz))
+            .map(Vec::as_slice)
+            .unwrap_or_else(|| self.initial_block_entities(cx, cz))
     }
 
-    fn initial_block_entities(&self, cx:i32, cz:i32)->&[BlockEntityData] {
-        if let Some((_,_,rows))=self.dynamic_chunks.get(&(cx,cz)){return rows;}
-        self.base.chunk_block_entities(cx,cz)
+    fn initial_block_entities(&self, cx: i32, cz: i32) -> &[BlockEntityData] {
+        if let Some((_, _, rows)) = self.dynamic_chunks.get(&(cx, cz)) {
+            return rows;
+        }
+        self.base.chunk_block_entities(cx, cz)
     }
 
-    pub fn block_entity_at(&self,pos:BlockPos)->Option<&BlockEntityData> {
-        let (x,y,z)=pos;
-        self.block_entities(x.div_euclid(16),z.div_euclid(16)).iter().find(|row|
-            i32::from(row.local_x)==x.rem_euclid(16)
-            && i32::from(row.local_z)==z.rem_euclid(16) && i32::from(row.y)==y)
+    pub fn block_entity_at(&self, pos: BlockPos) -> Option<&BlockEntityData> {
+        let (x, y, z) = pos;
+        self.block_entities(x.div_euclid(16), z.div_euclid(16))
+            .iter()
+            .find(|row| {
+                i32::from(row.local_x) == x.rem_euclid(16)
+                    && i32::from(row.local_z) == z.rem_euclid(16)
+                    && i32::from(row.y) == y
+            })
     }
 
     /// Constructor/runtime-owned full NBT only; imported wire metadata is
     /// not incorrectly asserted to be a full saved entity.
-    pub fn block_entity_full_nbt(&self,pos:BlockPos)->Option<&NbtCompound>{
+    pub fn block_entity_full_nbt(&self, pos: BlockPos) -> Option<&NbtCompound> {
         self.block_entity_nbt.get(&pos)
     }
 
-    pub fn total_block_entities(&self)->usize {
-        let initial=self.base.block_entity_count()
-            + self.dynamic_chunks.values().map(|(_,_,rows)|rows.len()).sum::<usize>();
-        self.block_entity_rows.iter().fold(initial,|total,(&(cx,cz),rows)|
-            total-self.initial_block_entities(cx,cz).len()+rows.len())
+    pub fn total_block_entities(&self) -> usize {
+        let initial = self.base.block_entity_count()
+            + self
+                .dynamic_chunks
+                .values()
+                .map(|(_, _, rows)| rows.len())
+                .sum::<usize>();
+        self.block_entity_rows
+            .iter()
+            .fold(initial, |total, (&(cx, cz), rows)| {
+                total - self.initial_block_entities(cx, cz).len() + rows.len()
+            })
     }
 
     #[inline]
@@ -1395,65 +1568,93 @@ impl MutableDimensionLayer {
     }
 
     fn plan_block_entity_change(
-        &self,edit:PendingBlockEdit,replacement:Option<BlockEntityReplacement>,
-    )->Result<Option<Option<(BlockEntityData,NbtCompound)>>,EditError>{
-        let existing=self.block_entity_at(edit.pos());
-        let expected=block_entity_type_for_state(edit.state_id);
-        let old_state=self.get_block_state(edit.x,edit.y,edit.z);
-        let old_type=block_entity_type_for_state(old_state);
-        let block_name=arrow_protocol::generated::blocks::block_name_for_state;
-        let same_block=block_name(old_state as i32)==block_name(edit.state_id as i32);
+        &self,
+        edit: PendingBlockEdit,
+        replacement: Option<BlockEntityReplacement>,
+    ) -> Result<Option<Option<(BlockEntityData, NbtCompound)>>, EditError> {
+        let existing = self.block_entity_at(edit.pos());
+        let expected = block_entity_type_for_state(edit.state_id);
+        let old_state = self.get_block_state(edit.x, edit.y, edit.z);
+        let old_type = block_entity_type_for_state(old_state);
+        let block_name = arrow_protocol::generated::blocks::block_name_for_state;
+        let same_block = block_name(old_state as i32) == block_name(edit.state_id as i32);
         Ok(match replacement {
-            Some(next)=>{
-                let wire=next.wire(edit.state_id,edit.pos())?;
-                if existing==Some(&wire)&&self.block_entity_full_nbt(edit.pos())==Some(&next.full){None}
-                else{Some(Some((wire,next.full)))}
+            Some(next) => {
+                let wire = next.wire(edit.state_id, edit.pos())?;
+                if existing == Some(&wire)
+                    && self.block_entity_full_nbt(edit.pos()) == Some(&next.full)
+                {
+                    None
+                } else {
+                    Some(Some((wire, next.full)))
+                }
             }
             // Property-only edits retain the same BE, but a replacement
             // block key must get a fresh constructor even if its type ID
             // happens to match (e.g. a different sign or chest family).
-            None if same_block && old_type==expected && existing.is_some_and(|row|Some(row.block_entity_type)==expected)=>None,
+            None if same_block
+                && old_type == expected
+                && existing.is_some_and(|row| Some(row.block_entity_type) == expected) =>
+            {
+                None
+            }
             // A pure no-op on imported terrain must not invent unknown
             // missing persistent payload. Explicit replacement is separate.
-            None if old_state==edit.state_id && existing.is_none()=>None,
-            None=>match BlockEntityReplacement::vanilla_default(edit.state_id,edit.pos())?{
-                Some(next)=>Some(Some((next.wire(edit.state_id,edit.pos())?,next.full))),
-                None if existing.is_some()=>Some(None),
-                None=>None,
+            None if old_state == edit.state_id && existing.is_none() => None,
+            None => match BlockEntityReplacement::vanilla_default(edit.state_id, edit.pos())? {
+                Some(next) => Some(Some((next.wire(edit.state_id, edit.pos())?, next.full))),
+                None if existing.is_some() => Some(None),
+                None => None,
             },
         })
     }
 
     pub fn set_block(
-        &mut self,x:i32,y:i32,z:i32,state_id:u32,
-    )->Result<BlockChangeRecord,EditError>{
-        self.set_block_with_entity(PendingBlockEdit::new(x,y,z,state_id),None)
+        &mut self,
+        x: i32,
+        y: i32,
+        z: i32,
+        state_id: u32,
+    ) -> Result<BlockChangeRecord, EditError> {
+        self.set_block_with_entity(PendingBlockEdit::new(x, y, z, state_id), None)
     }
 
     /// Complete native layer postimage. Validate the registered type, exact
     /// position and official public tag before any block/BE/revision change.
     pub fn set_block_with_entity(
-        &mut self,edit:PendingBlockEdit,replacement:Option<BlockEntityReplacement>,
-    )->Result<BlockChangeRecord,EditError>{
-        let (chunk,key)=self.validate(edit)?;
-        let (x,y,z)=edit.pos();
-        let state_id=edit.state_id;
-        let base_id=self.base_block_state(x,y,z);
-        let old=self.get_block_state(x,y,z);
-        let section=section_pos(x,y,z);
-        let packed_section_pos=section_relative(x,y,z);
-        let entity_change=self.plan_block_entity_change(edit,replacement)?;
-        let state_changed=old!=state_id;
-        let block_entity_changed=entity_change.is_some();
-        if !state_changed&&!block_entity_changed{
-            return Ok(BlockChangeRecord{pos:edit.pos(),old_state_id:old,new_state_id:state_id,
-                section,packed_section_pos,revision:self.revision,block_entity_changed:false});
+        &mut self,
+        edit: PendingBlockEdit,
+        replacement: Option<BlockEntityReplacement>,
+    ) -> Result<BlockChangeRecord, EditError> {
+        let (chunk, key) = self.validate(edit)?;
+        let (x, y, z) = edit.pos();
+        let state_id = edit.state_id;
+        let base_id = self.base_block_state(x, y, z);
+        let old = self.get_block_state(x, y, z);
+        let section = section_pos(x, y, z);
+        let packed_section_pos = section_relative(x, y, z);
+        let entity_change = self.plan_block_entity_change(edit, replacement)?;
+        let state_changed = old != state_id;
+        let block_entity_changed = entity_change.is_some();
+        if !state_changed && !block_entity_changed {
+            return Ok(BlockChangeRecord {
+                pos: edit.pos(),
+                old_state_id: old,
+                new_state_id: state_id,
+                section,
+                packed_section_pos,
+                revision: self.revision,
+                block_entity_changed: false,
+            });
         }
-        let revision=self.revision.checked_add(1).ok_or(EditError::RevisionExhausted)?;
+        let revision = self
+            .revision
+            .checked_add(1)
+            .ok_or(EditError::RevisionExhausted)?;
         if state_changed {
-            let section_index=((key>>8)>>4) as usize;
+            let section_index = ((key >> 8) >> 4) as usize;
             self.section_activity.entry(chunk).or_default()[section_index]
-                .change(state_activity(old),state_activity(state_id));
+                .change(state_activity(old), state_activity(state_id));
         }
 
         if state_changed && state_id == base_id {
@@ -1470,7 +1671,10 @@ impl MutableDimensionLayer {
                 }
             }
         } else if state_changed {
-            self.overrides.entry(chunk).or_default().insert(key, state_id);
+            self.overrides
+                .entry(chunk)
+                .or_default()
+                .insert(key, state_id);
         }
 
         if state_changed {
@@ -1484,29 +1688,39 @@ impl MutableDimensionLayer {
                     final_state_id: state_id,
                 });
         }
-        if let Some(next)=entity_change{
-            let mut rows=self.block_entities(chunk.0,chunk.1).to_vec();
-            rows.retain(|row|!(i32::from(row.local_x)==x.rem_euclid(16)
-                && i32::from(row.local_z)==z.rem_euclid(16)&&i32::from(row.y)==y));
-            let wire_changed=match &next{
-                Some((wire,_))=>self.block_entity_at(edit.pos())!=Some(wire),
-                None=>self.block_entity_at(edit.pos()).is_some(),
+        if let Some(next) = entity_change {
+            let mut rows = self.block_entities(chunk.0, chunk.1).to_vec();
+            rows.retain(|row| {
+                !(i32::from(row.local_x) == x.rem_euclid(16)
+                    && i32::from(row.local_z) == z.rem_euclid(16)
+                    && i32::from(row.y) == y)
+            });
+            let wire_changed = match &next {
+                Some((wire, _)) => self.block_entity_at(edit.pos()) != Some(wire),
+                None => self.block_entity_at(edit.pos()).is_some(),
             };
-            if let Some((wire,full))=next{
+            if let Some((wire, full)) = next {
                 rows.push(wire);
-                self.block_entity_nbt.insert(edit.pos(),full);
-            }else{
+                self.block_entity_nbt.insert(edit.pos(), full);
+            } else {
                 self.block_entity_nbt.remove(&edit.pos());
             }
-            if wire_changed{
-                rows.sort_by_key(|row|(row.y,row.local_z,row.local_x));
-                self.block_entity_rows.insert(chunk,rows);
+            if wire_changed {
+                rows.sort_by_key(|row| (row.y, row.local_z, row.local_x));
+                self.block_entity_rows.insert(chunk, rows);
                 self.dirty_block_entities.insert(edit.pos());
             }
         }
-        self.revision=revision;
-        Ok(BlockChangeRecord{pos:edit.pos(),old_state_id:old,new_state_id:state_id,
-            section,packed_section_pos,revision,block_entity_changed})
+        self.revision = revision;
+        Ok(BlockChangeRecord {
+            pos: edit.pos(),
+            old_state_id: old,
+            new_state_id: state_id,
+            section,
+            packed_section_pos,
+            revision,
+            block_entity_changed,
+        })
     }
 
     /// Exact local payload-only sign transaction for the native owner.
@@ -1514,25 +1728,41 @@ impl MutableDimensionLayer {
     /// raw/filtered text; player/editor permission and packet admission
     /// belong to the runtime owner, not this storage layer.
     pub fn apply_atomic_sign_text(
-        &mut self, pos: BlockPos, expected_revision: u64, front: bool,
-        lines: [String; 4], filtered: Option<[String; 4]>,
+        &mut self,
+        pos: BlockPos,
+        expected_revision: u64,
+        front: bool,
+        lines: [String; 4],
+        filtered: Option<[String; 4]>,
     ) -> Result<MutableTickBatch, String> {
-        if self.revision != expected_revision || self.published_revision != expected_revision
-            || !self.pending.is_empty() || !self.dirty.is_empty() || !self.dirty_block_entities.is_empty()
+        if self.revision != expected_revision
+            || self.published_revision != expected_revision
+            || !self.pending.is_empty()
+            || !self.dirty.is_empty()
+            || !self.dirty_block_entities.is_empty()
         {
             return Err("sign update requires the current published idle layer".into());
         }
         let state = self.get_block_state(pos.0, pos.1, pos.2);
         let type_id = block_entity_type_for_state(state).ok_or("sign block missing")?;
         let key = block_entity_type::by_id(type_id).ok_or("unknown BE type")?;
-        if !is_sign_type(key) || self.block_entity_at(pos).is_none_or(|row| row.block_entity_type != type_id) {
+        if !is_sign_type(key)
+            || self
+                .block_entity_at(pos)
+                .is_none_or(|row| row.block_entity_type != type_id)
+        {
             return Err("not a current sign owner".into());
         }
-        let mut full = self.block_entity_full_nbt(pos).cloned().ok_or("full imported sign owner payload unavailable")?;
-        if full.get_byte("is_waxed") != Some(0) { return Err("sign waxed or missing wax state".into()); }
+        let mut full = self
+            .block_entity_full_nbt(pos)
+            .cloned()
+            .ok_or("full imported sign owner payload unavailable")?;
+        if full.get_byte("is_waxed") != Some(0) {
+            return Err("sign waxed or missing wax state".into());
+        }
         // Protocol 777 SignUpdate uses four UTF-8 strings, each bounded by
         // 384 Java UTF-16 code units and 3*384 bytes.
-        let valid = |text: &String| text.len() <= 384*3 && text.encode_utf16().count() <= 384;
+        let valid = |text: &String| text.len() <= 384 * 3 && text.encode_utf16().count() <= 384;
         if !lines.iter().all(valid) || filtered.as_ref().is_some_and(|v| !v.iter().all(valid)) {
             return Err("invalid native sign line bounds".into());
         }
@@ -1544,15 +1774,23 @@ impl MutableDimensionLayer {
                 text.insert(field.clone(), value.clone());
             }
         }
-        text.insert("messages", NbtTag::List(lines.into_iter().map(NbtTag::String).collect()));
+        text.insert(
+            "messages",
+            NbtTag::List(lines.into_iter().map(NbtTag::String).collect()),
+        );
         if let Some(filtered) = filtered {
-            text.insert("filtered_messages", NbtTag::List(filtered.into_iter().map(NbtTag::String).collect()));
+            text.insert(
+                "filtered_messages",
+                NbtTag::List(filtered.into_iter().map(NbtTag::String).collect()),
+            );
         }
         full.insert(side, NbtTag::Compound(text));
-        let change = self.set_block_with_entity(
-            PendingBlockEdit::new(pos.0,pos.1,pos.2,state),
-            Some(BlockEntityReplacement { type_id, full }),
-        ).map_err(|e| format!("invalid native sign payload: {e:?}"))?;
+        let change = self
+            .set_block_with_entity(
+                PendingBlockEdit::new(pos.0, pos.1, pos.2, state),
+                Some(BlockEntityReplacement { type_id, full }),
+            )
+            .map_err(|e| format!("invalid native sign payload: {e:?}"))?;
         let mut batch = self.drain_tick_budget(0, &[]);
         batch.attempted = 1;
         batch.applied = usize::from(change.changed());
@@ -1568,7 +1806,9 @@ impl MutableDimensionLayer {
         edits: &[PendingBlockEdit],
         player_aabbs: &[WorldAabb],
     ) -> Result<MutableTickBatch, String> {
-        if !self.pending.is_empty() || !self.dirty.is_empty() || !self.dirty_block_entities.is_empty()
+        if !self.pending.is_empty()
+            || !self.dirty.is_empty()
+            || !self.dirty_block_entities.is_empty()
             || self.revision != self.published_revision
         {
             return Err("atomic edit requires a published idle layer".into());
@@ -1576,28 +1816,36 @@ impl MutableDimensionLayer {
         let mut postimage = BTreeMap::new();
         let mut changed = Vec::new();
         for &edit in edits {
-            self.validate(edit).map_err(|err| format!("atomic edit invalid: {err:?}"))?;
+            self.validate(edit)
+                .map_err(|err| format!("atomic edit invalid: {err:?}"))?;
             if postimage.insert(edit.pos(), edit.state_id).is_some() {
                 return Err("duplicate atomic edit target".into());
             }
             if self.get_block_state(edit.x, edit.y, edit.z) != edit.state_id {
-                self.plan_block_entity_change(edit,None)
-                    .map_err(|err|format!("atomic block entity invalid: {err:?}"))?;
+                self.plan_block_entity_change(edit, None)
+                    .map_err(|err| format!("atomic block entity invalid: {err:?}"))?;
                 changed.push(edit);
             }
         }
         let revisions = u64::try_from(changed.len()).map_err(|_| "atomic edit count overflow")?;
-        self.revision.checked_add(revisions).ok_or("atomic edit revision exhausted")?;
+        self.revision
+            .checked_add(revisions)
+            .ok_or("atomic edit revision exhausted")?;
         if !player_aabbs.iter().all(valid_aabb) {
             return Err("invalid player bounds for atomic edit".into());
         }
-        let preview = BatchCandidateView { layer: self, edits: &postimage };
+        let preview = BatchCandidateView {
+            layer: self,
+            edits: &postimage,
+        };
         for &edit in &changed {
             let solid = self.kernel.is_solid(&preview, edit.x, edit.y, edit.z);
             let min = DVec3::new(f64::from(edit.x), f64::from(edit.y), f64::from(edit.z));
             let cell = WorldAabb::new(min, min + DVec3::ONE);
             if (solid && player_aabbs.iter().any(|p| cell.intersects(p)))
-                || self.kernel.placement_conflicts(&preview, edit, player_aabbs)
+                || self
+                    .kernel
+                    .placement_conflicts(&preview, edit, player_aabbs)
             {
                 return Err("atomic edit overlaps a player".into());
             }
@@ -1642,11 +1890,20 @@ impl MutableDimensionLayer {
                 });
                 continue;
             }
-            if self.get_block_state(edit.x, edit.y, edit.z)==edit.state_id {
-                match self.plan_block_entity_change(edit,None){
-                    Ok(None)=>{unchanged+=1;continue;}
-                    Ok(Some(_))=>{}
-                    Err(err)=>{rejected.push(EditRejection{edit,reason:RejectedEdit::Invalid(err)});continue;}
+            if self.get_block_state(edit.x, edit.y, edit.z) == edit.state_id {
+                match self.plan_block_entity_change(edit, None) {
+                    Ok(None) => {
+                        unchanged += 1;
+                        continue;
+                    }
+                    Ok(Some(_)) => {}
+                    Err(err) => {
+                        rejected.push(EditRejection {
+                            edit,
+                            reason: RejectedEdit::Invalid(err),
+                        });
+                        continue;
+                    }
                 }
             }
             if !player_aabbs.is_empty() {
@@ -1662,7 +1919,11 @@ impl MutableDimensionLayer {
                 let min = DVec3::new(f64::from(edit.x), f64::from(edit.y), f64::from(edit.z));
                 let cell = WorldAabb::new(min, min + DVec3::ONE);
                 let cell_overlap = solid && player_aabbs.iter().any(|p| cell.intersects(p));
-                if cell_overlap || self.kernel.placement_conflicts(&preview, edit, player_aabbs) {
+                if cell_overlap
+                    || self
+                        .kernel
+                        .placement_conflicts(&preview, edit, player_aabbs)
+                {
                     rejected.push(EditRejection {
                         edit,
                         reason: RejectedEdit::PlayerOverlap,
@@ -1699,8 +1960,12 @@ impl MutableDimensionLayer {
         }
         // Also fence an ABA block/BE transition whose final state ID equals
         // its first state but whose encoded public entity row changed.
-        let be_dirty=std::mem::take(&mut self.dirty_block_entities);
-        dirty_chunks.extend(be_dirty.iter().map(|&(x,_,z)|(x.div_euclid(16),z.div_euclid(16))));
+        let be_dirty = std::mem::take(&mut self.dirty_block_entities);
+        dirty_chunks.extend(
+            be_dirty
+                .iter()
+                .map(|&(x, _, z)| (x.div_euclid(16), z.div_euclid(16))),
+        );
         let from_revision = self.published_revision;
         self.published_revision = self.revision;
         MutableTickBatch {
@@ -1724,7 +1989,9 @@ impl MutableDimensionLayer {
         edits: &[PendingBlockEdit],
         player_aabbs: &[WorldAabb],
     ) -> Result<MutableTickBatch, String> {
-        if !self.pending.is_empty() || !self.dirty.is_empty() || !self.dirty_block_entities.is_empty()
+        if !self.pending.is_empty()
+            || !self.dirty.is_empty()
+            || !self.dirty_block_entities.is_empty()
             || self.revision != self.published_revision
         {
             return Err("atomic edits require a fully published idle layer".into());
@@ -1735,15 +2002,24 @@ impl MutableDimensionLayer {
         }
         let prior_overrides = self.overrides.clone();
         // Snapshot only the touched chunk summaries for a possible rollback.
-        let prior_activity: BTreeMap<_,_>=positions.iter()
-            .filter_map(|&(x,y,z)|chunk_and_local_key(x,y,z).map(|(chunk,_)|
-                (chunk,self.section_activity.get(&chunk).copied())))
+        let prior_activity: BTreeMap<_, _> = positions
+            .iter()
+            .filter_map(|&(x, y, z)| {
+                chunk_and_local_key(x, y, z)
+                    .map(|(chunk, _)| (chunk, self.section_activity.get(&chunk).copied()))
+            })
             .collect();
-        let prior_be_rows:BTreeMap<_,_>=positions.iter()
-            .filter_map(|&(x,y,z)|chunk_and_local_key(x,y,z).map(|(chunk,_)|
-                (chunk,self.block_entity_rows.get(&chunk).cloned()))).collect();
-        let prior_be_nbt:BTreeMap<_,_>=positions.iter()
-            .map(|&pos|(pos,self.block_entity_nbt.get(&pos).cloned())).collect();
+        let prior_be_rows: BTreeMap<_, _> = positions
+            .iter()
+            .filter_map(|&(x, y, z)| {
+                chunk_and_local_key(x, y, z)
+                    .map(|(chunk, _)| (chunk, self.block_entity_rows.get(&chunk).cloned()))
+            })
+            .collect();
+        let prior_be_nbt: BTreeMap<_, _> = positions
+            .iter()
+            .map(|&pos| (pos, self.block_entity_nbt.get(&pos).cloned()))
+            .collect();
         let prior_revision = self.revision;
         self.enqueue_bulk_edits(edits.iter().copied());
         let result = self.drain_tick_budget(edits.len(), player_aabbs);
@@ -1751,27 +2027,47 @@ impl MutableDimensionLayer {
             // All changes above were private to this layer. Restore before the
             // owner can publish any route, chunk, collision, or wire postimage.
             self.overrides = prior_overrides;
-            for (chunk,prior) in prior_activity {
+            for (chunk, prior) in prior_activity {
                 match prior {
-                    Some(counts)=>{self.section_activity.insert(chunk,counts);}
-                    None=>{self.section_activity.remove(&chunk);}
+                    Some(counts) => {
+                        self.section_activity.insert(chunk, counts);
+                    }
+                    None => {
+                        self.section_activity.remove(&chunk);
+                    }
                 }
             }
-            for (chunk,prior) in prior_be_rows{
-                match prior{Some(rows)=>{self.block_entity_rows.insert(chunk,rows);}
-                    None=>{self.block_entity_rows.remove(&chunk);}}
+            for (chunk, prior) in prior_be_rows {
+                match prior {
+                    Some(rows) => {
+                        self.block_entity_rows.insert(chunk, rows);
+                    }
+                    None => {
+                        self.block_entity_rows.remove(&chunk);
+                    }
+                }
             }
-            for (pos,prior) in prior_be_nbt{
-                match prior{Some(full)=>{self.block_entity_nbt.insert(pos,full);}
-                    None=>{self.block_entity_nbt.remove(&pos);}}
+            for (pos, prior) in prior_be_nbt {
+                match prior {
+                    Some(full) => {
+                        self.block_entity_nbt.insert(pos, full);
+                    }
+                    None => {
+                        self.block_entity_nbt.remove(&pos);
+                    }
+                }
             }
             self.pending.clear();
             self.dirty.clear();
             self.dirty_block_entities.clear();
             self.revision = prior_revision;
             self.published_revision = prior_revision;
-            return Err(format!("atomic edit rejected: {} applied, {} unchanged, {} rejected",
-                result.applied, result.unchanged, result.rejected.len()));
+            return Err(format!(
+                "atomic edit rejected: {} applied, {} unchanged, {} rejected",
+                result.applied,
+                result.unchanged,
+                result.rejected.len()
+            ));
         }
         Ok(result)
     }
@@ -1931,12 +2227,24 @@ impl ChunkNbtAccess for NbtCompound {
                         NbtTag::Int(_) => return Err(format!("int in compound list `{key}`")),
                         NbtTag::Long(_) => return Err(format!("long in compound list `{key}`")),
                         NbtTag::Float(_) => return Err(format!("float in compound list `{key}`")),
-                        NbtTag::Double(_) => return Err(format!("double in compound list `{key}`")),
-                        NbtTag::ByteArray(_) => return Err(format!("byte array in compound list `{key}`")),
-                        NbtTag::String(_) => return Err(format!("string in compound list `{key}`")),
-                        NbtTag::List(_) => return Err(format!("nested list in compound list `{key}`")),
-                        NbtTag::IntArray(_) => return Err(format!("int array in compound list `{key}`")),
-                        NbtTag::LongArray(_) => return Err(format!("long array in compound list `{key}`")),
+                        NbtTag::Double(_) => {
+                            return Err(format!("double in compound list `{key}`"));
+                        }
+                        NbtTag::ByteArray(_) => {
+                            return Err(format!("byte array in compound list `{key}`"));
+                        }
+                        NbtTag::String(_) => {
+                            return Err(format!("string in compound list `{key}`"));
+                        }
+                        NbtTag::List(_) => {
+                            return Err(format!("nested list in compound list `{key}`"));
+                        }
+                        NbtTag::IntArray(_) => {
+                            return Err(format!("int array in compound list `{key}`"));
+                        }
+                        NbtTag::LongArray(_) => {
+                            return Err(format!("long array in compound list `{key}`"));
+                        }
                     }
                 }
                 Ok(Some(out))
@@ -1957,14 +2265,18 @@ impl ChunkNbtAccess for NbtCompound {
         type_id: i32,
     ) -> Result<BlockEntityData, String> {
         let mut update = NbtCompound::new();
-        let visible_items = matches!(block_entity_type::by_id(type_id), Some("minecraft:campfire" | "minecraft:shelf"));
+        let visible_items = matches!(
+            block_entity_type::by_id(type_id),
+            Some("minecraft:campfire" | "minecraft:shelf")
+        );
         for (k, v) in row.entries() {
             // Official Campfire and Shelf getUpdateTag actually serialize
             // displayed Items. Other inventories remain private.
             if matches!(
                 k.as_str(),
                 "x" | "y" | "z" | "keepPacked" | "TransferCooldown" | "allow_op_features"
-            ) || (matches!(k.as_str(), "Items" | "items") && !visible_items) {
+            ) || (matches!(k.as_str(), "Items" | "items") && !visible_items)
+            {
                 continue;
             }
             update.insert(k.clone(), v.clone());
@@ -2119,13 +2431,7 @@ mod tests {
         fn is_solid(&self, s: &dyn BlockStateRead, x: i32, y: i32, z: i32) -> bool {
             matches!(s.get_block_state(x, y, z), 1..=3)
         }
-        fn move_aabb(
-            &self,
-            s: &dyn BlockStateRead,
-            a: WorldAabb,
-            d: DVec3,
-            _: f64,
-        ) -> MoveOutcome {
+        fn move_aabb(&self, s: &dyn BlockStateRead, a: WorldAabb, d: DVec3, _: f64) -> MoveOutcome {
             let wall = self.is_solid(s, 1, MIN_Y, 1);
             let applied = if wall { DVec3::ZERO } else { d };
             MoveOutcome {
@@ -2138,12 +2444,7 @@ mod tests {
                 stepped_up: false,
             }
         }
-        fn raycast_los(
-            &self,
-            s: &dyn BlockStateRead,
-            o: DVec3,
-            _: DVec3,
-        ) -> Option<RaycastHit> {
+        fn raycast_los(&self, s: &dyn BlockStateRead, o: DVec3, _: DVec3) -> Option<RaycastHit> {
             self.is_solid(s, 1, MIN_Y, 1).then_some(RaycastHit {
                 distance: 1.0,
                 pos: o + DVec3::X,
@@ -2184,16 +2485,32 @@ mod tests {
 
     #[test]
     fn random_tick_section_counts_track_base_edits_dynamic_and_rollback() {
-        use crate::anvil::{DecodedBlockSection,DecodedChunk};
-        let state=|name|resolve_block_state_id(name,&[]).unwrap();
-        let stone=state("minecraft:stone");
-        let air=state("minecraft:air");
-        let cave_air=state("minecraft:cave_air");
-        let void_air=state("minecraft:void_air");
-        let leaf=resolve_block_state_id("minecraft:oak_leaves",&[("distance","7"),("persistent","false"),("waterlogged","false")]).unwrap();
-        let persistent=resolve_block_state_id("minecraft:oak_leaves",&[("distance","7"),("persistent","true"),("waterlogged","false")]).unwrap();
-        let immature=resolve_block_state_id("minecraft:wheat",&[("age","0")]).unwrap();
-        let mature=resolve_block_state_id("minecraft:wheat",&[("age","7")]).unwrap();
+        use crate::anvil::{DecodedBlockSection, DecodedChunk};
+        let state = |name| resolve_block_state_id(name, &[]).unwrap();
+        let stone = state("minecraft:stone");
+        let air = state("minecraft:air");
+        let cave_air = state("minecraft:cave_air");
+        let void_air = state("minecraft:void_air");
+        let leaf = resolve_block_state_id(
+            "minecraft:oak_leaves",
+            &[
+                ("distance", "7"),
+                ("persistent", "false"),
+                ("waterlogged", "false"),
+            ],
+        )
+        .unwrap();
+        let persistent = resolve_block_state_id(
+            "minecraft:oak_leaves",
+            &[
+                ("distance", "7"),
+                ("persistent", "true"),
+                ("waterlogged", "false"),
+            ],
+        )
+        .unwrap();
+        let immature = resolve_block_state_id("minecraft:wheat", &[("age", "0")]).unwrap();
+        let mature = resolve_block_state_id("minecraft:wheat", &[("age", "7")]).unwrap();
         assert!(!is_randomly_ticking_state(stone));
         assert!(is_randomly_ticking_state(leaf));
         assert!(!is_randomly_ticking_state(persistent));
@@ -2201,140 +2518,213 @@ mod tests {
         assert!(!is_randomly_ticking_state(mature));
         assert!(is_randomly_ticking_state(state("minecraft:farmland")));
 
-        let mut decoded=DecodedChunk::empty(0,0);
-        let ground=(0-crate::MIN_SECTION_Y) as usize;
-        decoded.sections[ground].blocks=DecodedBlockSection::Uniform(stone);
-        decoded.set_block(0,16,0,leaf);
-        decoded.set_block(1,16,0,mature);
-        decoded.set_block(2,16,0,cave_air);
-        decoded.set_block(3,16,0,void_air);
-        let mut collision=WorldCollisionGrid::new();
-        collision.insert_chunk(0,0,ChunkCollisionData::from_decoded_chunk(&decoded));
+        let mut decoded = DecodedChunk::empty(0, 0);
+        let ground = (0 - crate::MIN_SECTION_Y) as usize;
+        decoded.sections[ground].blocks = DecodedBlockSection::Uniform(stone);
+        decoded.set_block(0, 16, 0, leaf);
+        decoded.set_block(1, 16, 0, mature);
+        decoded.set_block(2, 16, 0, cave_air);
+        decoded.set_block(3, 16, 0, void_air);
+        let mut collision = WorldCollisionGrid::new();
+        collision.insert_chunk(0, 0, ChunkCollisionData::from_decoded_chunk(&decoded));
         // This count unit test uses real pinned collision states; the
         // opaque frame is not a wire receipt or part of the sampled state.
-        let base=Arc::new(LoadedDimension {
-            chunks:[((0,0),Arc::new(Bytes::from_static(b"activity-base")))].into_iter().collect(),
-            collision:Arc::new(collision),displays:Vec::new(),block_entities:Default::default(),
-            compression_threshold:None,
+        let base = Arc::new(LoadedDimension {
+            chunks: [((0, 0), Arc::new(Bytes::from_static(b"activity-base")))]
+                .into_iter()
+                .collect(),
+            collision: Arc::new(collision),
+            displays: Vec::new(),
+            block_entities: Default::default(),
+            compression_threshold: None,
         });
-        let mut layer=MutableDimensionLayer::with_arrow_kernel(base);
-        let get=|layer:&MutableDimensionLayer,cx,cz,y|
-            layer.nonempty_or_ticking_sections_for_chunk(cx,cz).unwrap()[(y-crate::MIN_SECTION_Y) as usize];
-        let counts=|non_air,randomly_ticking|SectionActivity{non_air,randomly_ticking};
-        assert_eq!(get(&layer,0,0,0),counts(4096,0));
-        assert_eq!(get(&layer,0,0,1),counts(2,1));
-        assert_eq!(get(&layer,0,0,2),counts(0,0));
-        assert!(layer.nonempty_or_ticking_sections_for_chunk(9,9).is_none());
-        layer.set_block(0,16,0,persistent).unwrap();
-        assert_eq!(get(&layer,0,0,1),counts(2,0));
-        layer.set_block(0,16,0,leaf).unwrap();
-        assert_eq!(get(&layer,0,0,1),counts(2,1));
-        layer.set_block(0,16,0,air).unwrap();
-        assert_eq!(get(&layer,0,0,1),counts(1,0));
-        layer.set_block(0,16,0,leaf).unwrap();
-        layer.set_block(0,0,0,immature).unwrap();
-        assert_eq!(get(&layer,0,0,0),counts(4096,1));
-        layer.set_block(0,0,0,air).unwrap();
-        assert_eq!(get(&layer,0,0,0),counts(4095,0));
-        layer.set_block(0,0,0,stone).unwrap();
-        assert_eq!(get(&layer,0,0,0),counts(4096,0));
-        assert_eq!(layer.override_count(),0);
+        let mut layer = MutableDimensionLayer::with_arrow_kernel(base);
+        let get = |layer: &MutableDimensionLayer, cx, cz, y| {
+            layer
+                .nonempty_or_ticking_sections_for_chunk(cx, cz)
+                .unwrap()[(y - crate::MIN_SECTION_Y) as usize]
+        };
+        let counts = |non_air, randomly_ticking| SectionActivity {
+            non_air,
+            randomly_ticking,
+        };
+        assert_eq!(get(&layer, 0, 0, 0), counts(4096, 0));
+        assert_eq!(get(&layer, 0, 0, 1), counts(2, 1));
+        assert_eq!(get(&layer, 0, 0, 2), counts(0, 0));
+        assert!(layer.nonempty_or_ticking_sections_for_chunk(9, 9).is_none());
+        layer.set_block(0, 16, 0, persistent).unwrap();
+        assert_eq!(get(&layer, 0, 0, 1), counts(2, 0));
+        layer.set_block(0, 16, 0, leaf).unwrap();
+        assert_eq!(get(&layer, 0, 0, 1), counts(2, 1));
+        layer.set_block(0, 16, 0, air).unwrap();
+        assert_eq!(get(&layer, 0, 0, 1), counts(1, 0));
+        layer.set_block(0, 16, 0, leaf).unwrap();
+        layer.set_block(0, 0, 0, immature).unwrap();
+        assert_eq!(get(&layer, 0, 0, 0), counts(4096, 1));
+        layer.set_block(0, 0, 0, air).unwrap();
+        assert_eq!(get(&layer, 0, 0, 0), counts(4095, 0));
+        layer.set_block(0, 0, 0, stone).unwrap();
+        assert_eq!(get(&layer, 0, 0, 0), counts(4096, 0));
+        assert_eq!(layer.override_count(), 0);
 
-        let mut dynamic=ChunkCollisionData::empty();
-        dynamic.sections[ground]=CollisionSection::Uniform(immature);
-        assert!(layer.insert_generated_chunk(1,0,Arc::new(Bytes::from_static(b"activity-dynamic")),dynamic,Vec::new()));
-        assert_eq!(get(&layer,1,0,0),counts(4096,4096));
-        layer.set_block(16,0,0,mature).unwrap();
-        assert_eq!(get(&layer,1,0,0),counts(4096,4095));
-        layer.set_block(16,0,0,immature).unwrap();
-        assert_eq!(get(&layer,1,0,0),counts(4096,4096));
-        layer.drain_tick_budget(0,&[]);
-        let revision=layer.revision();
-        let before=*layer.nonempty_or_ticking_sections_for_chunk(0,0).unwrap();
-        let dynamic_before=*layer.nonempty_or_ticking_sections_for_chunk(1,0).unwrap();
+        let mut dynamic = ChunkCollisionData::empty();
+        dynamic.sections[ground] = CollisionSection::Uniform(immature);
+        assert!(layer.insert_generated_chunk(
+            1,
+            0,
+            Arc::new(Bytes::from_static(b"activity-dynamic")),
+            dynamic,
+            Vec::new()
+        ));
+        assert_eq!(get(&layer, 1, 0, 0), counts(4096, 4096));
+        layer.set_block(16, 0, 0, mature).unwrap();
+        assert_eq!(get(&layer, 1, 0, 0), counts(4096, 4095));
+        layer.set_block(16, 0, 0, immature).unwrap();
+        assert_eq!(get(&layer, 1, 0, 0), counts(4096, 4096));
+        layer.drain_tick_budget(0, &[]);
+        let revision = layer.revision();
+        let before = *layer.nonempty_or_ticking_sections_for_chunk(0, 0).unwrap();
+        let dynamic_before = *layer.nonempty_or_ticking_sections_for_chunk(1, 0).unwrap();
         // Both real edits precede an invalid chunk in the rollback path.
-        let result=layer.apply_atomic_edits(&[PendingBlockEdit::new(0,16,0,air),
-            PendingBlockEdit::new(16,0,0,stone),PendingBlockEdit::new(500,0,500,stone)],&[]);
+        let result = layer.apply_atomic_edits(
+            &[
+                PendingBlockEdit::new(0, 16, 0, air),
+                PendingBlockEdit::new(16, 0, 0, stone),
+                PendingBlockEdit::new(500, 0, 500, stone),
+            ],
+            &[],
+        );
         assert!(result.is_err());
-        assert_eq!(layer.revision(),revision);
-        assert_eq!(layer.get_block_state(0,16,0),leaf);
-        assert_eq!(layer.get_block_state(16,0,0),immature);
-        assert_eq!(layer.nonempty_or_ticking_sections_for_chunk(0,0),Some(&before));
-        assert_eq!(layer.nonempty_or_ticking_sections_for_chunk(1,0),Some(&dynamic_before));
-        assert!(layer.nonempty_or_ticking_sections_for_chunk(31,31).is_none());
-        let committed=layer.apply_atomic_checked_edits(&[PendingBlockEdit::new(0,16,0,air),
-            PendingBlockEdit::new(16,0,0,mature)],&[]).unwrap();
-        assert_eq!(committed.applied,2);
-        assert_eq!(get(&layer,0,0,1),counts(1,0));
-        assert_eq!(get(&layer,1,0,0),counts(4096,4095));
-        assert!(!layer.set_block(16,0,0,mature).unwrap().changed());
-        assert_eq!(get(&layer,1,0,0),counts(4096,4095));
+        assert_eq!(layer.revision(), revision);
+        assert_eq!(layer.get_block_state(0, 16, 0), leaf);
+        assert_eq!(layer.get_block_state(16, 0, 0), immature);
+        assert_eq!(
+            layer.nonempty_or_ticking_sections_for_chunk(0, 0),
+            Some(&before)
+        );
+        assert_eq!(
+            layer.nonempty_or_ticking_sections_for_chunk(1, 0),
+            Some(&dynamic_before)
+        );
+        assert!(
+            layer
+                .nonempty_or_ticking_sections_for_chunk(31, 31)
+                .is_none()
+        );
+        let committed = layer
+            .apply_atomic_checked_edits(
+                &[
+                    PendingBlockEdit::new(0, 16, 0, air),
+                    PendingBlockEdit::new(16, 0, 0, mature),
+                ],
+                &[],
+            )
+            .unwrap();
+        assert_eq!(committed.applied, 2);
+        assert_eq!(get(&layer, 0, 0, 1), counts(1, 0));
+        assert_eq!(get(&layer, 1, 0, 0), counts(4096, 4095));
+        assert!(!layer.set_block(16, 0, 0, mature).unwrap().changed());
+        assert_eq!(get(&layer, 1, 0, 0), counts(4096, 4095));
     }
 
     #[test]
     fn s11i_random_activity_covers_s11h_decay_and_beetroot() {
-        let id=|name,props:&[(&str,&str)]|resolve_block_state_id(name,props).unwrap();
-        let air=id("minecraft:air",&[]);
-        let ice=id("minecraft:ice",&[]);
-        let mature_wheat=id("minecraft:wheat",&[("age","7")]);
-        let persistent=id("minecraft:oak_leaves",&[("distance","7"),("persistent","true"),("waterlogged","false")]);
-        let decaying=id("minecraft:oak_leaves",&[("distance","7"),("persistent","false"),("waterlogged","false")]);
-        let farmland=id("minecraft:farmland",&[]);
+        let id = |name, props: &[(&str, &str)]| resolve_block_state_id(name, props).unwrap();
+        let air = id("minecraft:air", &[]);
+        let ice = id("minecraft:ice", &[]);
+        let mature_wheat = id("minecraft:wheat", &[("age", "7")]);
+        let persistent = id(
+            "minecraft:oak_leaves",
+            &[
+                ("distance", "7"),
+                ("persistent", "true"),
+                ("waterlogged", "false"),
+            ],
+        );
+        let decaying = id(
+            "minecraft:oak_leaves",
+            &[
+                ("distance", "7"),
+                ("persistent", "false"),
+                ("waterlogged", "false"),
+            ],
+        );
+        let farmland = id("minecraft:farmland", &[]);
 
-        let mut states=Vec::new();
-        for age in 0..=3{
-            let raw=id("minecraft:beetroots",&[("age",&age.to_string())]);
-            assert_eq!(is_randomly_ticking_state(raw),age<3,"beetroot age {age}");
-            states.push((raw,age<3));
+        let mut states = Vec::new();
+        for age in 0..=3 {
+            let raw = id("minecraft:beetroots", &[("age", &age.to_string())]);
+            assert_eq!(
+                is_randomly_ticking_state(raw),
+                age < 3,
+                "beetroot age {age}"
+            );
+            states.push((raw, age < 3));
         }
         assert!(is_randomly_ticking_state(ice));
-        states.push((ice,true));
-        for layers in 1..=8{
-            let raw=id("minecraft:snow",&[("layers",&layers.to_string())]);
-            assert!(is_randomly_ticking_state(raw),"snow layers {layers}");
-            states.push((raw,true));
+        states.push((ice, true));
+        for layers in 1..=8 {
+            let raw = id("minecraft:snow", &[("layers", &layers.to_string())]);
+            assert!(is_randomly_ticking_state(raw), "snow layers {layers}");
+            states.push((raw, true));
         }
         assert!(!is_randomly_ticking_state(mature_wheat));
         assert!(!is_randomly_ticking_state(persistent));
         assert!(is_randomly_ticking_state(decaying));
         assert!(is_randomly_ticking_state(farmland));
-        states.extend([(mature_wheat,false),(persistent,false),(decaying,true),(farmland,true)]);
+        states.extend([
+            (mature_wheat, false),
+            (persistent, false),
+            (decaying, true),
+            (farmland, true),
+        ]);
 
         // Use the actual encoded demo dimension and production mutable
         // collision kernel. The upper loaded section is naturally empty.
-        let mut layer=MutableDimensionLayer::with_arrow_kernel(Arc::new(build_demo_courtyard(None)));
-        let y=192i32;
-        let count=|l:&MutableDimensionLayer|l.nonempty_or_ticking_sections_for_chunk(0,0)
-            .unwrap()[(y.div_euclid(16)-crate::MIN_SECTION_Y) as usize];
-        assert_eq!(count(&layer),SectionActivity::default());
-        let mut expected=SectionActivity::default();
-        for (i,&(raw,ticking)) in states.iter().enumerate(){
-            let x=(i%16) as i32;let z=(i/16) as i32;
-            assert_eq!(layer.get_block_state(x,y,z),air);
-            assert!(layer.set_block(x,y,z,raw).unwrap().changed());
-            assert_eq!(layer.get_block_state(x,y,z),raw);
-            expected.non_air+=1;
-            expected.randomly_ticking+=u16::from(ticking);
-            assert_eq!(count(&layer),expected);
+        let mut layer =
+            MutableDimensionLayer::with_arrow_kernel(Arc::new(build_demo_courtyard(None)));
+        let y = 192i32;
+        let count = |l: &MutableDimensionLayer| {
+            l.nonempty_or_ticking_sections_for_chunk(0, 0).unwrap()
+                [(y.div_euclid(16) - crate::MIN_SECTION_Y) as usize]
+        };
+        assert_eq!(count(&layer), SectionActivity::default());
+        let mut expected = SectionActivity::default();
+        for (i, &(raw, ticking)) in states.iter().enumerate() {
+            let x = (i % 16) as i32;
+            let z = (i / 16) as i32;
+            assert_eq!(layer.get_block_state(x, y, z), air);
+            assert!(layer.set_block(x, y, z, raw).unwrap().changed());
+            assert_eq!(layer.get_block_state(x, y, z), raw);
+            expected.non_air += 1;
+            expected.randomly_ticking += u16::from(ticking);
+            assert_eq!(count(&layer), expected);
         }
-        assert_eq!(expected,SectionActivity{non_air:17,randomly_ticking:14});
+        assert_eq!(
+            expected,
+            SectionActivity {
+                non_air: 17,
+                randomly_ticking: 14
+            }
+        );
         // Mature beetroot becoming ice must increment the SAME cached
         // count; restoring it and removing all edits must undo that count.
-        assert!(layer.set_block(3,y,0,ice).unwrap().changed());
-        expected.randomly_ticking+=1;
-        assert_eq!(count(&layer),expected);
-        assert!(layer.set_block(3,y,0,states[3].0).unwrap().changed());
-        expected.randomly_ticking-=1;
-        assert_eq!(count(&layer),expected);
-        for (i,&(_,ticking)) in states.iter().enumerate(){
-            let x=(i%16) as i32;let z=(i/16) as i32;
-            assert!(layer.set_block(x,y,z,air).unwrap().changed());
-            expected.non_air-=1;
-            expected.randomly_ticking-=u16::from(ticking);
-            assert_eq!(count(&layer),expected);
+        assert!(layer.set_block(3, y, 0, ice).unwrap().changed());
+        expected.randomly_ticking += 1;
+        assert_eq!(count(&layer), expected);
+        assert!(layer.set_block(3, y, 0, states[3].0).unwrap().changed());
+        expected.randomly_ticking -= 1;
+        assert_eq!(count(&layer), expected);
+        for (i, &(_, ticking)) in states.iter().enumerate() {
+            let x = (i % 16) as i32;
+            let z = (i / 16) as i32;
+            assert!(layer.set_block(x, y, z, air).unwrap().changed());
+            expected.non_air -= 1;
+            expected.randomly_ticking -= u16::from(ticking);
+            assert_eq!(count(&layer), expected);
         }
-        assert_eq!(count(&layer),SectionActivity::default());
-        assert_eq!(layer.override_count(),0);
+        assert_eq!(count(&layer), SectionActivity::default());
+        assert_eq!(layer.override_count(), 0);
     }
 
     #[test]
@@ -2357,7 +2747,10 @@ mod tests {
         let base_id = a.get_block_state(-1, MIN_Y, -1);
         let state = if base_id == 1 { 2 } else { 1 };
         let original = a.base().get_chunk(-1, -1).unwrap();
-        let plan = a.build_chunk_packet_with_overrides(-1, -1).unwrap().unwrap();
+        let plan = a
+            .build_chunk_packet_with_overrides(-1, -1)
+            .unwrap()
+            .unwrap();
         assert!(Arc::ptr_eq(&plan.base_packet, &original));
         assert!(plan.sections.is_empty());
         assert_eq!(a.override_count(), 0);
@@ -2373,7 +2766,10 @@ mod tests {
         let batch = a.drain_tick_budget(0, &[]);
         assert_eq!(batch.sections.len(), 1);
         assert_eq!(batch.sections[0].kind(), FanoutKind::BlockUpdate);
-        let plan = a.build_chunk_packet_with_overrides(-1, -1).unwrap().unwrap();
+        let plan = a
+            .build_chunk_packet_with_overrides(-1, -1)
+            .unwrap()
+            .unwrap();
         assert!(Arc::ptr_eq(&plan.base_packet, &original));
         assert_eq!(plan.sections[0].entries[0].state_id, state);
         assert_eq!(plan.derived_data, DerivedDataRequirement::ValidateOrRebuild);
@@ -2382,7 +2778,10 @@ mod tests {
         let batch = a.drain_tick_budget(0, &[]);
         assert_eq!(batch.sections[0].entries[0].state_id, base_id);
         assert_eq!(a.override_chunk_count(), 0);
-        let plan = a.build_chunk_packet_with_overrides(-1, -1).unwrap().unwrap();
+        let plan = a
+            .build_chunk_packet_with_overrides(-1, -1)
+            .unwrap()
+            .unwrap();
         assert!(plan.sections.is_empty());
         assert_eq!(plan.derived_data, DerivedDataRequirement::BaseExact);
     }
@@ -2397,7 +2796,9 @@ mod tests {
         let spawn_aabb = WorldAabb::from_player_pos(DVec3::new(0.5, 65.0, 0.5));
         let step_delta = DVec3::new(0.4, -0.08, 0.0);
         let base_move = dim.collision.move_aabb(spawn_aabb, step_delta, 0.6);
-        let mut_move = layer.collision_view().move_aabb(spawn_aabb, step_delta, 0.6);
+        let mut_move = layer
+            .collision_view()
+            .move_aabb(spawn_aabb, step_delta, 0.6);
         assert_eq!(base_move, mut_move);
         assert!(mut_move.on_ground);
 
@@ -2439,9 +2840,8 @@ mod tests {
 
         // 4. Exact 2048 edits/tick budget test over real loaded chunk (0, 0) at y = 100..108.
         let _ = layer.drain_tick_budget(0, &[]);
-        let edits = (0..2049).map(|i| {
-            PendingBlockEdit::new(i % 16, 100 + i / 256, (i / 16) % 16, stone)
-        });
+        let edits =
+            (0..2049).map(|i| PendingBlockEdit::new(i % 16, 100 + i / 256, (i / 16) % 16, stone));
         layer.enqueue_bulk_edits(edits);
         let b1 = layer.drain_tick_budget(2048, &[]);
         assert_eq!((b1.attempted, b1.applied, b1.remaining), (2048, 2048, 1));
@@ -2499,7 +2899,8 @@ mod tests {
 
     #[test]
     fn guarded_external_anvil_block_entities_integration() {
-        let Some(dir) = std::env::var_os("ARROW_TEST_ANVIL_DIR").map(std::path::PathBuf::from) else {
+        let Some(dir) = std::env::var_os("ARROW_TEST_ANVIL_DIR").map(std::path::PathBuf::from)
+        else {
             return; // Optional integration fixture configured via ARROW_TEST_ANVIL_DIR.
         };
         if !dir.is_dir() {

@@ -8,9 +8,7 @@
 
 use std::fmt::Debug;
 
-use crate::heightmap::{
-    HEIGHTMAP_BITS_PER_ENTRY, HEIGHTMAP_LONGS_LEN, HEIGHTMAP_VALUES_PER_LONG,
-};
+use crate::heightmap::{HEIGHTMAP_BITS_PER_ENTRY, HEIGHTMAP_LONGS_LEN, HEIGHTMAP_VALUES_PER_LONG};
 
 /// Contract for any hot-path kernel with a scalar reference and an optimized fast path.
 pub trait OptimizableOp {

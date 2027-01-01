@@ -6,10 +6,17 @@ mod tick;
 
 pub use tick::{DropTickInterruption, DropTickReport, run_drop_tick};
 
-use arrow_game::drops::physics::{DropCollisionRead, DropPhysicsError, DropPhysicsInput, DropPhysicsStep, step_drop_physics};
+use crate::{
+    official::OfficialData,
+    state::{entity::DropEntityRecord, world::WorldState},
+};
+use arrow_game::drops::physics::{
+    DropCollisionRead, DropPhysicsError, DropPhysicsInput, DropPhysicsStep, step_drop_physics,
+};
 use arrow_game::types::{BlockId, BlockPos, BlockRead, EntityKey, ItemRead};
-use arrow_world::block_props::{official_26_3::official_block_props_26_3, official_block_physics_26_3};
-use crate::{official::OfficialData, state::{entity::DropEntityRecord, world::WorldState}};
+use arrow_world::block_props::{
+    official_26_3::official_block_props_26_3, official_block_physics_26_3,
+};
 
 /// Authoritative block-level 26.3 friction read capability, keyed by the
 /// actual resolved official block ID. No default or guessed value is supplied
@@ -53,8 +60,16 @@ pub struct WorldCollisionRead<'a> {
 }
 
 impl<'a> WorldCollisionRead<'a> {
-    pub fn new(world: &'a WorldState, official: &'a OfficialData, slipperiness: &'a dyn DropSlipperinessRead) -> Self {
-        Self { world, official, slipperiness }
+    pub fn new(
+        world: &'a WorldState,
+        official: &'a OfficialData,
+        slipperiness: &'a dyn DropSlipperinessRead,
+    ) -> Self {
+        Self {
+            world,
+            official,
+            slipperiness,
+        }
     }
 
     pub fn from_official(world: &'a WorldState, official: &'a OfficialData) -> Self {
@@ -67,15 +82,25 @@ impl<'a> WorldCollisionRead<'a> {
         let state = self.world.block_state(pos)?;
         let block = self.official.block_id(state)?;
         let physics = official_block_physics_26_3(state.0)?;
-        if physics.has_fluid() { return None; }
-        if physics.is_air() { return Some((block, false)); }
+        if physics.has_fluid() {
+            return None;
+        }
+        if physics.is_air() {
+            return Some((block, false));
+        }
         let collision = official_block_props_26_3(usize::try_from(state.0).ok()?)?;
         // The compiled support cache proves a non-dynamic state. The full
         // shape evidence must agree with the independent pinned collision
         // flag; neither a false full-shape bit nor heightmap motion alone
         // proves an empty or full voxel.
-        if !physics.has_cached_support() { return None; }
-        match (collision.has_collision(), collision.is_full_cube_collision(), physics.full_collision_in_empty_context()) {
+        if !physics.has_cached_support() {
+            return None;
+        }
+        match (
+            collision.has_collision(),
+            collision.is_full_cube_collision(),
+            physics.full_collision_in_empty_context(),
+        ) {
             (false, false, false) => Some((block, false)),
             (true, true, true) => Some((block, true)),
             _ => None,
@@ -109,13 +134,24 @@ pub struct DropMotionPlan {
 /// Unknown world or friction remains unavailable. A fresh single-owner plan
 /// must enter the generation-fenced CommitExecutor before any other mutation.
 pub fn plan_drop_motion(
-    world: &WorldCollisionRead<'_>, drop: &DropEntityRecord, on_ground: bool, has_gravity: bool,
+    world: &WorldCollisionRead<'_>,
+    drop: &DropEntityRecord,
+    on_ground: bool,
+    has_gravity: bool,
 ) -> Result<Option<DropMotionPlan>, DropPhysicsError> {
-    let before = DropPhysicsInput { pos: drop.pos, velocity: drop.velocity, on_ground, has_gravity };
+    let before = DropPhysicsInput {
+        pos: drop.pos,
+        velocity: drop.velocity,
+        on_ground,
+        has_gravity,
+    };
     let after = step_drop_physics(&before, world)?;
-    Ok(after.moved.then_some(DropMotionPlan { entity: drop.key, before, after }))
+    Ok(after.moved.then_some(DropMotionPlan {
+        entity: drop.key,
+        before,
+        after,
+    }))
 }
-
 
 #[cfg(test)]
 mod tests;

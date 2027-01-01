@@ -1,25 +1,29 @@
 //! Per-connection current chunk view, membership and updated-only delivery.
 
-use std::{collections::BTreeSet, num::NonZeroU64};
-use arrow_game::types::{ChunkPos, Vec3d, WorldRev};
-use arrow_protocol::{PacketFramer, TaggedPacket};
-use arrow_protocol::packets::play::{ChunkBatchFinished, ChunkBatchStart, SetChunkCacheCenter};
+use super::super::{EngineState, ingress::ConnectionLifecycle, world_wire::InitialChunkFrames};
+use super::WireError;
 use crate::config::EngineConfig;
 use crate::net::InboxMetrics;
-use crate::state::world::WorldState;
 use crate::publish::{Recipient, RecipientRead};
-use super::WireError;
-use super::super::{EngineState, world_wire::InitialChunkFrames, ingress::ConnectionLifecycle};
+use crate::state::world::WorldState;
+use arrow_game::types::{ChunkPos, Vec3d, WorldRev};
+use arrow_protocol::packets::play::{ChunkBatchFinished, ChunkBatchStart, SetChunkCacheCenter};
+use arrow_protocol::{PacketFramer, TaggedPacket};
+use std::{collections::BTreeSet, num::NonZeroU64};
 
 pub(in crate::engine) fn chunk_of(pos: Vec3d) -> Result<ChunkPos, WireError> {
     let x = pos.x.floor();
     let z = pos.z.floor();
-    if !pos.is_finite() || !(f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(&x)
+    if !pos.is_finite()
+        || !(f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(&x)
         || !(f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(&z)
     {
         return Err(WireError::Unavailable("invalid live position"));
     }
-    Ok(ChunkPos { x: (x as i32).div_euclid(16), z: (z as i32).div_euclid(16) })
+    Ok(ChunkPos {
+        x: (x as i32).div_euclid(16),
+        z: (z as i32).div_euclid(16),
+    })
 }
 
 pub(in crate::engine) fn within_view(center: ChunkPos, pos: ChunkPos, distance: u8) -> bool {
@@ -35,7 +39,10 @@ fn view_area(distance: u8) -> usize {
 /// Bound per-viewer work by the smaller of the loaded catalog and the view
 /// square. Both branches retain the owner's deterministic (x, z) order.
 fn desired_positions<'a>(
-    world: &'a WorldState, loaded: &'a [ChunkPos], center: ChunkPos, distance: u8,
+    world: &'a WorldState,
+    loaded: &'a [ChunkPos],
+    center: ChunkPos,
+    distance: u8,
 ) -> impl Iterator<Item = ChunkPos> + 'a {
     let use_catalog = loaded.len() <= view_area(distance);
     let sparse = if use_catalog { loaded } else { &[] };
@@ -46,8 +53,16 @@ fn desired_positions<'a>(
                 .map(move |z| ChunkPos { x, z })
         })
     });
-    sparse.iter().copied().filter(move |pos| within_view(center, *pos, distance))
-        .chain(square.into_iter().flatten().filter(move |pos| world.chunk(*pos).is_some()))
+    sparse
+        .iter()
+        .copied()
+        .filter(move |pos| within_view(center, *pos, distance))
+        .chain(
+            square
+                .into_iter()
+                .flatten()
+                .filter(move |pos| world.chunk(*pos).is_some()),
+        )
 }
 
 const DEFAULT_CHUNKS_PER_TICK: f32 = 2.0;
@@ -96,7 +111,10 @@ impl ChunkView {
     /// Advance real feedback wait before testing either per-view idle proof.
     /// None means no catalog lookup or publication is required this pass.
     fn prepare_current_pass(
-        &mut self, pass: &CurrentChunkPass<'_>, center: ChunkPos, compression: Option<usize>,
+        &mut self,
+        pass: &CurrentChunkPass<'_>,
+        center: ChunkPos,
+        compression: Option<usize>,
     ) -> Option<PreparedChunkView> {
         self.advance_wait();
         let outer_cap = self.outer_batch_cap();
@@ -104,45 +122,69 @@ impl ChunkView {
         // loads/unloads advance it as do committed terrain changes.
         // Cache adoption supplies every newly current frame in updated;
         // removal/isolation alone cannot make another frame eligible.
-        let has_visible_update = pass.updated_slice.iter()
-            .any(|&pos| within_view(center, pos, pass.distance)
-                && (!self.visible.contains(&pos) || pass.cache.resend_visible(pos)));
+        let has_visible_update = pass.updated_slice.iter().any(|&pos| {
+            within_view(center, pos, pass.distance)
+                && (!self.visible.contains(&pos) || pass.cache.resend_visible(pos))
+        });
         let proof = if !has_visible_update {
             pass.world_incarnation.map(|incarnation| IdleViewProof {
-                incarnation, world_revision: pass.world_revision, center, distance: pass.distance,
-                compression, outer_cap,
+                incarnation,
+                world_revision: pass.world_revision,
+                center,
+                distance: pass.distance,
+                compression,
+                outer_cap,
             })
         } else {
             None
         };
-        if proof.is_some() && self.idle_proof == proof { return None; }
+        if proof.is_some() && self.idle_proof == proof {
+            return None;
+        }
         self.idle_proof = None;
         let unchanged_center = self.center == center && !has_visible_update;
-        if unchanged_center && self.visible.len() == view_area(pass.distance)
-            && self.visible.iter().all(|&pos| within_view(center, pos, pass.distance)
-                && pass.world.chunk(pos).is_some())
+        if unchanged_center
+            && self.visible.len() == view_area(pass.distance)
+            && self.visible.iter().all(|&pos| {
+                within_view(center, pos, pass.distance) && pass.world.chunk(pos).is_some()
+            })
         {
             // Every coordinate in the square is already visible and still
             // loaded; there cannot be any unseen loaded coordinate here.
             self.idle_proof = proof;
             return None;
         }
-        Some(PreparedChunkView { center, compression, outer_cap, proof, unchanged_center })
+        Some(PreparedChunkView {
+            center,
+            compression,
+            outer_cap,
+            proof,
+            unchanged_center,
+        })
     }
 
     /// Only plan actual membership and current, eligible cached additions.
     /// The old accepted image stays unchanged until publication disposition.
     fn plan_current_publication(
-        &mut self, pass: &CurrentChunkPass<'_>, loaded: &[ChunkPos], prepared: PreparedChunkView,
+        &mut self,
+        pass: &CurrentChunkPass<'_>,
+        loaded: &[ChunkPos],
+        prepared: PreparedChunkView,
     ) -> Option<CurrentChunkPlan> {
-        let PreparedChunkView { center, compression, outer_cap, proof, unchanged_center } = prepared;
+        let PreparedChunkView {
+            center,
+            compression,
+            outer_cap,
+            proof,
+            unchanged_center,
+        } = prepared;
         if unchanged_center {
             // Count actual retained members, not just catalog cardinality.
             // An unseen loaded chunk without a current bake is not yet an
             // addition, but a newly available frame must take the slow path.
             let mut retained = 0;
-            let no_additions = desired_positions(pass.world, loaded, center, pass.distance)
-                .all(|pos| {
+            let no_additions =
+                desired_positions(pass.world, loaded, center, pass.distance).all(|pos| {
                     if self.visible.contains(&pos) {
                         retained += 1;
                         true
@@ -151,7 +193,9 @@ impl ChunkView {
                         // eligible when real feedback or fallback permits.
                         true
                     } else {
-                        pass.cache.frame_if_current(pass.world, pos, compression).is_none()
+                        pass.cache
+                            .frame_if_current(pass.world, pos, compression)
+                            .is_none()
                     }
                 });
             if no_additions && retained == self.visible.len() {
@@ -159,17 +203,30 @@ impl ChunkView {
                 return None;
             }
         }
-        let desired = desired_positions(pass.world, loaded, center, pass.distance)
+        let desired =
+            desired_positions(pass.world, loaded, center, pass.distance).collect::<BTreeSet<_>>();
+        let visible = self
+            .visible
+            .intersection(&desired)
+            .copied()
             .collect::<BTreeSet<_>>();
-        let visible = self.visible.intersection(&desired).copied().collect::<BTreeSet<_>>();
-        let mut additions = desired.iter().filter(|&&pos| {
-            let eligible = if self.visible.contains(&pos) {
-                pass.updated.is_some_and(|dirty| dirty.contains(&pos)) && pass.cache.resend_visible(pos)
-            } else {
-                within_view(center, pos, 1) || outer_cap != 0
-            };
-            eligible && pass.cache.frame_if_current(pass.world, pos, compression).is_some()
-        }).copied().collect::<Vec<_>>();
+        let mut additions = desired
+            .iter()
+            .filter(|&&pos| {
+                let eligible = if self.visible.contains(&pos) {
+                    pass.updated.is_some_and(|dirty| dirty.contains(&pos))
+                        && pass.cache.resend_visible(pos)
+                } else {
+                    within_view(center, pos, 1) || outer_cap != 0
+                };
+                eligible
+                    && pass
+                        .cache
+                        .frame_if_current(pass.world, pos, compression)
+                        .is_some()
+            })
+            .copied()
+            .collect::<Vec<_>>();
         if pass.distance > 1 {
             // Preserve existing updated-only (x,z) order, then stream
             // new members by the exact center-out ring/distance order.
@@ -197,7 +254,13 @@ impl ChunkView {
             self.idle_proof = proof;
             return None;
         }
-        Some(CurrentChunkPlan { center, compression, desired, visible, additions })
+        Some(CurrentChunkPlan {
+            center,
+            compression,
+            desired,
+            visible,
+            additions,
+        })
     }
 }
 
@@ -205,28 +268,43 @@ impl CurrentChunkPlan {
     /// Build the complete tagged batch before queue admission. An encoding
     /// failure only discards this local postimage, never the accepted view.
     fn encode(
-        &mut self, previous: &ChunkView, pass: &CurrentChunkPass<'_>,
+        &mut self,
+        previous: &ChunkView,
+        pass: &CurrentChunkPass<'_>,
     ) -> Result<Vec<TaggedPacket>, WireError> {
         use arrow_protocol::packets::play::ForgetLevelChunk;
         let mut framer = PacketFramer::new();
         framer.set_compression_threshold(self.compression);
         let mut frames = Vec::with_capacity(self.additions.len() + 3);
         if previous.center != self.center {
-            frames.push(framer.encode_tagged(&SetChunkCacheCenter { chunk_x: self.center.x, chunk_z: self.center.z })?);
+            frames.push(framer.encode_tagged(&SetChunkCacheCenter {
+                chunk_x: self.center.x,
+                chunk_z: self.center.z,
+            })?);
         }
         for removed in previous.visible.difference(&self.desired) {
-            frames.push(framer.encode_tagged(&ForgetLevelChunk { chunk_x: removed.x, chunk_z: removed.z })?);
+            frames.push(framer.encode_tagged(&ForgetLevelChunk {
+                chunk_x: removed.x,
+                chunk_z: removed.z,
+            })?);
         }
         if !self.additions.is_empty() {
             frames.push(framer.encode_tagged(&ChunkBatchStart)?);
             for pos in &self.additions {
-                frames.push(pass.cache.tagged_frame_if_current(pass.world, *pos, self.compression)
-                    .ok_or(WireError::Unavailable("current view chunk"))?.clone());
+                frames.push(
+                    pass.cache
+                        .tagged_frame_if_current(pass.world, *pos, self.compression)
+                        .ok_or(WireError::Unavailable("current view chunk"))?
+                        .clone(),
+                );
                 self.visible.insert(*pos);
             }
-            frames.push(framer.encode_tagged(&ChunkBatchFinished {
-                batch_size: i32::try_from(self.additions.len()).map_err(|_| WireError::Unavailable("chunk batch count outside i32"))?,
-            })?);
+            frames.push(
+                framer.encode_tagged(&ChunkBatchFinished {
+                    batch_size: i32::try_from(self.additions.len())
+                        .map_err(|_| WireError::Unavailable("chunk batch count outside i32"))?,
+                })?,
+            );
         }
         Ok(frames)
     }
@@ -235,9 +313,18 @@ impl CurrentChunkPlan {
 impl ConnectionLifecycle {
     /// Transport feedback for the exact current generation; the caller
     /// also checks the live player owner. A malformed request grants no credit.
-    pub(in crate::engine) fn receive_chunk_batch(&mut self, recipient: Recipient, chunks_per_tick: f32) {
-        if !chunks_per_tick.is_finite() || chunks_per_tick <= 0.0 { return; }
-        if let Some(view) = self.chunk_views.get_mut(&(recipient.player, recipient.conn_gen)) {
+    pub(in crate::engine) fn receive_chunk_batch(
+        &mut self,
+        recipient: Recipient,
+        chunks_per_tick: f32,
+    ) {
+        if !chunks_per_tick.is_finite() || chunks_per_tick <= 0.0 {
+            return;
+        }
+        if let Some(view) = self
+            .chunk_views
+            .get_mut(&(recipient.player, recipient.conn_gen))
+        {
             view.chunks_per_tick = chunks_per_tick.clamp(1.0, MAX_CHUNKS_PER_TICK);
             view.awaiting_batch_ack = false;
             view.waiting_ticks = 0;
@@ -246,28 +333,61 @@ impl ConnectionLifecycle {
     }
 
     pub(in crate::engine) fn publish_current_chunks(
-        &mut self, config: &EngineConfig, state: &EngineState, cache: &InitialChunkFrames,
-        metrics: &mut InboxMetrics, updated: &[ChunkPos],
+        &mut self,
+        config: &EngineConfig,
+        state: &EngineState,
+        cache: &InitialChunkFrames,
+        metrics: &mut InboxMetrics,
+        updated: &[ChunkPos],
     ) -> Result<(), WireError> {
         let world_incarnation = state.world.world_incarnation();
         let world_revision = state.world.revision();
-        let global_proof = world_incarnation.filter(|_| self.chunk_fences_valid() && state.players.owner_revisions_valid())
-            .map(|incarnation| (incarnation, world_revision, self.ready_topology_rev(), state.players.chunk_rev(),
-                self.chunk_batch_feedback_rev, config.view_distance, state.players.len()));
-        if updated.is_empty() && global_proof.is_some() && self.all_chunks_idle_proof == global_proof { return Ok(()); }
+        let global_proof = world_incarnation
+            .filter(|_| self.chunk_fences_valid() && state.players.owner_revisions_valid())
+            .map(|incarnation| {
+                (
+                    incarnation,
+                    world_revision,
+                    self.ready_topology_rev(),
+                    state.players.chunk_rev(),
+                    self.chunk_batch_feedback_rev,
+                    config.view_distance,
+                    state.players.len(),
+                )
+            });
+        if updated.is_empty()
+            && global_proof.is_some()
+            && self.all_chunks_idle_proof == global_proof
+        {
+            return Ok(());
+        }
         self.all_chunks_idle_proof = None;
-        let viewers = state.players.iter().filter_map(|(id, record)|
-            self.read_directory().recipient(id).filter(|r| r.conn_gen == record.conn_gen())
-                .map(|r| (r, record.position()))).collect::<Vec<_>>();
+        let viewers = state
+            .players
+            .iter()
+            .filter_map(|(id, record)| {
+                self.read_directory()
+                    .recipient(id)
+                    .filter(|r| r.conn_gen == record.conn_gen())
+                    .map(|r| (r, record.position()))
+            })
+            .collect::<Vec<_>>();
         // Every accepted bake is a fresh delivery event, not a memoizable
         // set identity. On idle ticks there is no dirty-set allocation.
         let updated_slice = updated;
-        let updated = (!updated_slice.is_empty()).then(|| updated_slice.iter().copied().collect::<BTreeSet<_>>());
-        let mut all_idle = updated.is_none() && viewers.len() == state.players.len()
+        let updated = (!updated_slice.is_empty())
+            .then(|| updated_slice.iter().copied().collect::<BTreeSet<_>>());
+        let mut all_idle = updated.is_none()
+            && viewers.len() == state.players.len()
             && self.chunk_views.len() == state.players.len();
         let pass = CurrentChunkPass {
-            world: &state.world, cache, distance: config.view_distance, world_incarnation,
-            world_revision, updated_slice, updated: updated.as_ref(),
+            world: &state.world,
+            cache,
+            distance: config.view_distance,
+            world_incarnation,
+            world_revision,
+            updated_slice,
+            updated: updated.as_ref(),
         };
         // Otherwise share a single lazy catalog, not one scan per viewer.
         let mut loaded = None;
@@ -295,7 +415,9 @@ impl ConnectionLifecycle {
             // Capture the pre-advance ACK state for the global proof even
             // when the per-view helper subsequently proves no wire work.
             all_idle &= !previous.awaiting_batch_ack;
-            let Some(prepared) = previous.prepare_current_pass(&pass, center, recipient.compression_threshold) else {
+            let Some(prepared) =
+                previous.prepare_current_pass(&pass, center, recipient.compression_threshold)
+            else {
                 continue;
             };
             let loaded = loaded.get_or_insert_with(|| state.world.loaded_chunk_positions());
@@ -315,13 +437,23 @@ impl ConnectionLifecycle {
             };
             let batch_sent = !plan.additions.is_empty();
             let next = previous.after_publication(plan.center, plan.visible, batch_sent);
-            let observed = self.publish_critical_tagged_slice(recipient, &mut frames, metrics, config.network.critical_cap);
+            let observed = self.publish_critical_tagged_slice(
+                recipient,
+                &mut frames,
+                metrics,
+                config.network.critical_cap,
+            );
             // retain_publication already closed the exact affected connection.
-            if observed.closed_connections == 0 && observed.stale_frames == 0 && observed.indeterminate_frames == 0 {
+            if observed.closed_connections == 0
+                && observed.stale_frames == 0
+                && observed.indeterminate_frames == 0
+            {
                 self.chunk_views.insert(key, next);
             }
         }
-        if all_idle { self.all_chunks_idle_proof = global_proof; }
+        if all_idle {
+            self.all_chunks_idle_proof = global_proof;
+        }
         Ok(())
     }
 }
@@ -348,7 +480,14 @@ pub(in crate::engine) struct ChunkView {
 
 impl ChunkView {
     pub(in crate::engine) fn initial(center: ChunkPos, visible: BTreeSet<ChunkPos>) -> Self {
-        Self { center, visible, awaiting_batch_ack: true, chunks_per_tick: DEFAULT_CHUNKS_PER_TICK, waiting_ticks: 0, idle_proof: None }
+        Self {
+            center,
+            visible,
+            awaiting_batch_ack: true,
+            chunks_per_tick: DEFAULT_CHUNKS_PER_TICK,
+            waiting_ticks: 0,
+            idle_proof: None,
+        }
     }
 
     fn advance_wait(&mut self) {
@@ -369,13 +508,25 @@ impl ChunkView {
         }
     }
 
-    fn after_publication(&self, center: ChunkPos, visible: BTreeSet<ChunkPos>, batch_sent: bool) -> Self {
+    fn after_publication(
+        &self,
+        center: ChunkPos,
+        visible: BTreeSet<ChunkPos>,
+        batch_sent: bool,
+    ) -> Self {
         Self {
-            center, visible, chunks_per_tick: self.chunks_per_tick, idle_proof: None,
+            center,
+            visible,
+            chunks_per_tick: self.chunks_per_tick,
+            idle_proof: None,
             awaiting_batch_ack: self.awaiting_batch_ack || batch_sent,
             // Urgent already-visible/center batches must not restart the
             // timeout or revoke an established fallback while awaiting.
-            waiting_ticks: if self.awaiting_batch_ack { self.waiting_ticks } else { 0 },
+            waiting_ticks: if self.awaiting_batch_ack {
+                self.waiting_ticks
+            } else {
+                0
+            },
         }
     }
 }

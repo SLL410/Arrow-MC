@@ -13,13 +13,24 @@ use tokio::sync::Semaphore;
 
 fn movement(tick: u64, x: f64) -> InboundPacket {
     let mut bytes = BytesMut::new();
-    MovePlayerPos { position: DVec3::new(x, 64.0, 0.0), flags: MovePlayerFlags::ON_GROUND }
-        .encode(&mut bytes).unwrap();
-    InboundPacket { arrival_tick: tick, packet: RawPacket::new(MovePlayerPos::PACKET_ID, bytes.freeze()) }
+    MovePlayerPos {
+        position: DVec3::new(x, 64.0, 0.0),
+        flags: MovePlayerFlags::ON_GROUND,
+    }
+    .encode(&mut bytes)
+    .unwrap();
+    InboundPacket {
+        arrival_tick: tick,
+        packet: RawPacket::new(MovePlayerPos::PACKET_ID, bytes.freeze()),
+    }
 }
 
 fn config(capacity: usize, per_connection: usize, global: usize) -> InboxConfig {
-    InboxConfig { capacity_per_connection: capacity, max_per_conn_per_tick: per_connection, max_global_per_tick: global }
+    InboxConfig {
+        capacity_per_connection: capacity,
+        max_per_conn_per_tick: per_connection,
+        max_global_per_tick: global,
+    }
 }
 
 #[test]
@@ -29,21 +40,49 @@ fn single_connection_fifo_across_move_dig_chat() {
     assert!(scheduler.register(id));
     let movement = movement(1, 12.5);
     let mut bytes = BytesMut::new();
-    PlayerAction { status: PlayerActionStatus::StartDestroyBlock, location: BlockPos::new(12, 64, 1), face: BlockFace::Up, sequence: 17 }
-        .encode(&mut bytes).unwrap();
-    let dig = InboundPacket { arrival_tick: 2, packet: RawPacket::new(PlayerAction::PACKET_ID, bytes.freeze()) };
+    PlayerAction {
+        status: PlayerActionStatus::StartDestroyBlock,
+        location: BlockPos::new(12, 64, 1),
+        face: BlockFace::Up,
+        sequence: 17,
+    }
+    .encode(&mut bytes)
+    .unwrap();
+    let dig = InboundPacket {
+        arrival_tick: 2,
+        packet: RawPacket::new(PlayerAction::PACKET_ID, bytes.freeze()),
+    };
     let mut bytes = BytesMut::new();
-    ChatMessage { message: "hello".into(), timestamp: 1, salt: 2, signature: None, message_count: 0, acknowledged: [0; 3], checksum: 0 }
-        .encode_body(&mut bytes).unwrap();
-    let chat = InboundPacket { arrival_tick: 3, packet: RawPacket::new(ChatMessage::PACKET_ID, bytes.freeze()) };
+    ChatMessage {
+        message: "hello".into(),
+        timestamp: 1,
+        salt: 2,
+        signature: None,
+        message_count: 0,
+        acknowledged: [0; 3],
+        checksum: 0,
+    }
+    .encode_body(&mut bytes)
+    .unwrap();
+    let chat = InboundPacket {
+        arrival_tick: 3,
+        packet: RawPacket::new(ChatMessage::PACKET_ID, bytes.freeze()),
+    };
     for packet in [&movement, &dig, &chat] {
-        scheduler.enqueue(id, packet.clone(), OverloadAction::DeferToNextTick).unwrap();
+        scheduler
+            .enqueue(id, packet.clone(), OverloadAction::DeferToNextTick)
+            .unwrap();
     }
     assert_eq!(scheduler.drain_tick(4), vec![(id, movement), (id, dig)]);
     let drained = scheduler.drain_tick(5);
     assert_eq!(drained, vec![(id, chat)]);
     let packet = &drained[0].1.packet;
-    assert_eq!(ChatMessage::decode(&mut PacketReader::new(&packet.payload)).unwrap().message, "hello");
+    assert_eq!(
+        ChatMessage::decode(&mut PacketReader::new(&packet.payload))
+            .unwrap()
+            .message,
+        "hello"
+    );
     assert_eq!(scheduler.metrics().deferred_count, 1);
     assert_eq!(scheduler.metrics().p99_wait_ticks, 2);
     assert_eq!(scheduler.metrics().max_wait_ticks, 3);
@@ -57,14 +96,27 @@ fn round_robin_prevents_flooder_starvation() {
     assert!(scheduler.register(flooder));
     assert!(scheduler.register(other));
     for i in 0..8 {
-        scheduler.enqueue(flooder, movement(0, f64::from(i)), OverloadAction::DeferToNextTick).unwrap();
+        scheduler
+            .enqueue(
+                flooder,
+                movement(0, f64::from(i)),
+                OverloadAction::DeferToNextTick,
+            )
+            .unwrap();
     }
     let other_packet = movement(0, 123.5);
-    scheduler.enqueue(other, other_packet.clone(), OverloadAction::DeferToNextTick).unwrap();
+    scheduler
+        .enqueue(other, other_packet.clone(), OverloadAction::DeferToNextTick)
+        .unwrap();
     let first = scheduler.drain_tick(1);
-    assert_eq!(first.iter().map(|(id, _)| *id).collect::<Vec<_>>(), [flooder, flooder]);
+    assert_eq!(
+        first.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+        [flooder, flooder]
+    );
     // Even if the flooder refills between ticks, the other client runs next.
-    scheduler.enqueue(flooder, movement(1, 100.0), OverloadAction::DeferToNextTick).unwrap();
+    scheduler
+        .enqueue(flooder, movement(1, 100.0), OverloadAction::DeferToNextTick)
+        .unwrap();
     let second = scheduler.drain_tick(2);
     assert_eq!(second[0], (other, other_packet));
     assert_eq!(second[1].0, flooder);
@@ -76,28 +128,53 @@ fn round_robin_prevents_flooder_starvation() {
 fn disconnect_lifecycle_not_dropped_when_inbox_full() {
     let id = ConnId(1);
     let listener = ListenerConfig {
-        max_connections: 1, packet_capacity: 1, critical_capacity: 1, visual_capacity: 1,
-        negotiation_timeout: Duration::from_secs(1), compression_threshold: None, offline_login: true,
+        max_connections: 1,
+        packet_capacity: 1,
+        critical_capacity: 1,
+        visual_capacity: 1,
+        negotiation_timeout: Duration::from_secs(1),
+        compression_threshold: None,
+        offline_login: true,
     };
     let permit = Arc::new(Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap());
     let (endpoint, socket) = connection_channels(&listener, permit);
     let first = movement(0, 1.0);
     socket.packets.try_send(first.clone()).unwrap();
     let rejected = movement(0, 2.0);
-    assert!(matches!(socket.packets.try_send(rejected.clone()), Err(crossbeam_channel::TrySendError::Full(packet)) if packet == rejected));
+    assert!(
+        matches!(socket.packets.try_send(rejected.clone()), Err(crossbeam_channel::TrySendError::Full(packet)) if packet == rejected)
+    );
     let (events, handle) = lifecycle_channel();
     // Both packet bridge and lifecycle channel use the production constructors.
-    assert!(events.send(LifecycleEvent::Disconnected { conn: id, reason: DisconnectReason::PacketFlood }).is_ok());
-    assert!(matches!(handle.try_recv_lifecycle().unwrap(), LifecycleEvent::Disconnected { conn, reason: DisconnectReason::PacketFlood } if conn == id));
+    assert!(
+        events
+            .send(LifecycleEvent::Disconnected {
+                conn: id,
+                reason: DisconnectReason::PacketFlood
+            })
+            .is_ok()
+    );
+    assert!(
+        matches!(handle.try_recv_lifecycle().unwrap(), LifecycleEvent::Disconnected { conn, reason: DisconnectReason::PacketFlood } if conn == id)
+    );
     assert_eq!(endpoint.try_recv_packet().unwrap(), first);
     assert_eq!(endpoint.pending_packets(), 0);
 
     let mut scheduler = InboxScheduler::new(config(1, 1, 1));
     assert!(scheduler.register(id));
-    scheduler.enqueue(id, first, OverloadAction::DeferToNextTick).unwrap();
-    for action in [OverloadAction::DeferToNextTick, OverloadAction::RejectWithResync, OverloadAction::DisconnectFlooder] {
+    scheduler
+        .enqueue(id, first, OverloadAction::DeferToNextTick)
+        .unwrap();
+    for action in [
+        OverloadAction::DeferToNextTick,
+        OverloadAction::RejectWithResync,
+        OverloadAction::DisconnectFlooder,
+    ] {
         let packet = movement(0, 3.0);
-        assert_eq!(scheduler.enqueue(id, packet.clone(), action), Err(EnqueueFailure::Overloaded { action, packet }));
+        assert_eq!(
+            scheduler.enqueue(id, packet.clone(), action),
+            Err(EnqueueFailure::Overloaded { action, packet })
+        );
     }
     assert_eq!(scheduler.metrics().deferred_count, 1);
     assert_eq!(scheduler.metrics().rejected_count, 1);
@@ -112,7 +189,13 @@ fn deterministic_execution_order_independent_of_registration_order() {
             let id = ConnId(number);
             assert!(scheduler.register(id));
             for tick in 0..3 {
-                scheduler.enqueue(id, movement(tick, number as f64), OverloadAction::DeferToNextTick).unwrap();
+                scheduler
+                    .enqueue(
+                        id,
+                        movement(tick, number as f64),
+                        OverloadAction::DeferToNextTick,
+                    )
+                    .unwrap();
             }
         }
         (3..8).map(|tick| scheduler.drain_tick(tick)).collect()
@@ -120,8 +203,14 @@ fn deterministic_execution_order_independent_of_registration_order() {
     let a = execute([3, 1, 2]);
     let b = execute([1, 2, 3]);
     assert_eq!(a, b);
-    let ids: Vec<Vec<_>> = a.iter().map(|packets| packets.iter().map(|(id, _)| id.0).collect()).collect();
-    assert_eq!(ids, [vec![1, 2], vec![3, 1], vec![2, 3], vec![1, 2], vec![3]]);
+    let ids: Vec<Vec<_>> = a
+        .iter()
+        .map(|packets| packets.iter().map(|(id, _)| id.0).collect())
+        .collect();
+    assert_eq!(
+        ids,
+        [vec![1, 2], vec![3, 1], vec![2, 3], vec![1, 2], vec![3]]
+    );
 }
 
 #[test]
@@ -130,12 +219,18 @@ fn net_v3_teleport_id_monotonic_and_ack_matching() {
     use arrow_protocol::packets::play::{AcceptTeleportation, PlayerPosition, PlayerPositionFlags};
 
     let config = ListenerConfig {
-        max_connections: 2, packet_capacity: 2, critical_capacity: 2, visual_capacity: 1,
-        negotiation_timeout: Duration::from_secs(1), compression_threshold: None, offline_login: true,
+        max_connections: 2,
+        packet_capacity: 2,
+        critical_capacity: 2,
+        visual_capacity: 1,
+        negotiation_timeout: Duration::from_secs(1),
+        compression_threshold: None,
+        offline_login: true,
     };
     let admission = Arc::new(Semaphore::new(2));
     let (mut endpoint, socket) = connection_channels(
-        &config, Arc::new(Arc::clone(&admission).try_acquire_owned().unwrap()),
+        &config,
+        Arc::new(Arc::clone(&admission).try_acquire_owned().unwrap()),
     );
     let conn = ConnId(10);
     assert!(socket.begin_play(conn, PlayerId(21), ConnGen(3)));
@@ -143,8 +238,12 @@ fn net_v3_teleport_id_monotonic_and_ack_matching() {
     assert_eq!(endpoint.pending_teleport_id(), None);
     let first = endpoint.next_teleport_id().unwrap();
     let correction = PlayerPosition {
-        teleport_id: first, position: DVec3::new(1.0, 64.0, 2.0),
-        delta_movement: DVec3::ZERO, yaw: 0.0, pitch: 0.0, flags: PlayerPositionFlags::empty(),
+        teleport_id: first,
+        position: DVec3::new(1.0, 64.0, 2.0),
+        delta_movement: DVec3::ZERO,
+        yaw: 0.0,
+        pitch: 0.0,
+        flags: PlayerPositionFlags::empty(),
     };
     assert!(!endpoint.encode_play(&correction).unwrap().is_empty());
     let second = endpoint.next_teleport_id().unwrap();
@@ -152,7 +251,12 @@ fn net_v3_teleport_id_monotonic_and_ack_matching() {
     assert_eq!(endpoint.pending_teleport_id(), Some(second));
     assert!(!endpoint.confirm_teleport_ack(conn, first));
     assert!(!endpoint.confirm_teleport_ack(ConnId(11), second));
-    let ack = AcceptTeleportation { teleport_id: second, position: correction.position, yaw: 0.0, pitch: 0.0 };
+    let ack = AcceptTeleportation {
+        teleport_id: second,
+        position: correction.position,
+        yaw: 0.0,
+        pitch: 0.0,
+    };
     let mut body = BytesMut::new();
     ack.encode(&mut body).unwrap();
     let mut reader = PacketReader::new(&body);
@@ -163,9 +267,8 @@ fn net_v3_teleport_id_monotonic_and_ack_matching() {
     assert!(!endpoint.confirm_teleport_ack(conn, decoded.teleport_id));
     assert_eq!(endpoint.next_teleport_id(), second.checked_add(1));
 
-    let (mut other, other_socket) = connection_channels(
-        &config, Arc::new(admission.try_acquire_owned().unwrap()),
-    );
+    let (mut other, other_socket) =
+        connection_channels(&config, Arc::new(admission.try_acquire_owned().unwrap()));
     assert!(other_socket.begin_play(ConnId(11), PlayerId(21), ConnGen(4)));
     assert_eq!(other.next_teleport_id(), Some(first));
     assert!(!other.confirm_teleport_ack(conn, first));
@@ -183,77 +286,171 @@ async fn net_v3_conn_delivery_counter_tracks_flushed_outbound() {
 
     for compression_threshold in [None, Some(1)] {
         let config = ListenerConfig {
-            max_connections: 1, packet_capacity: 1, critical_capacity: 1, visual_capacity: 1,
-            negotiation_timeout: Duration::from_secs(1), compression_threshold, offline_login: true,
+            max_connections: 1,
+            packet_capacity: 1,
+            critical_capacity: 1,
+            visual_capacity: 1,
+            negotiation_timeout: Duration::from_secs(1),
+            compression_threshold,
+            offline_login: true,
         };
         let permit = Arc::new(Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap());
         let (mut endpoint, mut socket) = connection_channels(&config, permit);
         let conn = ConnId(1);
         let player = PlayerId(7);
         let generation = ConnGen(3);
-        assert_eq!(endpoint.delivery_counter().flushed_system_chat_count(player, generation), None);
+        assert_eq!(
+            endpoint
+                .delivery_counter()
+                .flushed_system_chat_count(player, generation),
+            None
+        );
         assert!(socket.begin_play(conn, player, generation));
-        let chat = endpoint.encode_play(&SystemChat { content: NbtTag::String("hello".into()), overlay: false }).unwrap();
-        let visual = endpoint.encode_play(&BlockDestruction {
-            breaker_entity_id: 4, pos: BlockPos::new(1, 64, 2), stage: 3,
-        }).unwrap();
+        let chat = endpoint
+            .encode_play(&SystemChat {
+                content: NbtTag::String("hello".into()),
+                overlay: false,
+            })
+            .unwrap();
+        let visual = endpoint
+            .encode_play(&BlockDestruction {
+                breaker_entity_id: 4,
+                pos: BlockPos::new(1, 64, 2),
+                stage: 3,
+            })
+            .unwrap();
         let mut metrics = InboxMetrics::default();
-        endpoint.try_send_critical(chat.clone(), &mut metrics).unwrap();
-        endpoint.try_send_visual(visual.clone(), &mut metrics).unwrap();
+        endpoint
+            .try_send_critical(chat.clone(), &mut metrics)
+            .unwrap();
+        endpoint
+            .try_send_visual(visual.clone(), &mut metrics)
+            .unwrap();
         let retry = match endpoint.try_send_critical(chat.clone(), &mut metrics) {
             Err(OutboundError::CriticalFull(frame)) => frame,
             other => panic!("expected retained critical frame, got {other:?}"),
         };
         assert_eq!(retry, chat);
-        assert!(matches!(endpoint.try_send_visual(visual.clone(), &mut metrics), Err(OutboundError::VisualDropped)));
+        assert!(matches!(
+            endpoint.try_send_visual(visual.clone(), &mut metrics),
+            Err(OutboundError::VisualDropped)
+        ));
         assert_eq!(metrics.critical_overflows, 1);
         assert_eq!(metrics.visual_drops, 1);
         // Admission and queuing have not yet delivered any packet.
-        assert_eq!(endpoint.delivery_counter().flushed_packet_count(conn, generation), Some(0));
-        assert_eq!(endpoint.delivery_counter().flushed_system_chat_count(player, generation), Some(0));
-        assert_eq!(endpoint.delivery_counter().flushed_packet_count(ConnId(2), generation), None);
-        assert_eq!(endpoint.delivery_counter().flushed_system_chat_count(player, ConnGen(4)), None);
+        assert_eq!(
+            endpoint
+                .delivery_counter()
+                .flushed_packet_count(conn, generation),
+            Some(0)
+        );
+        assert_eq!(
+            endpoint
+                .delivery_counter()
+                .flushed_system_chat_count(player, generation),
+            Some(0)
+        );
+        assert_eq!(
+            endpoint
+                .delivery_counter()
+                .flushed_packet_count(ConnId(2), generation),
+            None
+        );
+        assert_eq!(
+            endpoint
+                .delivery_counter()
+                .flushed_system_chat_count(player, ConnGen(4)),
+            None
+        );
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let mut client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
         let (mut server, _) = listener.accept().await.unwrap();
-        let writer = tokio::spawn(async move { socket.write_play(&mut server, compression_threshold).await });
+        let writer =
+            tokio::spawn(
+                async move { socket.write_play(&mut server, compression_threshold).await },
+            );
         let mut received = vec![0; chat.len() + visual.len()];
-        tokio::time::timeout(Duration::from_secs(2), client.read_exact(&mut received)).await.unwrap().unwrap();
+        tokio::time::timeout(Duration::from_secs(2), client.read_exact(&mut received))
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(&received[..chat.len()], chat.as_bytes());
         assert_eq!(&received[chat.len()..], visual.as_bytes());
         let mut framer = PacketFramer::new();
         framer.set_compression_threshold(compression_threshold);
         let mut frames = BytesMut::from(received.as_slice());
-        assert_eq!(framer.try_decode_frame(&mut frames).unwrap().unwrap().id, <SystemChat as arrow_protocol::ClientboundPacket>::PACKET_ID);
-        assert_eq!(framer.try_decode_frame(&mut frames).unwrap().unwrap().id, <BlockDestruction as arrow_protocol::ClientboundPacket>::PACKET_ID);
+        assert_eq!(
+            framer.try_decode_frame(&mut frames).unwrap().unwrap().id,
+            <SystemChat as arrow_protocol::ClientboundPacket>::PACKET_ID
+        );
+        assert_eq!(
+            framer.try_decode_frame(&mut frames).unwrap().unwrap().id,
+            <BlockDestruction as arrow_protocol::ClientboundPacket>::PACKET_ID
+        );
         assert!(frames.is_empty());
         tokio::time::timeout(Duration::from_secs(2), async {
-            while endpoint.delivery_counter().flushed_system_chat_count(player, generation) != Some(1)
-                || endpoint.delivery_counter().flushed_packet_count(conn, generation) != Some(2)
+            while endpoint
+                .delivery_counter()
+                .flushed_system_chat_count(player, generation)
+                != Some(1)
+                || endpoint
+                    .delivery_counter()
+                    .flushed_packet_count(conn, generation)
+                    != Some(2)
             {
                 tokio::task::yield_now().await;
             }
-        }).await.unwrap();
+        })
+        .await
+        .unwrap();
 
         endpoint.try_send_critical(retry, &mut metrics).unwrap();
         let mut retried = vec![0; chat.len()];
-        tokio::time::timeout(Duration::from_secs(2), client.read_exact(&mut retried)).await.unwrap().unwrap();
+        tokio::time::timeout(Duration::from_secs(2), client.read_exact(&mut retried))
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(retried, chat.as_bytes());
         tokio::time::timeout(Duration::from_secs(2), async {
-            while endpoint.delivery_counter().flushed_system_chat_count(player, generation) != Some(2)
-                || endpoint.delivery_counter().flushed_packet_count(conn, generation) != Some(3)
+            while endpoint
+                .delivery_counter()
+                .flushed_system_chat_count(player, generation)
+                != Some(2)
+                || endpoint
+                    .delivery_counter()
+                    .flushed_packet_count(conn, generation)
+                    != Some(3)
             {
                 tokio::task::yield_now().await;
             }
-        }).await.unwrap();
+        })
+        .await
+        .unwrap();
 
         // A malformed frame yields an explicit protocol failure, no receipt.
-        endpoint.try_send_critical(arrow_protocol::EncodedPacket::default(), &mut metrics).unwrap();
-        let reason = tokio::time::timeout(Duration::from_secs(2), writer).await.unwrap().unwrap();
+        endpoint
+            .try_send_critical(arrow_protocol::EncodedPacket::default(), &mut metrics)
+            .unwrap();
+        let reason = tokio::time::timeout(Duration::from_secs(2), writer)
+            .await
+            .unwrap()
+            .unwrap();
         assert!(matches!(reason, DisconnectReason::Protocol(_)));
-        assert_eq!(endpoint.delivery_counter().flushed_packet_count(conn, generation), Some(3));
-        assert_eq!(endpoint.delivery_counter().flushed_system_chat_count(player, generation), Some(2));
+        assert_eq!(
+            endpoint
+                .delivery_counter()
+                .flushed_packet_count(conn, generation),
+            Some(3)
+        );
+        assert_eq!(
+            endpoint
+                .delivery_counter()
+                .flushed_system_chat_count(player, generation),
+            Some(2)
+        );
     }
 }
 
@@ -261,8 +458,13 @@ fn play_test_channels() -> (ConnectionIo, super::listener::SocketQueues) {
     use arrow_game::types::{ConnGen, PlayerId};
 
     let config = ListenerConfig {
-        max_connections: 1, packet_capacity: 2, critical_capacity: 2, visual_capacity: 1,
-        negotiation_timeout: Duration::from_secs(1), compression_threshold: None, offline_login: true,
+        max_connections: 1,
+        packet_capacity: 2,
+        critical_capacity: 2,
+        visual_capacity: 1,
+        negotiation_timeout: Duration::from_secs(1),
+        compression_threshold: None,
+        offline_login: true,
     };
     let permit = Arc::new(Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap());
     let (endpoint, socket) = connection_channels(&config, permit);
@@ -281,7 +483,9 @@ async fn play_keepalive_valid_response_keeps_connection_alive() {
 
     let (endpoint, mut socket) = play_test_channels();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let mut client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+    let mut client = TcpStream::connect(listener.local_addr().unwrap())
+        .await
+        .unwrap();
     let (mut server, _) = listener.accept().await.unwrap();
     let timing = KeepAliveConfig {
         interval: Duration::from_millis(2),
@@ -290,12 +494,24 @@ async fn play_keepalive_valid_response_keeps_connection_alive() {
     };
     let task = tokio::spawn(async move {
         let (mut reader, mut writer) = server.split();
-        socket.play(&mut reader, &mut writer, &mut PacketCodec::new(), &BoundaryCounters::default(), None, timing).await
+        socket
+            .play(
+                &mut reader,
+                &mut writer,
+                &mut PacketCodec::new(),
+                &BoundaryCounters::default(),
+                None,
+                timing,
+            )
+            .await
     });
 
     let framer = PacketFramer::new();
     let mut codec = PacketCodec::new();
-    let first = tokio::time::timeout(Duration::from_secs(2), codec.read_raw(&mut client)).await.unwrap().unwrap();
+    let first = tokio::time::timeout(Duration::from_secs(2), codec.read_raw(&mut client))
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(first.id, PlayKeepAliveS2C::PACKET_ID);
     let mut reader = PacketReader::new(&first.payload);
     let id = reader.read_i64().unwrap();
@@ -303,15 +519,22 @@ async fn play_keepalive_valid_response_keeps_connection_alive() {
     let mut body = BytesMut::new();
     PlayKeepAliveC2S { id }.encode(&mut body).unwrap();
     let mut wire = BytesMut::new();
-    framer.encode_raw(PlayKeepAliveC2S::PACKET_ID, &body, &mut wire).unwrap();
+    framer
+        .encode_raw(PlayKeepAliveC2S::PACKET_ID, &body, &mut wire)
+        .unwrap();
     client.write_all(&wire).await.unwrap();
 
     // A valid reply leaves ordinary Play input live and is not tick ingress.
     let ordinary = movement(0, 4.25);
     wire.clear();
-    framer.encode_raw(ordinary.packet.id, &ordinary.packet.payload, &mut wire).unwrap();
+    framer
+        .encode_raw(ordinary.packet.id, &ordinary.packet.payload, &mut wire)
+        .unwrap();
     client.write_all(&wire).await.unwrap();
-    let second = tokio::time::timeout(Duration::from_secs(2), codec.read_raw(&mut client)).await.unwrap().unwrap();
+    let second = tokio::time::timeout(Duration::from_secs(2), codec.read_raw(&mut client))
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(second.id, PlayKeepAliveS2C::PACKET_ID);
     let mut reader = PacketReader::new(&second.payload);
     let second_id = reader.read_i64().unwrap();
@@ -325,16 +548,26 @@ async fn play_keepalive_valid_response_keeps_connection_alive() {
                 Err(error) => panic!("Play ingress closed: {error}"),
             }
         }
-    }).await.unwrap();
+    })
+    .await
+    .unwrap();
     assert_eq!(received, ordinary);
     assert!(endpoint.try_recv_packet().is_err());
 
     // Replaying the previous (valid then) ID cannot acknowledge this challenge.
     wire.clear();
-    framer.encode_raw(PlayKeepAliveC2S::PACKET_ID, &body, &mut wire).unwrap();
+    framer
+        .encode_raw(PlayKeepAliveC2S::PACKET_ID, &body, &mut wire)
+        .unwrap();
     client.write_all(&wire).await.unwrap();
-    let reason = tokio::time::timeout(Duration::from_secs(2), task).await.unwrap().unwrap();
-    assert_eq!(reason, DisconnectReason::Protocol("mismatched keepalive id".into()));
+    let reason = tokio::time::timeout(Duration::from_secs(2), task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        reason,
+        DisconnectReason::Protocol("mismatched keepalive id".into())
+    );
 }
 
 #[tokio::test]
@@ -348,7 +581,9 @@ async fn play_keepalive_timeout_disconnects_explicitly() {
 
     let (endpoint, mut socket) = play_test_channels();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let mut client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+    let mut client = TcpStream::connect(listener.local_addr().unwrap())
+        .await
+        .unwrap();
     let (mut server, _) = listener.accept().await.unwrap();
     let timing = KeepAliveConfig {
         interval: Duration::from_millis(2),
@@ -357,25 +592,54 @@ async fn play_keepalive_timeout_disconnects_explicitly() {
     };
     let task = tokio::spawn(async move {
         let (mut reader, mut writer) = server.split();
-        socket.play(&mut reader, &mut writer, &mut PacketCodec::new(), &BoundaryCounters::default(), None, timing).await
+        socket
+            .play(
+                &mut reader,
+                &mut writer,
+                &mut PacketCodec::new(),
+                &BoundaryCounters::default(),
+                None,
+                timing,
+            )
+            .await
     });
 
     // The challenge is really sent, but ordinary movement is not an ACK.
-    let raw = tokio::time::timeout(Duration::from_secs(2), PacketCodec::new().read_raw(&mut client)).await.unwrap().unwrap();
+    let raw = tokio::time::timeout(
+        Duration::from_secs(2),
+        PacketCodec::new().read_raw(&mut client),
+    )
+    .await
+    .unwrap()
+    .unwrap();
     assert_eq!(raw.id, PlayKeepAliveS2C::PACKET_ID);
     let mut reader = PacketReader::new(&raw.payload);
     reader.read_i64().unwrap();
     assert!(reader.is_empty());
     let ordinary = movement(0, 6.0);
     let mut frame = BytesMut::new();
-    PacketFramer::new().encode_raw(ordinary.packet.id, &ordinary.packet.payload, &mut frame).unwrap();
+    PacketFramer::new()
+        .encode_raw(ordinary.packet.id, &ordinary.packet.payload, &mut frame)
+        .unwrap();
     client.write_all(&frame).await.unwrap();
-    let reason = tokio::time::timeout(Duration::from_secs(2), task).await.unwrap().unwrap();
-    assert_eq!(reason, DisconnectReason::Timeout("keepalive timeout".into()));
+    let reason = tokio::time::timeout(Duration::from_secs(2), task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        reason,
+        DisconnectReason::Timeout("keepalive timeout".into())
+    );
     assert_eq!(endpoint.try_recv_packet().unwrap(), ordinary);
     assert!(endpoint.try_recv_packet().is_err());
     let mut byte = [0];
-    assert_eq!(tokio::time::timeout(Duration::from_secs(2), client.read(&mut byte)).await.unwrap().unwrap(), 0);
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), client.read(&mut byte))
+            .await
+            .unwrap()
+            .unwrap(),
+        0
+    );
 }
 
 #[tokio::test]
@@ -391,20 +655,48 @@ async fn play_write_timeout_disconnects_stalled_peer() {
     // A real bounded async transport makes backpressure deterministic;
     // the peer remains open and deliberately never polls reads during write.
     let (server, mut client) = tokio::io::duplex(8);
-    let frame = endpoint.encode_play(&SystemChat { content: NbtTag::String("stalled peer".into()), overlay: false }).unwrap();
+    let frame = endpoint
+        .encode_play(&SystemChat {
+            content: NbtTag::String("stalled peer".into()),
+            overlay: false,
+        })
+        .unwrap();
     assert!(frame.len() > 8);
-    endpoint.try_send_critical(frame.clone(), &mut InboxMetrics::default()).unwrap();
-    let timing = KeepAliveConfig { write_timeout: Duration::from_millis(25), ..KeepAliveConfig::default() };
+    endpoint
+        .try_send_critical(frame.clone(), &mut InboxMetrics::default())
+        .unwrap();
+    let timing = KeepAliveConfig {
+        write_timeout: Duration::from_millis(25),
+        ..KeepAliveConfig::default()
+    };
     let (mut reader, mut writer) = tokio::io::split(server);
-    let reason = tokio::time::timeout(Duration::from_secs(2), socket.play(
-        &mut reader, &mut writer, &mut PacketCodec::new(), &BoundaryCounters::default(), None, timing,
-    )).await.unwrap();
+    let reason = tokio::time::timeout(
+        Duration::from_secs(2),
+        socket.play(
+            &mut reader,
+            &mut writer,
+            &mut PacketCodec::new(),
+            &BoundaryCounters::default(),
+            None,
+            timing,
+        ),
+    )
+    .await
+    .unwrap();
     assert_eq!(reason, DisconnectReason::Timeout("write timeout".into()));
-    assert_eq!(endpoint.delivery_counter_handle().flushed_packet_count(ConnId(1), ConnGen(3)), Some(0));
+    assert_eq!(
+        endpoint
+            .delivery_counter_handle()
+            .flushed_packet_count(ConnId(1), ConnGen(3)),
+        Some(0)
+    );
     drop(reader);
     drop(writer);
     let mut partial = Vec::new();
-    tokio::time::timeout(Duration::from_secs(2), client.read_to_end(&mut partial)).await.unwrap().unwrap();
+    tokio::time::timeout(Duration::from_secs(2), client.read_to_end(&mut partial))
+        .await
+        .unwrap()
+        .unwrap();
     assert!(!partial.is_empty() && partial.len() < frame.len());
     assert_eq!(partial, frame.as_bytes()[..partial.len()]);
 }

@@ -1,9 +1,12 @@
 use std::collections::BTreeMap;
 
-use arrow_game::types::{ConnGen, PlayerId};
-use arrow_sdk::{ContextFault, GetPlayerReply, HostQuery, HostQueryPort, HostReply, Location, PlayerName, PlayerRef};
 use crate::state::player::PlayerStore;
+use arrow_game::types::{ConnGen, PlayerId};
 use arrow_sdk::c_abi::ARROW_ERR_REFUSED;
+use arrow_sdk::{
+    ContextFault, GetPlayerReply, HostQuery, HostQueryPort, HostReply, Location, PlayerName,
+    PlayerRef,
+};
 
 /// Cumulative event-capture counters. Any nonzero overflow failure fails the
 /// load-test criterion; it never becomes a truncated successful snapshot.
@@ -80,8 +83,15 @@ impl SnapshotSource for PlayerSnapshotSource<'_> {
             let generation = record.conn_gen();
             builder.push_player_snapshot(SnapshotPlayer {
                 player: PlayerRef::from_host(*record.uuid().as_bytes(), generation.0),
-                name: PlayerName::new(record.name()).map_err(|error| SnapshotError::Source(error.to_string()))?,
-                location: Location::new(position.x, position.y, position.z, rotation.yaw, rotation.pitch),
+                name: PlayerName::new(record.name())
+                    .map_err(|error| SnapshotError::Source(error.to_string()))?,
+                location: Location::new(
+                    position.x,
+                    position.y,
+                    position.z,
+                    rotation.yaw,
+                    rotation.pitch,
+                ),
                 on_ground: record.on_ground(),
                 messages_delivered: self.delivery.flushed_system_chat_count(id, generation),
             })?;
@@ -111,7 +121,11 @@ pub struct SnapshotBuilder {
 
 impl SnapshotBuilder {
     fn new(capacity: usize) -> Self {
-        Self { capacity, players: BTreeMap::new(), failure: None }
+        Self {
+            capacity,
+            players: BTreeMap::new(),
+            failure: None,
+        }
     }
 
     /// Complete row with a verified delivery counter, including actual zero.
@@ -135,7 +149,9 @@ impl SnapshotBuilder {
         } else if self.players.contains_key(&uuid) {
             Some(SnapshotError::DuplicatePlayer(uuid))
         } else if self.players.len() >= self.capacity {
-            Some(SnapshotError::CapacityExceeded { capacity: self.capacity })
+            Some(SnapshotError::CapacityExceeded {
+                capacity: self.capacity,
+            })
         } else {
             None
         };
@@ -158,17 +174,23 @@ pub struct SdkSnapshot {
 impl SdkSnapshot {
     /// For lifecycle startup when the actual player store is empty.
     pub fn empty() -> Self {
-        Self { players: BTreeMap::new() }
+        Self {
+            players: BTreeMap::new(),
+        }
     }
 
     /// Logical retained row payload, including actual keys, row storage and
     /// UTF-8 name lengths. Excludes allocator slack and BTreeMap node headers;
     /// this is not heap allocation telemetry or process RSS.
     pub(super) fn retained_payload_bytes(&self) -> usize {
-        self.players.values().map(|player| {
-            std::mem::size_of::<[u8; 16]>() + std::mem::size_of::<SnapshotPlayer>()
-                + player.name.as_str().len()
-        }).sum()
+        self.players
+            .values()
+            .map(|player| {
+                std::mem::size_of::<[u8; 16]>()
+                    + std::mem::size_of::<SnapshotPlayer>()
+                    + player.name.as_str().len()
+            })
+            .sum()
     }
 
     /// Lifecycle utility; event capture is controlled by SdkHost subscription
@@ -180,7 +202,9 @@ impl SdkSnapshot {
             return Err(error);
         }
         result?;
-        Ok(Self { players: builder.players })
+        Ok(Self {
+            players: builder.players,
+        })
     }
 }
 
@@ -191,7 +215,9 @@ impl HostQueryPort for SdkSnapshot {
                 let Some(player) = self.players.get(&query.uuid) else {
                     return Ok(HostReply::GetPlayer(None));
                 };
-                let messages_delivered = player.messages_delivered.ok_or(ContextFault::Query(ARROW_ERR_REFUSED))?;
+                let messages_delivered = player
+                    .messages_delivered
+                    .ok_or(ContextFault::Query(ARROW_ERR_REFUSED))?;
                 Ok(HostReply::GetPlayer(Some(GetPlayerReply {
                     player: player.player,
                     name: player.name.clone(),

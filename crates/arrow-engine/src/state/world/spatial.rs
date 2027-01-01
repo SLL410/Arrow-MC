@@ -109,7 +109,10 @@ impl SpatialCellGrid {
         let Some(bucket) = self.cells.get_mut(&key) else {
             return Err(SpatialError::MissingOrStaleEntry);
         };
-        if !bucket.get(&entry).is_some_and(|stored| stored.position == entry.position) {
+        if !bucket
+            .get(&entry)
+            .is_some_and(|stored| stored.position == entry.position)
+        {
             return Err(SpatialError::MissingOrStaleEntry);
         }
         bucket.remove(&entry);
@@ -123,7 +126,8 @@ impl SpatialCellGrid {
     /// Reindex an authoritative move. Stage only the affected entries so a
     /// destination rejection never consumes the original entry.
     pub fn relocate(&mut self, from: SpatialEntry, to: Vec3d) -> Result<(), SpatialError> {
-        self.prepare_changes(&[SpatialChange::Relocate { from, to }])?.install(self);
+        self.prepare_changes(&[SpatialChange::Relocate { from, to }])?
+            .install(self);
         Ok(())
     }
 
@@ -139,20 +143,28 @@ impl SpatialCellGrid {
         if self.locations.get(&from.id) != Some(&from_key) {
             return Err(SpatialError::MissingOrStaleEntry);
         }
-        if !self.cells.get(&from_key)
+        if !self
+            .cells
+            .get(&from_key)
             .and_then(|bucket| bucket.get(&from))
             .is_some_and(|stored| stored.position == from.position)
         {
             return Err(SpatialError::MissingOrStaleEntry);
         }
         if from_key != to_key
-            && self.cells.get(&to_key).is_some_and(|bucket| bucket.contains(&from))
+            && self
+                .cells
+                .get(&to_key)
+                .is_some_and(|bucket| bucket.contains(&from))
         {
             return Err(SpatialError::AlreadyIndexed);
         }
         Ok(PreparedSingleRelocate {
             from,
-            to: SpatialEntry { id: from.id, position: to },
+            to: SpatialEntry {
+                id: from.id,
+                position: to,
+            },
             from_key,
             to_key,
         })
@@ -167,7 +179,10 @@ impl SpatialCellGrid {
             if let Some(bucket) = self.cells.get_mut(&prepared.to_key) {
                 bucket.replace(prepared.to);
             } else {
-                self.cells.entry(prepared.to_key).or_default().replace(prepared.to);
+                self.cells
+                    .entry(prepared.to_key)
+                    .or_default()
+                    .replace(prepared.to);
             }
         } else {
             if let Some(bucket) = self.cells.get_mut(&prepared.from_key) {
@@ -176,7 +191,10 @@ impl SpatialCellGrid {
                     self.cells.remove(&prepared.from_key);
                 }
             }
-            self.cells.entry(prepared.to_key).or_default().replace(prepared.to);
+            self.cells
+                .entry(prepared.to_key)
+                .or_default()
+                .replace(prepared.to);
             self.locations.insert(prepared.to.id, prepared.to_key);
         }
     }
@@ -195,7 +213,13 @@ impl SpatialCellGrid {
                 SpatialChange::Relocate { from, to } => {
                     Self::cell(to)?;
                     staged.remove(self, from)?;
-                    staged.insert(self, SpatialEntry { id: from.id, position: to })?;
+                    staged.insert(
+                        self,
+                        SpatialEntry {
+                            id: from.id,
+                            position: to,
+                        },
+                    )?;
                 }
             }
         }
@@ -214,7 +238,11 @@ impl SpatialCellGrid {
         let mut result = SpatialQuery::default();
         let mut next_x = min_x;
         while next_x <= max_x {
-            let Some((&(x, _), _)) = self.cells.range((next_x, i32::MIN)..=(max_x, i32::MAX)).next() else {
+            let Some((&(x, _), _)) = self
+                .cells
+                .range((next_x, i32::MIN)..=(max_x, i32::MAX))
+                .next()
+            else {
                 break;
             };
             for (_, bucket) in self.cells.range((x, min_z)..=(x, max_z)) {
@@ -222,7 +250,9 @@ impl SpatialCellGrid {
                 result.examined_entries += bucket.len();
                 result.entries.extend(bucket.iter().copied());
             }
-            let Some(after) = x.checked_add(1) else { break; };
+            let Some(after) = x.checked_add(1) else {
+                break;
+            };
             next_x = after;
         }
         if result.visited_buckets > 1 {
@@ -252,7 +282,11 @@ impl SpatialCellGrid {
         // never enumerates billions of empty columns.
         let mut next_x = min_x;
         while next_x <= max_x {
-            let Some((&(x, _), _)) = self.cells.range((next_x, i32::MIN)..=(max_x, i32::MAX)).next() else {
+            let Some((&(x, _), _)) = self
+                .cells
+                .range((next_x, i32::MIN)..=(max_x, i32::MAX))
+                .next()
+            else {
                 break;
             };
             for (_, bucket) in self.cells.range((x, min_z)..=(x, max_z)) {
@@ -264,7 +298,9 @@ impl SpatialCellGrid {
                     }
                 }
             }
-            let Some(after) = x.checked_add(1) else { break; };
+            let Some(after) = x.checked_add(1) else {
+                break;
+            };
             next_x = after;
         }
         if result.visited_buckets > 1 {
@@ -299,11 +335,19 @@ impl PreparedSpatial {
 
     /// View the latest staged value first, including explicit staged absence.
     /// BTreeSet lookup uses exactly the original ID-only Ord/Eq semantics.
-    fn entry(&self, grid: &SpatialCellGrid, key: BucketKey, entry: SpatialEntry) -> Option<SpatialEntry> {
+    fn entry(
+        &self,
+        grid: &SpatialCellGrid,
+        key: BucketKey,
+        entry: SpatialEntry,
+    ) -> Option<SpatialEntry> {
         match self.entries.get(&(key, entry.id)) {
             Some(EntryDelta::Present(staged)) => Some(*staged),
             Some(EntryDelta::Removed(_)) => None,
-            None => grid.cells.get(&key).and_then(|bucket| bucket.get(&entry).copied()),
+            None => grid
+                .cells
+                .get(&key)
+                .and_then(|bucket| bucket.get(&entry).copied()),
         }
     }
 
@@ -312,7 +356,8 @@ impl PreparedSpatial {
         if self.location(grid, entry.id).is_some() || self.entry(grid, key, entry).is_some() {
             return Err(SpatialError::AlreadyIndexed);
         }
-        self.entries.insert((key, entry.id), EntryDelta::Present(entry));
+        self.entries
+            .insert((key, entry.id), EntryDelta::Present(entry));
         self.locations.insert(entry.id, Some(key));
         Ok(())
     }
@@ -322,10 +367,14 @@ impl PreparedSpatial {
         if self.location(grid, entry.id) != Some(key) {
             return Err(SpatialError::MissingOrStaleEntry);
         }
-        if !self.entry(grid, key, entry).is_some_and(|stored| stored.position == entry.position) {
+        if !self
+            .entry(grid, key, entry)
+            .is_some_and(|stored| stored.position == entry.position)
+        {
             return Err(SpatialError::MissingOrStaleEntry);
         }
-        self.entries.insert((key, entry.id), EntryDelta::Removed(entry));
+        self.entries
+            .insert((key, entry.id), EntryDelta::Removed(entry));
         self.locations.insert(entry.id, None);
         Ok(())
     }
@@ -344,15 +393,21 @@ impl PreparedSpatial {
                 EntryDelta::Removed(entry) => {
                     if let Some(bucket) = grid.cells.get_mut(&key) {
                         bucket.remove(&entry);
-                        if bucket.is_empty() { grid.cells.remove(&key); }
+                        if bucket.is_empty() {
+                            grid.cells.remove(&key);
+                        }
                     }
                 }
             }
         }
         for (id, location) in self.locations {
             match location {
-                Some(key) => { grid.locations.insert(id, key); }
-                None => { grid.locations.remove(&id); }
+                Some(key) => {
+                    grid.locations.insert(id, key);
+                }
+                None => {
+                    grid.locations.remove(&id);
+                }
             }
         }
     }

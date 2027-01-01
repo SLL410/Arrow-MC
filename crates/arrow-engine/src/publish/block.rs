@@ -10,7 +10,9 @@ fn validate_position(pos: BlockPos) -> Result<(), PublishError> {
     // The wire codec masks fixed-width fields; reject a lossy coordinate
     // instead of silently publishing a different location.
     if BlockPos::unpack(pos.pack()) != pos {
-        return Err(PublishError::InvalidInput("block position outside packed wire range"));
+        return Err(PublishError::InvalidInput(
+            "block position outside packed wire range",
+        ));
     }
     Ok(())
 }
@@ -43,6 +45,10 @@ pub fn publish_block_destruction(
     validate_position(packet.pos)?;
     // Progress is visual. The clear packet is critical so a discarded final
     // frame cannot leave a stale crack indefinitely on a client's block.
-    let class = if packet.stage <= 9 { FrameClass::Visual } else { FrameClass::Critical };
+    let class = if packet.stage <= 9 {
+        FrameClass::Visual
+    } else {
+        FrameClass::Critical
+    };
     publish_packet(sink, recipients, packet, class)
 }

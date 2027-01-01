@@ -8,11 +8,12 @@ mod movement;
 pub(super) use actions::{ActionSequences, derive_action_seed, run_mining_action};
 pub(super) use movement::{mining_crack_state, route_command_line};
 
-use arrow_game::change::{PlannedTx, PreEventSpec, PostEventSpec, PreEventDecision};
+use arrow_game::change::{PlannedTx, PostEventSpec, PreEventDecision, PreEventSpec};
 use arrow_game::types::BlockPos;
 use arrow_protocol::{ProtocolError, RawPacket};
 use thiserror::Error;
 
+use super::EngineState;
 use crate::features::{
     command::{CommandMetadata, CommandRun},
     inventory::InventoryIngress,
@@ -24,7 +25,6 @@ use crate::flow::{
     PostEventHook, PreEventHook,
 };
 use crate::official::OfficialData;
-use super::EngineState;
 
 /// The actual movement/flight/inventory/drop/command planners in this N2
 /// slice declare no SDK pre/post events. Never silently accept an unexpected
@@ -103,8 +103,14 @@ pub(super) enum PacketRouteError {
 }
 
 pub(super) enum EventFreeRoute {
-    Flow { outcome: FlowOutcome, unexpected_event: Option<String> },
-    Command { run: CommandRun, unexpected_event: Option<String> },
+    Flow {
+        outcome: FlowOutcome,
+        unexpected_event: Option<String>,
+    },
+    Command {
+        run: CommandRun,
+        unexpected_event: Option<String>,
+    },
 }
 
 enum EventFreePacket {

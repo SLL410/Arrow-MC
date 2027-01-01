@@ -1,15 +1,24 @@
 //! Committed entity and drop packet publication. Wire IDs and item component
 //! patches are supplied by the authoritative owner at the protocol boundary.
 
-use arrow_protocol::packets::display::{AddEntity, MoveEntityPosRot, RemoveEntities, TeleportEntity};
+use arrow_protocol::packets::display::{
+    AddEntity, MoveEntityPosRot, RemoveEntities, TeleportEntity,
+};
 use arrow_protocol::packets::inventory::ItemStack;
 use arrow_protocol::packets::play_ext::{EntityMetadataBuilder, SetEntityMetadata, entity_id};
 use arrow_protocol::packets::play_s2c_combat_effects::TakeItemEntityS2C;
 
-use super::{FrameClass, OutboundFrame, PublishError, PublishReport, PublishSink, Recipient, publish_grouped, publish_packet};
+use super::{
+    FrameClass, OutboundFrame, PublishError, PublishReport, PublishSink, Recipient,
+    publish_grouped, publish_packet,
+};
 
 fn validate_spawn(packet: &AddEntity) -> Result<(), PublishError> {
-    if packet.entity_id < 0 || packet.entity_type < 0 || !packet.position.is_finite() || !packet.velocity.is_finite() {
+    if packet.entity_id < 0
+        || packet.entity_type < 0
+        || !packet.position.is_finite()
+        || !packet.velocity.is_finite()
+    {
         return Err(PublishError::InvalidInput("invalid entity spawn"));
     }
     Ok(())
@@ -22,7 +31,9 @@ pub fn publish_entity_spawn(
 ) -> Result<PublishReport, PublishError> {
     validate_spawn(packet)?;
     if packet.entity_type == entity_id::ITEM {
-        return Err(PublishError::InvalidInput("item spawn requires its committed stack metadata"));
+        return Err(PublishError::InvalidInput(
+            "item spawn requires its committed stack metadata",
+        ));
     }
     publish_packet(sink, recipients, packet, FrameClass::Critical)
 }
@@ -32,8 +43,11 @@ pub fn publish_entity_move(
     recipients: &[Recipient],
     packet: &TeleportEntity,
 ) -> Result<PublishReport, PublishError> {
-    if packet.entity_id < 0 || !packet.position.is_finite() || !packet.delta_movement.is_finite()
-        || !packet.yaw.is_finite() || !packet.pitch.is_finite()
+    if packet.entity_id < 0
+        || !packet.position.is_finite()
+        || !packet.delta_movement.is_finite()
+        || !packet.yaw.is_finite()
+        || !packet.pitch.is_finite()
     {
         return Err(PublishError::InvalidInput("invalid entity position"));
     }
@@ -49,7 +63,9 @@ pub fn publish_drop_motion(
     packet: &TeleportEntity,
 ) -> Result<PublishReport, PublishError> {
     if !packet.flags.is_empty() {
-        return Err(PublishError::InvalidInput("drop motion requires absolute position and velocity"));
+        return Err(PublishError::InvalidInput(
+            "drop motion requires absolute position and velocity",
+        ));
     }
     publish_entity_move(sink, recipients, packet)
 }
@@ -84,7 +100,10 @@ fn drop_metadata(id: i32, stack: &ItemStack) -> Result<SetEntityMetadata, Publis
     let mut metadata = EntityMetadataBuilder::new();
     // Actual protocol 777 ItemEntity.DATA_ITEM serializer/index.
     metadata.item(stack.clone())?;
-    Ok(SetEntityMetadata { entity_id: id, metadata })
+    Ok(SetEntityMetadata {
+        entity_id: id,
+        metadata,
+    })
 }
 
 pub fn publish_drop_spawn(
@@ -98,10 +117,12 @@ pub fn publish_drop_spawn(
         return Err(PublishError::InvalidInput("drop must have ItemEntity type"));
     }
     let metadata = drop_metadata(packet.entity_id, stack)?;
-    publish_grouped(sink, recipients, |framer| Ok(vec![
-        OutboundFrame::Critical(framer.encode_to_encoded(packet)?),
-        OutboundFrame::Critical(framer.encode_to_encoded(&metadata)?),
-    ]))
+    publish_grouped(sink, recipients, |framer| {
+        Ok(vec![
+            OutboundFrame::Critical(framer.encode_to_encoded(packet)?),
+            OutboundFrame::Critical(framer.encode_to_encoded(&metadata)?),
+        ])
+    })
 }
 
 pub fn publish_drop_update(
@@ -152,17 +173,23 @@ pub fn publish_drop_pickup(
     match after {
         PickupAfter::Remaining(stack) => {
             let metadata = drop_metadata(packet.item_id, stack)?;
-            publish_grouped(sink, recipients, |framer| Ok(vec![
-                OutboundFrame::Visual(framer.encode_to_encoded(packet)?),
-                OutboundFrame::Critical(framer.encode_to_encoded(&metadata)?),
-            ]))
+            publish_grouped(sink, recipients, |framer| {
+                Ok(vec![
+                    OutboundFrame::Visual(framer.encode_to_encoded(packet)?),
+                    OutboundFrame::Critical(framer.encode_to_encoded(&metadata)?),
+                ])
+            })
         }
         PickupAfter::Removed => {
-            let remove = RemoveEntities { entity_ids: vec![packet.item_id] };
-            publish_grouped(sink, recipients, |framer| Ok(vec![
-                OutboundFrame::Visual(framer.encode_to_encoded(packet)?),
-                OutboundFrame::Critical(framer.encode_to_encoded(&remove)?),
-            ]))
+            let remove = RemoveEntities {
+                entity_ids: vec![packet.item_id],
+            };
+            publish_grouped(sink, recipients, |framer| {
+                Ok(vec![
+                    OutboundFrame::Visual(framer.encode_to_encoded(packet)?),
+                    OutboundFrame::Critical(framer.encode_to_encoded(&remove)?),
+                ])
+            })
         }
     }
 }

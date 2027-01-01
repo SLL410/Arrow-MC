@@ -16,11 +16,14 @@ use crate::persist::{PersistEvent, PersistKey, PersistRecord, PlayerSaveRecord};
 use crate::state::player::PlayerRecord;
 use crate::state::shared::StoreError;
 
-use super::{AdmissionIds, CompletionDisposition, LifecycleObservations, ObservedCompletion, PersistenceObservations, loopback_offline_operator};
 use super::super::EngineState;
 use super::super::fault::{ActionFault, EngineFault};
 use super::super::ingress::ConnectionLifecycle;
 use super::super::persistence::PersistenceQueue;
+use super::{
+    AdmissionIds, CompletionDisposition, LifecycleObservations, ObservedCompletion,
+    PersistenceObservations, loopback_offline_operator,
+};
 
 #[derive(Debug, Error)]
 pub(in crate::engine) enum AdmissionError {
@@ -124,7 +127,11 @@ pub(in crate::engine) fn admit_loaded_offline(
     request: OfflineLoginRequest,
     event: &PersistEvent,
 ) -> Result<AdmittedSession, AdmissionError> {
-    let OfflineLoginRequest { peer, username, uuid } = request;
+    let OfflineLoginRequest {
+        peer,
+        username,
+        uuid,
+    } = request;
     if !config.offline_login || !config.bind_addr.ip().is_loopback() || !peer.ip().is_loopback() {
         return Err(AdmissionError::OfflinePolicy);
     }
@@ -144,30 +151,44 @@ pub(in crate::engine) fn admit_loaded_offline(
             }
         }
     }
-    if state.players.len() >= config.max_players
-        || state.players.by_name(&username).is_some()
-    {
+    if state.players.len() >= config.max_players || state.players.by_name(&username).is_some() {
         return Err(AdmissionError::DuplicateOrCapacity);
     }
 
     // Actual documented arrow-world demo courtyard spawn
     // (map.rs, build_demo_courtyard). A saved pose comes from the disk record.
-    let courtyard = (Vec3d::new(0.5, 65.0, 0.5), Rotation { yaw: 0.0, pitch: 0.0 });
+    let courtyard = (
+        Vec3d::new(0.5, 65.0, 0.5),
+        Rotation {
+            yaw: 0.0,
+            pitch: 0.0,
+        },
+    );
     let (saved_pos, saved_rot) = saved.map_or(courtyard, |record| (record.pos, record.rot));
     let relocated_from_unloaded = !loaded_pose(state, saved_pos);
     if relocated_from_unloaded && (saved.is_none() || !loaded_pose(state, courtyard.0)) {
         return Err(AdmissionError::UnloadedPosition);
     }
     let (player, generation) = ids.allocate(uuid)?;
-    let entity = state.entities.alloc_entity_id().map_err(AdmissionError::Store)?;
+    let entity = state
+        .entities
+        .alloc_entity_id()
+        .map_err(AdmissionError::Store)?;
     // Validate the original saved pose through the actual state owner before
     // recovery. A corrupt/out-of-range pose or rotation must not be masked by
     // a valid fallback; only a valid but unloaded position is recoverable.
     let record = PlayerRecord::new(uuid, username, entity, saved_pos, saved_rot, generation)
         .map_err(AdmissionError::Store)?;
     let (record, relocated_save) = if relocated_from_unloaded {
-        let record = PlayerRecord::new(uuid, record.name().to_owned(), entity, courtyard.0, courtyard.1, generation)
-            .map_err(AdmissionError::Store)?;
+        let record = PlayerRecord::new(
+            uuid,
+            record.name().to_owned(),
+            entity,
+            courtyard.0,
+            courtyard.1,
+            generation,
+        )
+        .map_err(AdmissionError::Store)?;
         let saved = saved.ok_or(AdmissionError::UnloadedPosition)?;
         let mut relocated = (*saved).clone();
         relocated.pos = courtyard.0;
@@ -309,31 +330,68 @@ pub(in crate::engine) fn drain_lifecycle(
         let event = match net.try_recv_lifecycle() {
             Ok(event) => event,
             Err(TryRecvError::Empty) => break,
-            Err(TryRecvError::Disconnected) => return Err(EngineFault::InvariantFault("network lifecycle channel disconnected".into())),
+            Err(TryRecvError::Disconnected) => {
+                return Err(EngineFault::InvariantFault(
+                    "network lifecycle channel disconnected".into(),
+                ));
+            }
         };
         observations.events += 1;
         match event {
             LifecycleEvent::Connected { conn, peer, io } => {
-                observe_connection_result(connections, &mut observations, conn, |connections| connections.connected(conn, peer, io))?;
+                observe_connection_result(connections, &mut observations, conn, |connections| {
+                    connections.connected(conn, peer, io)
+                })?;
             }
             LifecycleEvent::StatusRequested { conn: _, respond } => {
-                let online = i32::try_from(connections.configured_connections())
-                    .map_err(|_| EngineFault::InvariantFault("player status count exceeds protocol range".into()))?;
-                let max = i32::try_from(config.max_players)
-                    .map_err(|_| EngineFault::InvariantFault("player status count exceeds protocol range".into()))?;
+                let online = i32::try_from(connections.configured_connections()).map_err(|_| {
+                    EngineFault::InvariantFault("player status count exceeds protocol range".into())
+                })?;
+                let max = i32::try_from(config.max_players).map_err(|_| {
+                    EngineFault::InvariantFault("player status count exceeds protocol range".into())
+                })?;
                 let payload = StatusPayload::new(crate::ENGINE_ID, online, max);
                 if respond.send(payload).is_ok() {
                     observations.status_responses += 1;
                 }
             }
-            LifecycleEvent::LoginRequested { conn, username, uuid, respond } => {
-                observe_connection_result(connections, &mut observations, conn, |connections| connections.login_requested(config, state, persistence, conn, (username, uuid), respond))?;
+            LifecycleEvent::LoginRequested {
+                conn,
+                username,
+                uuid,
+                respond,
+            } => {
+                observe_connection_result(connections, &mut observations, conn, |connections| {
+                    connections.login_requested(
+                        config,
+                        state,
+                        persistence,
+                        conn,
+                        (username, uuid),
+                        respond,
+                    )
+                })?;
             }
-            LifecycleEvent::LoginComplete { conn, username, uuid, player_id, conn_gen } => {
-                observe_connection_result(connections, &mut observations, conn, |connections| connections.login_complete(state, conn, &username, uuid, player_id, conn_gen))?;
+            LifecycleEvent::LoginComplete {
+                conn,
+                username,
+                uuid,
+                player_id,
+                conn_gen,
+            } => {
+                observe_connection_result(connections, &mut observations, conn, |connections| {
+                    connections.login_complete(state, conn, &username, uuid, player_id, conn_gen)
+                })?;
             }
-            LifecycleEvent::ConfigComplete { conn, player_id, conn_gen, information } => {
-                observe_connection_result(connections, &mut observations, conn, |connections| connections.config_complete(conn, player_id, conn_gen, information))?;
+            LifecycleEvent::ConfigComplete {
+                conn,
+                player_id,
+                conn_gen,
+                information,
+            } => {
+                observe_connection_result(connections, &mut observations, conn, |connections| {
+                    connections.config_complete(conn, player_id, conn_gen, information)
+                })?;
             }
             LifecycleEvent::Disconnected { conn, reason } => {
                 let unsent = connections.disconnected(conn);
@@ -345,7 +403,9 @@ pub(in crate::engine) fn drain_lifecycle(
 }
 
 fn observe_connection_result(
-    connections: &mut ConnectionLifecycle, observations: &mut LifecycleObservations, _conn: ConnId,
+    connections: &mut ConnectionLifecycle,
+    observations: &mut LifecycleObservations,
+    _conn: ConnId,
     handle: impl FnOnce(&mut ConnectionLifecycle) -> Result<(), ActionFault>,
 ) -> Result<(), EngineFault> {
     match handle(connections) {
@@ -392,12 +452,18 @@ pub(in crate::engine) fn drain_persistence_completions(
         };
         match persistence.observe_save_completion(&event) {
             Ok(true) => {
-                observations.completions.push(ObservedCompletion { event, disposition: CompletionDisposition::SaveHandled });
+                observations.completions.push(ObservedCompletion {
+                    event,
+                    disposition: CompletionDisposition::SaveHandled,
+                });
                 continue;
             }
             Ok(false) => {}
             Err(error) => {
-                observations.completions.push(ObservedCompletion { event, disposition: CompletionDisposition::FatalDuringDisposition });
+                observations.completions.push(ObservedCompletion {
+                    event,
+                    disposition: CompletionDisposition::FatalDuringDisposition,
+                });
                 observations.fatal = Some(EngineFault::InvariantFault(error.to_string()));
                 break;
             }
@@ -414,25 +480,33 @@ pub(in crate::engine) fn drain_persistence_completions(
             Err(ActionFault::ConnectionFault { conn, reason }) => {
                 let unsent = connections.disconnected(conn);
                 observations.disconnected.push((conn, reason, unsent));
-                observations.completions.push(ObservedCompletion { event, disposition: CompletionDisposition::PlayerLoadHandled });
+                observations.completions.push(ObservedCompletion {
+                    event,
+                    disposition: CompletionDisposition::PlayerLoadHandled,
+                });
             }
             Err(ActionFault::Fatal(error)) => {
                 observations.completions.push(ObservedCompletion {
-                    event, disposition: CompletionDisposition::FatalDuringDisposition,
+                    event,
+                    disposition: CompletionDisposition::FatalDuringDisposition,
                 });
                 observations.fatal = Some(error);
                 break;
             }
             Err(ActionFault::InvariantFault(reason)) => {
                 observations.completions.push(ObservedCompletion {
-                    event, disposition: CompletionDisposition::FatalDuringDisposition,
+                    event,
+                    disposition: CompletionDisposition::FatalDuringDisposition,
                 });
                 observations.fatal = Some(EngineFault::InvariantFault(reason));
                 break;
             }
             Err(other) => {
                 tracing::warn!(?other, "nonfatal player-load action fault");
-                observations.completions.push(ObservedCompletion { event, disposition: CompletionDisposition::PlayerLoadHandled });
+                observations.completions.push(ObservedCompletion {
+                    event,
+                    disposition: CompletionDisposition::PlayerLoadHandled,
+                });
             }
         }
     }

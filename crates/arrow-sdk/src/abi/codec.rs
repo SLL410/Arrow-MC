@@ -19,7 +19,9 @@
 
 use std::fmt;
 
-use super::generated::{ABI_MAJOR, ABI_MINOR, HostCommand, HostEvent, HostQuery, HostReply, SCHEMA_HASH, opcode};
+use super::generated::{
+    ABI_MAJOR, ABI_MINOR, HostCommand, HostEvent, HostQuery, HostReply, SCHEMA_HASH, opcode,
+};
 use crate::data_components::{ComponentCodecError, DataComponentPatch, MAX_COMPONENT_COUNT};
 use crate::plugin::EventAction;
 use crate::types::{ChatText, Location, PlayerName, PlayerRef};
@@ -45,7 +47,15 @@ pub enum FrameKind {
 
 impl FrameKind {
     fn from_wire(byte: u8) -> Option<Self> {
-        [Self::Query, Self::Reply, Self::Batch, Self::Event, Self::EventReply].into_iter().find(|k| *k as u8 == byte)
+        [
+            Self::Query,
+            Self::Reply,
+            Self::Batch,
+            Self::Event,
+            Self::EventReply,
+        ]
+        .into_iter()
+        .find(|k| *k as u8 == byte)
     }
 }
 
@@ -109,7 +119,10 @@ impl fmt::Display for EncodeError {
             Self::OutOfBounds => f.write_str("value is outside the bounded ABI domain"),
             Self::TooManyItems(count) => write!(f, "item count {count} exceeds the carrier limit"),
             Self::TextTooLong(len) => write!(f, "text of {len} bytes exceeds the carrier limit"),
-            Self::PayloadCapacity(len) => write!(f, "payload of {len} bytes exceeds the bounded carrier capacity"),
+            Self::PayloadCapacity(len) => write!(
+                f,
+                "payload of {len} bytes exceeds the bounded carrier capacity"
+            ),
         }
     }
 }
@@ -132,7 +145,15 @@ pub struct FrameHeader {
 impl FrameHeader {
     const fn new(kind: FrameKind, opcode: u16, request_id: u32) -> Self {
         let (abi_major, abi_minor, schema_hash) = (ABI_MAJOR, ABI_MINOR, SCHEMA_HASH);
-        Self { abi_major, abi_minor, kind, opcode, request_id, schema_hash, payload_len: 0 }
+        Self {
+            abi_major,
+            abi_minor,
+            kind,
+            opcode,
+            request_id,
+            schema_hash,
+            payload_len: 0,
+        }
     }
 
     /// Splits one complete frame into its header and payload.
@@ -169,9 +190,22 @@ impl FrameHeader {
         if payload_len as usize > MAX_PAYLOAD {
             return Err(DecodeError::PayloadTooLarge(payload_len));
         }
-        let payload = r.bytes(payload_len as usize).map_err(|_| DecodeError::TruncatedPayload)?;
+        let payload = r
+            .bytes(payload_len as usize)
+            .map_err(|_| DecodeError::TruncatedPayload)?;
         r.end()?;
-        Ok((Self { abi_major, abi_minor, kind, opcode, request_id, schema_hash, payload_len }, payload))
+        Ok((
+            Self {
+                abi_major,
+                abi_minor,
+                kind,
+                opcode,
+                request_id,
+                schema_hash,
+                payload_len,
+            },
+            payload,
+        ))
     }
 
     fn expect(frame: &[u8], kind: FrameKind) -> Result<(Self, FrameReader<'_>), DecodeError> {
@@ -185,8 +219,10 @@ impl FrameHeader {
         // Only a query/reply pair has a correlated request ID. Every
         // canonical batch/event/event reply is encoded with zero, so reject
         // aliases that would otherwise silently re-encode with a new ID.
-        if matches!(kind,FrameKind::Batch|FrameKind::Event|FrameKind::EventReply)
-            && header.request_id!=0
+        if matches!(
+            kind,
+            FrameKind::Batch | FrameKind::Event | FrameKind::EventReply
+        ) && header.request_id != 0
         {
             return Err(DecodeError::WrongRequestId(header.request_id));
         }
@@ -250,7 +286,10 @@ impl<'a> FrameReader<'a> {
     }
 
     fn array<const N: usize>(&mut self) -> Result<[u8; N], DecodeError> {
-        let (head, tail) = self.0.split_first_chunk::<N>().ok_or(DecodeError::Truncated)?;
+        let (head, tail) = self
+            .0
+            .split_first_chunk::<N>()
+            .ok_or(DecodeError::Truncated)?;
         self.0 = tail;
         Ok(*head)
     }
@@ -268,7 +307,11 @@ impl<'a> FrameReader<'a> {
     }
 
     fn end(&self) -> Result<(), DecodeError> {
-        if self.0.is_empty() { Ok(()) } else { Err(DecodeError::TrailingBytes(self.0.len())) }
+        if self.0.is_empty() {
+            Ok(())
+        } else {
+            Err(DecodeError::TrailingBytes(self.0.len()))
+        }
     }
 }
 
@@ -317,7 +360,11 @@ macro_rules! finite_float {
 
             fn take(input: &mut FrameReader<'_>) -> Result<Self, DecodeError> {
                 let value = Self::from_le_bytes(input.array()?);
-                if value.is_finite() { Ok(value) } else { Err(DecodeError::NotFinite) }
+                if value.is_finite() {
+                    Ok(value)
+                } else {
+                    Err(DecodeError::NotFinite)
+                }
             }
         }
     };
@@ -395,7 +442,11 @@ impl<T: Wire> Wire for Option<T> {
     }
 
     fn take(input: &mut FrameReader<'_>) -> Result<Self, DecodeError> {
-        if bool::take(input)? { T::take(input).map(Some) } else { Ok(None) }
+        if bool::take(input)? {
+            T::take(input).map(Some)
+        } else {
+            Ok(None)
+        }
     }
 }
 
@@ -469,10 +520,14 @@ impl EntityRef {
     }
 
     #[must_use]
-    pub const fn id(&self) -> i32 { self.id }
+    pub const fn id(&self) -> i32 {
+        self.id
+    }
 
     #[must_use]
-    pub const fn generation(&self) -> u64 { self.generation }
+    pub const fn generation(&self) -> u64 {
+        self.generation
+    }
 }
 
 impl Wire for EntityRef {
@@ -507,10 +562,14 @@ impl WorldRef {
     }
 
     #[must_use]
-    pub const fn id(&self) -> u32 { self.id }
+    pub const fn id(&self) -> u32 {
+        self.id
+    }
 
     #[must_use]
-    pub const fn generation(&self) -> u64 { self.generation }
+    pub const fn generation(&self) -> u64 {
+        self.generation
+    }
 }
 
 impl Wire for WorldRef {
@@ -635,7 +694,11 @@ impl Wire for Vec3F64 {
         self.z.put(out)
     }
     fn take(input: &mut FrameReader<'_>) -> Result<Self, DecodeError> {
-        Ok(Self { x: f64::take(input)?, y: f64::take(input)?, z: f64::take(input)? })
+        Ok(Self {
+            x: f64::take(input)?,
+            y: f64::take(input)?,
+            z: f64::take(input)?,
+        })
     }
 }
 
@@ -660,14 +723,18 @@ impl NamespacedId {
         let Some((namespace, path)) = text.split_once(':') else {
             return false;
         };
-        let namespace_byte = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'.' | b'-');
-        !namespace.is_empty() && !path.is_empty()
+        let namespace_byte =
+            |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'.' | b'-');
+        !namespace.is_empty()
+            && !path.is_empty()
             && namespace.bytes().all(namespace_byte)
             && path.bytes().all(|b| namespace_byte(b) || b == b'/')
     }
 
     #[must_use]
-    pub fn as_str(&self) -> &str { &self.0 }
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
 }
 impl Wire for NamespacedId {
     fn put(&self, out: &mut FrameBuffer) -> Result<(), EncodeError> {
@@ -699,7 +766,9 @@ impl ShortText {
     }
 
     #[must_use]
-    pub fn as_str(&self) -> &str { &self.0 }
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
 }
 impl Wire for ShortText {
     fn put(&self, out: &mut FrameBuffer) -> Result<(), EncodeError> {
@@ -721,7 +790,9 @@ const MAX_LIST_ITEMS: usize = 64;
 
 fn list_len(count: usize) -> Result<u32, EncodeError> {
     if count > MAX_LIST_ITEMS {
-        return Err(EncodeError::TooManyItems(u32::try_from(count).unwrap_or(u32::MAX)));
+        return Err(EncodeError::TooManyItems(
+            u32::try_from(count).unwrap_or(u32::MAX),
+        ));
     }
     Ok(count as u32)
 }
@@ -750,7 +821,9 @@ impl TagList {
     }
 
     #[must_use]
-    pub fn as_slice(&self) -> &[NamespacedId] { &self.0 }
+    pub fn as_slice(&self) -> &[NamespacedId] {
+        &self.0
+    }
 }
 impl Wire for TagList {
     fn put(&self, out: &mut FrameBuffer) -> Result<(), EncodeError> {
@@ -779,7 +852,9 @@ impl TextList {
     }
 
     #[must_use]
-    pub fn as_slice(&self) -> &[ShortText] { &self.0 }
+    pub fn as_slice(&self) -> &[ShortText] {
+        &self.0
+    }
 }
 impl Wire for TextList {
     fn put(&self, out: &mut FrameBuffer) -> Result<(), EncodeError> {
@@ -830,14 +905,22 @@ impl Wire for ItemStackSpec {
     fn take(input: &mut FrameReader<'_>) -> Result<Self, DecodeError> {
         let item_id = NamespacedId::take(input)?;
         let count = u8::take(input)?;
-        if count > 99 { return Err(DecodeError::OutOfBounds); }
+        if count > 99 {
+            return Err(DecodeError::OutOfBounds);
+        }
         let damage = u32::take(input)?;
         let custom_name = <Option<ShortText> as Wire>::take(input)?;
         let component_count = u16::take(input)?;
         if usize::from(component_count) > crate::data_components::DATA_COMPONENT_COUNT {
             return Err(DecodeError::TooManyItems(u32::from(component_count)));
         }
-        Ok(Self { item_id, count, damage, custom_name, component_count })
+        Ok(Self {
+            item_id,
+            count,
+            damage,
+            custom_name,
+            component_count,
+        })
     }
 }
 
@@ -898,7 +981,9 @@ impl Wire for DataComponentPatch {
         let bytes = self.encode_patch().map_err(|err| match err {
             ComponentCodecError::NonFiniteFloat => EncodeError::NotFinite,
             ComponentCodecError::InvalidIdentifier => EncodeError::InvalidIdentifier,
-            ComponentCodecError::OversizedCount => EncodeError::TooManyItems(MAX_COMPONENT_COUNT as u32 + 1),
+            ComponentCodecError::OversizedCount => {
+                EncodeError::TooManyItems(MAX_COMPONENT_COUNT as u32 + 1)
+            }
             ComponentCodecError::OversizedPatch | ComponentCodecError::OversizedBlob => {
                 EncodeError::PayloadCapacity(MAX_DATA_COMPONENT_PATCH_WIRE_BYTES + 1)
             }
@@ -941,7 +1026,9 @@ impl Wire for DataComponentPatch {
             ComponentCodecError::OversizedPatch | ComponentCodecError::OversizedBlob => {
                 DecodeError::PayloadCapacity(len)
             }
-            ComponentCodecError::OversizedCount => DecodeError::TooManyItems(MAX_COMPONENT_COUNT as u32 + 1),
+            ComponentCodecError::OversizedCount => {
+                DecodeError::TooManyItems(MAX_COMPONENT_COUNT as u32 + 1)
+            }
             ComponentCodecError::InvalidBoolean(b) => DecodeError::NonCanonical(b),
             ComponentCodecError::UnknownTag(t) => DecodeError::NonCanonical(t),
             ComponentCodecError::UnknownOperation(o) => DecodeError::NonCanonical(o),
@@ -1052,10 +1139,15 @@ impl HostCommandBatch {
     /// # Errors
     /// [`EncodeError::NotFinite`]; the batch is unchanged then.
     pub fn push(&mut self, command: HostCommand) -> Result<(), EncodeError> {
-        let bytes = self.bytes.checked_add(command_len(&command)?)
+        let bytes = self
+            .bytes
+            .checked_add(command_len(&command)?)
             .ok_or(EncodeError::PayloadTooLarge(usize::MAX))?;
         // Once one command is dropped every later one is too, so what runs is always a prefix.
-        if self.dropped > 0 || self.commands.len() == MAX_COMMANDS || bytes > MAX_PAYLOAD - REPLY_OVERHEAD {
+        if self.dropped > 0
+            || self.commands.len() == MAX_COMMANDS
+            || bytes > MAX_PAYLOAD - REPLY_OVERHEAD
+        {
             self.dropped = self.dropped.saturating_add(1);
         } else {
             self.bytes = bytes;
@@ -1081,10 +1173,13 @@ impl HostCommandBatch {
     }
 
     pub(crate) fn pending_teleport(&self, player: PlayerRef) -> Option<Location> {
-        self.commands.iter().rev().find_map(|command| match command {
-            HostCommand::Teleport(t) => (t.player == player).then_some(t.to),
-            _ => None,
-        })
+        self.commands
+            .iter()
+            .rev()
+            .find_map(|command| match command {
+                HostCommand::Teleport(t) => (t.player == player).then_some(t.to),
+                _ => None,
+            })
     }
 
     fn put_command(command: &HostCommand, out: &mut FrameBuffer) -> Result<(), EncodeError> {
@@ -1092,8 +1187,8 @@ impl HostCommandBatch {
         let at = out.0.len();
         out.u32(0);
         command.put_body(out)?;
-        let body_len=out.0.len()-at-4;
-        let len=u32::try_from(body_len).map_err(|_|EncodeError::PayloadTooLarge(body_len))?;
+        let body_len = out.0.len() - at - 4;
+        let len = u32::try_from(body_len).map_err(|_| EncodeError::PayloadTooLarge(body_len))?;
         out.0[at..at + 4].copy_from_slice(&len.to_le_bytes());
         Ok(())
     }
@@ -1101,7 +1196,9 @@ impl HostCommandBatch {
     fn put(&self, out: &mut FrameBuffer) -> Result<(), EncodeError> {
         out.u32(self.dropped);
         out.u32(self.commands.len() as u32);
-        self.commands.iter().try_for_each(|command| Self::put_command(command, out))
+        self.commands
+            .iter()
+            .try_for_each(|command| Self::put_command(command, out))
     }
 
     fn take(input: &mut FrameReader<'_>) -> Result<Self, DecodeError> {
@@ -1112,7 +1209,7 @@ impl HostCommandBatch {
         }
         // Each command necessarily has a two-byte opcode and four-byte
         // body length. Reject an impossible advertised count immediately.
-        if count as usize > input.0.len()/6 {
+        if count as usize > input.0.len() / 6 {
             return Err(DecodeError::Truncated);
         }
         let before = input.0.len();
@@ -1124,7 +1221,11 @@ impl HostCommandBatch {
             commands.push(HostCommand::take_body(opcode, &mut body)?);
             body.end()?;
         }
-        Ok(Self { commands, bytes: before - input.0.len(), dropped })
+        Ok(Self {
+            commands,
+            bytes: before - input.0.len(),
+            dropped,
+        })
     }
 }
 
@@ -1148,7 +1249,11 @@ pub struct EventReply {
 /// # Errors
 /// Never for a query built from valid parts.
 pub fn encode_query(query: &HostQuery, request_id: u32) -> Result<FrameBuffer, EncodeError> {
-    let mut out = FrameBuffer::begin(FrameHeader::new(FrameKind::Query, query.opcode(), request_id));
+    let mut out = FrameBuffer::begin(FrameHeader::new(
+        FrameKind::Query,
+        query.opcode(),
+        request_id,
+    ));
     query.put_body(&mut out)?;
     out.finish()
 }
@@ -1165,7 +1270,11 @@ pub fn decode_query(frame: &[u8]) -> Result<(u32, HostQuery), DecodeError> {
 /// # Errors
 /// [`EncodeError::NotFinite`] when the host holds a non-finite position.
 pub fn encode_reply(reply: &HostReply, request_id: u32) -> Result<FrameBuffer, EncodeError> {
-    let mut out = FrameBuffer::begin(FrameHeader::new(FrameKind::Reply, reply.opcode(), request_id));
+    let mut out = FrameBuffer::begin(FrameHeader::new(
+        FrameKind::Reply,
+        reply.opcode(),
+        request_id,
+    ));
     reply.put_body(&mut out)?;
     out.finish()
 }
@@ -1225,7 +1334,9 @@ pub fn decode_batch(frame: &[u8]) -> Result<HostCommandBatch, DecodeError> {
 /// # Errors
 /// Never for a batch built with [`HostCommandBatch::push`].
 pub fn encode_event_reply(reply: &EventReply, opcode: u16) -> Result<FrameBuffer, EncodeError> {
-    if !opcode::is_live(opcode){return Err(EncodeError::OutOfBounds);}
+    if !opcode::is_live(opcode) {
+        return Err(EncodeError::OutOfBounds);
+    }
     let mut out = FrameBuffer::begin(FrameHeader::new(FrameKind::EventReply, opcode, 0));
     (reply.action == EventAction::Cancel).put(&mut out)?;
     reply.batch.put(&mut out)?;
@@ -1239,7 +1350,11 @@ pub fn encode_event_reply(reply: &EventReply, opcode: u16) -> Result<FrameBuffer
 pub fn decode_event_reply(frame: &[u8], opcode: u16) -> Result<EventReply, DecodeError> {
     let (header, mut body) = FrameHeader::expect(frame, FrameKind::EventReply)?;
     header.expect_opcode(opcode)?;
-    let action = if bool::take(&mut body)? { EventAction::Cancel } else { EventAction::Continue };
+    let action = if bool::take(&mut body)? {
+        EventAction::Cancel
+    } else {
+        EventAction::Continue
+    };
     let batch = HostCommandBatch::take(&mut body)?;
     body.end()?;
     Ok(EventReply { action, batch })
@@ -1291,7 +1406,10 @@ mod tests {
             assert_eq!(wire, v.to_le_bytes());
             assert_eq!(decode_wire::<i32>(&wire), Ok(v));
         }
-        assert_eq!(decode_wire::<i32>(&[0xff, 0xff, 0xff]), Err(DecodeError::Truncated));
+        assert_eq!(
+            decode_wire::<i32>(&[0xff, 0xff, 0xff]),
+            Err(DecodeError::Truncated)
+        );
 
         for v in [i64::MIN, -1, 0, 0x0102_0304_0506_0708, i64::MAX] {
             let wire = encode_wire(&v).expect("i64 encodes");
@@ -1299,7 +1417,10 @@ mod tests {
             assert_eq!(decode_wire::<i64>(&wire), Ok(v));
         }
         assert_eq!(decode_wire::<i64>(&[0; 7]), Err(DecodeError::Truncated));
-        assert_eq!(decode_wire::<u16>(&[1, 2, 3]), Err(DecodeError::TrailingBytes(1)));
+        assert_eq!(
+            decode_wire::<u16>(&[1, 2, 3]),
+            Err(DecodeError::TrailingBytes(1))
+        );
     }
 
     #[test]
@@ -1314,11 +1435,23 @@ mod tests {
             assert_eq!(decode_wire::<EntityRef>(&wire), Ok(r));
         }
         assert_eq!(EntityRef::new(7, 0), Err(EncodeError::OutOfBounds));
-        assert_eq!(encode_wire(&EntityRef { id: 7, generation: 0 }), Err(EncodeError::OutOfBounds));
+        assert_eq!(
+            encode_wire(&EntityRef {
+                id: 7,
+                generation: 0
+            }),
+            Err(EncodeError::OutOfBounds)
+        );
         let mut bad_entity = 7i32.to_le_bytes().to_vec();
         bad_entity.extend_from_slice(&0u64.to_le_bytes());
-        assert_eq!(decode_wire::<EntityRef>(&bad_entity), Err(DecodeError::OutOfBounds));
-        assert_eq!(decode_wire::<EntityRef>(&bad_entity[..11]), Err(DecodeError::Truncated));
+        assert_eq!(
+            decode_wire::<EntityRef>(&bad_entity),
+            Err(DecodeError::OutOfBounds)
+        );
+        assert_eq!(
+            decode_wire::<EntityRef>(&bad_entity[..11]),
+            Err(DecodeError::Truncated)
+        );
 
         for (id, generation) in [(0u32, 1u64), (17, 5), (u32::MAX, u64::MAX)] {
             let r = WorldRef::new(id, generation).expect("valid world ref");
@@ -1330,19 +1463,39 @@ mod tests {
             assert_eq!(decode_wire::<WorldRef>(&wire), Ok(r));
         }
         assert_eq!(WorldRef::new(0, 0), Err(EncodeError::OutOfBounds));
-        assert_eq!(encode_wire(&WorldRef { id: 0, generation: 0 }), Err(EncodeError::OutOfBounds));
+        assert_eq!(
+            encode_wire(&WorldRef {
+                id: 0,
+                generation: 0
+            }),
+            Err(EncodeError::OutOfBounds)
+        );
         let mut bad_world = 0u32.to_le_bytes().to_vec();
         bad_world.extend_from_slice(&0u64.to_le_bytes());
-        assert_eq!(decode_wire::<WorldRef>(&bad_world), Err(DecodeError::OutOfBounds));
-        assert_eq!(decode_wire::<WorldRef>(&bad_world[..11]), Err(DecodeError::Truncated));
+        assert_eq!(
+            decode_wire::<WorldRef>(&bad_world),
+            Err(DecodeError::OutOfBounds)
+        );
+        assert_eq!(
+            decode_wire::<WorldRef>(&bad_world[..11]),
+            Err(DecodeError::Truncated)
+        );
     }
 
     #[test]
     fn block_coord_and_chunk_coord_bounds_are_enforced_symmetrically() {
         let valid_blocks = [
             (0, 0, 0),
-            (-BlockCoord::MAX_HORIZONTAL, BlockCoord::MIN_Y, -BlockCoord::MAX_HORIZONTAL),
-            (BlockCoord::MAX_HORIZONTAL, BlockCoord::MAX_Y, BlockCoord::MAX_HORIZONTAL),
+            (
+                -BlockCoord::MAX_HORIZONTAL,
+                BlockCoord::MIN_Y,
+                -BlockCoord::MAX_HORIZONTAL,
+            ),
+            (
+                BlockCoord::MAX_HORIZONTAL,
+                BlockCoord::MAX_Y,
+                BlockCoord::MAX_HORIZONTAL,
+            ),
         ];
         for (x, y, z) in valid_blocks {
             let c = BlockCoord::new(x, y, z).expect("in-bounds block coord");
@@ -1366,9 +1519,15 @@ mod tests {
             raw.extend_from_slice(&x.to_le_bytes());
             raw.extend_from_slice(&y.to_le_bytes());
             raw.extend_from_slice(&z.to_le_bytes());
-            assert_eq!(decode_wire::<BlockCoord>(&raw), Err(DecodeError::OutOfBounds));
+            assert_eq!(
+                decode_wire::<BlockCoord>(&raw),
+                Err(DecodeError::OutOfBounds)
+            );
         }
-        assert_eq!(decode_wire::<BlockCoord>(&[0; 11]), Err(DecodeError::Truncated));
+        assert_eq!(
+            decode_wire::<BlockCoord>(&[0; 11]),
+            Err(DecodeError::Truncated)
+        );
 
         let valid_chunks = [
             (0, 0),
@@ -1394,9 +1553,15 @@ mod tests {
             let mut raw = Vec::with_capacity(8);
             raw.extend_from_slice(&x.to_le_bytes());
             raw.extend_from_slice(&z.to_le_bytes());
-            assert_eq!(decode_wire::<ChunkCoord>(&raw), Err(DecodeError::OutOfBounds));
+            assert_eq!(
+                decode_wire::<ChunkCoord>(&raw),
+                Err(DecodeError::OutOfBounds)
+            );
         }
-        assert_eq!(decode_wire::<ChunkCoord>(&[0; 7]), Err(DecodeError::Truncated));
+        assert_eq!(
+            decode_wire::<ChunkCoord>(&[0; 7]),
+            Err(DecodeError::Truncated)
+        );
     }
 
     #[test]
@@ -1413,14 +1578,20 @@ mod tests {
         ];
         for (x, y, z) in bad_cases {
             assert_eq!(Vec3F64::new(x, y, z), Err(EncodeError::NotFinite));
-            assert_eq!(encode_wire(&Vec3F64 { x, y, z }), Err(EncodeError::NotFinite));
+            assert_eq!(
+                encode_wire(&Vec3F64 { x, y, z }),
+                Err(EncodeError::NotFinite)
+            );
             let mut raw = Vec::with_capacity(24);
             raw.extend_from_slice(&x.to_le_bytes());
             raw.extend_from_slice(&y.to_le_bytes());
             raw.extend_from_slice(&z.to_le_bytes());
             assert_eq!(decode_wire::<Vec3F64>(&raw), Err(DecodeError::NotFinite));
         }
-        assert_eq!(decode_wire::<Vec3F64>(&[0; 23]), Err(DecodeError::Truncated));
+        assert_eq!(
+            decode_wire::<Vec3F64>(&[0; 23]),
+            Err(DecodeError::Truncated)
+        );
     }
 
     #[test]
@@ -1447,7 +1618,11 @@ mod tests {
             "minecraft:back\\slash",
             too_long_id.as_str(),
         ] {
-            assert_eq!(NamespacedId::new(bad), Err(EncodeError::InvalidIdentifier), "bad={bad}");
+            assert_eq!(
+                NamespacedId::new(bad),
+                Err(EncodeError::InvalidIdentifier),
+                "bad={bad}"
+            );
             assert_eq!(
                 encode_wire(&NamespacedId(bad.to_owned())),
                 Err(EncodeError::InvalidIdentifier),
@@ -1460,7 +1635,11 @@ mod tests {
             } else {
                 DecodeError::InvalidIdentifier
             };
-            assert_eq!(decode_wire::<NamespacedId>(&raw), Err(expected), "wire bad={bad}");
+            assert_eq!(
+                decode_wire::<NamespacedId>(&raw),
+                Err(expected),
+                "wire bad={bad}"
+            );
         }
         // Anti-OOM huge length prefix and invalid UTF-8
         assert_eq!(
@@ -1469,8 +1648,14 @@ mod tests {
         );
         let mut bad_utf8 = 4u32.to_le_bytes().to_vec();
         bad_utf8.extend_from_slice(&[b'a', b':', 0xff, 0xfe]);
-        assert_eq!(decode_wire::<NamespacedId>(&bad_utf8), Err(DecodeError::NotUtf8));
-        assert_eq!(decode_wire::<NamespacedId>(&10u32.to_le_bytes()), Err(DecodeError::Truncated));
+        assert_eq!(
+            decode_wire::<NamespacedId>(&bad_utf8),
+            Err(DecodeError::NotUtf8)
+        );
+        assert_eq!(
+            decode_wire::<NamespacedId>(&10u32.to_le_bytes()),
+            Err(DecodeError::Truncated)
+        );
 
         // ShortText: empty, UTF-8 multibyte at exact 256-byte boundary, and 257-byte rejection
         let exact_utf8 = "가".repeat(85) + "!"; // 85 * 3 + 1 = 256 bytes
@@ -1482,7 +1667,10 @@ mod tests {
             assert_eq!(decode_wire::<ShortText>(&wire), Ok(text));
         }
         let over_short = "x".repeat(ShortText::MAX_BYTES + 1);
-        assert_eq!(ShortText::new(&over_short), Err(EncodeError::TextTooLong(ShortText::MAX_BYTES + 1)));
+        assert_eq!(
+            ShortText::new(&over_short),
+            Err(EncodeError::TextTooLong(ShortText::MAX_BYTES + 1))
+        );
         assert_eq!(
             encode_wire(&ShortText(over_short.clone())),
             Err(EncodeError::TextTooLong(ShortText::MAX_BYTES + 1))
@@ -1499,14 +1687,20 @@ mod tests {
         );
         let mut invalid_utf8 = 2u32.to_le_bytes().to_vec();
         invalid_utf8.extend_from_slice(&[0xc3, 0x28]);
-        assert_eq!(decode_wire::<ShortText>(&invalid_utf8), Err(DecodeError::NotUtf8));
+        assert_eq!(
+            decode_wire::<ShortText>(&invalid_utf8),
+            Err(DecodeError::NotUtf8)
+        );
     }
 
     #[test]
     fn tag_list_and_text_list_enforce_item_cap_and_anti_oom() {
         let empty_tags = TagList::new(Vec::new()).expect("empty tag list");
         assert!(empty_tags.as_slice().is_empty());
-        assert_eq!(decode_wire::<TagList>(&encode_wire(&empty_tags).unwrap()), Ok(empty_tags));
+        assert_eq!(
+            decode_wire::<TagList>(&encode_wire(&empty_tags).unwrap()),
+            Ok(empty_tags)
+        );
 
         let full_tags: Vec<NamespacedId> = (0..TagList::MAX_ITEMS)
             .map(|i| NamespacedId::new(format!("minecraft:tag_{i}")).unwrap())
@@ -1518,9 +1712,18 @@ mod tests {
 
         let mut over_tags = full_tags;
         over_tags.push(NamespacedId::new("minecraft:extra").unwrap());
-        assert_eq!(TagList::new(over_tags.clone()), Err(EncodeError::TooManyItems(65)));
-        assert_eq!(encode_wire(&TagList(over_tags)), Err(EncodeError::TooManyItems(65)));
-        assert_eq!(decode_wire::<TagList>(&65u32.to_le_bytes()), Err(DecodeError::TooManyItems(65)));
+        assert_eq!(
+            TagList::new(over_tags.clone()),
+            Err(EncodeError::TooManyItems(65))
+        );
+        assert_eq!(
+            encode_wire(&TagList(over_tags)),
+            Err(EncodeError::TooManyItems(65))
+        );
+        assert_eq!(
+            decode_wire::<TagList>(&65u32.to_le_bytes()),
+            Err(DecodeError::TooManyItems(65))
+        );
         assert_eq!(
             decode_wire::<TagList>(&u32::MAX.to_le_bytes()),
             Err(DecodeError::TooManyItems(u32::MAX))
@@ -1528,16 +1731,25 @@ mod tests {
         // Anti-OOM pre-check: count=64 needs at least 64*4=256 bytes remaining
         let mut short_oom = 64u32.to_le_bytes().to_vec();
         short_oom.extend_from_slice(&[0u8; 255]);
-        assert_eq!(decode_wire::<TagList>(&short_oom), Err(DecodeError::Truncated));
+        assert_eq!(
+            decode_wire::<TagList>(&short_oom),
+            Err(DecodeError::Truncated)
+        );
         // Invalid element inside wire list
         let mut bad_elem = 1u32.to_le_bytes().to_vec();
         bad_elem.extend_from_slice(&3u32.to_le_bytes());
         bad_elem.extend_from_slice(b"BAD");
-        assert_eq!(decode_wire::<TagList>(&bad_elem), Err(DecodeError::InvalidIdentifier));
+        assert_eq!(
+            decode_wire::<TagList>(&bad_elem),
+            Err(DecodeError::InvalidIdentifier)
+        );
 
         let empty_texts = TextList::new(Vec::new()).expect("empty text list");
         assert!(empty_texts.as_slice().is_empty());
-        assert_eq!(decode_wire::<TextList>(&encode_wire(&empty_texts).unwrap()), Ok(empty_texts));
+        assert_eq!(
+            decode_wire::<TextList>(&encode_wire(&empty_texts).unwrap()),
+            Ok(empty_texts)
+        );
 
         let full_texts: Vec<ShortText> = (0..TextList::MAX_ITEMS)
             .map(|i| ShortText::new(format!("line {i}")).unwrap())
@@ -1549,10 +1761,22 @@ mod tests {
 
         let mut over_texts = full_texts;
         over_texts.push(ShortText::new("overflow").unwrap());
-        assert_eq!(TextList::new(over_texts.clone()), Err(EncodeError::TooManyItems(65)));
-        assert_eq!(encode_wire(&TextList(over_texts)), Err(EncodeError::TooManyItems(65)));
-        assert_eq!(decode_wire::<TextList>(&65u32.to_le_bytes()), Err(DecodeError::TooManyItems(65)));
-        assert_eq!(decode_wire::<TextList>(&short_oom), Err(DecodeError::Truncated));
+        assert_eq!(
+            TextList::new(over_texts.clone()),
+            Err(EncodeError::TooManyItems(65))
+        );
+        assert_eq!(
+            encode_wire(&TextList(over_texts)),
+            Err(EncodeError::TooManyItems(65))
+        );
+        assert_eq!(
+            decode_wire::<TextList>(&65u32.to_le_bytes()),
+            Err(DecodeError::TooManyItems(65))
+        );
+        assert_eq!(
+            decode_wire::<TextList>(&short_oom),
+            Err(DecodeError::Truncated)
+        );
     }
 
     #[test]
@@ -1564,7 +1788,10 @@ mod tests {
             custom_name: None,
             component_count: 0,
         };
-        assert_eq!(decode_wire::<ItemStackSpec>(&encode_wire(&zero_stack).unwrap()), Ok(zero_stack));
+        assert_eq!(
+            decode_wire::<ItemStackSpec>(&encode_wire(&zero_stack).unwrap()),
+            Ok(zero_stack)
+        );
 
         let max_stack = ItemStackSpec {
             item_id: NamespacedId::new("minecraft:diamond_sword").unwrap(),
@@ -1574,7 +1801,10 @@ mod tests {
             component_count: DATA_COMPONENT_COUNT as u16,
         };
         let stack_wire = encode_wire(&max_stack).expect("encode max item stack");
-        assert_eq!(decode_wire::<ItemStackSpec>(&stack_wire), Ok(max_stack.clone()));
+        assert_eq!(
+            decode_wire::<ItemStackSpec>(&stack_wire),
+            Ok(max_stack.clone())
+        );
 
         let mut over_count = max_stack.clone();
         over_count.count = 100;
@@ -1583,7 +1813,10 @@ mod tests {
         let count_offset = 4 + "minecraft:diamond_sword".len();
         let mut wire_bad_count = stack_wire.clone();
         wire_bad_count[count_offset] = 100;
-        assert_eq!(decode_wire::<ItemStackSpec>(&wire_bad_count), Err(DecodeError::OutOfBounds));
+        assert_eq!(
+            decode_wire::<ItemStackSpec>(&wire_bad_count),
+            Err(DecodeError::OutOfBounds)
+        );
 
         let mut over_components = max_stack.clone();
         over_components.component_count = DATA_COMPONENT_COUNT as u16 + 1;
@@ -1593,7 +1826,8 @@ mod tests {
         );
         let mut wire_bad_comp_count = stack_wire.clone();
         let tail = wire_bad_comp_count.len() - 2;
-        wire_bad_comp_count[tail..].copy_from_slice(&(DATA_COMPONENT_COUNT as u16 + 1).to_le_bytes());
+        wire_bad_comp_count[tail..]
+            .copy_from_slice(&(DATA_COMPONENT_COUNT as u16 + 1).to_le_bytes());
         assert_eq!(
             decode_wire::<ItemStackSpec>(&wire_bad_comp_count),
             Err(DecodeError::TooManyItems(DATA_COMPONENT_COUNT as u32 + 1))
@@ -1602,7 +1836,10 @@ mod tests {
         // Non-canonical Option discriminant on custom_name (offset = count_offset + 1 + 4)
         let mut wire_non_canon_opt = stack_wire.clone();
         wire_non_canon_opt[count_offset + 5] = 2;
-        assert_eq!(decode_wire::<ItemStackSpec>(&wire_non_canon_opt), Err(DecodeError::NonCanonical(2)));
+        assert_eq!(
+            decode_wire::<ItemStackSpec>(&wire_non_canon_opt),
+            Err(DecodeError::NonCanonical(2))
+        );
 
         // ComponentEntrySpec round-trip at boundaries 0 and DATA_COMPONENT_COUNT - 1
         let comp_first = ComponentEntrySpec {
@@ -1613,7 +1850,10 @@ mod tests {
             flag: false,
             text_value: None,
         };
-        assert_eq!(decode_wire::<ComponentEntrySpec>(&encode_wire(&comp_first).unwrap()), Ok(comp_first));
+        assert_eq!(
+            decode_wire::<ComponentEntrySpec>(&encode_wire(&comp_first).unwrap()),
+            Ok(comp_first)
+        );
 
         let comp_last = ComponentEntrySpec {
             component_id: (DATA_COMPONENT_COUNT - 1) as u16,
@@ -1624,7 +1864,10 @@ mod tests {
             text_value: Some(ShortText::new("lore").unwrap()),
         };
         let comp_wire = encode_wire(&comp_last).expect("encode component entry");
-        assert_eq!(decode_wire::<ComponentEntrySpec>(&comp_wire), Ok(comp_last.clone()));
+        assert_eq!(
+            decode_wire::<ComponentEntrySpec>(&comp_wire),
+            Ok(comp_last.clone())
+        );
 
         // component_id == DATA_COMPONENT_COUNT rejected on encode & decode
         let mut bad_id = comp_last.clone();
@@ -1632,7 +1875,10 @@ mod tests {
         assert_eq!(encode_wire(&bad_id), Err(EncodeError::OutOfBounds));
         let mut wire_bad_id = comp_wire.clone();
         wire_bad_id[..2].copy_from_slice(&(DATA_COMPONENT_COUNT as u16).to_le_bytes());
-        assert_eq!(decode_wire::<ComponentEntrySpec>(&wire_bad_id), Err(DecodeError::OutOfBounds));
+        assert_eq!(
+            decode_wire::<ComponentEntrySpec>(&wire_bad_id),
+            Err(DecodeError::OutOfBounds)
+        );
 
         // Non-finite float_value rejected on encode & decode
         for bad_f in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
@@ -1642,7 +1888,10 @@ mod tests {
             let mut wire_bad_float = comp_wire.clone();
             // Layout: component_id(2) + present(1) + int_value(8) = offset 11
             wire_bad_float[11..15].copy_from_slice(&bad_f.to_le_bytes());
-            assert_eq!(decode_wire::<ComponentEntrySpec>(&wire_bad_float), Err(DecodeError::NotFinite));
+            assert_eq!(
+                decode_wire::<ComponentEntrySpec>(&wire_bad_float),
+                Err(DecodeError::NotFinite)
+            );
         }
 
         // Non-canonical booleans on present (offset 2), flag (offset 15), and Option tag (offset 16)
@@ -1654,7 +1903,10 @@ mod tests {
                 Err(DecodeError::NonCanonical(bad_byte))
             );
         }
-        assert_eq!(decode_wire::<ComponentEntrySpec>(&comp_wire[..10]), Err(DecodeError::Truncated));
+        assert_eq!(
+            decode_wire::<ComponentEntrySpec>(&comp_wire[..10]),
+            Err(DecodeError::Truncated)
+        );
     }
 
     #[test]
@@ -1715,19 +1967,28 @@ mod tests {
         // Anti-OOM truncation: valid cap length with insufficient bytes fails without allocating
         let mut truncated_max = (OpaqueBytes::MAX_BYTES as u32).to_le_bytes().to_vec();
         truncated_max.extend_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
-        assert_eq!(decode_wire::<OpaqueBytes>(&truncated_max), Err(DecodeError::Truncated));
-        assert_eq!(decode_wire::<OpaqueBytes>(&[0, 1, 2]), Err(DecodeError::Truncated));
+        assert_eq!(
+            decode_wire::<OpaqueBytes>(&truncated_max),
+            Err(DecodeError::Truncated)
+        );
+        assert_eq!(
+            decode_wire::<OpaqueBytes>(&[0, 1, 2]),
+            Err(DecodeError::Truncated)
+        );
 
         // Trailing bytes rejected
         let mut with_trailing = wire;
         with_trailing.push(0x99);
-        assert_eq!(decode_wire::<OpaqueBytes>(&with_trailing), Err(DecodeError::TrailingBytes(1)));
+        assert_eq!(
+            decode_wire::<OpaqueBytes>(&with_trailing),
+            Err(DecodeError::TrailingBytes(1))
+        );
     }
 
     #[test]
     fn data_component_patch_wire_round_trip_and_bounds() {
-        use std::collections::BTreeMap;
         use crate::data_components::{ComponentValue, DataComponentId, Food, Weapon};
+        use std::collections::BTreeMap;
 
         // Empty patch round-trip
         let empty = DataComponentPatch::new();
@@ -1739,22 +2000,34 @@ mod tests {
         patch
             .set(
                 DataComponentId::Food,
-                ComponentValue::Food(Food { nutrition: 8, saturation: 12.8, can_always_eat: true }),
+                ComponentValue::Food(Food {
+                    nutrition: 8,
+                    saturation: 12.8,
+                    can_always_eat: true,
+                }),
             )
             .expect("set food");
         patch
             .set(
                 DataComponentId::Weapon,
-                ComponentValue::Weapon(Weapon { item_damage_per_attack: 2, disable_blocking_for_seconds: 5.0 }),
+                ComponentValue::Weapon(Weapon {
+                    item_damage_per_attack: 2,
+                    disable_blocking_for_seconds: 5.0,
+                }),
             )
             .expect("set weapon");
         patch
             .set(
                 DataComponentId::Enchantments,
-                ComponentValue::Enchantments(BTreeMap::from([("minecraft:sharpness".to_owned(), 5)])),
+                ComponentValue::Enchantments(BTreeMap::from([(
+                    "minecraft:sharpness".to_owned(),
+                    5,
+                )])),
             )
             .expect("set enchantments");
-        patch.set(DataComponentId::Damage, ComponentValue::Int(17)).expect("set damage");
+        patch
+            .set(DataComponentId::Damage, ComponentValue::Int(17))
+            .expect("set damage");
         patch.remove(DataComponentId::Unbreakable);
 
         let wire = encode_wire(&patch).expect("encode structured patch");
@@ -1762,8 +2035,12 @@ mod tests {
 
         // Over-capacity wire length rejected before reading (anti-OOM)
         assert_eq!(
-            decode_wire::<DataComponentPatch>(&((MAX_DATA_COMPONENT_PATCH_WIRE_BYTES + 1) as u32).to_le_bytes()),
-            Err(DecodeError::PayloadCapacity(MAX_DATA_COMPONENT_PATCH_WIRE_BYTES + 1))
+            decode_wire::<DataComponentPatch>(
+                &((MAX_DATA_COMPONENT_PATCH_WIRE_BYTES + 1) as u32).to_le_bytes()
+            ),
+            Err(DecodeError::PayloadCapacity(
+                MAX_DATA_COMPONENT_PATCH_WIRE_BYTES + 1
+            ))
         );
         assert_eq!(
             decode_wire::<DataComponentPatch>(&u32::MAX.to_le_bytes()),
@@ -1771,14 +2048,22 @@ mod tests {
         );
 
         // Anti-OOM truncated buffer with legal cap
-        let mut truncated = (MAX_DATA_COMPONENT_PATCH_WIRE_BYTES as u32).to_le_bytes().to_vec();
+        let mut truncated = (MAX_DATA_COMPONENT_PATCH_WIRE_BYTES as u32)
+            .to_le_bytes()
+            .to_vec();
         truncated.extend_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
-        assert_eq!(decode_wire::<DataComponentPatch>(&truncated), Err(DecodeError::Truncated));
+        assert_eq!(
+            decode_wire::<DataComponentPatch>(&truncated),
+            Err(DecodeError::Truncated)
+        );
 
         // Bad DCP1 magic inside wire payload
         let mut bad_magic = 12u32.to_le_bytes().to_vec();
         bad_magic.extend_from_slice(b"NOPE00000000");
-        assert_eq!(decode_wire::<DataComponentPatch>(&bad_magic), Err(DecodeError::BadMagic));
+        assert_eq!(
+            decode_wire::<DataComponentPatch>(&bad_magic),
+            Err(DecodeError::BadMagic)
+        );
 
         // Unknown component ID inside wire payload
         let mut unknown_id_dcp = b"DCP1".to_vec();
@@ -1787,17 +2072,29 @@ mod tests {
         unknown_id_dcp.extend_from_slice(&122u16.to_le_bytes());
         let mut unknown_wire = (unknown_id_dcp.len() as u32).to_le_bytes().to_vec();
         unknown_wire.extend_from_slice(&unknown_id_dcp);
-        assert_eq!(decode_wire::<DataComponentPatch>(&unknown_wire), Err(DecodeError::OutOfBounds));
+        assert_eq!(
+            decode_wire::<DataComponentPatch>(&unknown_wire),
+            Err(DecodeError::OutOfBounds)
+        );
 
         // Oversized encoded patch rejected symmetrically on encode
         let mut huge = DataComponentPatch::new();
-        huge.set(DataComponentId::CustomData, ComponentValue::RawNbt(vec![0u8; MAX_DATA_COMPONENT_PATCH_WIRE_BYTES]))
-            .expect("within raw nbt limit");
-        assert!(matches!(encode_wire(&huge), Err(EncodeError::PayloadCapacity(_))));
+        huge.set(
+            DataComponentId::CustomData,
+            ComponentValue::RawNbt(vec![0u8; MAX_DATA_COMPONENT_PATCH_WIRE_BYTES]),
+        )
+        .expect("within raw nbt limit");
+        assert!(matches!(
+            encode_wire(&huge),
+            Err(EncodeError::PayloadCapacity(_))
+        ));
 
         // Trailing bytes rejected
         let mut trailing = wire;
         trailing.push(0xAA);
-        assert_eq!(decode_wire::<DataComponentPatch>(&trailing), Err(DecodeError::TrailingBytes(1)));
+        assert_eq!(
+            decode_wire::<DataComponentPatch>(&trailing),
+            Err(DecodeError::TrailingBytes(1))
+        );
     }
 }

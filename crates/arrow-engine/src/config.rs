@@ -27,7 +27,9 @@ pub enum WorldStorageFormat {
 }
 
 impl WorldStorageFormat {
-    fn is_json_bootstrap(&self) -> bool { *self == Self::JsonBootstrap }
+    fn is_json_bootstrap(&self) -> bool {
+        *self == Self::JsonBootstrap
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -116,24 +118,35 @@ impl Default for NetworkLimits {
 
 impl NetworkLimits {
     fn validate(&self, max_players: usize) -> Result<(), ConfigError> {
-        if self.max_connections < max_players || self.max_connections > tokio::sync::Semaphore::MAX_PERMITS {
+        if self.max_connections < max_players
+            || self.max_connections > tokio::sync::Semaphore::MAX_PERMITS
+        {
             return Err(ConfigError::Invalid {
                 field: "network.max_connections",
-                detail: "must accommodate configured players and fit the transport permit limit".into(),
+                detail: "must accommodate configured players and fit the transport permit limit"
+                    .into(),
             });
         }
-        if self.per_conn_inbox == 0 || self.max_per_conn_tick == 0
+        if self.per_conn_inbox == 0
+            || self.max_per_conn_tick == 0
             || self.max_per_conn_tick > self.per_conn_inbox
             || self.max_global_tick < self.max_per_conn_tick
-            || self.critical_cap == 0 || self.visual_cap == 0
-            || self.max_outbound_bytes == 0 || self.negotiation_timeout_ms == 0
+            || self.critical_cap == 0
+            || self.visual_cap == 0
+            || self.max_outbound_bytes == 0
+            || self.negotiation_timeout_ms == 0
         {
             return Err(ConfigError::Invalid {
                 field: "network",
-                detail: "queue capacities, per-tick budgets and timeout must be positive and ordered".into(),
+                detail:
+                    "queue capacities, per-tick budgets and timeout must be positive and ordered"
+                        .into(),
             });
         }
-        if self.compression_threshold.is_some_and(|value| i32::try_from(value).is_err()) {
+        if self
+            .compression_threshold
+            .is_some_and(|value| i32::try_from(value).is_err())
+        {
             return Err(ConfigError::Invalid {
                 field: "network.compression_threshold",
                 detail: "must fit the signed protocol value, or null to disable compression".into(),
@@ -164,7 +177,8 @@ impl Default for RuntimeLimits {
             bg_cap: 128,
             neighbor_cap: 4096,
             stop_timeout_ms: 10000,
-            tick_history_capacity: NonZeroUsize::new(1200).expect("positive initial history capacity"),
+            tick_history_capacity: NonZeroUsize::new(1200)
+                .expect("positive initial history capacity"),
             neighbor_dispatch_budget: 256,
         }
     }
@@ -172,10 +186,16 @@ impl Default for RuntimeLimits {
 
 impl RuntimeLimits {
     fn validate(&self) -> Result<(), ConfigError> {
-        if self.persist_cap == 0 || self.bg_cap == 0 || self.neighbor_cap == 0 || self.stop_timeout_ms == 0 {
+        if self.persist_cap == 0
+            || self.bg_cap == 0
+            || self.neighbor_cap == 0
+            || self.stop_timeout_ms == 0
+        {
             return Err(ConfigError::Invalid {
                 field: "runtime",
-                detail: "persistence, background, neighbor capacities and stop timeout must be positive".into(),
+                detail:
+                    "persistence, background, neighbor capacities and stop timeout must be positive"
+                        .into(),
             });
         }
         if !(1..=self.neighbor_cap).contains(&self.neighbor_dispatch_budget) {
@@ -191,11 +211,23 @@ impl RuntimeLimits {
 #[derive(Debug, Error)]
 pub enum ConfigError {
     #[error("cannot read server config {path}: {source}")]
-    Read { path: PathBuf, #[source] source: io::Error },
+    Read {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
     #[error("cannot parse server config {path}: {source}")]
-    Parse { path: PathBuf, #[source] source: serde_json::Error },
+    Parse {
+        path: PathBuf,
+        #[source]
+        source: serde_json::Error,
+    },
     #[error("cannot read environment variable {key}: {source}")]
-    Environment { key: &'static str, #[source] source: env::VarError },
+    Environment {
+        key: &'static str,
+        #[source]
+        source: env::VarError,
+    },
     #[error("invalid config setting {field}: {detail}")]
     Invalid { field: &'static str, detail: String },
 }
@@ -228,10 +260,12 @@ impl EngineConfig {
     /// trusted plugin specifications, never a directory scan.
     pub fn load_trusted_native_manifest(&mut self, path: &Path) -> Result<(), ConfigError> {
         let bytes = std::fs::read(path).map_err(|source| ConfigError::Read {
-            path: path.to_path_buf(), source,
+            path: path.to_path_buf(),
+            source,
         })?;
         let plugins = serde_json::from_slice(&bytes).map_err(|source| ConfigError::Parse {
-            path: path.to_path_buf(), source,
+            path: path.to_path_buf(),
+            source,
         })?;
         self.trusted_plugins = plugins;
         Ok(())
@@ -239,17 +273,18 @@ impl EngineConfig {
 
     /// Repeatable singular CLI manifest paths. Each must contain exactly one
     /// trusted native plugin specification; no implicit path or digest.
-    pub fn load_trusted_native_manifests(
-        &mut self,
-        paths: &[PathBuf],
-    ) -> Result<(), ConfigError> {
+    pub fn load_trusted_native_manifests(&mut self, paths: &[PathBuf]) -> Result<(), ConfigError> {
         let mut plugins = Vec::with_capacity(paths.len());
         for path in paths {
             let bytes = std::fs::read(path).map_err(|source| ConfigError::Read {
-                path: path.clone(), source,
+                path: path.clone(),
+                source,
             })?;
-            let plugin: TrustedNativePlugin = serde_json::from_slice(&bytes)
-                .map_err(|source| ConfigError::Parse { path: path.clone(), source })?;
+            let plugin: TrustedNativePlugin =
+                serde_json::from_slice(&bytes).map_err(|source| ConfigError::Parse {
+                    path: path.clone(),
+                    source,
+                })?;
             plugins.push(plugin);
         }
         self.trusted_plugins = plugins;
@@ -263,10 +298,12 @@ impl EngineConfig {
         let mut config = match config_path {
             Some(path) => {
                 let bytes = std::fs::read(path).map_err(|source| ConfigError::Read {
-                    path: path.to_path_buf(), source,
+                    path: path.to_path_buf(),
+                    source,
                 })?;
                 serde_json::from_slice(&bytes).map_err(|source| ConfigError::Parse {
-                    path: path.to_path_buf(), source,
+                    path: path.to_path_buf(),
+                    source,
                 })?
             }
             None => Self::default(),
@@ -291,7 +328,10 @@ impl EngineConfig {
             ("generated_dir", &self.generated_dir),
         ] {
             if value.as_os_str().is_empty() {
-                return Err(ConfigError::Invalid { field, detail: "path must not be empty".into() });
+                return Err(ConfigError::Invalid {
+                    field,
+                    detail: "path must not be empty".into(),
+                });
             }
         }
         if self.tick_rate_hz != 20 {
@@ -344,7 +384,8 @@ where
     match env::var(key) {
         Ok(value) => {
             *destination = value.parse::<T>().map_err(|error| ConfigError::Invalid {
-                field: key, detail: error.to_string(),
+                field: key,
+                detail: error.to_string(),
             })?;
             Ok(())
         }

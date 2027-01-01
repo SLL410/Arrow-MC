@@ -111,7 +111,9 @@ fn get_section_nibble(
     world_y: i32,
     z: usize,
 ) -> u8 {
-    if x >= 16 || z >= 16 { return 0; }
+    if x >= 16 || z >= 16 {
+        return 0;
+    }
     let sec_idx = (world_y >> 4) - LIGHT_MIN_SECTION_Y;
     if sec_idx < 0 || (sec_idx as usize) >= LIGHT_SECTION_COUNT {
         return 0;
@@ -127,7 +129,9 @@ fn get_section_nibble(
 #[inline]
 #[must_use]
 pub const fn read_nibble(data: &[u8; LIGHT_ARRAY_LEN], block_idx: usize) -> u8 {
-    if block_idx >= LIGHT_ARRAY_LEN * 2 { return 0; }
+    if block_idx >= LIGHT_ARRAY_LEN * 2 {
+        return 0;
+    }
     let byte = data[block_idx >> 1];
     if (block_idx & 1) == 0 {
         byte & 0x0F
@@ -139,7 +143,9 @@ pub const fn read_nibble(data: &[u8; LIGHT_ARRAY_LEN], block_idx: usize) -> u8 {
 /// Writes one 4-bit nibble into a 2048-byte `DataLayer` buffer (`index = (y<<8)|(z<<4)|x`).
 #[inline]
 pub fn write_nibble(data: &mut [u8; LIGHT_ARRAY_LEN], block_idx: usize, value: u8) {
-    if block_idx >= LIGHT_ARRAY_LEN * 2 { return; }
+    if block_idx >= LIGHT_ARRAY_LEN * 2 {
+        return;
+    }
     let byte = &mut data[block_idx >> 1];
     let v = value & 0x0F;
     if (block_idx & 1) == 0 {
@@ -268,7 +274,10 @@ fn block_state_at(chunk: &impl LightingChunkRead, x: usize, y: i32, z: usize) ->
         0
     } else {
         let section = ((y - MIN_Y) / 16) as usize;
-        chunk.section_block(section, section_block_index(x & 15, (y & 15) as usize, z & 15))
+        chunk.section_block(
+            section,
+            section_block_index(x & 15, (y & 15) as usize, z & 15),
+        )
     }
 }
 
@@ -278,48 +287,68 @@ fn block_state_at(chunk: &impl LightingChunkRead, x: usize, y: i32, z: usize) ->
 /// unions of four half-by-half quadrants. The scalar official bitfield has
 /// no general face-shape table, so other families retain scalar behavior
 /// rather than treating arbitrary collision boxes as light occlusion.
-fn verified_half_shape_faces(id: u32) -> [u8;6] {
-    use crate::block_props::{BlockCollisionShape,SlabKind,official_26_3::official_block_props_26_3};
-    let Some(props)=official_block_props_26_3(id as usize) else {return [0;6];};
-    if !props.can_occlude() { return [0;6]; }
-    let shape=block_meta(id).shape;
-    if !matches!(shape,BlockCollisionShape::Slab(SlabKind::Bottom)|BlockCollisionShape::Slab(SlabKind::Top)|BlockCollisionShape::Stairs{..}) {
-        return [0;6];
+fn verified_half_shape_faces(id: u32) -> [u8; 6] {
+    use crate::block_props::{
+        BlockCollisionShape, SlabKind, official_26_3::official_block_props_26_3,
+    };
+    let Some(props) = official_block_props_26_3(id as usize) else {
+        return [0; 6];
+    };
+    if !props.can_occlude() {
+        return [0; 6];
     }
-    let mut boxes=Vec::with_capacity(3);
-    crate::collision::push_shape_aabbs(0,0,0,shape,&mut boxes);
-    let mut masks=[0u8;6];
-    for (face,mask) in masks.iter_mut().enumerate() {
-        for a in 0..2 { for b in 0..2 {
-            let u=(a as f64+0.5)*0.5;
-            let v=(b as f64+0.5)*0.5;
-            let point=match face {
-                0=>glam::DVec3::new(1.0,u,v),
-                1=>glam::DVec3::new(0.0,u,v),
-                2=>glam::DVec3::new(u,1.0,v),
-                3=>glam::DVec3::new(u,0.0,v),
-                4=>glam::DVec3::new(u,v,1.0),
-                5=>glam::DVec3::new(u,v,0.0),
-                _=>unreachable!(),
-            };
-            if boxes.iter().any(|shape|point.cmpge(shape.min).all()&&point.cmple(shape.max).all()) {
-                *mask|=1<<(a*2+b);
+    let shape = block_meta(id).shape;
+    if !matches!(
+        shape,
+        BlockCollisionShape::Slab(SlabKind::Bottom)
+            | BlockCollisionShape::Slab(SlabKind::Top)
+            | BlockCollisionShape::Stairs { .. }
+    ) {
+        return [0; 6];
+    }
+    let mut boxes = Vec::with_capacity(3);
+    crate::collision::push_shape_aabbs(0, 0, 0, shape, &mut boxes);
+    let mut masks = [0u8; 6];
+    for (face, mask) in masks.iter_mut().enumerate() {
+        for a in 0..2 {
+            for b in 0..2 {
+                let u = (a as f64 + 0.5) * 0.5;
+                let v = (b as f64 + 0.5) * 0.5;
+                let point = match face {
+                    0 => glam::DVec3::new(1.0, u, v),
+                    1 => glam::DVec3::new(0.0, u, v),
+                    2 => glam::DVec3::new(u, 1.0, v),
+                    3 => glam::DVec3::new(u, 0.0, v),
+                    4 => glam::DVec3::new(u, v, 1.0),
+                    5 => glam::DVec3::new(u, v, 0.0),
+                    _ => unreachable!(),
+                };
+                if boxes
+                    .iter()
+                    .any(|shape| point.cmpge(shape.min).all() && point.cmple(shape.max).all())
+                {
+                    *mask |= 1 << (a * 2 + b);
+                }
             }
-        }}
+        }
     }
     masks
 }
-fn half_shape_faces(id:u32)->[u8;6] {
-    static TABLE:std::sync::OnceLock<Box<[[u8;6]]>>=std::sync::OnceLock::new();
-    let table=TABLE.get_or_init(||(0..crate::block_props::official_26_3::OFFICIAL_BLOCK_STATE_COUNT_26_3)
-        .map(|id|verified_half_shape_faces(id as u32)).collect::<Vec<_>>().into_boxed_slice());
-    table.get(id as usize).copied().unwrap_or([0;6])
+fn half_shape_faces(id: u32) -> [u8; 6] {
+    static TABLE: std::sync::OnceLock<Box<[[u8; 6]]>> = std::sync::OnceLock::new();
+    let table = TABLE.get_or_init(|| {
+        (0..crate::block_props::official_26_3::OFFICIAL_BLOCK_STATE_COUNT_26_3)
+            .map(|id| verified_half_shape_faces(id as u32))
+            .collect::<Vec<_>>()
+            .into_boxed_slice()
+    });
+    table.get(id as usize).copied().unwrap_or([0; 6])
 }
 #[inline]
-fn edge_occludes(from:u32,to:u32,face:usize)->bool {
+fn edge_occludes(from: u32, to: u32, face: usize) -> bool {
     // The two opposing projections share world-space tangential axes.
     // The exact Shapes.faceShapeOccludes predicate is full union coverage.
-    (half_shape_faces(from)[face]|half_shape_faces(to)[face^1])==0b1111
+    (half_shape_faces(from)[face] | half_shape_faces(to)[face ^ 1]) == 0b1111
 }
 
 // ============================================================================
@@ -348,9 +377,12 @@ pub fn bake_world_lighting(
 /// neighbors participate in both propagation phases; only the target's
 /// final mask and owned byte arrays are exported.
 pub(crate) fn bake_target_lighting<C: LightingChunkRead>(
-    chunks: &BTreeMap<(i32, i32), C>, target: (i32, i32),
+    chunks: &BTreeMap<(i32, i32), C>,
+    target: (i32, i32),
 ) -> Option<ChunkLightData> {
-    bake_working_lighting(chunks).remove(&target).map(WorkingChunkLight::finalize)
+    bake_working_lighting(chunks)
+        .remove(&target)
+        .map(WorkingChunkLight::finalize)
 }
 
 // Preserve the existing legacy world-only working map. The borrowed
@@ -358,18 +390,34 @@ pub(crate) fn bake_target_lighting<C: LightingChunkRead>(
 type LightingMap<T> = HashMap<(i32, i32), T>;
 
 trait LightingChunkLookup<C> {
-    fn entries<'a>(&'a self) -> impl Iterator<Item = (&'a (i32, i32), &'a C)> where C: 'a;
+    fn entries<'a>(&'a self) -> impl Iterator<Item = (&'a (i32, i32), &'a C)>
+    where
+        C: 'a;
     fn chunk(&self, coord: &(i32, i32)) -> Option<&C>;
 }
 
 impl<C> LightingChunkLookup<C> for LightingMap<C> {
-    fn entries<'a>(&'a self) -> impl Iterator<Item = (&'a (i32, i32), &'a C)> where C: 'a { self.iter() }
-    fn chunk(&self, coord: &(i32, i32)) -> Option<&C> { self.get(coord) }
+    fn entries<'a>(&'a self) -> impl Iterator<Item = (&'a (i32, i32), &'a C)>
+    where
+        C: 'a,
+    {
+        self.iter()
+    }
+    fn chunk(&self, coord: &(i32, i32)) -> Option<&C> {
+        self.get(coord)
+    }
 }
 
 impl<C> LightingChunkLookup<C> for BTreeMap<(i32, i32), C> {
-    fn entries<'a>(&'a self) -> impl Iterator<Item = (&'a (i32, i32), &'a C)> where C: 'a { self.iter() }
-    fn chunk(&self, coord: &(i32, i32)) -> Option<&C> { self.get(coord) }
+    fn entries<'a>(&'a self) -> impl Iterator<Item = (&'a (i32, i32), &'a C)>
+    where
+        C: 'a,
+    {
+        self.iter()
+    }
+    fn chunk(&self, coord: &(i32, i32)) -> Option<&C> {
+        self.get(coord)
+    }
 }
 
 fn bake_working_lighting<C: LightingChunkRead>(
@@ -387,8 +435,7 @@ fn bake_working_lighting<C: LightingChunkRead>(
         })
         .collect();
 
-    let mut working: HashMap<(i32, i32), WorkingChunkLight> =
-        HashMap::with_capacity(phase1.len());
+    let mut working: HashMap<(i32, i32), WorkingChunkLight> = HashMap::with_capacity(phase1.len());
     for (coord, light) in phase1 {
         working.insert(coord, light);
     }
@@ -442,12 +489,15 @@ fn bake_chunk_local(chunk: &impl LightingChunkRead) -> WorkingChunkLight {
             for z in 0..16usize {
                 for x in 0..16usize {
                     let mut sky = 15u8;
-                    let mut above=block_state_at(chunk,x,scan_top_y+1,z);
+                    let mut above = block_state_at(chunk, x, scan_top_y + 1, z);
                     for y in (MIN_Y..=scan_top_y).rev() {
-                        let state=block_state_at(chunk,x,y,z);
-                        if edge_occludes(above,state,3) { sky=0; break; }
-                        above=state;
-                        let opacity=block_meta(state).light_opacity;
+                        let state = block_state_at(chunk, x, y, z);
+                        if edge_occludes(above, state, 3) {
+                            sky = 0;
+                            break;
+                        }
+                        above = state;
+                        let opacity = block_meta(state).light_opacity;
                         if opacity == 0 && sky == 15 {
                             light.set_sky(x, y, z, 15);
                             lowest_direct_sky_y[z * 16 + x] = y;
@@ -465,11 +515,15 @@ fn bake_chunk_local(chunk: &impl LightingChunkRead) -> WorkingChunkLight {
                         }
                     }
                     // If direct skylight reached y = MIN_Y, fill section -5 below this column.
-                    if sky>0 && !edge_occludes(above,0,3) {
+                    if sky > 0 && !edge_occludes(above, 0, 3) {
                         for by in (LIGHT_MIN_Y..MIN_Y).rev() {
-                            if sky<15 { sky=sky.saturating_sub(1); }
-                            if sky==0 { break; }
-                            light.set_sky(x,by,z,sky);
+                            if sky < 15 {
+                                sky = sky.saturating_sub(1);
+                            }
+                            if sky == 0 {
+                                break;
+                            }
+                            light.set_sky(x, by, z, sky);
                         }
                     }
                 }
@@ -481,16 +535,20 @@ fn bake_chunk_local(chunk: &impl LightingChunkRead) -> WorkingChunkLight {
                     let my_low = lowest_direct_sky_y[z * 16 + x];
                     let mut max_neighbor_low = my_low;
                     if x > 0 {
-                        max_neighbor_low = max_neighbor_low.max(lowest_direct_sky_y[z * 16 + (x - 1)]);
+                        max_neighbor_low =
+                            max_neighbor_low.max(lowest_direct_sky_y[z * 16 + (x - 1)]);
                     }
                     if x < 15 {
-                        max_neighbor_low = max_neighbor_low.max(lowest_direct_sky_y[z * 16 + (x + 1)]);
+                        max_neighbor_low =
+                            max_neighbor_low.max(lowest_direct_sky_y[z * 16 + (x + 1)]);
                     }
                     if z > 0 {
-                        max_neighbor_low = max_neighbor_low.max(lowest_direct_sky_y[(z - 1) * 16 + x]);
+                        max_neighbor_low =
+                            max_neighbor_low.max(lowest_direct_sky_y[(z - 1) * 16 + x]);
                     }
                     if z < 15 {
-                        max_neighbor_low = max_neighbor_low.max(lowest_direct_sky_y[(z + 1) * 16 + x]);
+                        max_neighbor_low =
+                            max_neighbor_low.max(lowest_direct_sky_y[(z + 1) * 16 + x]);
                     }
                     if max_neighbor_low <= my_low {
                         continue;
@@ -510,9 +568,11 @@ fn bake_chunk_local(chunk: &impl LightingChunkRead) -> WorkingChunkLight {
                             }
                             let nux = nx as usize;
                             let nuz = nz as usize;
-                            let n_state=block_state_at(chunk,nux,y,nuz);
-                            let n_op=block_meta(n_state).light_opacity;
-                            if n_op < 15 && light.get_sky(nux, y, nuz) < level.saturating_sub(n_op.max(1)) {
+                            let n_state = block_state_at(chunk, nux, y, nuz);
+                            let n_op = block_meta(n_state).light_opacity;
+                            if n_op < 15
+                                && light.get_sky(nux, y, nuz) < level.saturating_sub(n_op.max(1))
+                            {
                                 spills = true;
                                 break;
                             }
@@ -585,19 +645,22 @@ fn run_local_bfs(
             continue;
         }
 
-        let from=block_state_at(chunk,usize::from(x),i32::from(y),usize::from(z));
-        for (face,&(dx, dy, dz)) in NEIGHBORS_6.iter().enumerate() {
+        let from = block_state_at(chunk, usize::from(x), i32::from(y), usize::from(z));
+        for (face, &(dx, dy, dz)) in NEIGHBORS_6.iter().enumerate() {
             let nx = i32::from(x) + dx;
             let ny = i32::from(y) + dy;
             let nz = i32::from(z) + dz;
-            if !(0..16).contains(&nx) || !(0..16).contains(&nz) || !(LIGHT_MIN_Y..=LIGHT_MAX_Y).contains(&ny) {
+            if !(0..16).contains(&nx)
+                || !(0..16).contains(&nz)
+                || !(LIGHT_MIN_Y..=LIGHT_MAX_Y).contains(&ny)
+            {
                 continue;
             }
             let nux = nx as usize;
             let nuz = nz as usize;
-            let to=block_state_at(chunk,nux,ny,nuz);
-            let opacity=block_meta(to).light_opacity;
-            if opacity>=15 || edge_occludes(from,to,face) {
+            let to = block_state_at(chunk, nux, ny, nuz);
+            let opacity = block_meta(to).light_opacity;
+            if opacity >= 15 || edge_occludes(from, to, face) {
                 continue;
             }
             let next_level = if is_sky && dy == -1 && level == 15 && opacity == 0 {
@@ -641,17 +704,20 @@ fn propagate_cross_chunk_borders<C: LightingChunkRead>(
         .par_iter()
         .flat_map_iter(|&(cx, cz)| {
             let mut local_seeds: Vec<(i64, i32, i64, u8)> = Vec::new();
-            let (Some(src),Some(src_chunk))=(working.get(&(cx,cz)),chunks.chunk(&(cx,cz))) else {
+            let (Some(src), Some(src_chunk)) = (working.get(&(cx, cz)), chunks.chunk(&(cx, cz)))
+            else {
                 return local_seeds;
             };
             let border_specs = [
-                (cx.checked_sub(1),Some(cz),0,true,1),
-                (cx.checked_add(1),Some(cz),15,true,0),
-                (Some(cx),cz.checked_sub(1),0,false,5),
-                (Some(cx),cz.checked_add(1),15,false,4),
+                (cx.checked_sub(1), Some(cz), 0, true, 1),
+                (cx.checked_add(1), Some(cz), 15, true, 0),
+                (Some(cx), cz.checked_sub(1), 0, false, 5),
+                (Some(cx), cz.checked_add(1), 15, false, 4),
             ];
-            for (ncx,ncz,edge,is_x_edge,face) in border_specs {
-                let (Some(ncx),Some(ncz))=(ncx,ncz) else {continue;};
+            for (ncx, ncz, edge, is_x_edge, face) in border_specs {
+                let (Some(ncx), Some(ncz)) = (ncx, ncz) else {
+                    continue;
+                };
                 let (Some(neighbor_chunk), Some(dst)) =
                     (chunks.chunk(&(ncx, ncz)), working.get(&(ncx, ncz)))
                 else {
@@ -696,10 +762,10 @@ fn propagate_cross_chunk_borders<C: LightingChunkRead>(
                             if src_level <= 1 {
                                 continue;
                             }
-                            let from=block_state_at(src_chunk,sx,wy,sz);
-                            let to=block_state_at(neighbor_chunk,nx,wy,nz);
-                            let n_opacity=block_meta(to).light_opacity;
-                            if n_opacity >= 15 || edge_occludes(from,to,face) {
+                            let from = block_state_at(src_chunk, sx, wy, sz);
+                            let to = block_state_at(neighbor_chunk, nx, wy, nz);
+                            let n_opacity = block_meta(to).light_opacity;
+                            if n_opacity >= 15 || edge_occludes(from, to, face) {
                                 continue;
                             }
                             let candidate = src_level.saturating_sub(n_opacity.max(1));
@@ -719,8 +785,8 @@ fn propagate_cross_chunk_borders<C: LightingChunkRead>(
                                 None => 0,
                             };
                             if candidate > existing {
-                                let nwx = i64::from(ncx)*16 + nx as i64;
-                                let nwz = i64::from(ncz)*16 + nz as i64;
+                                let nwx = i64::from(ncx) * 16 + nx as i64;
+                                let nwz = i64::from(ncz) * 16 + nz as i64;
                                 local_seeds.push((nwx, wy, nwz, candidate));
                             }
                         }
@@ -731,9 +797,11 @@ fn propagate_cross_chunk_borders<C: LightingChunkRead>(
         })
         .collect();
 
-    let mut queue: VecDeque<(i64,i32,i64,u8)> = VecDeque::with_capacity(seeds.len());
+    let mut queue: VecDeque<(i64, i32, i64, u8)> = VecDeque::with_capacity(seeds.len());
     for (nwx, wy, nwz, candidate) in seeds {
-        let (Ok(ncx),Ok(ncz))=(i32::try_from(nwx>>4),i32::try_from(nwz>>4)) else {continue;};
+        let (Ok(ncx), Ok(ncz)) = (i32::try_from(nwx >> 4), i32::try_from(nwz >> 4)) else {
+            continue;
+        };
         let nx = (nwx & 0xF) as usize;
         let nz = (nwz & 0xF) as usize;
         if let Some(dst) = working.get_mut(&(ncx, ncz)) {
@@ -757,7 +825,9 @@ fn propagate_cross_chunk_borders<C: LightingChunkRead>(
 
     // Global BFS across loaded chunks until frontier drains.
     while let Some((wx, wy, wz, level)) = queue.pop_front() {
-        let (Ok(cx),Ok(cz))=(i32::try_from(wx>>4),i32::try_from(wz>>4)) else {continue;};
+        let (Ok(cx), Ok(cz)) = (i32::try_from(wx >> 4), i32::try_from(wz >> 4)) else {
+            continue;
+        };
         let lx = (wx & 0xF) as usize;
         let lz = (wz & 0xF) as usize;
         let cur = {
@@ -774,24 +844,28 @@ fn propagate_cross_chunk_borders<C: LightingChunkRead>(
             continue;
         }
 
-        let Some(src_chunk)=chunks.chunk(&(cx,cz)) else {continue;};
-        let from=block_state_at(src_chunk,lx,wy,lz);
-        for (face,&(dx,dy,dz)) in NEIGHBORS_6.iter().enumerate() {
+        let Some(src_chunk) = chunks.chunk(&(cx, cz)) else {
+            continue;
+        };
+        let from = block_state_at(src_chunk, lx, wy, lz);
+        for (face, &(dx, dy, dz)) in NEIGHBORS_6.iter().enumerate() {
             let nwx = wx + i64::from(dx);
             let nwy = wy + dy;
             let nwz = wz + i64::from(dz);
             if !(LIGHT_MIN_Y..=LIGHT_MAX_Y).contains(&nwy) {
                 continue;
             }
-            let (Ok(ncx),Ok(ncz))=(i32::try_from(nwx>>4),i32::try_from(nwz>>4)) else {continue;};
+            let (Ok(ncx), Ok(ncz)) = (i32::try_from(nwx >> 4), i32::try_from(nwz >> 4)) else {
+                continue;
+            };
             let Some(n_chunk) = chunks.chunk(&(ncx, ncz)) else {
                 continue;
             };
             let nlx = (nwx & 0xF) as usize;
             let nlz = (nwz & 0xF) as usize;
-            let to=block_state_at(n_chunk,nlx,nwy,nlz);
-            let n_opacity=block_meta(to).light_opacity;
-            if n_opacity >= 15 || edge_occludes(from,to,face) {
+            let to = block_state_at(n_chunk, nlx, nwy, nlz);
+            let n_opacity = block_meta(to).light_opacity;
+            if n_opacity >= 15 || edge_occludes(from, to, face) {
                 continue;
             }
             let next_level = if is_sky && dy == -1 && level == 15 && n_opacity == 0 {
@@ -802,7 +876,9 @@ fn propagate_cross_chunk_borders<C: LightingChunkRead>(
             if next_level == 0 {
                 continue;
             }
-            let dst = working.get_mut(&(ncx, ncz)).expect("loaded chunk has light");
+            let dst = working
+                .get_mut(&(ncx, ncz))
+                .expect("loaded chunk has light");
             let existing = if is_sky {
                 dst.get_sky(nlx, nwy, nlz)
             } else {
@@ -825,70 +901,112 @@ fn propagate_cross_chunk_borders<C: LightingChunkRead>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::block_props::{resolve_block_state_id,official_26_3::official_block_props_26_3};
+    use crate::block_props::{official_26_3::official_block_props_26_3, resolve_block_state_id};
 
     #[test]
     fn s11n_light_sky_and_block_propagation_occlusion_and_removal_263() {
-        let state=|name,props:&[(&str,&str)]|resolve_block_state_id(name,props).unwrap();
-        let stone=state("minecraft:stone",&[]);
-        let glass=state("minecraft:glass",&[]);
-        let torch=state("minecraft:torch",&[]);
-        let bottom=state("minecraft:stone_slab",&[("type","bottom"),("waterlogged","false")]);
-        let top=state("minecraft:stone_slab",&[("type","top"),("waterlogged","false")]);
-        let stair=state("minecraft:stone_stairs",&[("half","bottom"),("facing","north"),("shape","straight"),("waterlogged","false")]);
-        assert_eq!(official_block_props_26_3(torch as usize).unwrap().light_emission(),14);
-        assert_eq!(half_shape_faces(bottom),[3,3,0,15,5,5]);
-        assert_eq!(half_shape_faces(top),[12,12,15,0,10,10]);
-        assert!(edge_occludes(bottom,top,0));
-        assert!(edge_occludes(stair,0,3));
-        assert!(!edge_occludes(glass,0,3));
+        let state = |name, props: &[(&str, &str)]| resolve_block_state_id(name, props).unwrap();
+        let stone = state("minecraft:stone", &[]);
+        let glass = state("minecraft:glass", &[]);
+        let torch = state("minecraft:torch", &[]);
+        let bottom = state(
+            "minecraft:stone_slab",
+            &[("type", "bottom"), ("waterlogged", "false")],
+        );
+        let top = state(
+            "minecraft:stone_slab",
+            &[("type", "top"), ("waterlogged", "false")],
+        );
+        let stair = state(
+            "minecraft:stone_stairs",
+            &[
+                ("half", "bottom"),
+                ("facing", "north"),
+                ("shape", "straight"),
+                ("waterlogged", "false"),
+            ],
+        );
+        assert_eq!(
+            official_block_props_26_3(torch as usize)
+                .unwrap()
+                .light_emission(),
+            14
+        );
+        assert_eq!(half_shape_faces(bottom), [3, 3, 0, 15, 5, 5]);
+        assert_eq!(half_shape_faces(top), [12, 12, 15, 0, 10, 10]);
+        assert!(edge_occludes(bottom, top, 0));
+        assert!(edge_occludes(stair, 0, 3));
+        assert!(!edge_occludes(glass, 0, 3));
 
-        let mut roof=DecodedChunk::empty(0,0);
-        for x in 0..16 {for z in 0..16 {roof.set_block(x,70,z,bottom);}}
-        let mut roof_chunks=HashMap::from([((0,0),roof)]);
-        let first=bake_world_lighting(&roof_chunks);
-        assert_eq!(first[&(0,0)].get_sky_light(8,70,8),15);
-        assert_eq!(first[&(0,0)].get_sky_light(8,69,8),0);
-        roof_chunks.get_mut(&(0,0)).unwrap().set_block(8,70,8,glass);
-        let open=bake_world_lighting(&roof_chunks);
-        assert_eq!(open[&(0,0)].get_sky_light(8,69,8),15);
-        assert_eq!(open[&(0,0)].get_sky_light(9,69,8),14);
-        roof_chunks.get_mut(&(0,0)).unwrap().set_block(8,70,8,top);
-        let shut=bake_world_lighting(&roof_chunks);
-        assert_eq!(shut[&(0,0)].get_sky_light(8,69,8),0);
+        let mut roof = DecodedChunk::empty(0, 0);
+        for x in 0..16 {
+            for z in 0..16 {
+                roof.set_block(x, 70, z, bottom);
+            }
+        }
+        let mut roof_chunks = HashMap::from([((0, 0), roof)]);
+        let first = bake_world_lighting(&roof_chunks);
+        assert_eq!(first[&(0, 0)].get_sky_light(8, 70, 8), 15);
+        assert_eq!(first[&(0, 0)].get_sky_light(8, 69, 8), 0);
+        roof_chunks
+            .get_mut(&(0, 0))
+            .unwrap()
+            .set_block(8, 70, 8, glass);
+        let open = bake_world_lighting(&roof_chunks);
+        assert_eq!(open[&(0, 0)].get_sky_light(8, 69, 8), 15);
+        assert_eq!(open[&(0, 0)].get_sky_light(9, 69, 8), 14);
+        roof_chunks
+            .get_mut(&(0, 0))
+            .unwrap()
+            .set_block(8, 70, 8, top);
+        let shut = bake_world_lighting(&roof_chunks);
+        assert_eq!(shut[&(0, 0)].get_sky_light(8, 69, 8), 0);
 
-        let mut left=DecodedChunk::empty(-1,0);
-        let mut right=DecodedChunk::empty(0,0);
-        for y in 64..=66 {for x in 0..16 {for z in 0..16 {
-            left.set_block(x,y,z,stone);
-            right.set_block(x,y,z,stone);
-        }}}
-        left.set_block(14,65,8,torch);
-        left.set_block(15,65,8,bottom);
-        right.set_block(0,65,8,top);
-        right.set_block(1,65,8,0);
-        let mut chunks=HashMap::from([((-1,0),left),((0,0),right)]);
-        let closed=bake_world_lighting(&chunks);
-        assert_eq!(closed[&(-1,0)].get_block_light(15,65,8),13);
-        assert_eq!(closed[&(0,0)].get_block_light(0,65,8),0);
-        assert_eq!(closed[&(0,0)].get_block_light(1,65,8),0);
-        chunks.get_mut(&(0,0)).unwrap().set_block(0,65,8,0);
-        let open=bake_world_lighting(&chunks);
-        assert_eq!(open[&(0,0)].get_block_light(0,65,8),12);
-        assert_eq!(open[&(0,0)].get_block_light(1,65,8),11);
-        chunks.get_mut(&(-1,0)).unwrap().set_block(14,65,8,0);
-        let removed=bake_world_lighting(&chunks);
-        assert_eq!(removed[&(-1,0)].block_y_mask,0);
-        assert_eq!(removed[&(0,0)].block_y_mask,0);
-        let mut bytes=[0u8;LIGHT_ARRAY_LEN];
-        write_nibble(&mut bytes,0,15);
-        write_nibble(&mut bytes,1,7);
-        write_nibble(&mut bytes,LIGHT_ARRAY_LEN*2,15);
-        assert_eq!((read_nibble(&bytes,0),read_nibble(&bytes,1),read_nibble(&bytes,LIGHT_ARRAY_LEN*2)),(15,7,0));
-        let extremes=HashMap::from([((i32::MIN,0),DecodedChunk::empty(i32::MIN,0)),
-            ((i32::MAX,0),DecodedChunk::empty(i32::MAX,0))]);
-        let extreme_lights=bake_world_lighting(&extremes);
-        assert_eq!(extreme_lights.len(),2);
-        assert_eq!(extreme_lights[&(i32::MAX,0)].get_sky_light(0,65,0),15);
+        let mut left = DecodedChunk::empty(-1, 0);
+        let mut right = DecodedChunk::empty(0, 0);
+        for y in 64..=66 {
+            for x in 0..16 {
+                for z in 0..16 {
+                    left.set_block(x, y, z, stone);
+                    right.set_block(x, y, z, stone);
+                }
+            }
+        }
+        left.set_block(14, 65, 8, torch);
+        left.set_block(15, 65, 8, bottom);
+        right.set_block(0, 65, 8, top);
+        right.set_block(1, 65, 8, 0);
+        let mut chunks = HashMap::from([((-1, 0), left), ((0, 0), right)]);
+        let closed = bake_world_lighting(&chunks);
+        assert_eq!(closed[&(-1, 0)].get_block_light(15, 65, 8), 13);
+        assert_eq!(closed[&(0, 0)].get_block_light(0, 65, 8), 0);
+        assert_eq!(closed[&(0, 0)].get_block_light(1, 65, 8), 0);
+        chunks.get_mut(&(0, 0)).unwrap().set_block(0, 65, 8, 0);
+        let open = bake_world_lighting(&chunks);
+        assert_eq!(open[&(0, 0)].get_block_light(0, 65, 8), 12);
+        assert_eq!(open[&(0, 0)].get_block_light(1, 65, 8), 11);
+        chunks.get_mut(&(-1, 0)).unwrap().set_block(14, 65, 8, 0);
+        let removed = bake_world_lighting(&chunks);
+        assert_eq!(removed[&(-1, 0)].block_y_mask, 0);
+        assert_eq!(removed[&(0, 0)].block_y_mask, 0);
+        let mut bytes = [0u8; LIGHT_ARRAY_LEN];
+        write_nibble(&mut bytes, 0, 15);
+        write_nibble(&mut bytes, 1, 7);
+        write_nibble(&mut bytes, LIGHT_ARRAY_LEN * 2, 15);
+        assert_eq!(
+            (
+                read_nibble(&bytes, 0),
+                read_nibble(&bytes, 1),
+                read_nibble(&bytes, LIGHT_ARRAY_LEN * 2)
+            ),
+            (15, 7, 0)
+        );
+        let extremes = HashMap::from([
+            ((i32::MIN, 0), DecodedChunk::empty(i32::MIN, 0)),
+            ((i32::MAX, 0), DecodedChunk::empty(i32::MAX, 0)),
+        ]);
+        let extreme_lights = bake_world_lighting(&extremes);
+        assert_eq!(extreme_lights.len(), 2);
+        assert_eq!(extreme_lights[&(i32::MAX, 0)].get_sky_light(0, 65, 0), 15);
     }
 }

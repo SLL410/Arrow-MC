@@ -9,7 +9,8 @@ use arrow_game::{
     types::{BlockEntityGen, BlockPos, ConnGen, InventoryRev, PlayerId, Vec3d},
 };
 use arrow_protocol::packets::inventory::{
-    ContainerCloseS2C, ContainerSetContent, ContainerSetData, ContainerSetSlot, NetworkNbt, OpenScreen,
+    ContainerCloseS2C, ContainerSetContent, ContainerSetData, ContainerSetSlot, NetworkNbt,
+    OpenScreen,
 };
 
 use super::{ItemWireError, game_to_wire_stack};
@@ -26,7 +27,10 @@ pub enum ContainerMenuKind {
 impl ContainerMenuKind {
     pub fn slot_count(self) -> usize {
         match self {
-            Self::Chest27 => 27, Self::DoubleChest54 => 54, Self::Furnace3 => 3, Self::Hopper5 => 5,
+            Self::Chest27 => 27,
+            Self::DoubleChest54 => 54,
+            Self::Furnace3 => 3,
+            Self::Hopper5 => 5,
         }
     }
 
@@ -39,7 +43,9 @@ impl ContainerMenuKind {
         }
     }
 
-    pub fn total_slots(self) -> usize { self.slot_count() + 36 }
+    pub fn total_slots(self) -> usize {
+        self.slot_count() + 36
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -78,7 +84,8 @@ fn layout_valid(kind: ContainerMenuKind, primary: BlockPos, secondary: Option<Bl
     match (kind, secondary) {
         (ContainerMenuKind::DoubleChest54, Some(other)) => {
             primary.y == other.y
-                && u64::from(primary.x.abs_diff(other.x)) + u64::from(primary.z.abs_diff(other.z)) == 1
+                && u64::from(primary.x.abs_diff(other.x)) + u64::from(primary.z.abs_diff(other.z))
+                    == 1
         }
         (ContainerMenuKind::DoubleChest54, None) | (_, Some(_)) => false,
         (_, None) => true,
@@ -88,7 +95,9 @@ fn layout_valid(kind: ContainerMenuKind, primary: BlockPos, secondary: Option<Bl
 /// Frozen Arrow center-distance gate, not the complete vanilla eye-to-AABB
 /// attribute rule. Both physical halves must be within reach for a double chest.
 pub fn within_reach(player_pos: Vec3d, primary: BlockPos, secondary: Option<BlockPos>) -> bool {
-    if !player_pos.is_finite() { return false; }
+    if !player_pos.is_finite() {
+        return false;
+    }
     let reachable = |pos: BlockPos| {
         let x = player_pos.x - (f64::from(pos.x) + 0.5);
         let y = player_pos.y - (f64::from(pos.y) + 0.5);
@@ -146,13 +155,21 @@ pub struct ContainerMenuTracker {
     by_pos: BTreeMap<BlockPos, BTreeSet<PlayerId>>,
 }
 
-fn index_menu(by_pos: &mut BTreeMap<BlockPos, BTreeSet<PlayerId>>, player: PlayerId, menu: OpenContainerMenu) {
+fn index_menu(
+    by_pos: &mut BTreeMap<BlockPos, BTreeSet<PlayerId>>,
+    player: PlayerId,
+    menu: OpenContainerMenu,
+) {
     for pos in std::iter::once(menu.primary).chain(menu.secondary) {
         by_pos.entry(pos).or_default().insert(player);
     }
 }
 
-fn unindex_menu(by_pos: &mut BTreeMap<BlockPos, BTreeSet<PlayerId>>, player: PlayerId, menu: OpenContainerMenu) {
+fn unindex_menu(
+    by_pos: &mut BTreeMap<BlockPos, BTreeSet<PlayerId>>,
+    player: PlayerId,
+    menu: OpenContainerMenu,
+) {
     for pos in std::iter::once(menu.primary).chain(menu.secondary) {
         if let Some(viewers) = by_pos.get_mut(&pos) {
             viewers.remove(&player);
@@ -163,23 +180,43 @@ fn unindex_menu(by_pos: &mut BTreeMap<BlockPos, BTreeSet<PlayerId>>, player: Pla
     }
 }
 
-fn current_player(players: &PlayerStore, player: PlayerId, generation: ConnGen) -> Result<&crate::state::player::PlayerRecord, MenuError> {
-    players.get(player).filter(|record| record.conn_gen() == generation).ok_or(MenuError::StaleConnection)
+fn current_player(
+    players: &PlayerStore,
+    player: PlayerId,
+    generation: ConnGen,
+) -> Result<&crate::state::player::PlayerRecord, MenuError> {
+    players
+        .get(player)
+        .filter(|record| record.conn_gen() == generation)
+        .ok_or(MenuError::StaleConnection)
 }
 
 impl ContainerMenuTracker {
-    pub fn new() -> Self { Self::default() }
+    pub fn new() -> Self {
+        Self::default()
+    }
 
     /// Caller resolves and authorizes the real block/container before opening.
     /// An old connection cannot open or replace the current generation.
     pub fn open(
-        &mut self, players: &PlayerStore, player: PlayerId, generation: ConnGen,
-        primary: BlockPos, secondary: Option<BlockPos>, kind: ContainerMenuKind,
+        &mut self,
+        players: &PlayerStore,
+        player: PlayerId,
+        generation: ConnGen,
+        primary: BlockPos,
+        secondary: Option<BlockPos>,
+        kind: ContainerMenuKind,
     ) -> Result<OpenContainerMenu, MenuError> {
         let record = current_player(players, player, generation)?;
-        if !layout_valid(kind, primary, secondary) { return Err(MenuError::InvalidLayout); }
-        if !within_reach(record.position(), primary, secondary) { return Err(MenuError::OutOfReach); }
-        let (owner_gen, state) = self.connections.entry(player)
+        if !layout_valid(kind, primary, secondary) {
+            return Err(MenuError::InvalidLayout);
+        }
+        if !within_reach(record.position(), primary, secondary) {
+            return Err(MenuError::OutOfReach);
+        }
+        let (owner_gen, state) = self
+            .connections
+            .entry(player)
             .or_insert_with(|| (generation, ConnectionMenus::default()));
         if let Some(previous) = state.active.take() {
             unindex_menu(&mut self.by_pos, player, previous);
@@ -193,7 +230,11 @@ impl ContainerMenuTracker {
         // collisions on the required cycling window ID. Protocol wraps at 15 bits.
         state.state_cursor = (state.state_cursor + 1) & 0x7fff;
         let menu = OpenContainerMenu {
-            window_id: state.window_cursor, primary, secondary, kind, menu_state_id: state.state_cursor,
+            window_id: state.window_cursor,
+            primary,
+            secondary,
+            kind,
+            menu_state_id: state.state_cursor,
         };
         state.active = Some(menu);
         state.binding = None;
@@ -204,35 +245,66 @@ impl ContainerMenuTracker {
 
     /// Live admission must explicitly close its prior window before binding.
     pub(crate) fn open_bound(
-        &mut self, players: &PlayerStore, player: PlayerId, generation: ConnGen,
+        &mut self,
+        players: &PlayerStore,
+        player: PlayerId,
+        generation: ConnGen,
         bound: BoundMenuSession,
     ) -> Result<OpenContainerMenu, MenuError> {
-        if self.active(player, generation).is_some() { return Err(MenuError::StaleMenu); }
-        let menu = self.open(players, player, generation, bound.primary.0,
-            bound.secondary.map(|pair| pair.0), bound.kind)?;
-        let (_, connection) = self.connections.get_mut(&player).ok_or(MenuError::StaleConnection)?;
+        if self.active(player, generation).is_some() {
+            return Err(MenuError::StaleMenu);
+        }
+        let menu = self.open(
+            players,
+            player,
+            generation,
+            bound.primary.0,
+            bound.secondary.map(|pair| pair.0),
+            bound.kind,
+        )?;
+        let (_, connection) = self
+            .connections
+            .get_mut(&player)
+            .ok_or(MenuError::StaleConnection)?;
         connection.binding = Some(bound);
         Ok(menu)
     }
 
-    pub(crate) fn bound(&self, player: PlayerId, generation: ConnGen) -> Option<(OpenContainerMenu, BoundMenuSession)> {
+    pub(crate) fn bound(
+        &self,
+        player: PlayerId,
+        generation: ConnGen,
+    ) -> Option<(OpenContainerMenu, BoundMenuSession)> {
         let (owner_gen, connection) = self.connections.get(&player)?;
-        if *owner_gen != generation { return None; }
+        if *owner_gen != generation {
+            return None;
+        }
         Some((connection.active?, connection.binding?))
     }
 
     pub(crate) fn coverage(&self, player: PlayerId, generation: ConnGen) -> Option<&MenuCoverage> {
         let (owner_gen, connection) = self.connections.get(&player)?;
-        if *owner_gen != generation { return None; }
+        if *owner_gen != generation {
+            return None;
+        }
         connection.coverage.as_ref()
     }
 
     pub(crate) fn record_coverage(
-        &mut self, player: PlayerId, generation: ConnGen, coverage: MenuCoverage,
+        &mut self,
+        player: PlayerId,
+        generation: ConnGen,
+        coverage: MenuCoverage,
     ) -> Result<(), MenuError> {
-        let (owner_gen, connection) = self.connections.get_mut(&player).ok_or(MenuError::StaleMenu)?;
-        if *owner_gen != generation || connection.binding.is_none()
-            || connection.active.is_none_or(|menu| menu.window_id != coverage.window_id)
+        let (owner_gen, connection) = self
+            .connections
+            .get_mut(&player)
+            .ok_or(MenuError::StaleMenu)?;
+        if *owner_gen != generation
+            || connection.binding.is_none()
+            || connection
+                .active
+                .is_none_or(|menu| menu.window_id != coverage.window_id)
         {
             return Err(MenuError::StaleMenu);
         }
@@ -242,23 +314,40 @@ impl ContainerMenuTracker {
 
     /// Enumerate only active indexed windows, not dormant allocation cursors.
     pub(crate) fn active_memberships(&self) -> BTreeSet<(PlayerId, ConnGen, u8)> {
-        self.by_pos.keys().flat_map(|&pos| self.viewers_of(pos)).collect()
+        self.by_pos
+            .keys()
+            .flat_map(|&pos| self.viewers_of(pos))
+            .collect()
     }
 
     pub fn active(&self, player: PlayerId, generation: ConnGen) -> Option<&OpenContainerMenu> {
         let (owner_gen, connection) = self.connections.get(&player)?;
-        if *owner_gen != generation { return None; }
+        if *owner_gen != generation {
+            return None;
+        }
         connection.active.as_ref()
     }
 
     /// Retain allocation cursors for this live connection after close.
     pub fn close(
-        &mut self, players: &PlayerStore, player: PlayerId, generation: ConnGen, window_id: u8,
+        &mut self,
+        players: &PlayerStore,
+        player: PlayerId,
+        generation: ConnGen,
+        window_id: u8,
     ) -> Result<OpenContainerMenu, MenuError> {
         current_player(players, player, generation)?;
-        let (owner_gen, connection) = self.connections.get_mut(&player).ok_or(MenuError::StaleMenu)?;
-        if *owner_gen != generation { return Err(MenuError::StaleMenu); }
-        if connection.active.is_none_or(|menu| menu.window_id != window_id) {
+        let (owner_gen, connection) = self
+            .connections
+            .get_mut(&player)
+            .ok_or(MenuError::StaleMenu)?;
+        if *owner_gen != generation {
+            return Err(MenuError::StaleMenu);
+        }
+        if connection
+            .active
+            .is_none_or(|menu| menu.window_id != window_id)
+        {
             return Err(MenuError::StaleMenu);
         }
         let menu = connection.active.take().ok_or(MenuError::StaleMenu)?;
@@ -270,9 +359,15 @@ impl ContainerMenuTracker {
 
     /// Close the registered generation's active menu without resetting its
     /// allocation cursors. A delayed lifecycle event cannot close a replacement.
-    pub fn close_for_player(&mut self, player: PlayerId, generation: ConnGen) -> Option<OpenContainerMenu> {
+    pub fn close_for_player(
+        &mut self,
+        player: PlayerId,
+        generation: ConnGen,
+    ) -> Option<OpenContainerMenu> {
         let (owner_gen, connection) = self.connections.get_mut(&player)?;
-        if *owner_gen != generation { return None; }
+        if *owner_gen != generation {
+            return None;
+        }
         let menu = connection.active.take()?;
         connection.binding = None;
         connection.coverage = None;
@@ -284,7 +379,9 @@ impl ContainerMenuTracker {
     /// Returns its active menu, if any, for the caller's lifecycle disposition.
     pub fn evict(&mut self, player: PlayerId, generation: ConnGen) -> Option<OpenContainerMenu> {
         let (owner_gen, _) = self.connections.get(&player)?;
-        if *owner_gen != generation { return None; }
+        if *owner_gen != generation {
+            return None;
+        }
         let (_, connection) = self.connections.remove(&player)?;
         let menu = connection.active?;
         unindex_menu(&mut self.by_pos, player, menu);
@@ -295,12 +392,24 @@ impl ContainerMenuTracker {
     /// double chest this closes the whole menu and unindexes both stored halves.
     /// Preserve live generation cursors; return closures in PlayerId order to
     /// the owner for generation-fenced publication.
-    pub fn invalidate_container(&mut self, pos: BlockPos) -> Vec<(PlayerId, ConnGen, OpenContainerMenu)> {
-        let Some(viewers) = self.by_pos.remove(&pos) else { return Vec::new(); };
+    pub fn invalidate_container(
+        &mut self,
+        pos: BlockPos,
+    ) -> Vec<(PlayerId, ConnGen, OpenContainerMenu)> {
+        let Some(viewers) = self.by_pos.remove(&pos) else {
+            return Vec::new();
+        };
         let mut closed = Vec::with_capacity(viewers.len());
         for player in viewers {
-            let Some((generation, connection)) = self.connections.get_mut(&player) else { continue; };
-            let Some(menu) = connection.active.filter(|menu| menu.primary == pos || menu.secondary == Some(pos)) else { continue; };
+            let Some((generation, connection)) = self.connections.get_mut(&player) else {
+                continue;
+            };
+            let Some(menu) = connection
+                .active
+                .filter(|menu| menu.primary == pos || menu.secondary == Some(pos))
+            else {
+                continue;
+            };
             connection.active = None;
             connection.binding = None;
             connection.coverage = None;
@@ -313,12 +422,21 @@ impl ContainerMenuTracker {
     /// Only the successful mutation/publication owner calls this; the menu
     /// preimage is checked before changing the connection's state counter.
     pub fn bump_state(
-        &mut self, players: &PlayerStore, player: PlayerId, generation: ConnGen,
-        window_id: u8, expected_state_id: i32,
+        &mut self,
+        players: &PlayerStore,
+        player: PlayerId,
+        generation: ConnGen,
+        window_id: u8,
+        expected_state_id: i32,
     ) -> Result<OpenContainerMenu, MenuError> {
         current_player(players, player, generation)?;
-        let (owner_gen, connection) = self.connections.get_mut(&player).ok_or(MenuError::StaleMenu)?;
-        if *owner_gen != generation { return Err(MenuError::StaleMenu); }
+        let (owner_gen, connection) = self
+            .connections
+            .get_mut(&player)
+            .ok_or(MenuError::StaleMenu)?;
+        if *owner_gen != generation {
+            return Err(MenuError::StaleMenu);
+        }
         let menu = connection.active.as_mut().ok_or(MenuError::StaleMenu)?;
         if menu.window_id != window_id || menu.menu_state_id != expected_state_id {
             return Err(MenuError::StaleMenu);
@@ -332,24 +450,34 @@ impl ContainerMenuTracker {
     /// Read only that position's indexed players and their current menus;
     /// the lifecycle owner prunes disconnects before publication.
     pub fn viewers_of(&self, pos: BlockPos) -> Vec<(PlayerId, ConnGen, u8)> {
-        self.by_pos.get(&pos).into_iter().flatten().filter_map(|&player| {
-            let (generation, connection) = self.connections.get(&player)?;
-            let menu = connection.active?;
-            (menu.primary == pos || menu.secondary == Some(pos)).then_some((player, *generation, menu.window_id))
-        }).collect()
+        self.by_pos
+            .get(&pos)
+            .into_iter()
+            .flatten()
+            .filter_map(|&player| {
+                let (generation, connection) = self.connections.get(&player)?;
+                let menu = connection.active?;
+                (menu.primary == pos || menu.secondary == Some(pos)).then_some((
+                    player,
+                    *generation,
+                    menu.window_id,
+                ))
+            })
+            .collect()
     }
 
     pub fn prune_disconnected(&mut self, players: &PlayerStore) {
         let by_pos = &mut self.by_pos;
-        self.connections.retain(|&player, (generation, connection)| {
-            if current_player(players, player, *generation).is_ok() {
-                return true;
-            }
-            if let Some(menu) = connection.active {
-                unindex_menu(by_pos, player, menu);
-            }
-            false
-        });
+        self.connections
+            .retain(|&player, (generation, connection)| {
+                if current_player(players, player, *generation).is_ok() {
+                    return true;
+                }
+                if let Some(menu) = connection.active {
+                    unindex_menu(by_pos, player, menu);
+                }
+                false
+            });
     }
 }
 
@@ -367,17 +495,24 @@ impl MenuSlots<'_> {
         menu.validate()?;
         let capacity = match menu.kind {
             ContainerMenuKind::DoubleChest54 => {
-                if self.secondary.is_none_or(|slots| slots.capacity() != 27 || std::ptr::eq(slots, self.primary)) {
+                if self
+                    .secondary
+                    .is_none_or(|slots| slots.capacity() != 27 || std::ptr::eq(slots, self.primary))
+                {
                     return Err(MenuError::InvalidLayout);
                 }
                 27
             }
             other => {
-                if self.secondary.is_some() { return Err(MenuError::InvalidLayout); }
+                if self.secondary.is_some() {
+                    return Err(MenuError::InvalidLayout);
+                }
                 other.slot_count()
             }
         };
-        if self.primary.capacity() != capacity { return Err(MenuError::InvalidLayout); }
+        if self.primary.capacity() != capacity {
+            return Err(MenuError::InvalidLayout);
+        }
         Ok(())
     }
 
@@ -390,7 +525,11 @@ impl MenuSlots<'_> {
             // AbstractContainerMenu.addStandardInventorySlots: 27 extended
             // storage slots followed by nine hotbar slots, not armor/offhand.
             let relative = index - menu.kind.slot_count();
-            let internal = if relative < 27 { relative + 9 } else { relative - 27 };
+            let internal = if relative < 27 {
+                relative + 9
+            } else {
+                relative - 27
+            };
             self.player.slot(SlotIndex(internal as u8))
         }
     }
@@ -399,35 +538,56 @@ impl MenuSlots<'_> {
 /// Menu type is resolved from the authoritative pinned registry by name.
 /// No startup registry provider is fabricated in this standalone slice.
 pub fn build_open_screen(
-    menu: &OpenContainerMenu, title: NetworkNbt,
+    menu: &OpenContainerMenu,
+    title: NetworkNbt,
     resolve_menu_type: impl FnOnce(&str) -> Option<i32>,
 ) -> Result<OpenScreen, MenuError> {
     menu.validate()?;
     let name = menu.kind.menu_type_name();
-    let menu_type = resolve_menu_type(name).filter(|&id| id >= 0).ok_or(MenuError::MissingMenuType(name))?;
-    if !matches!(title.root_type(), 8..=10) { return Err(MenuError::InvalidTitle); }
-    Ok(OpenScreen { container_id: i32::from(menu.window_id), menu_type, title })
+    let menu_type = resolve_menu_type(name)
+        .filter(|&id| id >= 0)
+        .ok_or(MenuError::MissingMenuType(name))?;
+    if !matches!(title.root_type(), 8..=10) {
+        return Err(MenuError::InvalidTitle);
+    }
+    Ok(OpenScreen {
+        container_id: i32::from(menu.window_id),
+        menu_type,
+        title,
+    })
 }
 
 pub fn build_container_set_content(
-    menu: &OpenContainerMenu, slots: MenuSlots<'_>, carried: Option<&ItemStack>, official: &OfficialData,
+    menu: &OpenContainerMenu,
+    slots: MenuSlots<'_>,
+    carried: Option<&ItemStack>,
+    official: &OfficialData,
 ) -> Result<ContainerSetContent, MenuError> {
     slots.validate(menu)?;
-    let items = (0..menu.kind.total_slots()).map(|index| game_to_wire_stack(slots.stack_at(menu, index), official))
+    let items = (0..menu.kind.total_slots())
+        .map(|index| game_to_wire_stack(slots.stack_at(menu, index), official))
         .collect::<Result<Vec<_>, _>>()?;
     Ok(ContainerSetContent {
-        container_id: i32::from(menu.window_id), state_id: menu.menu_state_id,
-        items, carried_item: game_to_wire_stack(carried, official)?,
+        container_id: i32::from(menu.window_id),
+        state_id: menu.menu_state_id,
+        items,
+        carried_item: game_to_wire_stack(carried, official)?,
     })
 }
 
 pub fn build_container_set_slot(
-    menu: &OpenContainerMenu, slots: MenuSlots<'_>, index: usize, official: &OfficialData,
+    menu: &OpenContainerMenu,
+    slots: MenuSlots<'_>,
+    index: usize,
+    official: &OfficialData,
 ) -> Result<ContainerSetSlot, MenuError> {
     slots.validate(menu)?;
-    if index >= menu.kind.total_slots() { return Err(MenuError::InvalidSlot); }
+    if index >= menu.kind.total_slots() {
+        return Err(MenuError::InvalidSlot);
+    }
     Ok(ContainerSetSlot {
-        container_id: i32::from(menu.window_id), state_id: menu.menu_state_id,
+        container_id: i32::from(menu.window_id),
+        state_id: menu.menu_state_id,
         slot: i16::try_from(index).map_err(|_| MenuError::InvalidSlot)?,
         item: game_to_wire_stack(slots.stack_at(menu, index), official)?,
     })
@@ -436,19 +596,32 @@ pub fn build_container_set_slot(
 /// Exact ordinary furnace wire property order. No silent unsigned narrowing
 /// if an unsupported value exceeds the protocol's signed short range.
 pub fn build_furnace_data_packets(
-    menu: &OpenContainerMenu, state: &FurnaceTickState,
+    menu: &OpenContainerMenu,
+    state: &FurnaceTickState,
 ) -> Result<[ContainerSetData; 4], MenuError> {
     menu.validate()?;
-    if menu.kind != ContainerMenuKind::Furnace3 { return Err(MenuError::InvalidFurnaceData); }
-    let raw = [state.timers.burn_ticks_left, state.timers.fuel_total, state.timers.cook_progress, state.cook_total];
-    let [lit_time, lit_duration, progress, total] = raw.map(|value| i16::try_from(value).map_err(|_| MenuError::InvalidFurnaceData));
+    if menu.kind != ContainerMenuKind::Furnace3 {
+        return Err(MenuError::InvalidFurnaceData);
+    }
+    let raw = [
+        state.timers.burn_ticks_left,
+        state.timers.fuel_total,
+        state.timers.cook_progress,
+        state.cook_total,
+    ];
+    let [lit_time, lit_duration, progress, total] =
+        raw.map(|value| i16::try_from(value).map_err(|_| MenuError::InvalidFurnaceData));
     let values = [lit_time?, lit_duration?, progress?, total?];
     Ok(std::array::from_fn(|property| ContainerSetData {
-        container_id: i32::from(menu.window_id), property: property as i16, value: values[property],
+        container_id: i32::from(menu.window_id),
+        property: property as i16,
+        value: values[property],
     }))
 }
 
 pub fn build_container_close(menu: &OpenContainerMenu) -> Result<ContainerCloseS2C, MenuError> {
     menu.validate()?;
-    Ok(ContainerCloseS2C { container_id: i32::from(menu.window_id) })
+    Ok(ContainerCloseS2C {
+        container_id: i32::from(menu.window_id),
+    })
 }

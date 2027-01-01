@@ -64,7 +64,9 @@ impl LoginEncryptionRequest {
 
     pub fn decode(reader: &mut PacketReader<'_>) -> ProtocolResult<Self> {
         let server_id = reader.read_string(Self::MAX_SERVER_ID_CHARS)?;
-        let public_key = reader.read_prefixed_bytes(Self::MAX_PUBLIC_KEY_BYTES)?.to_vec();
+        let public_key = reader
+            .read_prefixed_bytes(Self::MAX_PUBLIC_KEY_BYTES)?
+            .to_vec();
         let verify_token = reader.read_prefixed_bytes(Self::MAX_TOKEN_BYTES)?.to_vec();
         let should_authenticate = reader.read_bool()?;
         Ok(Self {
@@ -81,9 +83,13 @@ impl ClientboundPacket for LoginEncryptionRequest {
     const PACKET_ID: i32 = login::clientbound::HELLO;
 
     fn encode(&self, buf: &mut BytesMut) -> ProtocolResult<()> {
-        for (len, max) in [(self.public_key.len(), Self::MAX_PUBLIC_KEY_BYTES),
-            (self.verify_token.len(), Self::MAX_TOKEN_BYTES)] {
-            if len > max { return Err(ProtocolError::LengthExceedsLimit { len, max }); }
+        for (len, max) in [
+            (self.public_key.len(), Self::MAX_PUBLIC_KEY_BYTES),
+            (self.verify_token.len(), Self::MAX_TOKEN_BYTES),
+        ] {
+            if len > max {
+                return Err(ProtocolError::LengthExceedsLimit { len, max });
+            }
         }
         let mut body = BytesMut::new();
         let mut w = PacketWriter::new(&mut body);
@@ -112,7 +118,10 @@ impl LoginKey {
     pub fn encode(&self, buf: &mut BytesMut) -> ProtocolResult<()> {
         for len in [self.shared_secret.len(), self.verify_token.len()] {
             if len > Self::MAX_CIPHERTEXT_BYTES {
-                return Err(ProtocolError::LengthExceedsLimit { len, max: Self::MAX_CIPHERTEXT_BYTES });
+                return Err(ProtocolError::LengthExceedsLimit {
+                    len,
+                    max: Self::MAX_CIPHERTEXT_BYTES,
+                });
             }
         }
         let mut body = BytesMut::new();
@@ -129,8 +138,12 @@ impl ServerboundPacket for LoginKey {
     const PACKET_ID: i32 = login::serverbound::KEY;
 
     fn decode(reader: &mut PacketReader<'_>) -> ProtocolResult<Self> {
-        let shared_secret = reader.read_prefixed_bytes(Self::MAX_CIPHERTEXT_BYTES)?.to_vec();
-        let verify_token = reader.read_prefixed_bytes(Self::MAX_CIPHERTEXT_BYTES)?.to_vec();
+        let shared_secret = reader
+            .read_prefixed_bytes(Self::MAX_CIPHERTEXT_BYTES)?
+            .to_vec();
+        let verify_token = reader
+            .read_prefixed_bytes(Self::MAX_CIPHERTEXT_BYTES)?
+            .to_vec();
         Ok(Self {
             shared_secret,
             verify_token,
@@ -231,7 +244,8 @@ impl ClientboundPacket for LoginFinished {
     fn encode(&self, buf: &mut BytesMut) -> ProtocolResult<()> {
         if self.properties.len() > Self::MAX_PROPERTIES {
             return Err(ProtocolError::LengthExceedsLimit {
-                len: self.properties.len(), max: Self::MAX_PROPERTIES,
+                len: self.properties.len(),
+                max: Self::MAX_PROPERTIES,
             });
         }
         let mut body = BytesMut::new();
@@ -320,12 +334,8 @@ impl LoginServerbound {
     pub fn decode(packet_id: i32, payload: Bytes) -> ProtocolResult<Self> {
         let mut r = PacketReader::new(&payload);
         let decoded: ProtocolResult<Self> = match packet_id {
-            LoginHello::PACKET_ID => {
-                Ok(Self::Hello(LoginHello::decode(&mut r)?))
-            }
-            LoginKey::PACKET_ID => {
-                Ok(Self::Key(LoginKey::decode(&mut r)?))
-            }
+            LoginHello::PACKET_ID => Ok(Self::Hello(LoginHello::decode(&mut r)?)),
+            LoginKey::PACKET_ID => Ok(Self::Key(LoginKey::decode(&mut r)?)),
             LoginAcknowledged::PACKET_ID => {
                 Ok(Self::LoginAcknowledged(LoginAcknowledged::decode(&mut r)?))
             }
@@ -333,7 +343,10 @@ impl LoginServerbound {
         };
         let decoded = decoded?;
         if !r.is_empty() {
-            return Err(ProtocolError::TrailingBytes { packet_id, remaining: r.remaining() });
+            return Err(ProtocolError::TrailingBytes {
+                packet_id,
+                remaining: r.remaining(),
+            });
         }
         Ok(decoded)
     }
@@ -346,25 +359,52 @@ mod login_config_777_tests {
 
     #[test]
     fn login_packet_ids_and_roundtrip() {
-        assert_eq!(crate::state::PROTOCOL_VERSION,777);
-        let report_path=std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../generated/reports/packets.json");
-        let official:serde_json::Value=serde_json::from_str(&std::fs::read_to_string(report_path).expect("pinned official packet report")).unwrap();
-        let phase=&official["login"];
-        assert_eq!(phase["clientbound"].as_object().unwrap().len(),6);
-        assert_eq!(phase["serverbound"].as_object().unwrap().len(),5);
-        let audit=phase_wire_matrix_report().expect("existing real body/frame witness matrix");
-        let cases:Vec<_>=audit.cases.iter().filter(|c|c.packet.state==ProtocolState::Login).collect();
-        assert_eq!(cases.len(),11);
+        assert_eq!(crate::state::PROTOCOL_VERSION, 777);
+        let report_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../generated/reports/packets.json");
+        let official: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(report_path).expect("pinned official packet report"),
+        )
+        .unwrap();
+        let phase = &official["login"];
+        assert_eq!(phase["clientbound"].as_object().unwrap().len(), 6);
+        assert_eq!(phase["serverbound"].as_object().unwrap().len(), 5);
+        let audit = phase_wire_matrix_report().expect("existing real body/frame witness matrix");
+        let cases: Vec<_> = audit
+            .cases
+            .iter()
+            .filter(|c| c.packet.state == ProtocolState::Login)
+            .collect();
+        assert_eq!(cases.len(), 11);
         for c in cases {
-            assert_eq!(phase[c.packet.direction][c.packet.name]["protocol_id"].as_i64(),Some(i64::from(c.packet.id)),"{}",c.packet.name);
-            assert!(c.checks.body_samples>0,"{}",c.packet.name);
-            assert!(c.checks.frame_roundtrips>=3*c.checks.body_samples,"{}",c.packet.name);
-            assert_eq!(c.checks.frame_roundtrips,c.checks.incomplete_frame_holds,"{}",c.packet.name);
-            println!("{} {} {} {:?} {:?}",c.packet.direction,c.packet.id,c.packet.name,c.coverage,c.checks);
+            assert_eq!(
+                phase[c.packet.direction][c.packet.name]["protocol_id"].as_i64(),
+                Some(i64::from(c.packet.id)),
+                "{}",
+                c.packet.name
+            );
+            assert!(c.checks.body_samples > 0, "{}", c.packet.name);
+            assert!(
+                c.checks.frame_roundtrips >= 3 * c.checks.body_samples,
+                "{}",
+                c.packet.name
+            );
+            assert_eq!(
+                c.checks.frame_roundtrips, c.checks.incomplete_frame_holds,
+                "{}",
+                c.packet.name
+            );
+            println!(
+                "{} {} {} {:?} {:?}",
+                c.packet.direction, c.packet.id, c.packet.name, c.coverage, c.checks
+            );
         }
 
         // Java UUID.nameUUIDFromBytes("OfflinePlayer:Notch") independently
         // known vector; client-supplied UUID is not the offline identity.
-        assert_eq!(crate::types::offline_player_uuid("Notch").to_string(),"b50ad385-829d-3141-a216-7e7d7539ba7f");
+        assert_eq!(
+            crate::types::offline_player_uuid("Notch").to_string(),
+            "b50ad385-829d-3141-a216-7e7d7539ba7f"
+        );
     }
 }

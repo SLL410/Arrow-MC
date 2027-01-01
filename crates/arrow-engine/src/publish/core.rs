@@ -5,7 +5,10 @@ use std::collections::BTreeMap;
 
 use arrow_protocol::{ClientboundPacket, EncodedPacket, PacketFramer, ProtocolState};
 
-use super::{DeliveryStop, OutboundFrame, PendingDelivery, PublishError, PublishReport, PublishSink, Recipient};
+use super::{
+    DeliveryStop, OutboundFrame, PendingDelivery, PublishError, PublishReport, PublishSink,
+    Recipient,
+};
 
 #[derive(Clone, Copy)]
 pub(super) enum FrameClass {
@@ -44,7 +47,10 @@ pub(super) fn publish_grouped(
     recipients: &[Recipient],
     mut encode: impl FnMut(&PacketFramer) -> Result<Vec<OutboundFrame>, PublishError>,
 ) -> Result<PublishReport, PublishError> {
-    let ordered: Cow<'_, [Recipient]> = if recipients.windows(2).all(|pair| pair[0].player < pair[1].player) {
+    let ordered: Cow<'_, [Recipient]> = if recipients
+        .windows(2)
+        .all(|pair| pair[0].player < pair[1].player)
+    {
         Cow::Borrowed(recipients)
     } else {
         let mut sorted = recipients.to_vec();
@@ -57,20 +63,32 @@ pub(super) fn publish_grouped(
         Cow::Owned(sorted)
     };
     let ordered = ordered.as_ref();
-    let Some(first) = ordered.first() else { return Ok(PublishReport::default()); };
-    if ordered.iter().all(|recipient| recipient.compression_threshold == first.compression_threshold) {
-        if first.protocol_state != ProtocolState::Play { return Err(PublishError::WrongPhase); }
+    let Some(first) = ordered.first() else {
+        return Ok(PublishReport::default());
+    };
+    if ordered
+        .iter()
+        .all(|recipient| recipient.compression_threshold == first.compression_threshold)
+    {
+        if first.protocol_state != ProtocolState::Play {
+            return Err(PublishError::WrongPhase);
+        }
         let mut framer = PacketFramer::new();
         framer.set_compression_threshold(first.compression_threshold);
         let frames = encode(&framer)?;
         // Preserve the old error precedence: the first profile is encoded
         // before later phase checks, but no recipient is enqueued until all
         // recipients have passed validation.
-        if ordered[1..].iter().any(|recipient| recipient.protocol_state != ProtocolState::Play) {
+        if ordered[1..]
+            .iter()
+            .any(|recipient| recipient.protocol_state != ProtocolState::Play)
+        {
             return Err(PublishError::WrongPhase);
         }
         let mut report = PublishReport::default();
-        for &recipient in ordered { enqueue(sink, recipient, &frames, &mut report); }
+        for &recipient in ordered {
+            enqueue(sink, recipient, &frames, &mut report);
+        }
         return Ok(report);
     }
     let mut encoded = BTreeMap::new();
@@ -78,7 +96,10 @@ pub(super) fn publish_grouped(
         if recipient.protocol_state != ProtocolState::Play {
             return Err(PublishError::WrongPhase);
         }
-        let key = (recipient.compression_threshold, recipient.protocol_state.as_report_key());
+        let key = (
+            recipient.compression_threshold,
+            recipient.protocol_state.as_report_key(),
+        );
         if let std::collections::btree_map::Entry::Vacant(entry) = encoded.entry(key) {
             let mut framer = PacketFramer::new();
             framer.set_compression_threshold(recipient.compression_threshold);
@@ -87,7 +108,10 @@ pub(super) fn publish_grouped(
     }
     let mut report = PublishReport::default();
     for &recipient in ordered {
-        let key = (recipient.compression_threshold, recipient.protocol_state.as_report_key());
+        let key = (
+            recipient.compression_threshold,
+            recipient.protocol_state.as_report_key(),
+        );
         let frames = &encoded[&key];
         enqueue(sink, recipient, frames, &mut report);
     }
@@ -102,14 +126,19 @@ fn enqueue(
 ) {
     let progress = sink.enqueue_frames(recipient.player, recipient.conn_gen, frames);
     let valid = progress.consumed <= frames.len()
-        && progress.visual_dropped <= frames[..progress.consumed].iter()
-            .filter(|frame| matches!(frame, OutboundFrame::Visual(_))).count()
+        && progress.visual_dropped
+            <= frames[..progress.consumed]
+                .iter()
+                .filter(|frame| matches!(frame, OutboundFrame::Visual(_)))
+                .count()
         && progress.stop.is_none() == (progress.consumed == frames.len())
         && progress.stop != Some(DeliveryStop::InvalidProgress);
     if !valid {
         // Do not guess what the broken sink accepted or blindly replay it.
         report.pending.push(PendingDelivery {
-            recipient, frames: frames.to_vec(), reason: DeliveryStop::InvalidProgress,
+            recipient,
+            frames: frames.to_vec(),
+            reason: DeliveryStop::InvalidProgress,
         });
         return;
     }
@@ -117,7 +146,9 @@ fn enqueue(
     report.dropped_visual_frames += progress.visual_dropped;
     if let Some(reason) = progress.stop {
         report.pending.push(PendingDelivery {
-            recipient, frames: frames[progress.consumed..].to_vec(), reason,
+            recipient,
+            frames: frames[progress.consumed..].to_vec(),
+            reason,
         });
     }
 }

@@ -5,13 +5,14 @@
 //! Block-break probes use the real state-aware event phases.
 
 use std::{
-    env, fs::OpenOptions,
+    env,
+    fs::OpenOptions,
     io::{self, Write},
 };
 
 use arrow_sdk::{
-    ChatText, EventAction, EventContextState, EventDispatchPolicy, EventPhase, EventPriority, HostEvent, Location, OrderedMap,
-    PlayerChat, PlayerRef, PluginContext, PluginEntry,
+    ChatText, EventAction, EventContextState, EventDispatchPolicy, EventPhase, EventPriority,
+    HostEvent, Location, OrderedMap, PlayerChat, PlayerRef, PluginContext, PluginEntry,
     abi::{BlockBreakEvent, opcode},
 };
 
@@ -29,7 +30,11 @@ impl Default for Probe {
             Err(env::VarError::NotPresent) => Some(EventPhase::PreCommit),
             _ => None,
         };
-        Self { joins: 0, kept: OrderedMap::default(), block_break_phase }
+        Self {
+            joins: 0,
+            kept: OrderedMap::default(),
+            block_break_phase,
+        }
     }
 }
 
@@ -58,13 +63,22 @@ fn observe_committed_break(event: &BlockBreakEvent) -> io::Result<()> {
     let uuid = u128::from_be_bytes(event.player.uuid());
     let line = format!(
         "BLOCK_BREAK_OBSERVED x={} y={} z={} player={:08x}-{:04x}-{:04x}-{:04x}-{:012x}\n",
-        event.pos.x, event.pos.y, event.pos.z, uuid >> 96,
-        (uuid >> 80) & 0xffff, (uuid >> 64) & 0xffff, (uuid >> 48) & 0xffff,
+        event.pos.x,
+        event.pos.y,
+        event.pos.z,
+        uuid >> 96,
+        (uuid >> 80) & 0xffff,
+        (uuid >> 64) & 0xffff,
+        (uuid >> 48) & 0xffff,
         uuid & 0xffff_ffff_ffff,
     );
     // Append mode prevents overwrites; a file lock serializes whole records across
     // cooperating probe writers. Drop releases the lock on success or failure.
-    let mut file = OpenOptions::new().read(true).create(true).append(true).open(path)?;
+    let mut file = OpenOptions::new()
+        .read(true)
+        .create(true)
+        .append(true)
+        .open(path)?;
     file.lock()?;
     file.write_all(line.as_bytes())?;
     file.flush()?;
@@ -73,22 +87,49 @@ fn observe_committed_break(event: &BlockBreakEvent) -> io::Result<()> {
 
 impl Probe {
     fn chat(&mut self, chat: &PlayerChat, ctx: &mut PluginContext<'_>) -> EventAction {
-        let (verb, rest) = chat.message.as_str().split_once(' ').unwrap_or((chat.message.as_str(), ""));
+        let (verb, rest) = chat
+            .message
+            .as_str()
+            .split_once(' ')
+            .unwrap_or((chat.message.as_str(), ""));
         match verb {
             "say" => say(ctx, chat.player, format!("probe says {rest}")),
             "tp" => {
-                let n: Vec<f64> = rest.split(' ').map(|v| v.parse().expect("number")).collect();
+                let n: Vec<f64> = rest
+                    .split(' ')
+                    .map(|v| v.parse().expect("number"))
+                    .collect();
                 let to = Location::new(n[0], n[1], n[2], n[3] as f32, n[4] as f32);
                 ctx.teleport(chat.player, to).expect("finite target");
-                let seen = ctx.get_player(chat.player.uuid()).expect("the sender is online");
-                say(ctx, chat.player, format!("moved to {} {} {}", seen.location.x, seen.location.y, seen.location.z));
+                let seen = ctx
+                    .get_player(chat.player.uuid())
+                    .expect("the sender is online");
+                say(
+                    ctx,
+                    chat.player,
+                    format!(
+                        "moved to {} {} {}",
+                        seen.location.x, seen.location.y, seen.location.z
+                    ),
+                );
             }
             "where" => {
-                let p = ctx.get_player(chat.player.uuid()).expect("the sender is online");
+                let p = ctx
+                    .get_player(chat.player.uuid())
+                    .expect("the sender is online");
                 let l = p.location;
                 let line = format!(
                     "{} gen {} at {} {} {} {} {} ground {} got {} joins {}",
-                    p.name, p.player.generation(), l.x, l.y, l.z, l.yaw, l.pitch, p.on_ground, p.messages_delivered, self.joins
+                    p.name,
+                    p.player.generation(),
+                    l.x,
+                    l.y,
+                    l.z,
+                    l.yaw,
+                    l.pitch,
+                    p.on_ground,
+                    p.messages_delivered,
+                    self.joins
                 );
                 say(ctx, chat.player, line);
             }
@@ -102,7 +143,8 @@ impl Probe {
             }
             "stale" => {
                 let old = self.kept[chat.name.as_str()];
-                ctx.teleport(old, Location::new(9.0, 99.0, 9.0, 0.0, 0.0)).expect("finite target");
+                ctx.teleport(old, Location::new(9.0, 99.0, 9.0, 0.0, 0.0))
+                    .expect("finite target");
                 say(ctx, old, "from the past".to_owned());
                 say(ctx, chat.player, "after the past".to_owned());
             }
@@ -116,7 +158,9 @@ impl Probe {
                 }
             }
             "nan" => {
-                let refused = ctx.teleport(chat.player, Location::new(f64::NAN, 0.0, 0.0, 0.0, 0.0)).is_err();
+                let refused = ctx
+                    .teleport(chat.player, Location::new(f64::NAN, 0.0, 0.0, 0.0, 0.0))
+                    .is_err();
                 say(ctx, chat.player, format!("nan refused {refused}"));
             }
             _ => {}
@@ -173,13 +217,17 @@ impl PluginEntry for Probe {
         // never writes a post-commit observation.
         match state.phase {
             EventPhase::PreCommit
-                if cancel_position() == Some((break_event.pos.x, break_event.pos.y, break_event.pos.z)) =>
+                if cancel_position()
+                    == Some((break_event.pos.x, break_event.pos.y, break_event.pos.z)) =>
             {
                 EventAction::Cancel
             }
             EventPhase::PostCommit if !state.cancelled => {
                 if let Err(error) = observe_committed_break(break_event) {
-                    let _ = writeln!(io::stderr().lock(), "probe: block-break observation failed: {error}");
+                    let _ = writeln!(
+                        io::stderr().lock(),
+                        "probe: block-break observation failed: {error}"
+                    );
                 }
                 EventAction::Continue
             }
@@ -192,7 +240,9 @@ impl PluginEntry for Probe {
     }
 
     fn import_state(&mut self, bytes: &[u8]) -> Result<(), String> {
-        let bytes = bytes.try_into().map_err(|_| format!("expected 8 bytes, got {}", bytes.len()))?;
+        let bytes = bytes
+            .try_into()
+            .map_err(|_| format!("expected 8 bytes, got {}", bytes.len()))?;
         self.joins = u64::from_le_bytes(bytes);
         Ok(())
     }

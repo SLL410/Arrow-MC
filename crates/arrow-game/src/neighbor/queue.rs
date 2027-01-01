@@ -49,8 +49,17 @@ impl NeighborQueue {
         self.enqueue_batch(&[update])
     }
 
-    pub fn enqueue_batch(&mut self, updates: &[NeighborUpdate]) -> Result<(), NeighborEnqueueError> {
-        Self::enqueue_bounded(&mut self.pending, 0, &self.config, updates, &mut self.depth_capped)
+    pub fn enqueue_batch(
+        &mut self,
+        updates: &[NeighborUpdate],
+    ) -> Result<(), NeighborEnqueueError> {
+        Self::enqueue_bounded(
+            &mut self.pending,
+            0,
+            &self.config,
+            updates,
+            &mut self.depth_capped,
+        )
     }
 
     /// Shared admission rule for a private FIFO owned by the tick dispatcher.
@@ -66,16 +75,27 @@ impl NeighborQueue {
         if updates.is_empty() {
             return Ok(());
         }
-        let capped = updates.iter().filter(|update| update.depth > config.max_depth).count();
+        let capped = updates
+            .iter()
+            .filter(|update| update.depth > config.max_depth)
+            .count();
         if capped != 0 {
             *depth_capped = depth_capped.saturating_add(capped as u64);
             return Err(NeighborEnqueueError::DepthCapped);
         }
-        let additional = reserved.checked_add(updates.len()).ok_or(NeighborEnqueueError::Full)?;
-        if pending.len().checked_add(additional).is_none_or(|total| total > config.max_queue_capacity) {
+        let additional = reserved
+            .checked_add(updates.len())
+            .ok_or(NeighborEnqueueError::Full)?;
+        if pending
+            .len()
+            .checked_add(additional)
+            .is_none_or(|total| total > config.max_queue_capacity)
+        {
             return Err(NeighborEnqueueError::Full);
         }
-        pending.try_reserve(additional).map_err(|_| NeighborEnqueueError::Allocation)?;
+        pending
+            .try_reserve(additional)
+            .map_err(|_| NeighborEnqueueError::Allocation)?;
         pending.extend(updates.iter().copied());
         Ok(())
     }

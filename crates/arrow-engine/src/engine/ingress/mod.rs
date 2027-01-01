@@ -3,7 +3,7 @@
 mod lifecycle;
 mod play;
 
-pub(super) use play::{return_cursor_before_final_save, CursorReturn, CursorReturnError};
+pub(super) use play::{CursorReturn, CursorReturnError, return_cursor_before_final_save};
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::net::SocketAddr;
@@ -15,11 +15,11 @@ use arrow_protocol::{TaggedPacket, packets::config::ClientInformation};
 use tokio::sync::oneshot;
 use uuid::Uuid;
 
-use crate::net::{ConnId, ConnDeliveryCounter, ConnectionIo, LoginDecision};
+use crate::net::{ConnDeliveryCounter, ConnId, ConnectionIo, LoginDecision};
 use crate::official::OfficialData;
 use crate::publish::{OutboundFrame, Recipient};
 
-use super::connections::{AdmittedSession, AdmissionIds, OfflineLoginRequest};
+use super::connections::{AdmissionIds, AdmittedSession, OfflineLoginRequest};
 use super::packets::ActionSequences;
 
 pub(super) struct PendingLogin {
@@ -44,7 +44,9 @@ pub(super) enum LifecyclePhase {
 impl LifecyclePhase {
     pub(super) fn session(&self) -> Option<&AdmittedSession> {
         match self {
-            Self::Admitted(session) | Self::LoginComplete(session) | Self::Ready(session)
+            Self::Admitted(session)
+            | Self::LoginComplete(session)
+            | Self::Ready(session)
             | Self::ConfigComplete { session, .. } => Some(session),
             _ => None,
         }
@@ -88,7 +90,8 @@ pub(super) struct ConnectionLifecycle {
     /// ConnectionIo until transferred or this generation is disconnected.
     pub(super) pending_frames: BTreeMap<ConnId, VecDeque<OutboundFrame>>,
     pub(super) mining_acks: BTreeMap<ConnId, (Recipient, i32)>,
-    pub(super) block_corrections: BTreeMap<(PlayerId, ConnGen, arrow_game::types::BlockPos), arrow_game::types::BlockStateId>,
+    pub(super) block_corrections:
+        BTreeMap<(PlayerId, ConnGen, arrow_game::types::BlockPos), arrow_game::types::BlockStateId>,
     pub(super) chunk_views: BTreeMap<(PlayerId, ConnGen), super::delivery::ChunkView>,
     ready_topology_rev: u64,
     ready_topology_wrapped: bool,
@@ -123,8 +126,12 @@ struct ClosingSaveContext<'a, H> {
 }
 
 impl ConnectionLifecycle {
-    pub(in crate::engine) fn ready_topology_rev(&self) -> u64 { self.ready_topology_rev }
-    pub(in crate::engine) fn ready_topology_valid(&self) -> bool { !self.ready_topology_wrapped }
+    pub(in crate::engine) fn ready_topology_rev(&self) -> u64 {
+        self.ready_topology_rev
+    }
+    pub(in crate::engine) fn ready_topology_valid(&self) -> bool {
+        !self.ready_topology_wrapped
+    }
     pub(in crate::engine) fn chunk_fences_valid(&self) -> bool {
         self.ready_topology_valid() && !self.chunk_feedback_wrapped
     }
@@ -141,22 +148,35 @@ impl ConnectionLifecycle {
         self.all_chunks_idle_proof = None;
     }
 
-    pub(in crate::engine) fn menus(&self) -> &crate::features::inventory::menu::ContainerMenuTracker {
+    pub(in crate::engine) fn menus(
+        &self,
+    ) -> &crate::features::inventory::menu::ContainerMenuTracker {
         &self.menus
     }
 
     /// Exact registered identity even when the socket is no longer usable.
-    pub(in crate::engine) fn menu_owner_conn(&self, player: PlayerId, generation: ConnGen) -> Option<ConnId> {
+    pub(in crate::engine) fn menu_owner_conn(
+        &self,
+        player: PlayerId,
+        generation: ConnGen,
+    ) -> Option<ConnId> {
         let &conn = self.active_by_player.get(&player)?;
         let session = self.entries.get(&conn)?.phase.session()?;
         (session.player == player && session.generation == generation).then_some(conn)
     }
 
-    pub(in crate::engine) fn fence_scheduled_final_save(&mut self, player: PlayerId, generation: ConnGen, ticket: u64) {
+    pub(in crate::engine) fn fence_scheduled_final_save(
+        &mut self,
+        player: PlayerId,
+        generation: ConnGen,
+        ticket: u64,
+    ) {
         self.closing_scheduled.insert((player, generation), ticket);
     }
 
-    pub(in crate::engine) fn menus_mut(&mut self) -> &mut crate::features::inventory::menu::ContainerMenuTracker {
+    pub(in crate::engine) fn menus_mut(
+        &mut self,
+    ) -> &mut crate::features::inventory::menu::ContainerMenuTracker {
         &mut self.menus
     }
 }

@@ -17,8 +17,10 @@ fn allocate_slots<T: Copy>(capacity: usize, empty: T) -> Option<Vec<T>> {
 }
 
 fn initial_slots<T: Copy>(hint: usize, empty: T) -> Vec<T> {
-    let capacity = hint.clamp(MIN_CAPACITY, MAX_INITIAL_CAPACITY)
-        .checked_next_power_of_two().unwrap_or(MAX_INITIAL_CAPACITY);
+    let capacity = hint
+        .clamp(MIN_CAPACITY, MAX_INITIAL_CAPACITY)
+        .checked_next_power_of_two()
+        .unwrap_or(MAX_INITIAL_CAPACITY);
     // An unavailable table is an empty memo cache, not an authoritative
     // failure: callers compute the real result whenever get returns None.
     allocate_slots(capacity, empty).unwrap_or_default()
@@ -46,8 +48,8 @@ fn mix_u64(mut x: u64) -> u64 {
 fn hash_node_coord(id: usize, p: [i32; 3]) -> usize {
     let a = (u64::from(p[0] as u32) << 32) | u64::from(p[1] as u32);
     let b = u64::from(p[2] as u32);
-    (mix_u64(id as u64) ^ mix_u64(a.rotate_left(17))
-        ^ mix_u64(b.wrapping_add(0x9e37_79b9))) as usize
+    (mix_u64(id as u64) ^ mix_u64(a.rotate_left(17)) ^ mix_u64(b.wrapping_add(0x9e37_79b9)))
+        as usize
 }
 
 #[inline(always)]
@@ -110,7 +112,12 @@ impl NodeCoordCache {
     pub(super) fn with_capacity(cap_pow2: usize) -> Self {
         let slots = initial_slots(cap_pow2, NodeSlot::EMPTY);
         let mask = slots.len().saturating_sub(1);
-        Self { slots, mask, len: 0, growth_failed: false }
+        Self {
+            slots,
+            mask,
+            len: 0,
+            growth_failed: false,
+        }
     }
 
     pub(super) fn clear(&mut self) {
@@ -123,7 +130,9 @@ impl NodeCoordCache {
 
     #[inline(always)]
     pub(super) fn get(&self, id: usize, pos: [i32; 3]) -> Option<f32> {
-        if self.slots.is_empty() { return None; }
+        if self.slots.is_empty() {
+            return None;
+        }
         let mut idx = hash_node_coord(id, pos) & self.mask;
         loop {
             let s = self.slots[idx];
@@ -139,17 +148,26 @@ impl NodeCoordCache {
 
     #[inline(always)]
     pub(super) fn insert(&mut self, id: usize, pos: [i32; 3], val: f32) {
-        if self.slots.is_empty() { return; }
+        if self.slots.is_empty() {
+            return;
+        }
         let mut idx = hash_node_coord(id, pos) & self.mask;
         loop {
             let s = self.slots[idx];
             if !s.occupied {
                 if needs_growth(self.len, self.slots.len()) {
-                    if !self.grow() { return; }
+                    if !self.grow() {
+                        return;
+                    }
                     idx = hash_node_coord(id, pos) & self.mask;
                     continue;
                 }
-                self.slots[idx] = NodeSlot { node: id, pos, val, occupied: true };
+                self.slots[idx] = NodeSlot {
+                    node: id,
+                    pos,
+                    val,
+                    occupied: true,
+                };
                 self.len += 1;
                 return;
             }
@@ -163,7 +181,9 @@ impl NodeCoordCache {
 
     #[cold]
     fn grow(&mut self) -> bool {
-        if self.growth_failed { return false; }
+        if self.growth_failed {
+            return false;
+        }
         let Some(mut new_slots) = grown_slots(&self.slots, NodeSlot::EMPTY) else {
             // Keep every existing hit/update exact. At the load threshold
             // decline only new memo entries so an empty probe always exists.
@@ -211,12 +231,19 @@ impl<V: Copy + Default> Grid3Cache<V> {
         };
         let slots = initial_slots(cap_pow2, empty);
         let mask = slots.len().saturating_sub(1);
-        Self { slots, mask, len: 0, growth_failed: false }
+        Self {
+            slots,
+            mask,
+            len: 0,
+            growth_failed: false,
+        }
     }
 
     #[inline(always)]
     pub(super) fn get(&self, key: [i32; 3]) -> Option<V> {
-        if self.slots.is_empty() { return None; }
+        if self.slots.is_empty() {
+            return None;
+        }
         let mut idx = hash_coord3(key) & self.mask;
         loop {
             let s = self.slots[idx];
@@ -232,17 +259,25 @@ impl<V: Copy + Default> Grid3Cache<V> {
 
     #[inline(always)]
     pub(super) fn insert(&mut self, key: [i32; 3], val: V) {
-        if self.slots.is_empty() { return; }
+        if self.slots.is_empty() {
+            return;
+        }
         let mut idx = hash_coord3(key) & self.mask;
         loop {
             let s = self.slots[idx];
             if !s.occupied {
                 if needs_growth(self.len, self.slots.len()) {
-                    if !self.grow() { return; }
+                    if !self.grow() {
+                        return;
+                    }
                     idx = hash_coord3(key) & self.mask;
                     continue;
                 }
-                self.slots[idx] = Grid3Slot { occupied: true, key, val };
+                self.slots[idx] = Grid3Slot {
+                    occupied: true,
+                    key,
+                    val,
+                };
                 self.len += 1;
                 return;
             }
@@ -256,7 +291,9 @@ impl<V: Copy + Default> Grid3Cache<V> {
 
     #[cold]
     fn grow(&mut self) -> bool {
-        if self.growth_failed { return false; }
+        if self.growth_failed {
+            return false;
+        }
         let empty = Grid3Slot {
             occupied: false,
             key: [0; 3],
@@ -307,12 +344,19 @@ impl<V: Copy + Default> Grid2Cache<V> {
         };
         let slots = initial_slots(cap_pow2, empty);
         let mask = slots.len().saturating_sub(1);
-        Self { slots, mask, len: 0, growth_failed: false }
+        Self {
+            slots,
+            mask,
+            len: 0,
+            growth_failed: false,
+        }
     }
 
     #[inline(always)]
     pub(super) fn get(&self, key: [i32; 2]) -> Option<V> {
-        if self.slots.is_empty() { return None; }
+        if self.slots.is_empty() {
+            return None;
+        }
         let mut idx = hash_coord2(key) & self.mask;
         loop {
             let s = self.slots[idx];
@@ -328,17 +372,25 @@ impl<V: Copy + Default> Grid2Cache<V> {
 
     #[inline(always)]
     pub(super) fn insert(&mut self, key: [i32; 2], val: V) {
-        if self.slots.is_empty() { return; }
+        if self.slots.is_empty() {
+            return;
+        }
         let mut idx = hash_coord2(key) & self.mask;
         loop {
             let s = self.slots[idx];
             if !s.occupied {
                 if needs_growth(self.len, self.slots.len()) {
-                    if !self.grow() { return; }
+                    if !self.grow() {
+                        return;
+                    }
                     idx = hash_coord2(key) & self.mask;
                     continue;
                 }
-                self.slots[idx] = Grid2Slot { occupied: true, key, val };
+                self.slots[idx] = Grid2Slot {
+                    occupied: true,
+                    key,
+                    val,
+                };
                 self.len += 1;
                 return;
             }
@@ -352,7 +404,9 @@ impl<V: Copy + Default> Grid2Cache<V> {
 
     #[cold]
     fn grow(&mut self) -> bool {
-        if self.growth_failed { return false; }
+        if self.growth_failed {
+            return false;
+        }
         let empty = Grid2Slot {
             occupied: false,
             key: [0; 2],

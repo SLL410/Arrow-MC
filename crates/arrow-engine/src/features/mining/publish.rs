@@ -4,7 +4,10 @@
 use arrow_game::types::{BlockPos, BlockStateId, EntityId};
 use arrow_protocol::{
     BlockPos as WireBlockPos,
-    packets::{play::{BlockChangedAck, BlockUpdate}, play_ext::BlockDestruction},
+    packets::{
+        play::{BlockChangedAck, BlockUpdate},
+        play_ext::BlockDestruction,
+    },
 };
 use thiserror::Error;
 
@@ -32,11 +35,18 @@ pub enum MiningPublishError {
 }
 
 fn wire_pos(pos: BlockPos) -> WireBlockPos {
-    WireBlockPos { x: pos.x, y: pos.y, z: pos.z }
+    WireBlockPos {
+        x: pos.x,
+        y: pos.y,
+        z: pos.z,
+    }
 }
 
 /// Use a current post-commit or reject-state read, not the requested state.
-pub fn block_update(pos: BlockPos, actual_state: BlockStateId) -> Result<BlockUpdate, MiningPublishError> {
+pub fn block_update(
+    pos: BlockPos,
+    actual_state: BlockStateId,
+) -> Result<BlockUpdate, MiningPublishError> {
     Ok(BlockUpdate {
         pos: wire_pos(pos),
         block_state_id: i32::try_from(actual_state.0)
@@ -45,7 +55,9 @@ pub fn block_update(pos: BlockPos, actual_state: BlockStateId) -> Result<BlockUp
 }
 
 /// The protocol sequence belongs to the actual inbound action.
-pub fn block_ack(sequence: i32) -> BlockChangedAck { BlockChangedAck { sequence } }
+pub fn block_ack(sequence: i32) -> BlockChangedAck {
+    BlockChangedAck { sequence }
+}
 
 pub fn block_destruction(
     breaker: EntityId,
@@ -125,7 +137,10 @@ pub fn publish_resync_then_ack(
     let ack = if accepted {
         MiningAckOutcome::Attempted(publish_sequence_ack(sink, recipients, sequence))
     } else {
-        MiningAckOutcome::NotAttempted { recipient, sequence }
+        MiningAckOutcome::NotAttempted {
+            recipient,
+            sequence,
+        }
     };
     Ok(MiningResyncAckReport { resync, ack })
 }

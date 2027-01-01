@@ -74,7 +74,15 @@ pub fn expand_neighbors(
             depth: next_depth,
         })
     });
-    let [Some(west), Some(east), Some(down), Some(up), Some(north), Some(south)] = offsets else {
+    let [
+        Some(west),
+        Some(east),
+        Some(down),
+        Some(up),
+        Some(north),
+        Some(south),
+    ] = offsets
+    else {
         return Err(NeighborExpandError::CoordinateOverflow { source });
     };
     Ok([west, east, down, up, north, south])

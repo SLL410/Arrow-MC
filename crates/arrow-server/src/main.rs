@@ -48,8 +48,12 @@ where
     T: FromStr,
     T::Err: Display,
 {
-    let value = value.into_string().map_err(|_| invalid(format!("{flag}: invalid UTF-8")))?;
-    value.parse().map_err(|error| invalid(format!("{flag}: {error}")))
+    let value = value
+        .into_string()
+        .map_err(|_| invalid(format!("{flag}: invalid UTF-8")))?;
+    value
+        .parse()
+        .map_err(|error| invalid(format!("{flag}: {error}")))
 }
 
 impl Cli {
@@ -64,7 +68,9 @@ impl Cli {
                 cli.offline_login = true;
                 continue;
             }
-            let value = arguments.next().ok_or_else(|| invalid(format!("{name}: missing value")))?;
+            let value = arguments
+                .next()
+                .ok_or_else(|| invalid(format!("{name}: missing value")))?;
             match name {
                 "--config" => set_once(&mut cli.config, value.into(), name)?,
                 "--bind" => set_once(&mut cli.bind, parsed(value, name)?, name)?,
@@ -77,7 +83,11 @@ impl Cli {
                     let format = match value.to_str() {
                         Some("json_bootstrap") => WorldStorageFormat::JsonBootstrap,
                         Some("arw_v2_wal") => WorldStorageFormat::ArwV2Wal,
-                        _ => return Err(invalid("--storage-format must be json_bootstrap or arw_v2_wal")),
+                        _ => {
+                            return Err(invalid(
+                                "--storage-format must be json_bootstrap or arw_v2_wal",
+                            ));
+                        }
                     };
                     set_once(&mut cli.storage_format, format, name)?;
                 }
@@ -90,9 +100,13 @@ impl Cli {
                     set_once(&mut cli.compression_threshold, threshold, name)?;
                 }
                 "--loopback-offline-op-uuid" => cli.loopback_offline_operator_uuids.push(
-                    value.into_string().map_err(|_| invalid(format!("{name}: invalid UTF-8")))?,
+                    value
+                        .into_string()
+                        .map_err(|_| invalid(format!("{name}: invalid UTF-8")))?,
                 ),
-                "--trusted-native-plugins" => set_once(&mut cli.trusted_native_plugins, value.into(), name)?,
+                "--trusted-native-plugins" => {
+                    set_once(&mut cli.trusted_native_plugins, value.into(), name)?
+                }
                 "--trusted-native-plugin" => cli.trusted_native_plugin.push(value.into()),
                 _ => return Err(invalid(format!("unknown option {name}"))),
             }
@@ -102,15 +116,33 @@ impl Cli {
 
     fn engine_config(self) -> Result<EngineConfig, Box<dyn Error>> {
         let mut config = EngineConfig::load(self.config.as_deref())?;
-        if let Some(value) = self.bind { config.bind_addr = value; }
-        if let Some(value) = self.world { config.world_path = value; }
-        if let Some(value) = self.seed { config.world_seed = value; }
-        if let Some(value) = self.plugins_dir { config.plugins_dir = value; }
-        if let Some(value) = self.generated_dir { config.generated_dir = value; }
-        if let Some(value) = self.view_distance { config.view_distance = value; }
-        if let Some(value) = self.storage_format { config.storage_format = value; }
-        if let Some(value) = self.compression_threshold { config.network.compression_threshold = value; }
-        if self.offline_login { config.offline_login = true; }
+        if let Some(value) = self.bind {
+            config.bind_addr = value;
+        }
+        if let Some(value) = self.world {
+            config.world_path = value;
+        }
+        if let Some(value) = self.seed {
+            config.world_seed = value;
+        }
+        if let Some(value) = self.plugins_dir {
+            config.plugins_dir = value;
+        }
+        if let Some(value) = self.generated_dir {
+            config.generated_dir = value;
+        }
+        if let Some(value) = self.view_distance {
+            config.view_distance = value;
+        }
+        if let Some(value) = self.storage_format {
+            config.storage_format = value;
+        }
+        if let Some(value) = self.compression_threshold {
+            config.network.compression_threshold = value;
+        }
+        if self.offline_login {
+            config.offline_login = true;
+        }
         if !self.loopback_offline_operator_uuids.is_empty() {
             config.set_loopback_offline_operator_uuids(self.loopback_offline_operator_uuids)?;
         }
@@ -138,20 +170,31 @@ async fn main() -> Result<(), Box<dyn Error>> {
         return Ok(());
     }
     if arguments.len() == 1 && arguments[0] == OsStr::new("--help") {
-        println!("arrow-server [--config PATH] [--bind IP:PORT] [--data-dir PATH | --world PATH] [--seed I64] [--plugins-dir PATH] [--generated-dir PATH] [--view-distance U8] [--storage-format json_bootstrap|arw_v2_wal] [--compression-threshold N|off] [--offline-login] [--loopback-offline-op-uuid UUID]... [--trusted-native-plugin MANIFEST_JSON]... | [--trusted-native-plugins MANIFEST_JSON]");
-        println!("  --loopback-offline-op-uuid UUID: restricted loopback-only offline test role, not authentication");
-        println!("  --trusted-native-plugin MANIFEST_JSON: one approved native plugin object, repeatable");
-        println!("  --trusted-native-plugins MANIFEST_JSON: alternative approved native plugin array");
+        println!(
+            "arrow-server [--config PATH] [--bind IP:PORT] [--data-dir PATH | --world PATH] [--seed I64] [--plugins-dir PATH] [--generated-dir PATH] [--view-distance U8] [--storage-format json_bootstrap|arw_v2_wal] [--compression-threshold N|off] [--offline-login] [--loopback-offline-op-uuid UUID]... [--trusted-native-plugin MANIFEST_JSON]... | [--trusted-native-plugins MANIFEST_JSON]"
+        );
+        println!(
+            "  --loopback-offline-op-uuid UUID: restricted loopback-only offline test role, not authentication"
+        );
+        println!(
+            "  --trusted-native-plugin MANIFEST_JSON: one approved native plugin object, repeatable"
+        );
+        println!(
+            "  --trusted-native-plugins MANIFEST_JSON: alternative approved native plugin array"
+        );
         println!("arrow-server --engine-id");
         return Ok(());
     }
 
     let config = Cli::parse(arguments.into_iter())?.engine_config()?;
     tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env()
-            .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")))
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
         .with_writer(std::io::stderr)
-        .try_init().map_err(io::Error::other)?;
+        .try_init()
+        .map_err(io::Error::other)?;
     ArrowEngine::run_dedicated_until_signal(config).await?;
     Ok(())
 }

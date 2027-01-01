@@ -59,10 +59,18 @@ pub fn block_break_event(
     official: &OfficialData,
     facts: BlockBreakFacts,
 ) -> Result<HostEvent, MiningEventError> {
-    if facts.exp_to_drop < 0 { return Err(MiningEventError::InvalidExperience); }
-    if facts.exp_to_drop != 0 { return Err(MiningEventError::UnsupportedExperience); }
-    let block = official.block_id(facts.state).ok_or(MiningEventError::UnknownBlockState(facts.state))?;
-    let name = official.block_name(block).ok_or(MiningEventError::UnknownBlockState(facts.state))?;
+    if facts.exp_to_drop < 0 {
+        return Err(MiningEventError::InvalidExperience);
+    }
+    if facts.exp_to_drop != 0 {
+        return Err(MiningEventError::UnsupportedExperience);
+    }
+    let block = official
+        .block_id(facts.state)
+        .ok_or(MiningEventError::UnknownBlockState(facts.state))?;
+    let name = official
+        .block_name(block)
+        .ok_or(MiningEventError::UnknownBlockState(facts.state))?;
     // The actual W8 official owner admits only non-XP blocks in N2; even a
     // caller's zero numeric projection cannot override the block metadata.
     if official.block_drops_experience(block) {
@@ -79,12 +87,12 @@ pub fn block_break_event(
     }))
 }
 
-
 /// WorldState::new is structural/unregistered. The actual W9 allocator
 /// provides Some(NonZeroU64) for a live owner. Scope ID registration remains
 /// the caller's live-world owner responsibility, never a fabricated number.
 pub(super) fn world_incarnation_matches(view: FlowReadView<'_>, world: WorldRef) -> bool {
-    view.world.world_incarnation()
+    view.world
+        .world_incarnation()
         .is_some_and(|current| current.get() == world.generation())
 }
 
@@ -107,15 +115,19 @@ pub fn tool_transform_interact_event(
     if candidate.hand != InteractionHand::MainHand {
         return Err(MiningEventError::UnsupportedTransformHand);
     }
-    let record = view.players.get(player)
+    let record = view
+        .players
+        .get(player)
         .filter(|record| record.conn_gen() == conn_gen)
         .ok_or(MiningEventError::StaleActor(player))?;
-    let held = record.inventory().held_item()
+    let held = record
+        .inventory()
+        .held_item()
         .ok_or(MiningEventError::NoHeldTransformItem)?;
     // Actual W6 owner R301/seq203 projection handles NamespacedId, damage,
     // bounds and all explicit component patch entries; do not duplicate it.
-    let item = project_item_stack_spec(Some(held), official)
-        .map_err(MiningEventError::ItemProjection)?;
+    let item =
+        project_item_stack_spec(Some(held), official).map_err(MiningEventError::ItemProjection)?;
     let player = PlayerRef::from_host(*record.uuid().as_bytes(), record.conn_gen().0);
     Ok(HostEvent::PlayerInteractEvent(PlayerInteractEvent {
         player,

@@ -5,7 +5,10 @@
 use std::time::Duration;
 
 /// Cumulative CPU time consumed by the calling OS thread, if measurable.
-#[cfg(all(target_pointer_width = "64", any(target_os = "linux", target_os = "macos")))]
+#[cfg(all(
+    target_pointer_width = "64",
+    any(target_os = "linux", target_os = "macos")
+))]
 pub fn current_thread_cpu_time() -> Option<Duration> {
     // R481: only audited 64-bit POSIX timespec layouts. Do not assume the
     // time_t/time64 ABI of 32-bit Linux targets.
@@ -26,7 +29,10 @@ pub fn current_thread_cpu_time() -> Option<Duration> {
         fn clock_gettime(clk_id: i32, tp: *mut Timespec) -> i32;
     }
 
-    let mut sample = Timespec { tv_sec: 0, tv_nsec: 0 };
+    let mut sample = Timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
     // SAFETY: sample is an aligned, initialized, writable stack allocation
     // of the audited ABI type. This clock only queries the current thread.
     let result = unsafe { clock_gettime(CLOCK_THREAD_CPUTIME_ID, &mut sample) };
@@ -82,7 +88,13 @@ pub fn current_thread_cpu_time() -> Option<Duration> {
     // query and does not need closing. All four output pointers are distinct,
     // writable, properly aligned stack allocations of the exact FILETIME ABI.
     let result = unsafe {
-        get_thread_times(get_current_thread(), &mut creation, &mut exit, &mut kernel, &mut user)
+        get_thread_times(
+            get_current_thread(),
+            &mut creation,
+            &mut exit,
+            &mut kernel,
+            &mut user,
+        )
     };
     if result == 0 {
         return None;
@@ -92,7 +104,13 @@ pub fn current_thread_cpu_time() -> Option<Duration> {
 }
 
 /// Unsupported or unaudited platforms do not provide a CPU sample.
-#[cfg(not(any(windows, all(target_pointer_width = "64", any(target_os = "linux", target_os = "macos")))))]
+#[cfg(not(any(
+    windows,
+    all(
+        target_pointer_width = "64",
+        any(target_os = "linux", target_os = "macos")
+    )
+)))]
 pub fn current_thread_cpu_time() -> Option<Duration> {
     None
 }

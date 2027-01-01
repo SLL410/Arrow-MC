@@ -12,7 +12,10 @@ impl TickPhaseHook for RecordingHooks {
     fn run_phase(&mut self, phase: TickPhase) -> Result<Option<u64>, TickPhaseError> {
         self.calls.push(phase);
         match self.fail_at == Some(phase) {
-            true => Err(TickPhaseError::new(phase, "owner reported fatal phase error")),
+            true => Err(TickPhaseError::new(
+                phase,
+                "owner reported fatal phase error",
+            )),
             false => Ok(None), // CPU time is not measured in this fixture.
         }
     }
@@ -29,19 +32,29 @@ impl TickHooks for RecordingHooks {
 fn tick_scheduler_executes_phases_in_strict_deterministic_order() {
     let mut scheduler = TickScheduler::new(NonZeroUsize::new(2).expect("nonzero history"));
     let mut hooks = RecordingHooks::default();
-    let report = scheduler.run_tick(17, &mut hooks).expect("all phases succeed");
+    let report = scheduler
+        .run_tick(17, &mut hooks)
+        .expect("all phases succeed");
     // Independent expected sequence, not generated from the registration table.
     let expected = [
-        TickPhase::LifecycleAdmission, TickPhase::InboxDrain,
-        TickPhase::MiningAndPlayerActions, TickPhase::DropTickAndMerge,
-        TickPhase::EffectTick, TickPhase::WorldChunkStageAndLight,
-        TickPhase::PersistDispatch, TickPhase::PublishFlush, TickPhase::MetricsFinalize,
+        TickPhase::LifecycleAdmission,
+        TickPhase::InboxDrain,
+        TickPhase::MiningAndPlayerActions,
+        TickPhase::DropTickAndMerge,
+        TickPhase::EffectTick,
+        TickPhase::WorldChunkStageAndLight,
+        TickPhase::PersistDispatch,
+        TickPhase::PublishFlush,
+        TickPhase::MetricsFinalize,
     ];
     assert_eq!(hooks.calls, expected);
     assert_eq!(hooks.sampled_after_phase, Some(TickPhase::MetricsFinalize));
     assert_eq!(hooks.sampled_tick_index, Some(17));
     assert_eq!(report.tick_index, 17);
-    assert_eq!(report.phase_timings.keys().copied().collect::<Vec<_>>(), expected);
+    assert_eq!(
+        report.phase_timings.keys().copied().collect::<Vec<_>>(),
+        expected
+    );
     assert_eq!(report.phase_cpu_timings.len(), expected.len());
     assert!(report.phase_cpu_timings.values().all(Option::is_none));
     let summary = scheduler.metrics().export_report();
@@ -55,14 +68,28 @@ fn tick_scheduler_executes_phases_in_strict_deterministic_order() {
         fail_at: Some(TickPhase::PersistDispatch),
         ..RecordingHooks::default()
     };
-    let err = scheduler.run_tick(18, &mut failed_hooks).expect_err("fatal phase must abort the tick");
-    assert_eq!(err, TickPhaseError::new(TickPhase::PersistDispatch, "owner reported fatal phase error"));
-    assert_eq!(failed_hooks.calls, [
-        TickPhase::LifecycleAdmission, TickPhase::InboxDrain,
-        TickPhase::MiningAndPlayerActions, TickPhase::DropTickAndMerge,
-        TickPhase::EffectTick, TickPhase::WorldChunkStageAndLight,
-        TickPhase::PersistDispatch,
-    ]);
+    let err = scheduler
+        .run_tick(18, &mut failed_hooks)
+        .expect_err("fatal phase must abort the tick");
+    assert_eq!(
+        err,
+        TickPhaseError::new(
+            TickPhase::PersistDispatch,
+            "owner reported fatal phase error"
+        )
+    );
+    assert_eq!(
+        failed_hooks.calls,
+        [
+            TickPhase::LifecycleAdmission,
+            TickPhase::InboxDrain,
+            TickPhase::MiningAndPlayerActions,
+            TickPhase::DropTickAndMerge,
+            TickPhase::EffectTick,
+            TickPhase::WorldChunkStageAndLight,
+            TickPhase::PersistDispatch,
+        ]
+    );
     assert_eq!(failed_hooks.sampled_after_phase, None);
     assert_eq!(failed_hooks.sampled_tick_index, None);
     assert_eq!(scheduler.metrics().export_report(), summary);
@@ -72,7 +99,9 @@ fn tick_scheduler_executes_phases_in_strict_deterministic_order() {
 /// measurements. Production reports are captured through TickScheduler.
 fn observed(tick_index: u64, duration_us: u64, telemetry: TickTelemetry) -> TickReport {
     TickReport {
-        tick_index, duration_us, telemetry,
+        tick_index,
+        duration_us,
+        telemetry,
         phase_timings: TickPhaseTimings::new(),
         phase_cpu_timings: TickPhaseCpuTimings::new(),
     }
@@ -103,19 +132,53 @@ fn tick_metrics_computes_avg_p99_max_and_skipped_ticks_accurately() {
 fn tick_report_tracks_backlog_and_flags_non_zero_critical_or_snapshot_overflow() {
     let mut metrics = TickMetrics::new(NonZeroUsize::new(3).expect("nonzero history"));
     let first = TickTelemetry {
-        backlog: BacklogDepths { pending_inputs: Some(9), reservations: Some(2), ..BacklogDepths::default() },
-        traffic: TrafficCounters { critical_overflows: Some(1), snapshot_overflows: Some(0), ..TrafficCounters::default() },
-        completed: WorkCounters { completed_bot_goals: Some(2), ..WorkCounters::default() },
-        threads: Some(ThreadTelemetry { active_threads: 2, interval_elapsed_us: 50_000 }),
-        memory: MemoryTelemetry { resident_bytes: Some(1000), ..MemoryTelemetry::default() },
+        backlog: BacklogDepths {
+            pending_inputs: Some(9),
+            reservations: Some(2),
+            ..BacklogDepths::default()
+        },
+        traffic: TrafficCounters {
+            critical_overflows: Some(1),
+            snapshot_overflows: Some(0),
+            ..TrafficCounters::default()
+        },
+        completed: WorkCounters {
+            completed_bot_goals: Some(2),
+            ..WorkCounters::default()
+        },
+        threads: Some(ThreadTelemetry {
+            active_threads: 2,
+            interval_elapsed_us: 50_000,
+        }),
+        memory: MemoryTelemetry {
+            resident_bytes: Some(1000),
+            ..MemoryTelemetry::default()
+        },
         ..TickTelemetry::default()
     };
     let second = TickTelemetry {
-        backlog: BacklogDepths { pending_inputs: Some(3), reservations: Some(4), ..BacklogDepths::default() },
-        traffic: TrafficCounters { critical_overflows: Some(0), snapshot_overflows: Some(2), ..TrafficCounters::default() },
-        completed: WorkCounters { completed_bot_goals: Some(3), ..WorkCounters::default() },
-        threads: Some(ThreadTelemetry { active_threads: 4, interval_elapsed_us: 50_000 }),
-        memory: MemoryTelemetry { resident_bytes: Some(1200), ..MemoryTelemetry::default() },
+        backlog: BacklogDepths {
+            pending_inputs: Some(3),
+            reservations: Some(4),
+            ..BacklogDepths::default()
+        },
+        traffic: TrafficCounters {
+            critical_overflows: Some(0),
+            snapshot_overflows: Some(2),
+            ..TrafficCounters::default()
+        },
+        completed: WorkCounters {
+            completed_bot_goals: Some(3),
+            ..WorkCounters::default()
+        },
+        threads: Some(ThreadTelemetry {
+            active_threads: 4,
+            interval_elapsed_us: 50_000,
+        }),
+        memory: MemoryTelemetry {
+            resident_bytes: Some(1200),
+            ..MemoryTelemetry::default()
+        },
         ..TickTelemetry::default()
     };
     metrics.record(observed(10, 20_000, first));
@@ -129,7 +192,10 @@ fn tick_report_tracks_backlog_and_flags_non_zero_critical_or_snapshot_overflow()
     assert_eq!(report.critical_or_snapshot_overflow, Some(true));
     assert_eq!(report.completed.completed_bot_goals, Some(5));
     assert_eq!(report.memory.resident_growth_bytes, Some(200));
-    let throughput = report.thread_throughput.as_ref().expect("measured intervals");
+    let throughput = report
+        .thread_throughput
+        .as_ref()
+        .expect("measured intervals");
     assert_eq!(throughput[&2].completed_goals_per_second, 40.0);
     assert_eq!(throughput[&4].completed_goals_per_second, 60.0);
     assert!(!report.complete_for_load_evaluation);

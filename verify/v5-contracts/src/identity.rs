@@ -17,8 +17,8 @@ pub struct EngineIdentity {
 }
 
 fn binary_digest(path: &Path) -> Result<String, String> {
-    let mut file = File::open(path)
-        .map_err(|e| format!("cannot read executable {}: {e}", path.display()))?;
+    let mut file =
+        File::open(path).map_err(|e| format!("cannot read executable {}: {e}", path.display()))?;
     if !file.metadata().map_err(|e| e.to_string())?.is_file() {
         return Err(format!("not a regular executable file: {}", path.display()));
     }
@@ -51,9 +51,7 @@ fn source_head() -> Result<String, String> {
     let commit = std::str::from_utf8(&output.stdout)
         .map_err(|e| format!("git commit is not UTF-8: {e}"))?
         .trim();
-    if !matches!(commit.len(), 40 | 64)
-        || !commit.bytes().all(|b| b.is_ascii_hexdigit())
-    {
+    if !matches!(commit.len(), 40 | 64) || !commit.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(format!("invalid git commit SHA: {commit:?}"));
     }
     Ok(commit.to_owned())
@@ -69,7 +67,12 @@ fn executable_path_for_spawn(path: &Path) -> PathBuf {
 
     let wide: Vec<u16> = path.as_os_str().encode_wide().collect();
     if wide.len() >= 7
-        && wide.starts_with(&[u16::from(b'\\'), u16::from(b'\\'), u16::from(b'?'), u16::from(b'\\')])
+        && wide.starts_with(&[
+            u16::from(b'\\'),
+            u16::from(b'\\'),
+            u16::from(b'?'),
+            u16::from(b'\\'),
+        ])
         && u8::try_from(wide[4]).is_ok_and(|letter| letter.is_ascii_alphabetic())
         && wide[5] == u16::from(b':')
         && wide[6] == u16::from(b'\\')
@@ -100,9 +103,10 @@ pub fn verify_server_identity(
     {
         return Err("invalid expected engine identity".to_owned());
     }
-    let binary_path = binary_path.as_ref().canonicalize().map_err(|e| {
-        format!("missing executable {}: {e}", binary_path.as_ref().display())
-    })?;
+    let binary_path = binary_path
+        .as_ref()
+        .canonicalize()
+        .map_err(|e| format!("missing executable {}: {e}", binary_path.as_ref().display()))?;
     let binary_sha256 = binary_digest(&binary_path)?;
     let git_commit = source_head()?;
     let exec_path = executable_path_for_spawn(&binary_path);
@@ -119,7 +123,8 @@ pub fn verify_server_identity(
     }
     let stdout = std::str::from_utf8(&output.stdout)
         .map_err(|e| format!("engine identity is not UTF-8: {e}"))?;
-    let engine_id = stdout.strip_suffix("\r\n")
+    let engine_id = stdout
+        .strip_suffix("\r\n")
         .or_else(|| stdout.strip_suffix('\n'))
         .unwrap_or(stdout);
     if engine_id != expected_engine {

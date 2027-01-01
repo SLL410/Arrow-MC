@@ -6,8 +6,14 @@ mod transaction;
 mod validation;
 
 pub use ops::*;
-pub use receipt::{CommitMint, CommitOutcome, CommitReceipt, IndeterminateTicket, ScheduleTicket, UnchangedEvidence};
-pub use reservation::{ActualCommitWork, BackendOutcome, PrepareError, ReservationRequest, Reservations, TransactionBackend};
+pub use receipt::{
+    CommitMint, CommitOutcome, CommitReceipt, IndeterminateTicket, ScheduleTicket,
+    UnchangedEvidence,
+};
+pub use reservation::{
+    ActualCommitWork, BackendOutcome, PrepareError, ReservationRequest, Reservations,
+    TransactionBackend,
+};
 pub use transaction::{ApprovedTx, PlannedTx, PlannedTxBuilder, PreparedTx, ValidatedTx};
 pub use validation::PreconditionVerifier;
 

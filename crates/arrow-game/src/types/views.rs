@@ -1,6 +1,8 @@
 use serde::{Deserialize, Serialize};
 
-use super::{BlockId, BlockPos, BlockStateId, ConnGen, GameMode, ItemId, PlayerId, Rotation, Vec3d};
+use super::{
+    BlockId, BlockPos, BlockStateId, ConnGen, GameMode, ItemId, PlayerId, Rotation, Vec3d,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ToolKind {
@@ -76,7 +78,10 @@ impl<'a, B: BlockRead + ?Sized> CountingBlockRead<'a, B> {
     }
 
     pub fn block_state(&mut self, pos: BlockPos) -> Option<BlockStateId> {
-        self.lookups = self.lookups.checked_add(1).expect("lookup counter exhausted");
+        self.lookups = self
+            .lookups
+            .checked_add(1)
+            .expect("lookup counter exhausted");
         self.inner.block_state(pos)
     }
 

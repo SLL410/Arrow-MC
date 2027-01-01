@@ -8,20 +8,21 @@
 //! accepted commands, not commands still
 //! held by the caller after backpressure.
 
-mod arw_wal;
 mod arw_be_codec;
-pub mod region_store;
+mod arw_wal;
 mod format;
+pub mod region_store;
 mod worker;
 
-pub use format::{
-    ArwChunkDeltaRecord, PersistedBlockEntity, PersistedContainer, ChunkDeltaRecord, CoupledSaveOp, DropSaveRecord, PERSIST_SCHEMA_VERSION, PersistedDrop, PlayerSaveRecord,
-    SavedEffect, WorldDeltaRecord, WorldStorageKey,
-};
 pub(crate) use arw_wal::MAX_OPS;
 pub use arw_wal::PersistWalConfig;
 pub use arw_wal::RegionArchiveCodec;
-pub use region_store::{ArwRestoredChunk,RestoredRegionChunk};
+pub use format::{
+    ArwChunkDeltaRecord, ChunkDeltaRecord, CoupledSaveOp, DropSaveRecord, PERSIST_SCHEMA_VERSION,
+    PersistedBlockEntity, PersistedContainer, PersistedDrop, PlayerSaveRecord, SavedEffect,
+    WorldDeltaRecord, WorldStorageKey,
+};
+pub use region_store::{ArwRestoredChunk, RestoredRegionChunk};
 pub use worker::{
     PersistCommand, PersistError, PersistEvent, PersistHandle, PersistKey, PersistMetrics,
     PersistRecord, ShutdownReport, SubmitError,

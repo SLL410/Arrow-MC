@@ -1,6 +1,9 @@
 //! Basic pickup clicks and the supported player menu slot mapping.
 
-use arrow_game::change::{MutationCause, PlannedTx, PlannedTxBuilder, Precondition, Reject, RejectCode, ResyncHint, StateOp};
+use arrow_game::change::{
+    MutationCause, PlannedTx, PlannedTxBuilder, Precondition, Reject, RejectCode, ResyncHint,
+    StateOp,
+};
 use arrow_game::item::{InventoryRead, ItemStack, SlotIndex};
 use arrow_game::types::{ConnGen, GameMode, PlayerId};
 use arrow_protocol::packets::inventory::{ClickType, ContainerClickC2S};
@@ -105,16 +108,28 @@ fn plan_pickup_transfer(
         // or unknown item is rejected before any state change. Bundle override
         // behavior (not ordinary Pickup) belongs to the later item feature.
         game_to_wire_stack(Some(item), official)?;
-        if official.item_components(item.item).is_some_and(|components|
-            components.contains_key("minecraft:bundle_contents")
-        ) || item.components.unknown_raw.contains_key("minecraft:bundle_contents") {
+        if official
+            .item_components(item.item)
+            .is_some_and(|components| components.contains_key("minecraft:bundle_contents"))
+            || item
+                .components
+                .unknown_raw
+                .contains_key("minecraft:bundle_contents")
+        {
             return Err(PickupClickError::ItemClickOverride);
         }
     }
     let result = match (slot, cursor) {
-        (None, None) => PickupTransfer { slot: None, cursor: None },
+        (None, None) => PickupTransfer {
+            slot: None,
+            cursor: None,
+        },
         (Some(existing), None) => {
-            let take = if button == 0 { existing.count } else { existing.count.div_ceil(2) };
+            let take = if button == 0 {
+                existing.count
+            } else {
+                existing.count.div_ceil(2)
+            };
             PickupTransfer {
                 slot: with_count(existing, existing.count - take),
                 cursor: with_count(existing, take),
@@ -139,7 +154,10 @@ fn plan_pickup_transfer(
         (Some(existing), Some(carried)) => {
             // Ordinary storage/hotbar/offhand accept any otherwise-valid stack.
             // Dissimilar valid stacks exchange as a whole; no item is discarded.
-            PickupTransfer { slot: Some(carried.clone()), cursor: Some(existing.clone()) }
+            PickupTransfer {
+                slot: Some(carried.clone()),
+                cursor: Some(existing.clone()),
+            }
         }
     };
     Ok(result)
@@ -172,20 +190,42 @@ pub(super) fn plan_container_click(
     let before_slot = inventory.slot(slot);
     let before_cursor = record.cursor_item();
     let transfer = plan_pickup_transfer(before_slot, before_cursor, packet.button, official)
-        .map_err(|error| Reject::new(RejectCode::InvalidInput, error.to_string(), Some(resync.clone())))?;
+        .map_err(|error| {
+            Reject::new(
+                RejectCode::InvalidInput,
+                error.to_string(),
+                Some(resync.clone()),
+            )
+        })?;
     // R230/R235/R288: slot content and cursor have distinct preimages.
     // A cursor-only change cannot bump the InventoryBox content revision.
     // There is no pre-event on this synchronous ingress plan.
     let mut tx = PlannedTxBuilder::new(MutationCause::PlayerAction);
     tx.resync(resync)
-        .require(Precondition::ConnGenIs { player, expected: generation })
-        .require(Precondition::InventoryRevIs { player, expected: inventory.revision() })
-        .require(Precondition::PlayerCursorIs { player, expected: before_cursor.cloned() });
+        .require(Precondition::ConnGenIs {
+            player,
+            expected: generation,
+        })
+        .require(Precondition::InventoryRevIs {
+            player,
+            expected: inventory.revision(),
+        })
+        .require(Precondition::PlayerCursorIs {
+            player,
+            expected: before_cursor.cloned(),
+        });
     if transfer.slot.as_ref() != before_slot {
-        tx.push(StateOp::SetPlayerSlot { player, slot, item: transfer.slot })?;
+        tx.push(StateOp::SetPlayerSlot {
+            player,
+            slot,
+            item: transfer.slot,
+        })?;
     }
     if transfer.cursor.as_ref() != before_cursor {
-        tx.push(StateOp::SetPlayerCursor { player, item: transfer.cursor })?;
+        tx.push(StateOp::SetPlayerCursor {
+            player,
+            item: transfer.cursor,
+        })?;
     }
     // Actual StateOp record/receipt work collapses duplicate same-generation
     // PlayerInventory hints. No feature-owned duplicate network resync.

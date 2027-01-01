@@ -1,5 +1,6 @@
 use crate::change::{
-    MutationCause, PlannedTx, PlannedTxBuilder, Precondition, Reject, RejectCode, ResyncHint, StateOp,
+    MutationCause, PlannedTx, PlannedTxBuilder, Precondition, Reject, RejectCode, ResyncHint,
+    StateOp,
 };
 use crate::types::{ConnGen, PlayerId, PlayerRead, Rotation, Vec3d};
 
@@ -28,10 +29,17 @@ pub struct MoveInput {
 
 pub fn plan_move(input: MoveInput, player_read: &impl MovementRead) -> Result<PlannedTx, Reject> {
     let reject = |code, message| {
-        Reject::new(code, message, Some(ResyncHint::PlayerPosition(input.player)))
+        Reject::new(
+            code,
+            message,
+            Some(ResyncHint::PlayerPosition(input.player)),
+        )
     };
     if player_read.player_conn_gen(input.player) != Some(input.conn_gen) {
-        return Err(reject(RejectCode::StalePrecondition, "stale player connection"));
+        return Err(reject(
+            RejectCode::StalePrecondition,
+            "stale player connection",
+        ));
     }
     if !input.target_pos.is_finite()
         || !input.target_rot.yaw.is_finite()
@@ -43,20 +51,34 @@ pub fn plan_move(input: MoveInput, player_read: &impl MovementRead) -> Result<Pl
         || input.target_pos.z.abs() > HORIZONTAL_LIMIT
         || input.target_pos.y.abs() > VERTICAL_LIMIT
     {
-        return Err(reject(RejectCode::InvalidInput, "movement outside player coordinate bounds"));
+        return Err(reject(
+            RejectCode::InvalidInput,
+            "movement outside player coordinate bounds",
+        ));
     }
-    let current = player_read.player_position(input.player).ok_or_else(|| {
-        reject(RejectCode::StalePrecondition, "player position unavailable")
-    })?;
-    let limit = player_read.max_single_step_squared(input.player).ok_or_else(|| {
-        reject(RejectCode::StalePrecondition, "movement threshold unavailable")
-    })?;
+    let current = player_read
+        .player_position(input.player)
+        .ok_or_else(|| reject(RejectCode::StalePrecondition, "player position unavailable"))?;
+    let limit = player_read
+        .max_single_step_squared(input.player)
+        .ok_or_else(|| {
+            reject(
+                RejectCode::StalePrecondition,
+                "movement threshold unavailable",
+            )
+        })?;
     let step_squared = input.target_pos.distance_sq(current);
     if !current.is_finite() || !limit.is_finite() || limit < 0.0 || !step_squared.is_finite() {
-        return Err(reject(RejectCode::InvalidInput, "invalid authoritative movement context"));
+        return Err(reject(
+            RejectCode::InvalidInput,
+            "invalid authoritative movement context",
+        ));
     }
     if step_squared > limit {
-        return Err(reject(RejectCode::RuleViolation, "movement exceeds the step threshold"));
+        return Err(reject(
+            RejectCode::RuleViolation,
+            "movement exceeds the step threshold",
+        ));
     }
 
     let mut plan = PlannedTxBuilder::new(MutationCause::PlayerAction);

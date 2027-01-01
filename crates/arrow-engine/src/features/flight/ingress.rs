@@ -6,8 +6,7 @@ use arrow_game::{
     types::{ConnGen, PlayerId, PlayerRead},
 };
 use arrow_protocol::{
-    PacketReader, ProtocolResult, ServerboundPacket,
-    packets::vanilla_play::PlayerAbilitiesC2S,
+    PacketReader, ProtocolResult, ServerboundPacket, packets::vanilla_play::PlayerAbilitiesC2S,
 };
 
 pub fn decode_flight(packet_id: i32, payload: &[u8]) -> ProtocolResult<Option<PlayerAbilitiesC2S>> {
@@ -20,13 +19,31 @@ pub fn decode_flight(packet_id: i32, payload: &[u8]) -> ProtocolResult<Option<Pl
 }
 
 pub(super) fn plan(
-    player: PlayerId, conn_gen: ConnGen, packet: PlayerAbilitiesC2S, view: &impl PlayerRead,
+    player: PlayerId,
+    conn_gen: ConnGen,
+    packet: PlayerAbilitiesC2S,
+    view: &impl PlayerRead,
 ) -> Result<PlannedTx, Reject> {
     if view.player_conn_gen(player) != Some(conn_gen) {
-        return Err(Reject::new(RejectCode::StalePrecondition, "flight request from inactive connection", None));
+        return Err(Reject::new(
+            RejectCode::StalePrecondition,
+            "flight request from inactive connection",
+            None,
+        ));
     }
     if packet.validate_request().is_err() {
-        return Err(Reject::new(RejectCode::InvalidInput, "invalid client ability flags", None));
+        return Err(Reject::new(
+            RejectCode::InvalidInput,
+            "invalid client ability flags",
+            None,
+        ));
     }
-    plan_flight_toggle(FlightToggleInput { player, conn_gen, want_flying: packet.is_flying() }, view)
+    plan_flight_toggle(
+        FlightToggleInput {
+            player,
+            conn_gen,
+            want_flying: packet.is_flying(),
+        },
+        view,
+    )
 }

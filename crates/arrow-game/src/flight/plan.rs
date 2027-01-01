@@ -1,5 +1,6 @@
 use crate::change::{
-    MutationCause, PlannedTx, PlannedTxBuilder, Precondition, Reject, RejectCode, ResyncHint, StateOp,
+    MutationCause, PlannedTx, PlannedTxBuilder, Precondition, Reject, RejectCode, ResyncHint,
+    StateOp,
 };
 use crate::types::{ConnGen, GameMode, PlayerId, PlayerRead};
 
@@ -15,17 +16,32 @@ pub fn plan_flight_toggle(
     player_read: &impl PlayerRead,
 ) -> Result<PlannedTx, Reject> {
     let reject = |code, message| {
-        Reject::new(code, message, Some(ResyncHint::PlayerAbilities(input.player)))
+        Reject::new(
+            code,
+            message,
+            Some(ResyncHint::PlayerAbilities(input.player)),
+        )
     };
     if player_read.player_conn_gen(input.player) != Some(input.conn_gen) {
-        return Err(reject(RejectCode::StalePrecondition, "stale player connection"));
+        return Err(reject(
+            RejectCode::StalePrecondition,
+            "stale player connection",
+        ));
     }
     let mode = player_read.player_game_mode(input.player).ok_or_else(|| {
-        reject(RejectCode::StalePrecondition, "player game mode unavailable")
+        reject(
+            RejectCode::StalePrecondition,
+            "player game mode unavailable",
+        )
     })?;
-    let allow_flight = player_read.player_allow_flight(input.player).ok_or_else(|| {
-        reject(RejectCode::StalePrecondition, "player flight permissions unavailable")
-    })?;
+    let allow_flight = player_read
+        .player_allow_flight(input.player)
+        .ok_or_else(|| {
+            reject(
+                RejectCode::StalePrecondition,
+                "player flight permissions unavailable",
+            )
+        })?;
     let permitted = allow_flight || matches!(mode, GameMode::Creative | GameMode::Spectator);
     if input.want_flying && !permitted {
         return Err(reject(RejectCode::PermissionDenied, "player may not fly"));

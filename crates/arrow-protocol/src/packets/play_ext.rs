@@ -621,10 +621,7 @@ impl<T> SetPlayerTeam<T> {
         Ok(Self { name, action })
     }
 
-    pub fn decode_payload<C: NestedWire<Text = T>>(
-        c: &C,
-        payload: &[u8],
-    ) -> ProtocolResult<Self> {
+    pub fn decode_payload<C: NestedWire<Text = T>>(c: &C, payload: &[u8]) -> ProtocolResult<Self> {
         exact(Self::ID, payload, |input| Self::decode(c, input))
     }
 }
@@ -872,10 +869,7 @@ impl<T, I> AdvancementDisplay<T, I> {
         Ok(())
     }
 
-    fn decode<C: NestedWire<Text = T, Icon = I>>(
-        c: &C,
-        input: &mut &[u8],
-    ) -> ProtocolResult<Self> {
+    fn decode<C: NestedWire<Text = T, Icon = I>>(c: &C, input: &mut &[u8]) -> ProtocolResult<Self> {
         let title = c.text(input)?;
         let description = c.text(input)?;
         let icon = c.icon(input)?;
@@ -942,10 +936,7 @@ impl<T, I> Advancement<T, I> {
         Ok(())
     }
 
-    fn decode<C: NestedWire<Text = T, Icon = I>>(
-        c: &C,
-        input: &mut &[u8],
-    ) -> ProtocolResult<Self> {
+    fn decode<C: NestedWire<Text = T, Icon = I>>(c: &C, input: &mut &[u8]) -> ProtocolResult<Self> {
         let parent = if boolean(input)? {
             Some(identifier(input)?)
         } else {
@@ -1644,11 +1635,7 @@ impl SharedFlags {
     pub const GLOWING: u8 = 0x40;
 
     fn set(&mut self, mask: u8, value: bool) {
-        self.0 = if value {
-            self.0 | mask
-        } else {
-            self.0 & !mask
-        };
+        self.0 = if value { self.0 | mask } else { self.0 & !mask };
     }
 
     pub fn crouching(mut self, enabled: bool) -> Self {
@@ -1842,7 +1829,11 @@ impl<T, I, P> EntityMetadataBuilder<T, I, P> {
         &self.entries
     }
 
-    pub fn insert(&mut self, index: u8, value: MetadataValue<T, I, P>) -> ProtocolResult<&mut Self> {
+    pub fn insert(
+        &mut self,
+        index: u8,
+        value: MetadataValue<T, I, P>,
+    ) -> ProtocolResult<&mut Self> {
         if index == 0xff {
             return Err(invalid("Metadata index", 255));
         }
@@ -1888,8 +1879,10 @@ impl<T, I, P> EntityMetadataBuilder<T, I, P> {
     }
 
     pub fn living_flags(&mut self, flags: u8) -> &mut Self {
-        self.entries
-            .insert(entity_metadata_index::LIVING_FLAGS, MetadataValue::Byte(flags));
+        self.entries.insert(
+            entity_metadata_index::LIVING_FLAGS,
+            MetadataValue::Byte(flags),
+        );
         self
     }
 
@@ -1909,7 +1902,10 @@ impl<T, I, P> EntityMetadataBuilder<T, I, P> {
         if size <= 0 {
             return Err(invalid("Slime size", size));
         }
-        self.insert(entity_metadata_index::SLIME_SIZE, MetadataValue::VarInt(size))
+        self.insert(
+            entity_metadata_index::SLIME_SIZE,
+            MetadataValue::VarInt(size),
+        )
     }
 
     pub fn ageable_baby(&mut self, baby: bool) -> &mut Self {
@@ -1935,13 +1931,21 @@ impl<T, I, P> EntityMetadataBuilder<T, I, P> {
     ) -> ProtocolResult<&mut Self> {
         let m = METADATA_INDEXES_26_3.mannequin;
         self.insert(m.skin_parts, MetadataValue::Byte(skin_parts.0))?;
-        self.insert(m.resolvable_profile, MetadataValue::ResolvableProfile(profile))?;
+        self.insert(
+            m.resolvable_profile,
+            MetadataValue::ResolvableProfile(profile),
+        )?;
         self.insert(m.immovable, MetadataValue::Boolean(immovable))?;
         self.insert(m.description, MetadataValue::OptionalText(description))
     }
 
     /// Sets verified 26.3 `Interaction` metadata (`width=8, height=9, response=10`).
-    pub fn interaction(&mut self, width: f32, height: f32, responsive: bool) -> ProtocolResult<&mut Self> {
+    pub fn interaction(
+        &mut self,
+        width: f32,
+        height: f32,
+        responsive: bool,
+    ) -> ProtocolResult<&mut Self> {
         if !width.is_finite() || width < 0.0 || !height.is_finite() || height < 0.0 {
             return Err(invalid("Invalid interaction dimensions", -1));
         }
@@ -1985,7 +1989,10 @@ impl<T, I, P> EntityMetadataBuilder<T, I, P> {
             entity_metadata_index::SHULKER_ATTACH_FACE,
             MetadataValue::Direction(attach_face),
         )?;
-        self.insert(entity_metadata_index::SHULKER_PEEK, MetadataValue::Byte(peek))?;
+        self.insert(
+            entity_metadata_index::SHULKER_PEEK,
+            MetadataValue::Byte(peek),
+        )?;
         self.insert(
             entity_metadata_index::SHULKER_COLOR,
             MetadataValue::Byte(color),
@@ -2319,21 +2326,29 @@ mod tests {
             stage: 255,
         };
         bd.encode(&mut b).unwrap();
-        assert_eq!(&b[..], &[0xac, 2, 255, 255, 255, 255, 255, 255, 255, 255, 255]);
+        assert_eq!(
+            &b[..],
+            &[0xac, 2, 255, 255, 255, 255, 255, 255, 255, 255, 255]
+        );
         assert_eq!(BlockDestruction::decode_payload(&b).unwrap(), bd);
     }
 
     #[test]
     fn verified_26_3_entity_metadata_pose_20_slime_18_mannequin_17() {
         let mut m = Builder::new();
-        m.shared_flags(SharedFlags(0x01).invisible(true).glowing(true).crouching(true))
-            .custom_name(Some(NbtTag::String("N".into())))
-            .custom_name_visible(true)
-            .silent(false)
-            .no_gravity(true)
-            .pose(Pose::Crouching)
-            .ticks_frozen(300)
-            .unwrap();
+        m.shared_flags(
+            SharedFlags(0x01)
+                .invisible(true)
+                .glowing(true)
+                .crouching(true),
+        )
+        .custom_name(Some(NbtTag::String("N".into())))
+        .custom_name_visible(true)
+        .silent(false)
+        .no_gravity(true)
+        .pose(Pose::Crouching)
+        .ticks_frozen(300)
+        .unwrap();
         let mut b = BytesMut::new();
         m.encode_entries(&ArrowWire26_3, METADATA_SERIALIZERS_26_3, &mut b)
             .unwrap();

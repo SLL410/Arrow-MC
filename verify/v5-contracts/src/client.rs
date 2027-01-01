@@ -14,7 +14,9 @@ use arrow_protocol::packets::handshake::{Intention, IntentionNextState};
 use arrow_protocol::packets::login::{
     LoginAcknowledged, LoginCompression, LoginDisconnect, LoginFinished, LoginHello,
 };
-use arrow_protocol::packets::login_ext::{CookieRequest, CookieResponse, CustomQuery, CustomQueryAnswer};
+use arrow_protocol::packets::login_ext::{
+    CookieRequest, CookieResponse, CustomQuery, CustomQueryAnswer,
+};
 use arrow_protocol::packets::play::{
     AcceptTeleportation, BlockFace, ChatCommand, ChunkBatchReceived, MovePlayerFlags,
     MovePlayerPosRot, PlayerAction, PlayerActionStatus, PlayerLoaded, PlayerPositionFlags,
@@ -22,9 +24,8 @@ use arrow_protocol::packets::play::{
 use arrow_protocol::packets::play_c2s_session_chat::PongC2S;
 use arrow_protocol::packets::vanilla_play::PlayerAbilitiesC2S;
 use arrow_protocol::{
-    BlockPos, Flate2Compressor, PROTOCOL_VERSION, PacketFramer, PacketReader,
-    ProtocolError, ProtocolResult, ProtocolState, RawPacket, ServerboundPacket,
-    offline_player_uuid,
+    BlockPos, Flate2Compressor, PROTOCOL_VERSION, PacketFramer, PacketReader, ProtocolError,
+    ProtocolResult, ProtocolState, RawPacket, ServerboundPacket, offline_player_uuid,
 };
 use bytes::BytesMut;
 use glam::DVec3;
@@ -59,7 +60,9 @@ fn validate_play_login(packet: &RawPacket) -> Result<(), String> {
     let mut reader = PacketReader::new(&packet.payload);
     reader.read_i32().map_err(wire_error)?; // entity_id
     reader.read_bool().map_err(wire_error)?; // hardcore
-    reader.read_vec(1024, |r| r.read_identifier()).map_err(wire_error)?;
+    reader
+        .read_vec(1024, |r| r.read_identifier())
+        .map_err(wire_error)?;
     reader.read_varint().map_err(wire_error)?; // max_players
     reader.read_varint().map_err(wire_error)?; // view_distance
     reader.read_varint().map_err(wire_error)?; // simulation_distance
@@ -136,18 +139,22 @@ impl TestClient {
             };
             client.send_typed(&intention, Intention::encode).await?;
             client.state = ProtocolState::Login;
-            client.send_typed(
-                &LoginHello {
-                    username: username.to_owned(),
-                    player_uuid: offline_player_uuid(username),
-                },
-                LoginHello::encode,
-            ).await?;
+            client
+                .send_typed(
+                    &LoginHello {
+                        username: username.to_owned(),
+                        player_uuid: offline_player_uuid(username),
+                    },
+                    LoginHello::encode,
+                )
+                .await?;
             client.login(username).await?;
             client.configure().await?;
             client.wait_for_play_login().await?;
             Ok(client)
-        }).await.map_err(|_| "TCP login/configuration/Play Login timed out".to_owned())?
+        })
+        .await
+        .map_err(|_| "TCP login/configuration/Play Login timed out".to_owned())?
     }
 
     async fn login(&mut self, username: &str) -> Result<(), String> {
@@ -157,17 +164,23 @@ impl TestClient {
             match packet.id {
                 login::clientbound::LOGIN_COMPRESSION => {
                     let threshold = LoginCompression::decode(&mut reader)
-                        .map_err(wire_error)?.threshold;
+                        .map_err(wire_error)?
+                        .threshold;
                     require_end(&reader, packet.id)?;
-                    self.framer.set_compression_threshold(usize::try_from(threshold).ok());
+                    self.framer
+                        .set_compression_threshold(usize::try_from(threshold).ok());
                 }
                 login::clientbound::LOGIN_FINISHED => {
                     let profile = LoginFinished::decode(&mut reader).map_err(wire_error)?;
                     require_end(&reader, packet.id)?;
                     if profile.username != username {
-                        return Err(format!("unexpected Login Finished username {:?}", profile.username));
+                        return Err(format!(
+                            "unexpected Login Finished username {:?}",
+                            profile.username
+                        ));
                     }
-                    self.send_typed(&LoginAcknowledged, LoginAcknowledged::encode).await?;
+                    self.send_typed(&LoginAcknowledged, LoginAcknowledged::encode)
+                        .await?;
                     self.state = ProtocolState::Configuration;
                     return Ok(());
                 }
@@ -176,17 +189,23 @@ impl TestClient {
                     return Err(format!("login rejected: {}", reason.reason_json));
                 }
                 login::clientbound::HELLO => {
-                    return Err("online-mode encryption/authentication is unsupported by TestClient".to_owned());
+                    return Err(
+                        "online-mode encryption/authentication is unsupported by TestClient"
+                            .to_owned(),
+                    );
                 }
                 login::clientbound::CUSTOM_QUERY => {
                     let query = CustomQuery::decode_body(&mut reader).map_err(wire_error)?;
-                    let answer = CustomQueryAnswer::new(query.transaction_id, None).map_err(wire_error)?;
-                    self.send_typed(&answer, CustomQueryAnswer::encode_body).await?;
+                    let answer =
+                        CustomQueryAnswer::new(query.transaction_id, None).map_err(wire_error)?;
+                    self.send_typed(&answer, CustomQueryAnswer::encode_body)
+                        .await?;
                 }
                 login::clientbound::COOKIE_REQUEST => {
                     let request = CookieRequest::decode_body(&mut reader).map_err(wire_error)?;
                     let answer = CookieResponse::new(request.key, None).map_err(wire_error)?;
-                    self.send_typed(&answer, CookieResponse::encode_body).await?;
+                    self.send_typed(&answer, CookieResponse::encode_body)
+                        .await?;
                 }
                 id => return Err(format!("unexpected login packet {id}")),
             }
@@ -218,41 +237,62 @@ impl TestClient {
                     self.send_typed(
                         &SelectKnownPacksC2S { packs: Vec::new() },
                         SelectKnownPacksC2S::encode,
-                    ).await?;
+                    )
+                    .await?;
                 }
                 configuration::clientbound::FINISH_CONFIGURATION => {
                     require_end(&reader, packet.id)?;
-                    self.send_typed(&ConfigurationAcknowledged, ConfigurationAcknowledged::encode).await?;
+                    self.send_typed(
+                        &ConfigurationAcknowledged,
+                        ConfigurationAcknowledged::encode,
+                    )
+                    .await?;
                     self.state = ProtocolState::Play;
                     return Ok(());
                 }
                 configuration::clientbound::KEEP_ALIVE => {
                     reader.read_i64().map_err(wire_error)?;
                     require_end(&reader, packet.id)?;
-                    self.write_frame(configuration::serverbound::KEEP_ALIVE, &packet.payload).await?;
+                    self.write_frame(configuration::serverbound::KEEP_ALIVE, &packet.payload)
+                        .await?;
                 }
                 configuration::clientbound::PING => {
-                    let pong = ServerboundPong { id: reader.read_i32().map_err(wire_error)? };
+                    let pong = ServerboundPong {
+                        id: reader.read_i32().map_err(wire_error)?,
+                    };
                     require_end(&reader, packet.id)?;
                     self.send_typed(&pong, ServerboundPong::encode_body).await?;
                 }
                 configuration::clientbound::COOKIE_REQUEST => {
-                    let request = ClientboundCookieRequest::decode_body(&mut reader).map_err(wire_error)?;
-                    let answer = ServerboundCookieResponse { key: request.key, payload: None };
-                    self.send_typed(&answer, ServerboundCookieResponse::encode_body).await?;
+                    let request =
+                        ClientboundCookieRequest::decode_body(&mut reader).map_err(wire_error)?;
+                    let answer = ServerboundCookieResponse {
+                        key: request.key,
+                        payload: None,
+                    };
+                    self.send_typed(&answer, ServerboundCookieResponse::encode_body)
+                        .await?;
                 }
                 configuration::clientbound::RESOURCE_PACK_PUSH => {
                     let pack = ResourcePackPush::decode_body(&mut reader).map_err(wire_error)?;
-                    let response = ResourcePackResponse { uuid: pack.uuid, status: ResourcePackStatus::Declined };
-                    self.send_typed(&response, ResourcePackResponse::encode).await?;
+                    let response = ResourcePackResponse {
+                        uuid: pack.uuid,
+                        status: ResourcePackStatus::Declined,
+                    };
+                    self.send_typed(&response, ResourcePackResponse::encode)
+                        .await?;
                     if pack.forced {
-                        return Err("server requires a resource pack; TestClient does not download packs".to_owned());
+                        return Err(
+                            "server requires a resource pack; TestClient does not download packs"
+                                .to_owned(),
+                        );
                     }
                 }
                 configuration::clientbound::DISCONNECT => {
                     return Err(format!("configuration rejected: {:02x?}", packet.payload));
                 }
-                configuration::clientbound::TRANSFER | configuration::clientbound::CODE_OF_CONDUCT => {
+                configuration::clientbound::TRANSFER
+                | configuration::clientbound::CODE_OF_CONDUCT => {
                     return Err(format!("unsupported configuration request {}", packet.id));
                 }
                 // Metadata not needed for this headless wire driver. It does
@@ -279,7 +319,10 @@ impl TestClient {
         loop {
             let packet = self.read_frame().await?;
             if packet.id == play::clientbound::DISCONNECT {
-                return Err(format!("Play disconnected before login: {:02x?}", packet.payload));
+                return Err(format!(
+                    "Play disconnected before login: {:02x?}",
+                    packet.payload
+                ));
             }
             let ready = packet.id == play::clientbound::LOGIN;
             if ready {
@@ -330,7 +373,9 @@ impl TestClient {
             return Err("TCP client is no longer usable".to_owned());
         }
         let mut frame = BytesMut::new();
-        self.framer.encode_raw(id, payload, &mut frame).map_err(wire_error)?;
+        self.framer
+            .encode_raw(id, payload, &mut frame)
+            .map_err(wire_error)?;
         match timeout(WRITE_TIMEOUT, self.stream.write_all(&frame)).await {
             Ok(Ok(())) => Ok(()),
             result => {
@@ -347,7 +392,11 @@ impl TestClient {
         encode: fn(&P, &mut BytesMut) -> ProtocolResult<()>,
     ) -> Result<(), String> {
         if self.state != P::STATE {
-            return Err(format!("cannot send packet {} in {:?}", P::PACKET_ID, self.state));
+            return Err(format!(
+                "cannot send packet {} in {:?}",
+                P::PACKET_ID,
+                self.state
+            ));
         }
         let mut body = BytesMut::new();
         encode(packet, &mut body).map_err(wire_error)?;
@@ -390,10 +439,13 @@ impl TestClient {
             play::clientbound::KEEP_ALIVE => {
                 reader.read_i64().map_err(wire_error)?;
                 require_end(&reader, packet.id)?;
-                self.write_frame(play::serverbound::KEEP_ALIVE, &packet.payload).await?;
+                self.write_frame(play::serverbound::KEEP_ALIVE, &packet.payload)
+                    .await?;
             }
             play::clientbound::PING => {
-                let pong = PongC2S { id: reader.read_i32().map_err(wire_error)? };
+                let pong = PongC2S {
+                    id: reader.read_i32().map_err(wire_error)?,
+                };
                 require_end(&reader, packet.id)?;
                 self.send_typed(&pong, PongC2S::encode_body).await?;
             }
@@ -406,15 +458,31 @@ impl TestClient {
                 let flags = PlayerPositionFlags::from_bits(reader.read_i32().map_err(wire_error)?)
                     .ok_or_else(|| "unknown PlayerPosition flags".to_owned())?;
                 require_end(&reader, packet.id)?;
-                if flags.contains(PlayerPositionFlags::X) { position.x += self.position.x; }
-                if flags.contains(PlayerPositionFlags::Y) { position.y += self.position.y; }
-                if flags.contains(PlayerPositionFlags::Z) { position.z += self.position.z; }
-                if flags.contains(PlayerPositionFlags::Y_ROT) { yaw += self.yaw; }
-                if flags.contains(PlayerPositionFlags::X_ROT) { pitch += self.pitch; }
+                if flags.contains(PlayerPositionFlags::X) {
+                    position.x += self.position.x;
+                }
+                if flags.contains(PlayerPositionFlags::Y) {
+                    position.y += self.position.y;
+                }
+                if flags.contains(PlayerPositionFlags::Z) {
+                    position.z += self.position.z;
+                }
+                if flags.contains(PlayerPositionFlags::Y_ROT) {
+                    yaw += self.yaw;
+                }
+                if flags.contains(PlayerPositionFlags::X_ROT) {
+                    pitch += self.pitch;
+                }
                 self.send_typed(
-                    &AcceptTeleportation { teleport_id, position, yaw, pitch },
+                    &AcceptTeleportation {
+                        teleport_id,
+                        position,
+                        yaw,
+                        pitch,
+                    },
                     AcceptTeleportation::encode,
-                ).await?;
+                )
+                .await?;
                 self.position = position;
                 self.yaw = yaw;
                 self.pitch = pitch;
@@ -425,12 +493,17 @@ impl TestClient {
                 // Desired delivery rate is a test-client preference, not a
                 // count of actually decoded/rendered terrain chunks.
                 self.send_typed(
-                    &ChunkBatchReceived { chunks_per_tick: 8.0 },
+                    &ChunkBatchReceived {
+                        chunks_per_tick: 8.0,
+                    },
                     ChunkBatchReceived::encode,
-                ).await?;
+                )
+                .await?;
             }
             play::clientbound::START_CONFIGURATION => {
-                return Err("Play-to-Configuration transition unsupported by this client".to_owned());
+                return Err(
+                    "Play-to-Configuration transition unsupported by this client".to_owned(),
+                );
             }
             _ => {}
         }
@@ -445,8 +518,13 @@ impl TestClient {
     /// Unsigned offline chat, timestamped at actual send time. This does not
     /// implement signed chat or acknowledgement of signed player messages.
     pub async fn send_chat(&mut self, message: &str) -> Result<(), String> {
-        let timestamp = i64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)
-            .map_err(|e| e.to_string())?.as_millis()).map_err(|e| e.to_string())?;
+        let timestamp = i64::try_from(
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_err(|e| e.to_string())?
+                .as_millis(),
+        )
+        .map_err(|e| e.to_string())?;
         let chat = ChatMessage {
             message: message.to_owned(),
             timestamp,
@@ -461,17 +539,32 @@ impl TestClient {
 
     pub async fn send_command(&mut self, command: &str) -> Result<(), String> {
         let command = command.strip_prefix('/').unwrap_or(command).to_owned();
-        self.send_typed(&ChatCommand { command }, ChatCommand::encode).await
+        self.send_typed(&ChatCommand { command }, ChatCommand::encode)
+            .await
     }
 
     pub async fn send_move(
-        &mut self, position: DVec3, yaw: f32, pitch: f32, on_ground: bool,
+        &mut self,
+        position: DVec3,
+        yaw: f32,
+        pitch: f32,
+        on_ground: bool,
     ) -> Result<(), String> {
-        let flags = if on_ground { MovePlayerFlags::ON_GROUND } else { MovePlayerFlags::empty() };
+        let flags = if on_ground {
+            MovePlayerFlags::ON_GROUND
+        } else {
+            MovePlayerFlags::empty()
+        };
         self.send_typed(
-            &MovePlayerPosRot { position, yaw, pitch, flags },
+            &MovePlayerPosRot {
+                position,
+                yaw,
+                pitch,
+                flags,
+            },
             MovePlayerPosRot::encode,
-        ).await?;
+        )
+        .await?;
         self.position = position;
         self.yaw = yaw;
         self.pitch = pitch;
@@ -479,27 +572,74 @@ impl TestClient {
     }
 
     async fn send_dig(
-        &mut self, status: PlayerActionStatus, location: BlockPos, face: BlockFace, sequence: i32,
+        &mut self,
+        status: PlayerActionStatus,
+        location: BlockPos,
+        face: BlockFace,
+        sequence: i32,
     ) -> Result<(), String> {
         self.send_typed(
-            &PlayerAction { status, location, face, sequence },
+            &PlayerAction {
+                status,
+                location,
+                face,
+                sequence,
+            },
             PlayerAction::encode,
-        ).await
+        )
+        .await
     }
 
-    pub async fn send_dig_start(&mut self, location: BlockPos, face: BlockFace, sequence: i32) -> Result<(), String> {
-        self.send_dig(PlayerActionStatus::StartDestroyBlock, location, face, sequence).await
+    pub async fn send_dig_start(
+        &mut self,
+        location: BlockPos,
+        face: BlockFace,
+        sequence: i32,
+    ) -> Result<(), String> {
+        self.send_dig(
+            PlayerActionStatus::StartDestroyBlock,
+            location,
+            face,
+            sequence,
+        )
+        .await
     }
 
-    pub async fn send_dig_finish(&mut self, location: BlockPos, face: BlockFace, sequence: i32) -> Result<(), String> {
-        self.send_dig(PlayerActionStatus::StopDestroyBlock, location, face, sequence).await
+    pub async fn send_dig_finish(
+        &mut self,
+        location: BlockPos,
+        face: BlockFace,
+        sequence: i32,
+    ) -> Result<(), String> {
+        self.send_dig(
+            PlayerActionStatus::StopDestroyBlock,
+            location,
+            face,
+            sequence,
+        )
+        .await
     }
 
-    pub async fn send_dig_cancel(&mut self, location: BlockPos, face: BlockFace, sequence: i32) -> Result<(), String> {
-        self.send_dig(PlayerActionStatus::AbortDestroyBlock, location, face, sequence).await
+    pub async fn send_dig_cancel(
+        &mut self,
+        location: BlockPos,
+        face: BlockFace,
+        sequence: i32,
+    ) -> Result<(), String> {
+        self.send_dig(
+            PlayerActionStatus::AbortDestroyBlock,
+            location,
+            face,
+            sequence,
+        )
+        .await
     }
 
     pub async fn send_abilities_flying(&mut self, flying: bool) -> Result<(), String> {
-        self.send_typed(&PlayerAbilitiesC2S::new(flying), PlayerAbilitiesC2S::encode_body).await
+        self.send_typed(
+            &PlayerAbilitiesC2S::new(flying),
+            PlayerAbilitiesC2S::encode_body,
+        )
+        .await
     }
 }

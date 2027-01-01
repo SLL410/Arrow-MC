@@ -1,9 +1,11 @@
 //! Play socket I/O: bounded transport KeepAlive, FIFO writer batching and flush receipts.
 
-use super::outbound_budget::{BudgetCharge, PendingBatch, WriterFrame, next_pending_batch, wait_outbound_budget_close};
-use super::{BoundaryCounters, DisconnectReason, SocketQueues};
 use super::super::codec::{PacketCodec, transport_error, write_frame};
 use super::super::{ConnId, InboundPacket};
+use super::outbound_budget::{
+    BudgetCharge, PendingBatch, WriterFrame, next_pending_batch, wait_outbound_budget_close,
+};
+use super::{BoundaryCounters, DisconnectReason, SocketQueues};
 use arrow_game::types::{ConnGen, PlayerId};
 use arrow_protocol::packets::play::{PlayKeepAliveC2S, SystemChat};
 use arrow_protocol::{ClientboundPacket, PacketFramer, PacketReader, ServerboundPacket};
@@ -17,7 +19,12 @@ use tokio::sync::mpsc;
 use tokio::time::Instant;
 
 impl SocketQueues {
-    pub(in crate::net) fn begin_play(&self, conn: ConnId, player: PlayerId, generation: ConnGen) -> bool {
+    pub(in crate::net) fn begin_play(
+        &self,
+        conn: ConnId,
+        player: PlayerId,
+        generation: ConnGen,
+    ) -> bool {
         self.delivery.begin_play(conn, player, generation)
     }
 
@@ -44,7 +51,9 @@ impl SocketQueues {
 
     #[cfg(test)]
     pub(in crate::net) async fn write_play(
-        &mut self, writer: &mut (impl tokio::io::AsyncWrite + Unpin), compression: Option<usize>,
+        &mut self,
+        writer: &mut (impl tokio::io::AsyncWrite + Unpin),
+        compression: Option<usize>,
     ) -> DisconnectReason {
         let (_requests, mut keepalives) = mpsc::channel(1);
         let mut budget_closed = self.budget_closed.clone();
@@ -79,7 +88,9 @@ impl SocketQueues {
                             WriterFrame::keepalive(&framer, id)
                         }
                         Err(mpsc::error::TryRecvError::Empty) => Ok(staged),
-                        Err(mpsc::error::TryRecvError::Disconnected) => Err(DisconnectReason::OwnerClosed),
+                        Err(mpsc::error::TryRecvError::Disconnected) => {
+                            Err(DisconnectReason::OwnerClosed)
+                        }
                     }
                 }
             } else if pending_batch.is_some() {
@@ -87,8 +98,12 @@ impl SocketQueues {
                 // Transport control can preempt it, but no later gameplay can.
                 match keepalives.try_recv() {
                     Ok(id) => WriterFrame::keepalive(&framer, id),
-                    Err(mpsc::error::TryRecvError::Empty) => next_pending_batch(&mut pending_batch, &framer),
-                    Err(mpsc::error::TryRecvError::Disconnected) => Err(DisconnectReason::OwnerClosed),
+                    Err(mpsc::error::TryRecvError::Empty) => {
+                        next_pending_batch(&mut pending_batch, &framer)
+                    }
+                    Err(mpsc::error::TryRecvError::Disconnected) => {
+                        Err(DisconnectReason::OwnerClosed)
+                    }
                 }
             } else {
                 tokio::select! {
@@ -113,8 +128,13 @@ impl SocketQueues {
                 Ok(frame) => frame,
                 Err(reason) => return reason,
             };
-            let mut batch_charge = BudgetCharge { budget: Arc::clone(&self.budget), bytes: 0 };
-            if let Some(charge) = first.charge.take() { batch_charge.absorb(charge); }
+            let mut batch_charge = BudgetCharge {
+                budget: Arc::clone(&self.budget),
+                bytes: 0,
+            };
+            if let Some(charge) = first.charge.take() {
+                batch_charge.absorb(charge);
+            }
             let mut batch_packets = 1;
             let mut batch_system_chat = u64::from(first.packet_id == SystemChat::PACKET_ID);
             let mut terminal = None;
@@ -125,15 +145,25 @@ impl SocketQueues {
                 write_buf.extend_from_slice(first.packet().as_bytes());
                 // If a ready KeepAlive preempted an already staged gameplay
                 // frame, flush it before resuming that frame. No second stage.
-                while pending.is_none() && write_buf.len() < BATCH_BYTES && batch_packets < BATCH_PACKETS {
+                while pending.is_none()
+                    && write_buf.len() < BATCH_BYTES
+                    && batch_packets < BATCH_PACKETS
+                {
                     let next = match keepalives.try_recv() {
                         Ok(id) => WriterFrame::keepalive(&framer, id),
-                        Err(mpsc::error::TryRecvError::Disconnected) => Err(DisconnectReason::OwnerClosed),
-                        Err(mpsc::error::TryRecvError::Empty) if pending_batch.is_some() =>
-                            next_pending_batch(&mut pending_batch, &framer),
+                        Err(mpsc::error::TryRecvError::Disconnected) => {
+                            Err(DisconnectReason::OwnerClosed)
+                        }
+                        Err(mpsc::error::TryRecvError::Empty) if pending_batch.is_some() => {
+                            next_pending_batch(&mut pending_batch, &framer)
+                        }
                         Err(mpsc::error::TryRecvError::Empty) => match self.order.try_recv() {
-                            Ok(class) => self.ordered_writer_frame(&framer, class, &mut pending_batch),
-                            Err(mpsc::error::TryRecvError::Disconnected) => Err(DisconnectReason::OwnerClosed),
+                            Ok(class) => {
+                                self.ordered_writer_frame(&framer, class, &mut pending_batch)
+                            }
+                            Err(mpsc::error::TryRecvError::Disconnected) => {
+                                Err(DisconnectReason::OwnerClosed)
+                            }
                             Err(mpsc::error::TryRecvError::Empty) => break,
                         },
                     };
@@ -151,7 +181,9 @@ impl SocketQueues {
                         break;
                     }
                     write_buf.extend_from_slice(next.packet().as_bytes());
-                    if let Some(charge) = next.charge.take() { batch_charge.absorb(charge); }
+                    if let Some(charge) = next.charge.take() {
+                        batch_charge.absorb(charge);
+                    }
                     batch_packets += 1;
                     batch_system_chat += u64::from(next.packet_id == SystemChat::PACKET_ID);
                 }
@@ -162,17 +194,25 @@ impl SocketQueues {
                 if direct {
                     write_frame(writer, first.packet()).await?;
                 } else {
-                    writer.write_all(&write_buf).await.map_err(transport_error)?;
+                    writer
+                        .write_all(&write_buf)
+                        .await
+                        .map_err(transport_error)?;
                 }
                 writer.flush().await.map_err(transport_error)
-            }).await {
+            })
+            .await
+            {
                 Ok(Ok(())) => {}
                 Ok(Err(reason)) => return reason,
                 Err(_) => return DisconnectReason::Timeout("write timeout".into()),
             }
             write_buf.clear();
             drop(batch_charge);
-            if let Err(reason) = self.delivery.record_flushed_batch(batch_packets, batch_system_chat) {
+            if let Err(reason) = self
+                .delivery
+                .record_flushed_batch(batch_packets, batch_system_chat)
+            {
                 return reason;
             }
             if let Some(reason) = terminal {
@@ -253,7 +293,10 @@ async fn read_play(
             deadline = Instant::now() + timing.interval;
             continue;
         }
-        let packet = InboundPacket { arrival_tick: counters.tick.load(Ordering::Relaxed), packet };
+        let packet = InboundPacket {
+            arrival_tick: counters.tick.load(Ordering::Relaxed),
+            packet,
+        };
         match packets.try_send(packet) {
             Ok(()) => {}
             Err(TrySendError::Full(_)) => {

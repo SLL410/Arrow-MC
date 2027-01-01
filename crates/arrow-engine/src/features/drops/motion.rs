@@ -1,18 +1,22 @@
 //! Fresh solid-voxel item-drop motion through the sealed transaction owner.
 
-use arrow_game::change::{MutationCause, PlannedTxBuilder, Precondition, Reject, RejectCode, StateOp};
+use arrow_game::change::{
+    MutationCause, PlannedTxBuilder, Precondition, Reject, RejectCode, StateOp,
+};
 use arrow_game::types::EntityKey;
 
 use crate::flow::{CommitExecutor, FlowOutcome, FlowRunner, PostEventHook, PreEventHook};
 use crate::official::OfficialData;
 
-use super::{DropMotionPlan, WorldCollisionRead, plan_drop_motion};
 use super::tick::{DropTickInterruption, DropTickReport, local_drop_rejection};
+use super::{DropMotionPlan, WorldCollisionRead, plan_drop_motion};
 
 fn observed_postimage(executor: &CommitExecutor<'_>, plan: &DropMotionPlan) -> bool {
-    executor.entities().get(plan.entity).is_some_and(|drop|
-        drop.pos == plan.after.pos && drop.velocity == plan.after.velocity
-            && drop.on_ground == plan.after.on_ground)
+    executor.entities().get(plan.entity).is_some_and(|drop| {
+        drop.pos == plan.after.pos
+            && drop.velocity == plan.after.velocity
+            && drop.on_ground == plan.after.on_ground
+    })
 }
 
 /// The tick thread owns the entire read-plan-commit interval. No event or
@@ -25,8 +29,12 @@ pub(super) fn apply_drop_motion<H: PreEventHook + PostEventHook>(
     report: &mut DropTickReport,
 ) -> Result<(), DropTickInterruption> {
     for &key in keys {
-        if report.is_isolated(key) { continue; }
-        let Some(drop) = executor.entities().get(key) else { continue };
+        if report.is_isolated(key) {
+            continue;
+        }
+        let Some(drop) = executor.entities().get(key) else {
+            continue;
+        };
         let collision = WorldCollisionRead::from_official(executor.world(), official);
         // All supported ordinary item drops have gravity, and ground
         // contact is rederived after restore against the actual voxel world.
@@ -34,13 +42,17 @@ pub(super) fn apply_drop_motion<H: PreEventHook + PostEventHook>(
             Ok(Some(plan)) => plan,
             Ok(None) => continue,
             Err(error) => {
-                report.isolate_rejected_drop(key, Reject::new(
-                    RejectCode::InvalidInput, error.to_string(), None));
+                report.isolate_rejected_drop(
+                    key,
+                    Reject::new(RejectCode::InvalidInput, error.to_string(), None),
+                );
                 continue;
             }
         };
         let mut tx = PlannedTxBuilder::new(MutationCause::Tick);
-        tx.require(Precondition::EntityAlive { entity: plan.entity });
+        tx.require(Precondition::EntityAlive {
+            entity: plan.entity,
+        });
         if let Err(reject) = tx.push(StateOp::SetDropMotion {
             entity: plan.entity,
             position: plan.after.pos,

@@ -25,7 +25,11 @@ pub trait CommandResolver: BlockRead + PlayerRead {
     fn is_air(&self, state: BlockStateId) -> Option<bool>;
     /// Evaluates the actual block loot and drop rule using a deterministic,
     /// read-only command context; unavailable data must be rejected, not replaced.
-    fn destroyed_block_drops(&self, pos: crate::types::BlockPos, state: BlockStateId) -> Result<Vec<CommandDrop>, Reject>;
+    fn destroyed_block_drops(
+        &self,
+        pos: crate::types::BlockPos,
+        state: BlockStateId,
+    ) -> Result<Vec<CommandDrop>, Reject>;
     fn resolve_item(&self, name: &str) -> Option<(ItemId, u16)>;
     fn resolve_effect(&self, name: &str) -> Option<MobEffectId>;
     fn effect_is_instant(&self, effect: MobEffectId) -> Option<bool>;
@@ -37,12 +41,14 @@ pub trait CommandResolver: BlockRead + PlayerRead {
     /// not the ordinary player-toss delay. The returned stack must match exactly.
     /// Official `setTarget(player_uuid)` pickup affinity is a Wave 2 optional
     /// `pickup_owner` extension (R-077), not represented or claimed in Wave 1.
-    fn give_overflow_drop(&self, player: PlayerId, item: &ItemStack) -> Result<CommandDrop, Reject>;
+    fn give_overflow_drop(&self, player: PlayerId, item: &ItemStack)
+    -> Result<CommandDrop, Reject>;
 }
 
 impl dyn CommandResolver + '_ {
     pub(super) fn inventory(&self, player: PlayerId) -> Option<&dyn InventoryRead> {
-        self.inventory_box(player).map(|inventory| inventory as &dyn InventoryRead)
+        self.inventory_box(player)
+            .map(|inventory| inventory as &dyn InventoryRead)
     }
 }
 
@@ -76,7 +82,8 @@ pub struct CommandPlan {
     pub feedback: CommandFeedback,
 }
 
-pub(super) type FeedbackFn = fn(&CommandInput<'_>, &dyn CommandResolver, &PlannedTx) -> CommandFeedback;
+pub(super) type FeedbackFn =
+    fn(&CommandInput<'_>, &dyn CommandResolver, &PlannedTx) -> CommandFeedback;
 
 pub(super) struct CommandRegistration {
     pub(super) spec: CommandSpec,
@@ -125,10 +132,21 @@ pub(super) fn target(
 /// command without a position cannot silently acquire an invented origin.
 pub(super) fn coordinate(token: &str, origin: Option<f64>, center: bool) -> Option<f64> {
     let value = match token.strip_prefix('~') {
-        Some(offset) => origin? + if offset.is_empty() { 0.0 } else { offset.parse::<f64>().ok()? },
+        Some(offset) => {
+            origin?
+                + if offset.is_empty() {
+                    0.0
+                } else {
+                    offset.parse::<f64>().ok()?
+                }
+        }
         None => {
             let value = token.parse::<f64>().ok()?;
-            if center && !token.contains('.') { value + 0.5 } else { value }
+            if center && !token.contains('.') {
+                value + 0.5
+            } else {
+                value
+            }
         }
     };
     value.is_finite().then_some(value)
@@ -157,6 +175,8 @@ pub(super) fn connected_target(
     name: Option<&str>,
 ) -> Result<(PlayerId, crate::types::ConnGen), Reject> {
     let player = target(input, resolver, name).ok_or_else(|| invalid("Player target not found"))?;
-    let generation = resolver.player_conn_gen(player).ok_or_else(|| rule("Player is not connected"))?;
+    let generation = resolver
+        .player_conn_gen(player)
+        .ok_or_else(|| rule("Player is not connected"))?;
     Ok((player, generation))
 }

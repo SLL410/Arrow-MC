@@ -10,19 +10,24 @@ mod hopper;
 pub use bridge::{OfficialDataFurnaceRules, official_menu_type_id, stored_container_from_world};
 pub use chest::{ChestClick, ChestClickActor, ChestSelection, discover_chest, plan_chest_click_tx};
 pub use furnace::{
-    FurnaceClick, FurnaceClickActor, FurnaceRecipeTable, NamedCompletion, NamedFuel, NamedRecipe, NamedStack,
-    OfficialFurnaceRules, plan_furnace_click, plan_furnace_click_official, plan_furnace_click_tx, plan_furnace_update,
-    plan_furnace_tick_official, plan_furnace_tick_tx, read_furnace_timers,
+    FurnaceClick, FurnaceClickActor, FurnaceRecipeTable, NamedCompletion, NamedFuel, NamedRecipe,
+    NamedStack, OfficialFurnaceRules, plan_furnace_click, plan_furnace_click_official,
+    plan_furnace_click_tx, plan_furnace_tick_official, plan_furnace_tick_tx, plan_furnace_update,
+    read_furnace_timers,
 };
 pub use hopper::{
-    HopperFacing, HopperOrientation, read_hopper_orientation, plan_hopper_pull, plan_hopper_push,
-    plan_hopper_tick_tx, plan_hopper_pull_tx, plan_hopper_push_tx, plan_hopper_click_tx,
+    HopperFacing, HopperOrientation, plan_hopper_click_tx, plan_hopper_pull, plan_hopper_pull_tx,
+    plan_hopper_push, plan_hopper_push_tx, plan_hopper_tick_tx, read_hopper_orientation,
 };
 
-use crate::{features::inventory::effective_max_stack, official::OfficialData, state::world::WorldState};
+use crate::{
+    features::inventory::effective_max_stack, official::OfficialData, state::world::WorldState,
+};
 use arrow_game::{
     change::Reject,
-    container::{ContainerPlanError, ContainerSlots, ContainerTarget, ContainerTransferPlan, ContainerView},
+    container::{
+        ContainerPlanError, ContainerSlots, ContainerTarget, ContainerTransferPlan, ContainerView,
+    },
     item::{InventoryBox, ItemStack, SlotBox},
     types::{BlockEntityGen, BlockPos, BlockRead, BlockStateId, ItemRead},
 };
@@ -46,9 +51,12 @@ pub enum ContainerFeatureError {
     UnknownItem(String),
     #[error("invalid or duplicate resolved furnace fact for {0}")]
     InvalidFact(String),
-    #[error("invalid typed block entity field {key} at {pos:?}")] InvalidField { pos: BlockPos, key: &'static str },
-    #[error("unsupported container effect at {0:?}")] UnsupportedEffect(BlockPos),
-    #[error("transaction rejected: {0:?}")] Transaction(Reject),
+    #[error("invalid typed block entity field {key} at {pos:?}")]
+    InvalidField { pos: BlockPos, key: &'static str },
+    #[error("unsupported container effect at {0:?}")]
+    UnsupportedEffect(BlockPos),
+    #[error("transaction rejected: {0:?}")]
+    Transaction(Reject),
     #[error(transparent)]
     Plan(#[from] ContainerPlanError),
 }
@@ -96,9 +104,15 @@ struct BoundContainer<'a> {
 }
 
 impl ContainerSlots for BoundContainer<'_> {
-    fn capacity(&self) -> usize { self.storage.slots.capacity() }
-    fn revision(&self) -> u64 { self.storage.container_rev }
-    fn slot(&self, index: usize) -> Option<&ItemStack> { self.storage.slots.slot(index) }
+    fn capacity(&self) -> usize {
+        self.storage.slots.capacity()
+    }
+    fn revision(&self) -> u64 {
+        self.storage.container_rev
+    }
+    fn slot(&self, index: usize) -> Option<&ItemStack> {
+        self.storage.slots.slot(index)
+    }
 }
 
 impl BoundContainer<'_> {
@@ -108,18 +122,26 @@ impl BoundContainer<'_> {
 
     fn fence(&self) -> ContainerFence {
         ContainerFence {
-            pos: self.storage.pos, state: self.state, generation: self.storage.generation,
+            pos: self.storage.pos,
+            state: self.state,
+            generation: self.storage.generation,
             container_rev: self.storage.container_rev,
             slot_box_revision: self.storage.slots.revision(),
         }
     }
 }
 
-fn block_at<'a>(world: &WorldState, official: &'a OfficialData, pos: BlockPos)
-    -> Result<(BlockStateId, &'a str), ContainerFeatureError>
-{
-    let state = world.block_state(pos).ok_or(ContainerFeatureError::UnavailableBlock(pos))?;
-    let name = official.block_id(state).and_then(|id| official.block_name(id))
+fn block_at<'a>(
+    world: &WorldState,
+    official: &'a OfficialData,
+    pos: BlockPos,
+) -> Result<(BlockStateId, &'a str), ContainerFeatureError> {
+    let state = world
+        .block_state(pos)
+        .ok_or(ContainerFeatureError::UnavailableBlock(pos))?;
+    let name = official
+        .block_id(state)
+        .and_then(|id| official.block_name(id))
         .ok_or(ContainerFeatureError::UnknownBlock(pos))?;
     Ok((state, name))
 }
@@ -132,7 +154,8 @@ fn bind_storage<'a>(
     state: BlockStateId,
     capacity: usize,
 ) -> Result<BoundContainer<'a>, ContainerFeatureError> {
-    let kind = official.block_entity_type_for_state(state)
+    let kind = official
+        .block_entity_type_for_state(state)
         .and_then(|id| official.block_entity_type_name(id))
         .ok_or(ContainerFeatureError::UnsupportedContainer(pos))?;
     let storage = lookup(world, pos).ok_or(ContainerFeatureError::InvalidStorage(pos))?;
@@ -149,9 +172,12 @@ fn resolve_owner<'a>(
 ) -> Result<&'a dyn ContainerSlots, ContainerFeatureError> {
     match target {
         ContainerTarget::PlayerMain => player.map(|slots| slots as &dyn ContainerSlots),
-        ContainerTarget::Container(pos) => blocks.iter().find(|block| block.storage.pos == pos)
+        ContainerTarget::Container(pos) => blocks
+            .iter()
+            .find(|block| block.storage.pos == pos)
             .map(|block| *block as &dyn ContainerSlots),
-    }.ok_or(ContainerFeatureError::InvalidOwner(target))
+    }
+    .ok_or(ContainerFeatureError::InvalidOwner(target))
 }
 
 fn capture(
@@ -163,13 +189,24 @@ fn capture(
     for block in blocks {
         let fence = block.fence();
         let target = ContainerTarget::Container(fence.pos);
-        if fences.iter().any(|old: &ContainerFence| old.pos == fence.pos)
-            || !transfer.expected_revisions.contains(&(target, fence.container_rev))
+        if fences
+            .iter()
+            .any(|old: &ContainerFence| old.pos == fence.pos)
+            || !transfer
+                .expected_revisions
+                .contains(&(target, fence.container_rev))
         {
             return Err(ContainerFeatureError::InvalidOwner(target));
         }
-        let writes = transfer.writes.iter().filter(|w| w.container_id == target).count() as u64;
-        fence.slot_box_revision.checked_add(writes).ok_or(ContainerPlanError::RevisionExhausted)?;
+        let writes = transfer
+            .writes
+            .iter()
+            .filter(|w| w.container_id == target)
+            .count() as u64;
+        fence
+            .slot_box_revision
+            .checked_add(writes)
+            .ok_or(ContainerPlanError::RevisionExhausted)?;
         fences.push(fence);
     }
     for &(target, rev) in &transfer.expected_revisions {
@@ -182,12 +219,20 @@ fn capture(
         let target = write.container_id;
         let slots = resolve_owner(target, blocks, player)?;
         if write.slot_index >= slots.capacity()
-            || !transfer.expected_revisions.contains(&(target, slots.revision()))
-            || preimages.iter().any(|old: &SlotPreimage| old.target == target && old.index == write.slot_index)
+            || !transfer
+                .expected_revisions
+                .contains(&(target, slots.revision()))
+            || preimages
+                .iter()
+                .any(|old: &SlotPreimage| old.target == target && old.index == write.slot_index)
         {
             return Err(ContainerFeatureError::InvalidOwner(target));
         }
-        preimages.push(SlotPreimage { target, index: write.slot_index, stack: slots.slot(write.slot_index).cloned() });
+        preimages.push(SlotPreimage {
+            target,
+            index: write.slot_index,
+            stack: slots.slot(write.slot_index).cloned(),
+        });
     }
     Ok((fences, preimages))
 }

@@ -44,7 +44,10 @@ pub(in crate::engine) async fn load_startup_drops(
 impl PersistenceQueue {
     /// Only the tick owner polls actual completed commands. The caller must
     /// route loads (including failures) and retain/report actual save failures.
-    pub(in crate::engine) fn shutdown_and_drain(&mut self, timeout: Duration) -> Result<ShutdownReport, PersistQueueError> {
+    pub(in crate::engine) fn shutdown_and_drain(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<ShutdownReport, PersistQueueError> {
         // The engine has already drained all non-isolated commands. Retained
         // isolated snapshots are never submitted here and prevent a clean
         // engine stop report, but accepted safe commands still drain.
@@ -67,35 +70,53 @@ impl ArrowEngine {
             self.finish_closing()?;
             self.dispatch_receipts()?;
             self.persist_dispatch(self.next_tick, true)?;
-            while let Some(event) = self.persistence.poll_event()
+            while let Some(event) = self
+                .persistence
+                .poll_event()
                 .map_err(|error| EngineRunError::InvariantFault(error.to_string()))?
             {
-                self.persistence.observe_save_completion(&event)
+                self.persistence
+                    .observe_save_completion(&event)
                     .map_err(|error| EngineRunError::InvariantFault(error.to_string()))?;
                 if let PersistEvent::Failed { error, .. } = &event {
                     tracing::error!(%error, "shutdown persistence completion failed; retained save retry owner");
                 }
             }
-            if self.connections.closing_nonisolated_count(&self.post_commit) == 0
-                && !self.persistence.has_nonisolated_work(&self.connections.ids, &self.post_commit)
+            if self
+                .connections
+                .closing_nonisolated_count(&self.post_commit)
+                == 0
+                && !self
+                    .persistence
+                    .has_nonisolated_work(&self.connections.ids, &self.post_commit)
                 && self.post_commit.pending_nonisolated_dirty() == 0
                 && self.post_commit.pending_packet_hints() == 0
                 && self.post_commit.pending_neighbors() == 0
-                && (!self.persistence.arw_only() || !self.post_commit.isolated_transactions().is_empty()
+                && (!self.persistence.arw_only()
+                    || !self.post_commit.isolated_transactions().is_empty()
                     || self.post_commit.reservation_faults() != 0
-                    || !self.persistence.queue_shutdown_compaction()
+                    || !self
+                        .persistence
+                        .queue_shutdown_compaction()
                         .map_err(|error| EngineRunError::InvariantFault(error.to_string()))?)
             {
                 break;
             }
             if tokio::time::Instant::now() >= deadline {
-                return Err(EngineRunError::InvariantFault("shutdown non-isolated work did not drain before deadline".into()));
+                return Err(EngineRunError::InvariantFault(
+                    "shutdown non-isolated work did not drain before deadline".into(),
+                ));
             }
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
-        let isolated = !self.post_commit.isolated_transactions().is_empty() || self.post_commit.reservation_faults() != 0;
-        let unresolved = !self.persistence.failed.is_empty() || self.persistence.dirty_key_count() != 0;
-        tracing::debug!(retryable_failures = self.persistence.retryable_failures(), "observed save retry failures");
+        let isolated = !self.post_commit.isolated_transactions().is_empty()
+            || self.post_commit.reservation_faults() != 0;
+        let unresolved =
+            !self.persistence.failed.is_empty() || self.persistence.dirty_key_count() != 0;
+        tracing::debug!(
+            retryable_failures = self.persistence.retryable_failures(),
+            "observed save retry failures"
+        );
         let critical_overflows = self.inbox.metrics().critical_overflows;
         let snapshot_overflows = self.sdk.snapshot_metrics().overflow_failures;
         let sdk_command_overflows = self.sdk_command_overflows;
@@ -111,12 +132,20 @@ impl ArrowEngine {
         }
         let sdk_callback_faults = self.sdk_callback_faults;
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        let persistence = self.persistence.shutdown_and_drain(remaining)
+        let persistence = self
+            .persistence
+            .shutdown_and_drain(remaining)
             .map_err(|error| EngineRunError::InvariantFault(error.to_string()))?;
         if isolated || unresolved {
             return Err(EngineRunError::InvariantFault("non-isolated owner saves drained; unresolved isolated or failed owner work retained".into()));
         }
-        Ok(EngineStopReport { persistence, critical_overflows, snapshot_overflows, sdk_command_overflows, sdk_callback_faults, closed_unsent_frames })
+        Ok(EngineStopReport {
+            persistence,
+            critical_overflows,
+            snapshot_overflows,
+            sdk_command_overflows,
+            sdk_callback_faults,
+            closed_unsent_frames,
+        })
     }
-
 }

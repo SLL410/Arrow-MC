@@ -10,15 +10,22 @@ mod entity;
 mod inventory;
 mod movement;
 
+pub use self::core::retry_pending;
 pub use block::{publish_block_ack, publish_block_destruction, publish_block_update};
 pub use chat::{publish_disguised_chat, publish_player_chat, publish_system_chat};
 pub use entity::{
-    PickupAfter, publish_drop_motion, publish_drop_pickup, publish_drop_spawn, publish_drop_update, publish_entity_move,
-    publish_entity_relative_move, publish_entity_remove, publish_entity_spawn, publish_pickup_animation,
+    PickupAfter, publish_drop_motion, publish_drop_pickup, publish_drop_spawn, publish_drop_update,
+    publish_entity_move, publish_entity_relative_move, publish_entity_remove, publish_entity_spawn,
+    publish_pickup_animation,
 };
-pub use inventory::{publish_abilities, publish_cursor_resync, publish_held_slot, publish_inventory_content, publish_inventory_slot};
-pub use movement::{MovementCadence, MovementSchedule, VISIBILITY_RADIUS, publish_movement, publish_movement_tiered, publish_player_position, should_publish_at_distance};
-pub use self::core::retry_pending;
+pub use inventory::{
+    publish_abilities, publish_cursor_resync, publish_held_slot, publish_inventory_content,
+    publish_inventory_slot,
+};
+pub use movement::{
+    MovementCadence, MovementSchedule, VISIBILITY_RADIUS, publish_movement,
+    publish_movement_tiered, publish_player_position, should_publish_at_distance,
+};
 
 use self::core::{FrameClass, publish_grouped, publish_packet};
 
@@ -26,9 +33,9 @@ use self::core::{FrameClass, publish_grouped, publish_packet};
 use std::collections::BTreeMap;
 
 use arrow_game::types::{ConnGen, PlayerId};
-use arrow_protocol::{EncodedPacket, ProtocolError, ProtocolState};
 #[cfg(test)]
 use arrow_protocol::PacketFramer;
+use arrow_protocol::{EncodedPacket, ProtocolError, ProtocolState};
 use thiserror::Error;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

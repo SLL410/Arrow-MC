@@ -38,8 +38,13 @@ pub struct ChunkTickStager<'a> {
 
 impl<'a> ChunkTickStager<'a> {
     pub(super) fn new(world: &'a mut WorldState) -> Self {
-        Self { world, sections: BTreeMap::new(), entities: BTreeMap::new(),
-            spatial_changes: Vec::new(), failure: None }
+        Self {
+            world,
+            sections: BTreeMap::new(),
+            entities: BTreeMap::new(),
+            spatial_changes: Vec::new(),
+            failure: None,
+        }
     }
 
     fn fail<T>(&mut self, error: WorldError) -> Result<T, WorldError> {
@@ -58,7 +63,8 @@ impl<'a> ChunkTickStager<'a> {
         let Some(local) = pos.local_pos() else {
             return self.fail(WorldError::InvalidBlockPosition);
         };
-        let (Some(section), Some(index)) = (local.section_index(), local.section_block_index()) else {
+        let (Some(section), Some(index)) = (local.section_index(), local.section_block_index())
+        else {
             return self.fail(WorldError::InvalidBlockPosition);
         };
         let chunk_pos = pos.chunk_pos();
@@ -80,7 +86,13 @@ impl<'a> ChunkTickStager<'a> {
             let mut value = original.as_ref().clone();
             self.world.metrics.sections_cloned_tick += 1;
             value.set(index, state);
-            self.sections.insert(key, StagedSection { value, changed: BTreeSet::from([local]) });
+            self.sections.insert(
+                key,
+                StagedSection {
+                    value,
+                    changed: BTreeSet::from([local]),
+                },
+            );
         }
         Ok(())
     }
@@ -135,7 +147,10 @@ impl<'a> ChunkTickStager<'a> {
     /// generation, or revision. The existing prepare path marks real BE
     /// differences as touched chunks, not synthetic terrain edits.
     pub fn set_container_slot(
-        &mut self, pos: BlockPos, slot: usize, item: Option<ItemStack>,
+        &mut self,
+        pos: BlockPos,
+        slot: usize,
+        item: Option<ItemStack>,
     ) -> Result<bool, WorldError> {
         if let Some(error) = self.failure {
             return Err(error);
@@ -180,28 +195,53 @@ impl<'a> ChunkTickStager<'a> {
     /// Edit the typed NBT candidate without cloning an untouched live BE for
     /// a no-op. A staged removal never falls back to the old live record.
     pub fn set_block_entity_field(
-        &mut self, pos: BlockPos, key: String, value: Option<TypedNbtValue>,
+        &mut self,
+        pos: BlockPos,
+        key: String,
+        value: Option<TypedNbtValue>,
     ) -> Result<bool, WorldError> {
-        if let Some(error) = self.failure { return Err(error); }
-        let Some(local) = pos.local_pos() else { return self.fail(WorldError::InvalidBlockPosition); };
+        if let Some(error) = self.failure {
+            return Err(error);
+        }
+        let Some(local) = pos.local_pos() else {
+            return self.fail(WorldError::InvalidBlockPosition);
+        };
         let chunk_pos = pos.chunk_pos();
-        if !self.world.chunks.contains_key(&chunk_pos) { return self.fail(WorldError::UnloadedChunk); }
+        if !self.world.chunks.contains_key(&chunk_pos) {
+            return self.fail(WorldError::UnloadedChunk);
+        }
         let slot = (chunk_pos, local);
         if let Some(desired) = self.entities.get_mut(&slot) {
-            let Some(data) = desired.as_mut() else { return self.fail(WorldError::MissingBlockEntity); };
-            if data.nbt.get(&key) == value.as_ref() { return Ok(false); }
+            let Some(data) = desired.as_mut() else {
+                return self.fail(WorldError::MissingBlockEntity);
+            };
+            if data.nbt.get(&key) == value.as_ref() {
+                return Ok(false);
+            }
             match value {
-                Some(value) => { data.nbt.insert(key, value); }
-                None => { data.nbt.remove(&key); }
+                Some(value) => {
+                    data.nbt.insert(key, value);
+                }
+                None => {
+                    data.nbt.remove(&key);
+                }
             }
             return Ok(true);
         }
-        let Some(current) = self.world.block_entity(pos) else { return self.fail(WorldError::MissingBlockEntity); };
-        if current.nbt.get(&key) == value.as_ref() { return Ok(false); }
+        let Some(current) = self.world.block_entity(pos) else {
+            return self.fail(WorldError::MissingBlockEntity);
+        };
+        if current.nbt.get(&key) == value.as_ref() {
+            return Ok(false);
+        }
         let mut data = current.clone();
         match value {
-            Some(value) => { data.nbt.insert(key, value); }
-            None => { data.nbt.remove(&key); }
+            Some(value) => {
+                data.nbt.insert(key, value);
+            }
+            None => {
+                data.nbt.remove(&key);
+            }
         }
         self.entities.insert(slot, Some(data));
         Ok(true)
@@ -241,7 +281,10 @@ impl<'a> ChunkTickStager<'a> {
             return Err(error);
         }
         self.check_block_entities()?;
-        let spatial = self.world.spatial.prepare_changes(&self.spatial_changes)
+        let spatial = self
+            .world
+            .spatial
+            .prepare_changes(&self.spatial_changes)
             .map_err(WorldError::Spatial)?;
 
         let mut touched = BTreeSet::new();
@@ -255,7 +298,9 @@ impl<'a> ChunkTickStager<'a> {
             }
             let updates = overlay.entry(chunk_pos).or_default();
             for local in &staged.changed {
-                let index = local.section_block_index().ok_or(WorldError::InvalidBlockPosition)?;
+                let index = local
+                    .section_block_index()
+                    .ok_or(WorldError::InvalidBlockPosition)?;
                 updates.insert(*local, staged.value.get(index));
             }
             change.blocks_changed += staged.changed.len();
@@ -270,15 +315,24 @@ impl<'a> ChunkTickStager<'a> {
                 // The wire projection sends an empty tag for containers.
                 // Inventory and timer edits remain durable, while section
                 // changes (including a lit block transition) invalidate above.
-                let same_projection = current.zip(desired.as_ref()).is_some_and(|(before, after)| {
-                    before.kind == after.kind && before.r#gen == after.r#gen
-                        && before.container().is_some() && after.container().is_some()
-                });
-                if !same_projection { wire_changed.insert(chunk_pos); }
+                let same_projection =
+                    current
+                        .zip(desired.as_ref())
+                        .is_some_and(|(before, after)| {
+                            before.kind == after.kind
+                                && before.r#gen == after.r#gen
+                                && before.container().is_some()
+                                && after.container().is_some()
+                        });
+                if !same_projection {
+                    wire_changed.insert(chunk_pos);
+                }
                 change.block_entities_changed += 1;
-                change.changed_block_entities.push(WorldState::block_entity_position(chunk_pos, local));
+                change
+                    .changed_block_entities
+                    .push(WorldState::block_entity_position(chunk_pos, local));
                 touched.insert(chunk_pos);
-                entities.insert((chunk_pos,local),desired);
+                entities.insert((chunk_pos, local), desired);
             }
         }
 
@@ -287,13 +341,22 @@ impl<'a> ChunkTickStager<'a> {
         // Each committed live BE generation must remain below or equal to
         // the actual session revision after this commit, even if replacing an
         // imported high-generation record. Cross-restart authority is separate.
-        let generation_floor = entities.values().flatten()
-            .map(|data| data.r#gen.0.saturating_sub(1)).max().unwrap_or(0);
+        let generation_floor = entities
+            .values()
+            .flatten()
+            .map(|data| data.r#gen.0.saturating_sub(1))
+            .max()
+            .unwrap_or(0);
         let mut world_revision = self.world.revision.0.max(generation_floor);
         let mut revisions = BTreeMap::new();
         for chunk_pos in touched {
-            world_revision = world_revision.checked_add(1).ok_or(WorldError::RevisionExhausted)?;
-            revisions.insert(chunk_pos, (ChunkRev(world_revision), wire_changed.contains(&chunk_pos)));
+            world_revision = world_revision
+                .checked_add(1)
+                .ok_or(WorldError::RevisionExhausted)?;
+            revisions.insert(
+                chunk_pos,
+                (ChunkRev(world_revision), wire_changed.contains(&chunk_pos)),
+            );
         }
         change.chunks_changed = revisions.len();
         Ok(PreparedWorldAndSpatial {
@@ -314,9 +377,9 @@ impl<'a> ChunkTickStager<'a> {
 /// real change transaction executor can supply a CommitMint.
 pub struct PreparedWorldAndSpatial<'a> {
     world: &'a mut WorldState,
-    sections: BTreeMap<(ChunkPos,usize),Arc<ChunkSection>>,
-    entities: BTreeMap<(ChunkPos,LocalPos),Option<BlockEntityData>>,
-    overlay: BTreeMap<ChunkPos,BTreeMap<LocalPos,BlockStateId>>,
+    sections: BTreeMap<(ChunkPos, usize), Arc<ChunkSection>>,
+    entities: BTreeMap<(ChunkPos, LocalPos), Option<BlockEntityData>>,
+    overlay: BTreeMap<ChunkPos, BTreeMap<LocalPos, BlockStateId>>,
     revisions: BTreeMap<ChunkPos, (ChunkRev, bool)>,
     world_revision: WorldRev,
     spatial: PreparedSpatial,
@@ -328,17 +391,31 @@ impl PreparedWorldAndSpatial<'_> {
     /// authorizes installing this particular prepared state.
     pub fn commit(self, _mint: &CommitMint) -> StagedWorldChange {
         for ((pos, section), value) in self.sections {
-            let chunk = self.world.chunks.get_mut(&pos).expect("prepared loaded chunk");
+            let chunk = self
+                .world
+                .chunks
+                .get_mut(&pos)
+                .expect("prepared loaded chunk");
             chunk.sections[section] = value;
         }
         for ((pos, local), desired) in self.entities {
             let block_pos = WorldState::block_entity_position(pos, local);
             let generation = desired.as_ref().map(|data| data.r#gen.0);
-            let timed = desired.as_ref().is_some_and(WorldState::is_timed_block_entity);
-            let chunk = self.world.chunks.get_mut(&pos).expect("prepared loaded chunk");
+            let timed = desired
+                .as_ref()
+                .is_some_and(WorldState::is_timed_block_entity);
+            let chunk = self
+                .world
+                .chunks
+                .get_mut(&pos)
+                .expect("prepared loaded chunk");
             match desired {
-                Some(data) => { chunk.block_entities.insert(local,data); }
-                None => { chunk.block_entities.remove(&local); }
+                Some(data) => {
+                    chunk.block_entities.insert(local, data);
+                }
+                None => {
+                    chunk.block_entities.remove(&local);
+                }
             }
             if let Some(generation) = generation {
                 self.world.seed_be_gen_high_water(generation);
@@ -347,12 +424,22 @@ impl PreparedWorldAndSpatial<'_> {
             self.world.mark_committed_be_position(pos, local);
         }
         for (pos, updates) in self.overlay {
-            self.world.dirty_overlay.entry(pos).or_default().extend(updates);
+            self.world
+                .dirty_overlay
+                .entry(pos)
+                .or_default()
+                .extend(updates);
         }
         for (pos, (rev, wire_changed)) in self.revisions {
-            let chunk = self.world.chunks.get_mut(&pos).expect("prepared loaded chunk");
+            let chunk = self
+                .world
+                .chunks
+                .get_mut(&pos)
+                .expect("prepared loaded chunk");
             chunk.revision = rev;
-            if wire_changed { chunk.light_wire_revision = rev; }
+            if wire_changed {
+                chunk.light_wire_revision = rev;
+            }
             self.world.refresh_chunk_watchers_for(pos, wire_changed);
         }
         self.world.revision = self.world_revision;

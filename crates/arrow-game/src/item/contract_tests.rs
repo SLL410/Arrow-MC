@@ -60,9 +60,7 @@ impl InventoryContractStore for InventoryBox {
 }
 
 fn observe(store: &impl InventoryRead) -> Vec<Option<ItemStack>> {
-    (0..41)
-        .map(|i| store.slot(SlotIndex(i)).cloned())
-        .collect()
+    (0..41).map(|i| store.slot(SlotIndex(i)).cloned()).collect()
 }
 
 fn total_count(store: &impl InventoryRead) -> u64 {
@@ -150,10 +148,7 @@ fn transfer_conserves_count(store: &mut impl InventoryContractStore) {
     let remainder = remainder.expect("the storage capacity is deliberately exceeded");
     assert_eq!(remainder.item, incoming.item);
     assert_eq!(remainder.components, incoming.components);
-    assert_eq!(
-        total_count(store) + u64::from(remainder.count),
-        prior + 600
-    );
+    assert_eq!(total_count(store) + u64::from(remainder.count), prior + 600);
     assert_eq!(total_count(store), 36 * 16);
     assert_eq!(store.revision(), revision.next());
     assert_eq!(store.tool_swap_epoch(), epoch + 1);
@@ -208,7 +203,10 @@ fn planned_wear_and_unknown_components(store: &mut impl InventoryContractStore) 
     assert_eq!(store.held_item(), Some(&tool));
     assert_eq!(store.revision(), revision);
 
-    assert_eq!(store.damage_held_tool(3, 10), Ok(ToolDamageResult::Survived));
+    assert_eq!(
+        store.damage_held_tool(3, 10),
+        Ok(ToolDamageResult::Survived)
+    );
     assert_eq!(store.held_item().expect("survived").damage(), 5);
     assert_eq!(
         store.held_item().expect("survived").components.unknown_raw,
@@ -234,7 +232,10 @@ fn planned_wear_and_unknown_components(store: &mut impl InventoryContractStore) 
 
     let revision = store.revision();
     let epoch = store.tool_swap_epoch();
-    assert_eq!(store.damage_held_tool(0, 10), Ok(ToolDamageResult::Unchanged));
+    assert_eq!(
+        store.damage_held_tool(0, 10),
+        Ok(ToolDamageResult::Unchanged)
+    );
     assert_eq!(store.revision(), revision);
     assert_eq!(store.damage_held_tool(3, 10), Ok(ToolDamageResult::Broken));
     assert!(store.held_item().is_none());
@@ -255,9 +256,8 @@ fn component_states_and_compatible_merges(store: &mut impl InventoryContractStor
         .unknown_raw
         .insert("custom:payload".into(), json!({"v": 1}));
     item.components.custom_name = ComponentPatchEntry::Add(TextComponent::Plain("A".into()));
-    item.components.enchantments = ComponentPatchEntry::Add(EnchantmentLevels(
-        [(EnchantId(1), 3)].into_iter().collect(),
-    ));
+    item.components.enchantments =
+        ComponentPatchEntry::Add(EnchantmentLevels([(EnchantId(1), 3)].into_iter().collect()));
     assert_eq!(item.enchant_level(EnchantId(1)), 3);
     item.merge_sdk_patch(&ItemComponents::default());
     assert_eq!(item.enchant_level(EnchantId(1)), 3);
@@ -302,9 +302,18 @@ fn official_merge_order(store: &mut impl InventoryContractStore) {
     let revision = store.revision();
     let epoch = store.tool_swap_epoch();
     assert_eq!(store.give_item(ItemStack::new(ItemId(4), 5), 8), Ok(None));
-    assert_eq!(store.slot(SlotIndex(2)), Some(&ItemStack::new(ItemId(4), 8)));
-    assert_eq!(store.slot(SlotIndex(40)), Some(&ItemStack::new(ItemId(4), 8)));
-    assert_eq!(store.slot(SlotIndex(0)), Some(&ItemStack::new(ItemId(4), 7)));
+    assert_eq!(
+        store.slot(SlotIndex(2)),
+        Some(&ItemStack::new(ItemId(4), 8))
+    );
+    assert_eq!(
+        store.slot(SlotIndex(40)),
+        Some(&ItemStack::new(ItemId(4), 8))
+    );
+    assert_eq!(
+        store.slot(SlotIndex(0)),
+        Some(&ItemStack::new(ItemId(4), 7))
+    );
     assert_eq!(store.slot(SlotIndex(1)), None);
     assert_eq!(store.revision(), revision.next());
     assert_eq!(store.tool_swap_epoch(), epoch + 1);
@@ -333,7 +342,9 @@ mod tests {
         // mutating a real slot, revision, or selected-slot epoch.
         let mut inventory = InventoryBox::new();
         for slot in [SlotIndex(0), SlotIndex(2), SlotIndex(40)] {
-            inventory.set_slot(slot, Some(ItemStack::new(ItemId(4), 6))).expect("slot");
+            inventory
+                .set_slot(slot, Some(ItemStack::new(ItemId(4), 6)))
+                .expect("slot");
         }
         inventory.select_hotbar(SlotIndex(2)).expect("select");
         let snapshot = inventory.snapshot_slots();

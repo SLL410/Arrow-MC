@@ -1,18 +1,33 @@
-use std::{collections::{BTreeMap, BTreeSet}, num::NonZeroU64, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    num::NonZeroU64,
+    path::Path,
+};
 
 use arrow_game::{
-    change::{MutationCause, PlannedTx, PlannedTxBuilder, PreEventDecision, Reject,
-        RejectCode, StateOp},
-    item::{ComponentPatchEntry, DamageOutcome, EnchantmentLevels, InventoryRead, ItemStack, SlotIndex},
+    change::{
+        MutationCause, PlannedTx, PlannedTxBuilder, PreEventDecision, Reject, RejectCode, StateOp,
+    },
+    item::{
+        ComponentPatchEntry, DamageOutcome, EnchantmentLevels, InventoryRead, ItemStack, SlotIndex,
+    },
     mining::MiningState,
-    types::{BlockId, BlockPos, BlockRead, BlockStateId, ChunkPos, ConnGen, DeterministicRng,
-        EntityId, ItemId, PlayerId, Rotation, Vec3d},
+    types::{
+        BlockId, BlockPos, BlockRead, BlockStateId, ChunkPos, ConnGen, DeterministicRng, EntityId,
+        ItemId, PlayerId, Rotation, Vec3d,
+    },
 };
 
 use arrow_protocol::{
-    BlockPos as WireBlockPos, ClientboundPacket, PacketFramer, PacketReader, ProtocolState, RawPacket,
-    packets::{play::{BlockChangedAck, BlockFace, BlockUpdate, InteractionHand, PlayerAction,
-        PlayerActionStatus, UseItemOn}, play_ext::BlockDestruction},
+    BlockPos as WireBlockPos, ClientboundPacket, PacketFramer, PacketReader, ProtocolState,
+    RawPacket,
+    packets::{
+        play::{
+            BlockChangedAck, BlockFace, BlockUpdate, InteractionHand, PlayerAction,
+            PlayerActionStatus, UseItemOn,
+        },
+        play_ext::BlockDestruction,
+    },
 };
 use arrow_sdk::{
     EventAction, EventDispatchPolicy, EventPhase, HostEvent, PlayerRef, PluginContext, PluginEntry,
@@ -21,19 +36,25 @@ use arrow_sdk::{
 use bytes::BytesMut;
 use uuid::Uuid;
 
-use crate::{
-    flow::{CommitExecutor, FlowOutcome, FlowReadView, PostCommitDispatcher, PostEventDelivery},
-    official::OfficialData,
-    publish::{DeliveryStop, EnqueueProgress, OutboundFrame, PublishSink, Recipient, retry_pending},
-    sdk::{EventSubscriptions, INTERACT_ACTION_RIGHT_CLICK_BLOCK, SdkHost, SdkSnapshot},
-    state::{entity::EntityStore, player::{PlayerRecord, PlayerStore},
-        shared::{GameRuleValue, SharedStore}, world::{WorldIncarnationAllocator, WorldState}},
-};
 use super::{
     BlockBreakFacts, CrackStage, DigPacket, MiningAckOutcome, MiningData, MiningDataError,
     MiningDigFacts, MiningFlowDispatch, MiningPlanningRead, MiningTables, MiningTransformFacts,
     block_break_event, decode_player_action, decode_use_item_on, publish_crack,
     publish_resync_then_ack, publish_sequence_ack, run_mining_plan, tool_transform_interact_event,
+};
+use crate::{
+    flow::{CommitExecutor, FlowOutcome, FlowReadView, PostCommitDispatcher, PostEventDelivery},
+    official::OfficialData,
+    publish::{
+        DeliveryStop, EnqueueProgress, OutboundFrame, PublishSink, Recipient, retry_pending,
+    },
+    sdk::{EventSubscriptions, INTERACT_ACTION_RIGHT_CLICK_BLOCK, SdkHost, SdkSnapshot},
+    state::{
+        entity::EntityStore,
+        player::{PlayerRecord, PlayerStore},
+        shared::{GameRuleValue, SharedStore},
+        world::{WorldIncarnationAllocator, WorldState},
+    },
 };
 
 /// Actual OfficialData@v3 mining facts: dynamic registry binding, exact
@@ -48,19 +69,35 @@ fn mining_adapter_official_v3_facts_and_xp_reject() {
 
     // Exact observed order from the pinned official wire capture (W8 seq195).
     // The test stack is built using the actual resolved IDs, not the scalars.
-    let efficiency = official.enchantment_by_name("minecraft:efficiency").unwrap();
+    let efficiency = official
+        .enchantment_by_name("minecraft:efficiency")
+        .unwrap();
     let fortune = official.enchantment_by_name("minecraft:fortune").unwrap();
-    let silk_touch = official.enchantment_by_name("minecraft:silk_touch").unwrap();
-    let unbreaking = official.enchantment_by_name("minecraft:unbreaking").unwrap();
-    assert_eq!((efficiency.0, fortune.0, silk_touch.0, unbreaking.0), (8, 13, 34, 40));
-    assert_eq!(official.enchantment_by_name("minecraft:not_a_real_enchantment"), None);
+    let silk_touch = official
+        .enchantment_by_name("minecraft:silk_touch")
+        .unwrap();
+    let unbreaking = official
+        .enchantment_by_name("minecraft:unbreaking")
+        .unwrap();
+    assert_eq!(
+        (efficiency.0, fortune.0, silk_touch.0, unbreaking.0),
+        (8, 13, 34, 40)
+    );
+    assert_eq!(
+        official.enchantment_by_name("minecraft:not_a_real_enchantment"),
+        None
+    );
     let stone = official.block_state_by_name("minecraft:stone").unwrap();
     let pickaxe = official.item_by_name("minecraft:diamond_pickaxe").unwrap();
     let mut stack = ItemStack::new(pickaxe, 1);
     stack.components.enchantments = ComponentPatchEntry::Add(EnchantmentLevels(BTreeMap::from([
-        (efficiency, 3), (fortune, 2), (unbreaking, 1),
+        (efficiency, 3),
+        (fortune, 2),
+        (unbreaking, 1),
     ])));
-    let equipment = mining.equipment(stone, Some(&stack)).expect("actual mining equipment");
+    let equipment = mining
+        .equipment(stone, Some(&stack))
+        .expect("actual mining equipment");
     assert_eq!(equipment.efficiency_level, 3);
     assert_eq!(equipment.harvest.enchantments.fortune, 2);
     assert_eq!(equipment.harvest.enchantments.unbreaking, 1);
@@ -69,7 +106,8 @@ fn mining_adapter_official_v3_facts_and_xp_reject() {
 
     // Silk Touch and Fortune use distinct actual keys. Do not conflate them.
     stack.components.enchantments = ComponentPatchEntry::Add(EnchantmentLevels(BTreeMap::from([
-        (silk_touch, 1), (efficiency, 2),
+        (silk_touch, 1),
+        (efficiency, 2),
     ])));
     let equipment = mining.equipment(stone, Some(&stack)).unwrap();
     assert!(equipment.harvest.enchantments.silk_touch);
@@ -86,12 +124,25 @@ fn mining_adapter_official_v3_facts_and_xp_reject() {
 
     // R331: unbreakable is a component presence marker, not its payload.
     stack.components.unbreakable = ComponentPatchEntry::Add(false);
-    let marker = mining.equipment(stone, Some(&stack)).unwrap().harvest.damage.unwrap();
+    let marker = mining
+        .equipment(stone, Some(&stack))
+        .unwrap()
+        .harvest
+        .damage
+        .unwrap();
     assert!(marker.unbreakable);
     assert!(marker.max_damage > 1);
-    assert_eq!(stack.apply_damage(1, marker.max_damage), DamageOutcome::Unchanged);
+    assert_eq!(
+        stack.apply_damage(1, marker.max_damage),
+        DamageOutcome::Unchanged
+    );
     stack.components.unbreakable = ComponentPatchEntry::Remove;
-    let removed = mining.equipment(stone, Some(&stack)).unwrap().harvest.damage.unwrap();
+    let removed = mining
+        .equipment(stone, Some(&stack))
+        .unwrap()
+        .harvest
+        .damage
+        .unwrap();
     assert!(!removed.unbreakable);
     assert_eq!(removed.max_damage, marker.max_damage);
     let DamageOutcome::Survived(worn) = stack.apply_damage(1, removed.max_damage) else {
@@ -104,26 +155,43 @@ fn mining_adapter_official_v3_facts_and_xp_reject() {
     // Exact 18 independently class-verified MC 26.3 block names (R209).
     // Resolve through the actual registry, never fixed numeric state IDs.
     let expected_xp = BTreeSet::from([
-        "minecraft:coal_ore", "minecraft:deepslate_coal_ore",
-        "minecraft:diamond_ore", "minecraft:deepslate_diamond_ore",
-        "minecraft:emerald_ore", "minecraft:deepslate_emerald_ore",
-        "minecraft:lapis_ore", "minecraft:deepslate_lapis_ore",
-        "minecraft:nether_gold_ore", "minecraft:nether_quartz_ore",
-        "minecraft:redstone_ore", "minecraft:deepslate_redstone_ore",
-        "minecraft:spawner", "minecraft:sculk", "minecraft:sculk_catalyst",
-        "minecraft:sculk_sensor", "minecraft:calibrated_sculk_sensor",
+        "minecraft:coal_ore",
+        "minecraft:deepslate_coal_ore",
+        "minecraft:diamond_ore",
+        "minecraft:deepslate_diamond_ore",
+        "minecraft:emerald_ore",
+        "minecraft:deepslate_emerald_ore",
+        "minecraft:lapis_ore",
+        "minecraft:deepslate_lapis_ore",
+        "minecraft:nether_gold_ore",
+        "minecraft:nether_quartz_ore",
+        "minecraft:redstone_ore",
+        "minecraft:deepslate_redstone_ore",
+        "minecraft:spawner",
+        "minecraft:sculk",
+        "minecraft:sculk_catalyst",
+        "minecraft:sculk_sensor",
+        "minecraft:calibrated_sculk_sensor",
         "minecraft:sculk_shrieker",
     ]);
     let mut rejected_xp = BTreeSet::new();
     for raw in 0..u32::try_from(official.block_count()).unwrap() {
         let block = BlockId(raw);
         let name = official.block_name(block).expect("known official block ID");
-        let state = official.block_state_by_name(name).expect("official default state");
+        let state = official
+            .block_state_by_name(name)
+            .expect("official default state");
         match mining.require_non_xp_break(state) {
-            Ok(()) => assert!(!expected_xp.contains(name), "missed XP-bearing block {name}"),
+            Ok(()) => assert!(
+                !expected_xp.contains(name),
+                "missed XP-bearing block {name}"
+            ),
             Err(MiningDataError::ExperienceBlock(rejected)) => {
                 assert_eq!(rejected, block);
-                assert!(expected_xp.contains(name), "false XP classification for {name}");
+                assert!(
+                    expected_xp.contains(name),
+                    "false XP classification for {name}"
+                );
                 rejected_xp.insert(name);
             }
             Err(error) => panic!("known official state {name} rejected incorrectly: {error}"),
@@ -131,7 +199,12 @@ fn mining_adapter_official_v3_facts_and_xp_reject() {
     }
     assert_eq!(rejected_xp.len(), 18);
     assert_eq!(rejected_xp, expected_xp);
-    for name in ["minecraft:iron_ore", "minecraft:copper_ore", "minecraft:gold_ore", "minecraft:stone"] {
+    for name in [
+        "minecraft:iron_ore",
+        "minecraft:copper_ore",
+        "minecraft:gold_ore",
+        "minecraft:stone",
+    ] {
         let state = official.block_state_by_name(name).unwrap();
         assert!(mining.require_non_xp_break(state).is_ok(), "{name}");
     }
@@ -144,33 +217,54 @@ fn mining_adapter_official_v3_facts_and_xp_reject() {
     // and JAR graph (board478). Exercise the same production adapter read
     // used by held-tool harvest calculation, not a fake boolean.
     let expected_armor = BTreeSet::from([
-        "minecraft:chainmail_boots", "minecraft:chainmail_chestplate",
-        "minecraft:chainmail_helmet", "minecraft:chainmail_leggings",
-        "minecraft:copper_boots", "minecraft:copper_chestplate",
-        "minecraft:copper_helmet", "minecraft:copper_leggings",
-        "minecraft:diamond_boots", "minecraft:diamond_chestplate",
-        "minecraft:diamond_helmet", "minecraft:diamond_leggings",
-        "minecraft:golden_boots", "minecraft:golden_chestplate",
-        "minecraft:golden_helmet", "minecraft:golden_leggings",
-        "minecraft:iron_boots", "minecraft:iron_chestplate",
-        "minecraft:iron_helmet", "minecraft:iron_leggings",
-        "minecraft:leather_boots", "minecraft:leather_chestplate",
-        "minecraft:leather_helmet", "minecraft:leather_leggings",
-        "minecraft:netherite_boots", "minecraft:netherite_chestplate",
-        "minecraft:netherite_helmet", "minecraft:netherite_leggings",
+        "minecraft:chainmail_boots",
+        "minecraft:chainmail_chestplate",
+        "minecraft:chainmail_helmet",
+        "minecraft:chainmail_leggings",
+        "minecraft:copper_boots",
+        "minecraft:copper_chestplate",
+        "minecraft:copper_helmet",
+        "minecraft:copper_leggings",
+        "minecraft:diamond_boots",
+        "minecraft:diamond_chestplate",
+        "minecraft:diamond_helmet",
+        "minecraft:diamond_leggings",
+        "minecraft:golden_boots",
+        "minecraft:golden_chestplate",
+        "minecraft:golden_helmet",
+        "minecraft:golden_leggings",
+        "minecraft:iron_boots",
+        "minecraft:iron_chestplate",
+        "minecraft:iron_helmet",
+        "minecraft:iron_leggings",
+        "minecraft:leather_boots",
+        "minecraft:leather_chestplate",
+        "minecraft:leather_helmet",
+        "minecraft:leather_leggings",
+        "minecraft:netherite_boots",
+        "minecraft:netherite_chestplate",
+        "minecraft:netherite_helmet",
+        "minecraft:netherite_leggings",
         "minecraft:turtle_helmet",
     ]);
     let mut actual_armor = BTreeSet::new();
     for raw in 0..u32::try_from(official.item_count()).unwrap() {
         let item = ItemId(raw);
         let name = official.item_name(item).expect("actual item registry");
-        if mining.held_item_is_armor(item).expect("known armor tag/item") {
+        if mining
+            .held_item_is_armor(item)
+            .expect("known armor tag/item")
+        {
             actual_armor.insert(name);
         }
     }
     assert_eq!(actual_armor.len(), 29);
     assert_eq!(actual_armor, expected_armor);
-    for name in ["minecraft:diamond_pickaxe", "minecraft:elytra", "minecraft:wolf_armor"] {
+    for name in [
+        "minecraft:diamond_pickaxe",
+        "minecraft:elytra",
+        "minecraft:wolf_armor",
+    ] {
         let item = official.item_by_name(name).unwrap();
         assert!(!mining.held_item_is_armor(item).unwrap(), "{name}");
     }
@@ -203,10 +297,15 @@ struct BreakListener {
 }
 
 impl PluginEntry for BreakListener {
-    fn id(&self) -> &str { self.id }
+    fn id(&self) -> &str {
+        self.id
+    }
 
     fn event_policy(&self, _opcode: u16) -> EventDispatchPolicy {
-        EventDispatchPolicy { phase: self.phase, ..EventDispatchPolicy::default() }
+        EventDispatchPolicy {
+            phase: self.phase,
+            ..EventDispatchPolicy::default()
+        }
     }
 
     fn on_event(&mut self, event: &HostEvent, _ctx: &mut PluginContext<'_>) -> EventAction {
@@ -216,7 +315,10 @@ impl PluginEntry for BreakListener {
         assert_eq!(break_event.block_id.as_str(), "minecraft:torch");
         assert_eq!(break_event.exp_to_drop, 0);
         assert_eq!(break_event.drop_items, self.expected_drops);
-        assert_eq!((break_event.pos.x, break_event.pos.y, break_event.pos.z), (1, 65, 1));
+        assert_eq!(
+            (break_event.pos.x, break_event.pos.y, break_event.pos.z),
+            (1, 65, 1)
+        );
         self.action
     }
 }
@@ -232,10 +334,12 @@ impl<'official> MiningFixture<'official> {
         let world_ref = WorldRef::new(0, world.world_incarnation().unwrap().get()).unwrap();
         let stone = official.block_state_by_name("minecraft:stone").unwrap();
         // Ground surface y=64; seed the real chunk using official state data.
-        world.seed_flat_chunk(
-            ChunkPos::new(0, 0),
-            &[(65 - arrow_world::types::MIN_Y, stone)],
-        ).unwrap();
+        world
+            .seed_flat_chunk(
+                ChunkPos::new(0, 0),
+                &[(65 - arrow_world::types::MIN_Y, stone)],
+            )
+            .unwrap();
         world.finish_startup_restore();
 
         let mut host = SdkHost::new(4);
@@ -245,10 +349,16 @@ impl<'official> MiningFixture<'official> {
                 ("mining-post", EventPhase::PostCommit, EventAction::Continue),
             ] {
                 host.register_static(
-                    Box::new(BreakListener { id, phase, action, expected_drops: drop_rule }),
+                    Box::new(BreakListener {
+                        id,
+                        phase,
+                        action,
+                        expected_drops: drop_rule,
+                    }),
                     EventSubscriptions::Only(BTreeSet::from([opcode::BLOCK_BREAK_EVENT])),
                     &SdkSnapshot::empty(),
-                ).unwrap();
+                )
+                .unwrap();
             }
         }
         let mut entities = EntityStore::new(EntityId(1));
@@ -256,23 +366,50 @@ impl<'official> MiningFixture<'official> {
         let player = PlayerId(1);
         let conn = ConnGen(1);
         let mut players = PlayerStore::new();
-        players.admit(player, PlayerRecord::new(
-            Uuid::from_u128(11), "Miner".to_owned(), wire_id,
-            Vec3d::new(0.5, 65.0, 0.5), Rotation { yaw: 0.0, pitch: 0.0 }, conn,
-        ).unwrap(), world.spatial_mut()).unwrap();
+        players
+            .admit(
+                player,
+                PlayerRecord::new(
+                    Uuid::from_u128(11),
+                    "Miner".to_owned(),
+                    wire_id,
+                    Vec3d::new(0.5, 65.0, 0.5),
+                    Rotation {
+                        yaw: 0.0,
+                        pitch: 0.0,
+                    },
+                    conn,
+                )
+                .unwrap(),
+                world.spatial_mut(),
+            )
+            .unwrap();
         let shared = SharedStore::with_config(
-            BTreeMap::from([("minecraft:block_drops".to_owned(), GameRuleValue::Bool(drop_rule))]),
+            BTreeMap::from([(
+                "minecraft:block_drops".to_owned(),
+                GameRuleValue::Bool(drop_rule),
+            )]),
             [],
         );
         Self {
-            official, world, players, entities, shared, dispatcher: PostCommitDispatcher::new(64),
-            host, player, conn, world_ref,
+            official,
+            world,
+            players,
+            entities,
+            shared,
+            dispatcher: PostCommitDispatcher::new(64),
+            host,
+            player,
+            conn,
+            world_ref,
         }
     }
 
     fn view(&self) -> FlowReadView<'_> {
         FlowReadView {
-            world: &self.world, players: &self.players, entities: &self.entities,
+            world: &self.world,
+            players: &self.players,
+            entities: &self.entities,
             shared: &self.shared,
         }
     }
@@ -281,10 +418,18 @@ impl<'official> MiningFixture<'official> {
         self.players.get(self.player).unwrap()
     }
 
-    fn run(&mut self, plan: Result<PlannedTx, Reject>, payload: Option<&HostEvent>) -> MiningFlowDispatch {
+    fn run(
+        &mut self,
+        plan: Result<PlannedTx, Reject>,
+        payload: Option<&HostEvent>,
+    ) -> MiningFlowDispatch {
         let mut executor = CommitExecutor::new_with_official(
-            &mut self.world, &mut self.players, &mut self.entities, &mut self.shared,
-            &mut self.dispatcher, self.official,
+            &mut self.world,
+            &mut self.players,
+            &mut self.entities,
+            &mut self.shared,
+            &mut self.dispatcher,
+            self.official,
         );
         // In-process fixture has no flushed socket delivery counter.
         let delivery = |_: PlayerId, _: ConnGen| -> Option<u64> { None };
@@ -296,11 +441,19 @@ impl<'official> MiningFixture<'official> {
         for &(pos, state) in blocks {
             tx.push(StateOp::SetBlock { pos, state }).unwrap();
         }
-        tx.push(StateOp::SetPlayerSlot { player: self.player, slot: SlotIndex(0), item: held }).unwrap();
+        tx.push(StateOp::SetPlayerSlot {
+            player: self.player,
+            slot: SlotIndex(0),
+            item: held,
+        })
+        .unwrap();
         tx.push(StateOp::SetPlayerPosition {
-            player: self.player, position: self.record().position(), rotation: self.record().rotation(),
+            player: self.player,
+            position: self.record().position(),
+            rotation: self.record().rotation(),
             on_ground: Some(true),
-        }).unwrap();
+        })
+        .unwrap();
         let outcome = self.run(Ok(tx.build()), None).outcome;
         assert!(matches!(outcome, FlowOutcome::Applied(_)), "{outcome:?}");
         assert!(self.record().on_ground());
@@ -310,26 +463,37 @@ impl<'official> MiningFixture<'official> {
         MiningPlanningRead::new(self.view(), data, self.player, self.conn, tick)
     }
 
-    fn break_payload(
-        &self, official: &OfficialData, plan: &PlannedTx, pos: BlockPos,
-    ) -> HostEvent {
+    fn break_payload(&self, official: &OfficialData, plan: &PlannedTx, pos: BlockPos) -> HostEvent {
         let state = self.world.block_state(pos).unwrap();
         let record = self.record();
         let rule = self.shared.game_rule("minecraft:block_drops").unwrap();
-        let drops = plan.operations().iter().any(|op| matches!(op, StateOp::SpawnItemDrop { .. }));
+        let drops = plan
+            .operations()
+            .iter()
+            .any(|op| matches!(op, StateOp::SpawnItemDrop { .. }));
         let player = PlayerRef::from_host(*record.uuid().as_bytes(), record.conn_gen().0);
         // block_break_event independently rejects any official XP-bearing
         // block. These two scenarios exclusively use non-XP official blocks.
-        block_break_event(official, BlockBreakFacts {
-            world: self.world_ref, player, pos, state, exp_to_drop: 0,
-            drop_items: drops && rule == GameRuleValue::Bool(true),
-        }).unwrap()
+        block_break_event(
+            official,
+            BlockBreakFacts {
+                world: self.world_ref,
+                player,
+                pos,
+                state,
+                exp_to_drop: 0,
+                drop_items: drops && rule == GameRuleValue::Bool(true),
+            },
+        )
+        .unwrap()
     }
 
     fn recipient(&self) -> Recipient {
         Recipient {
-            player: self.player, conn_gen: self.record().conn_gen(),
-            compression_threshold: Some(32), protocol_state: ProtocolState::Play,
+            player: self.player,
+            conn_gen: self.record().conn_gen(),
+            compression_threshold: Some(32),
+            protocol_state: ProtocolState::Play,
         }
     }
 }
@@ -338,19 +502,32 @@ fn scenario_dig_facts(target: BlockPos) -> MiningDigFacts {
     // Explicit deterministic scenario inputs; not claims of resolved live
     // reach, permissions, attributes, or medium.
     MiningDigFacts {
-        target, reach: 4.5, may_break: true, mining_efficiency: 0.0,
-        block_break_speed: 1.0, submerged_mining_speed: 0.2, eyes_underwater: false,
+        target,
+        reach: 4.5,
+        may_break: true,
+        mining_efficiency: 0.0,
+        block_break_speed: 1.0,
+        submerged_mining_speed: 0.2,
+        eyes_underwater: false,
     }
 }
 
 fn wire_pos(pos: BlockPos) -> WireBlockPos {
-    WireBlockPos { x: pos.x, y: pos.y, z: pos.z }
+    WireBlockPos {
+        x: pos.x,
+        y: pos.y,
+        z: pos.z,
+    }
 }
 
 fn dig_packet(status: PlayerActionStatus, pos: BlockPos, sequence: i32) -> DigPacket {
     decode_player_action(PlayerAction {
-        status, location: wire_pos(pos), face: BlockFace::Up, sequence,
-    }).unwrap()
+        status,
+        location: wire_pos(pos),
+        face: BlockFace::Up,
+        sequence,
+    })
+    .unwrap()
 }
 
 // Records the actual encoded frames the publish layer offers. No network
@@ -363,14 +540,28 @@ struct RecordingSink {
 
 impl PublishSink for RecordingSink {
     fn enqueue_frames(
-        &mut self, player: PlayerId, conn: ConnGen, frames: &[OutboundFrame],
+        &mut self,
+        player: PlayerId,
+        conn: ConnGen,
+        frames: &[OutboundFrame],
     ) -> EnqueueProgress {
-        assert_eq!((player, conn), (self.recipient.player, self.recipient.conn_gen));
+        assert_eq!(
+            (player, conn),
+            (self.recipient.player, self.recipient.conn_gen)
+        );
         if self.blocked {
-            return EnqueueProgress { consumed: 0, visual_dropped: 0, stop: Some(DeliveryStop::Backpressure) };
+            return EnqueueProgress {
+                consumed: 0,
+                visual_dropped: 0,
+                stop: Some(DeliveryStop::Backpressure),
+            };
         }
         self.frames.extend_from_slice(frames);
-        EnqueueProgress { consumed: frames.len(), visual_dropped: 0, stop: None }
+        EnqueueProgress {
+            consumed: frames.len(),
+            visual_dropped: 0,
+            stop: None,
+        }
     }
 }
 
@@ -385,7 +576,11 @@ fn decode_recorded(recipient: Recipient, frame: &OutboundFrame) -> RawPacket {
 
 fn assert_resync_ack(sink: &RecordingSink, target: BlockPos, state: BlockStateId, sequence: i32) {
     assert_eq!(sink.frames.len(), 2);
-    assert!(sink.frames.iter().all(|frame| matches!(frame, OutboundFrame::Critical(_))));
+    assert!(
+        sink.frames
+            .iter()
+            .all(|frame| matches!(frame, OutboundFrame::Critical(_)))
+    );
     let correction = decode_recorded(sink.recipient, &sink.frames[0]);
     assert_eq!(correction.id, BlockUpdate::PACKET_ID);
     let mut reader = PacketReader::new(&correction.payload);
@@ -396,7 +591,10 @@ fn assert_resync_ack(sink: &RecordingSink, target: BlockPos, state: BlockStateId
     let ack = decode_recorded(sink.recipient, &sink.frames[1]);
     assert_eq!(ack.id, BlockChangedAck::PACKET_ID);
     let mut reader = PacketReader::new(&ack.payload);
-    assert_eq!(BlockChangedAck::decode(&mut reader).unwrap().sequence, sequence);
+    assert_eq!(
+        BlockChangedAck::decode(&mut reader).unwrap().sequence,
+        sequence
+    );
     assert!(reader.is_empty());
 }
 
@@ -411,11 +609,18 @@ fn mining_sdk_pre_cancel_and_block_drops_override_suppression() {
     let target = BlockPos::new(1, 65, 1);
     let mut allocator = WorldIncarnationAllocator::new(NonZeroU64::new(1).unwrap());
 
-    let mut cancelled = MiningFixture::new(&official, &mut allocator, true, Some(EventAction::Cancel));
+    let mut cancelled =
+        MiningFixture::new(&official, &mut allocator, true, Some(EventAction::Cancel));
     cancelled.setup(&[(target, torch)], None);
     let action = dig_packet(PlayerActionStatus::StartDestroyBlock, target, 17);
-    let plan = cancelled.planning(&data, 1)
-        .plan_dig(action, scenario_dig_facts(target), DeterministicRng::from_seed(21)).unwrap();
+    let plan = cancelled
+        .planning(&data, 1)
+        .plan_dig(
+            action,
+            scenario_dig_facts(target),
+            DeterministicRng::from_seed(21),
+        )
+        .unwrap();
     // Prove the fixture actually has a real possible drop before cancellation.
     assert!(plan.operations().iter().any(|op| matches!(op,
         StateOp::SpawnItemDrop { item, .. } if item.item == torch_item && item.count == 1)));
@@ -424,7 +629,9 @@ fn mining_sdk_pre_cancel_and_block_drops_override_suppression() {
     let before_world = cancelled.world.revision();
     let event = cancelled.break_payload(&official, &plan, target);
     let result = cancelled.run(Ok(plan), Some(&event));
-    assert!(matches!(result.outcome, FlowOutcome::Rejected(ref reject) if reject.code == RejectCode::Cancelled));
+    assert!(
+        matches!(result.outcome, FlowOutcome::Rejected(ref reject) if reject.code == RejectCode::Cancelled)
+    );
     let pre = result.pre.unwrap().unwrap();
     assert_eq!(pre.decision, PreEventDecision::Cancel);
     assert_eq!(pre.dispatch.invoked_callbacks, 1);
@@ -437,20 +644,38 @@ fn mining_sdk_pre_cancel_and_block_drops_override_suppression() {
     assert!(cancelled.record().inventory().held_item().is_none());
     assert!(cancelled.entities.is_empty());
     let metrics = cancelled.host.snapshot_metrics();
-    assert_eq!((metrics.capture_attempts, metrics.capture_successes, metrics.overflow_failures), (1, 1, 0));
+    assert_eq!(
+        (
+            metrics.capture_attempts,
+            metrics.capture_successes,
+            metrics.overflow_failures
+        ),
+        (1, 1, 0)
+    );
 
     // Actual rejected-state resync cannot be overtaken by its acknowledgement.
     let recipient = cancelled.recipient();
-    let mut sink = RecordingSink { recipient, blocked: true, frames: Vec::new() };
+    let mut sink = RecordingSink {
+        recipient,
+        blocked: true,
+        frames: Vec::new(),
+    };
     let report = publish_resync_then_ack(
-        &mut sink, recipient, target, cancelled.world.block_state(target).unwrap(), action.sequence,
-    ).unwrap();
+        &mut sink,
+        recipient,
+        target,
+        cancelled.world.block_state(target).unwrap(),
+        action.sequence,
+    )
+    .unwrap();
     assert_eq!(report.resync.queued_frames, 0);
     assert!(report.resync.unavailable.is_empty());
     assert_eq!(report.resync.pending.len(), 1);
     assert!(sink.frames.is_empty());
-    assert!(matches!(report.ack, MiningAckOutcome::NotAttempted { recipient: owner, sequence }
-        if owner == recipient && sequence == action.sequence));
+    assert!(
+        matches!(report.ack, MiningAckOutcome::NotAttempted { recipient: owner, sequence }
+        if owner == recipient && sequence == action.sequence)
+    );
     let pending = report.resync.pending.into_iter().next().unwrap();
     assert_eq!(pending.reason, DeliveryStop::Backpressure);
     assert_eq!(pending.recipient, recipient);
@@ -464,11 +689,25 @@ fn mining_sdk_pre_cancel_and_block_drops_override_suppression() {
     assert!(ack.pending.is_empty());
     assert_resync_ack(&sink, target, torch, action.sequence);
 
-    let mut suppressed = MiningFixture::new(&official, &mut allocator, false, Some(EventAction::Continue));
-    assert_ne!(suppressed.world_ref.generation(), cancelled.world_ref.generation());
+    let mut suppressed = MiningFixture::new(
+        &official,
+        &mut allocator,
+        false,
+        Some(EventAction::Continue),
+    );
+    assert_ne!(
+        suppressed.world_ref.generation(),
+        cancelled.world_ref.generation()
+    );
     suppressed.setup(&[(target, torch)], None);
-    let plan = suppressed.planning(&data, 1)
-        .plan_dig(action, scenario_dig_facts(target), DeterministicRng::from_seed(21)).unwrap();
+    let plan = suppressed
+        .planning(&data, 1)
+        .plan_dig(
+            action,
+            scenario_dig_facts(target),
+            DeterministicRng::from_seed(21),
+        )
+        .unwrap();
     assert!(plan.operations().iter().any(|op| matches!(op,
         StateOp::SpawnItemDrop { item, .. } if item.item == torch_item && item.count == 1)));
     let event = suppressed.break_payload(&official, &plan, target);
@@ -478,17 +717,32 @@ fn mining_sdk_pre_cancel_and_block_drops_override_suppression() {
     assert_eq!(pre.decision, PreEventDecision::OverrideDrop(false));
     assert_eq!(pre.dispatch.invoked_callbacks, 1);
     assert!(pre.dispatch.faults.is_empty());
-    let FlowOutcome::Applied(applied) = result.outcome else { panic!("expected committed break"); };
+    let FlowOutcome::Applied(applied) = result.outcome else {
+        panic!("expected committed break");
+    };
     assert_eq!(applied.post_events().invocations.len(), 1);
-    assert_eq!(applied.post_events().invocations[0].delivery, PostEventDelivery::Invoked);
+    assert_eq!(
+        applied.post_events().invocations[0].delivery,
+        PostEventDelivery::Invoked
+    );
     let post = result.post.unwrap().unwrap();
     assert_eq!(post.delivery, PostEventDelivery::Invoked);
     assert_eq!(post.dispatch.invoked_callbacks, 1);
     assert!(post.dispatch.faults.is_empty());
-    assert_eq!(suppressed.world.block_state(target), Some(BlockStateId::AIR));
+    assert_eq!(
+        suppressed.world.block_state(target),
+        Some(BlockStateId::AIR)
+    );
     assert!(suppressed.entities.is_empty());
     let metrics = suppressed.host.snapshot_metrics();
-    assert_eq!((metrics.capture_attempts, metrics.capture_successes, metrics.overflow_failures), (2, 2, 0));
+    assert_eq!(
+        (
+            metrics.capture_attempts,
+            metrics.capture_successes,
+            metrics.overflow_failures
+        ),
+        (2, 2, 0)
+    );
 }
 
 #[test]
@@ -498,8 +752,12 @@ fn mining_ingress_start_tick_finish_and_tool_transform() {
     let tables = MiningTables::compile(&official).unwrap();
     let data = tables.read(&official);
     let stone = official.block_state_by_name("minecraft:stone").unwrap();
-    let log = official.block_state_by_name("minecraft:oak_log[axis=x]").unwrap();
-    let stripped = official.block_state_by_name("minecraft:stripped_oak_log[axis=x]").unwrap();
+    let log = official
+        .block_state_by_name("minecraft:oak_log[axis=x]")
+        .unwrap();
+    let stripped = official
+        .block_state_by_name("minecraft:stripped_oak_log[axis=x]")
+        .unwrap();
     let pickaxe = official.item_by_name("minecraft:diamond_pickaxe").unwrap();
     let axe = official.item_by_name("minecraft:iron_axe").unwrap();
     let cobble = official.item_by_name("minecraft:cobblestone").unwrap();
@@ -507,24 +765,46 @@ fn mining_ingress_start_tick_finish_and_tool_transform() {
     let log_pos = BlockPos::new(2, 65, 1);
     let mut allocator = WorldIncarnationAllocator::new(NonZeroU64::new(1).unwrap());
     let mut fixture = MiningFixture::new(&official, &mut allocator, true, None);
-    fixture.setup(&[(target, stone), (log_pos, log)], Some(ItemStack::new(pickaxe, 1)));
+    fixture.setup(
+        &[(target, stone), (log_pos, log)],
+        Some(ItemStack::new(pickaxe, 1)),
+    );
     let facts = scenario_dig_facts(target);
 
     let start = dig_packet(PlayerActionStatus::StartDestroyBlock, target, 31);
-    let plan = fixture.planning(&data, 100).plan_dig(start, facts, DeterministicRng::from_seed(22)).unwrap();
+    let plan = fixture
+        .planning(&data, 100)
+        .plan_dig(start, facts, DeterministicRng::from_seed(22))
+        .unwrap();
     assert!(plan.pre_event().is_none());
-    assert!(plan.operations().iter().any(|op| matches!(op, StateOp::BeginMining { target: pos, .. } if *pos == target)));
+    assert!(
+        plan.operations()
+            .iter()
+            .any(|op| matches!(op, StateOp::BeginMining { target: pos, .. } if *pos == target))
+    );
     let outcome = fixture.run(Ok(plan), None).outcome;
     assert!(matches!(outcome, FlowOutcome::Applied(_)), "{outcome:?}");
-    let MiningState::Mining { target: active, expected_state, progress: initial, start_tick, .. } =
-        fixture.record().mining_session().state else { panic!("expected active owner mining state"); };
+    let MiningState::Mining {
+        target: active,
+        expected_state,
+        progress: initial,
+        start_tick,
+        ..
+    } = fixture.record().mining_session().state
+    else {
+        panic!("expected active owner mining state");
+    };
     assert_eq!(active, target);
     assert_eq!(expected_state, stone);
     assert_eq!(start_tick, 100);
     assert!(initial > 0.0 && initial < 0.7);
     assert_eq!(fixture.world.block_state(target), Some(stone));
 
-    let tick = fixture.planning(&data, 101).plan_tick(facts, DeterministicRng::from_seed(23)).unwrap().unwrap();
+    let tick = fixture
+        .planning(&data, 101)
+        .plan_tick(facts, DeterministicRng::from_seed(23))
+        .unwrap()
+        .unwrap();
     let outcome = fixture.run(Ok(tick), None).outcome;
     assert!(matches!(outcome, FlowOutcome::Applied(_)), "{outcome:?}");
     let MiningState::Mining { progress, .. } = fixture.record().mining_session().state else {
@@ -535,16 +815,33 @@ fn mining_ingress_start_tick_finish_and_tool_transform() {
     assert!(fixture.entities.is_empty());
 
     let stop = dig_packet(PlayerActionStatus::StopDestroyBlock, target, 32);
-    let plan = fixture.planning(&data, 103).plan_dig(stop, facts, DeterministicRng::from_seed(24)).unwrap();
-    assert!(plan.operations().iter().any(|op| matches!(op, StateOp::SpawnItemDrop {
-        item, .. } if item.item == cobble && item.count == 1)));
+    let plan = fixture
+        .planning(&data, 103)
+        .plan_dig(stop, facts, DeterministicRng::from_seed(24))
+        .unwrap();
+    assert!(
+        plan.operations()
+            .iter()
+            .any(|op| matches!(op, StateOp::SpawnItemDrop {
+        item, .. } if item.item == cobble && item.count == 1))
+    );
     let event = fixture.break_payload(&official, &plan, target);
     let result = fixture.run(Ok(plan), Some(&event));
-    assert!(matches!(result.outcome, FlowOutcome::Applied(_)), "{:?}", result.outcome);
+    assert!(
+        matches!(result.outcome, FlowOutcome::Applied(_)),
+        "{:?}",
+        result.outcome
+    );
     assert_eq!(result.pre.unwrap().unwrap().dispatch.invoked_callbacks, 0);
-    assert_eq!(result.post.unwrap().unwrap().delivery, PostEventDelivery::NotInvoked);
+    assert_eq!(
+        result.post.unwrap().unwrap().delivery,
+        PostEventDelivery::NotInvoked
+    );
     assert_eq!(fixture.world.block_state(target), Some(BlockStateId::AIR));
-    assert!(matches!(fixture.record().mining_session().state, MiningState::Idle));
+    assert!(matches!(
+        fixture.record().mining_session().state,
+        MiningState::Idle
+    ));
     let held = fixture.record().inventory().held_item().unwrap();
     assert_eq!(held.item, pickaxe);
     assert_eq!(held.damage(), 1);
@@ -560,24 +857,59 @@ fn mining_ingress_start_tick_finish_and_tool_transform() {
     // Equipping the second real tool is also an actual owner transaction.
     fixture.setup(&[], Some(ItemStack::new(axe, 1)));
     let candidate = decode_use_item_on(UseItemOn {
-        hand: InteractionHand::MainHand, location: wire_pos(log_pos), face: BlockFace::Up,
-        cursor_x: 0.5, cursor_y: 1.0, cursor_z: 0.5, inside: false, world_border_hit: false, sequence: 33,
+        hand: InteractionHand::MainHand,
+        location: wire_pos(log_pos),
+        face: BlockFace::Up,
+        cursor_x: 0.5,
+        cursor_y: 1.0,
+        cursor_z: 0.5,
+        inside: false,
+        world_border_hit: false,
+        sequence: 33,
     });
-    let plan = fixture.planning(&data, 104).plan_transform(
-        candidate, MiningTransformFacts { target: log_pos, reach: 4.5, may_use: true },
-        DeterministicRng::from_seed(25),
-    ).unwrap().unwrap();
+    let plan = fixture
+        .planning(&data, 104)
+        .plan_transform(
+            candidate,
+            MiningTransformFacts {
+                target: log_pos,
+                reach: 4.5,
+                may_use: true,
+            },
+            DeterministicRng::from_seed(25),
+        )
+        .unwrap()
+        .unwrap();
     let event = tool_transform_interact_event(
-        &official, fixture.view(), fixture.world_ref, fixture.player, fixture.conn, candidate,
-    ).unwrap();
-    let HostEvent::PlayerInteractEvent(interaction) = &event else { panic!("expected actual interaction payload"); };
+        &official,
+        fixture.view(),
+        fixture.world_ref,
+        fixture.player,
+        fixture.conn,
+        candidate,
+    )
+    .unwrap();
+    let HostEvent::PlayerInteractEvent(interaction) = &event else {
+        panic!("expected actual interaction payload");
+    };
     assert_eq!(interaction.action, INTERACT_ACTION_RIGHT_CLICK_BLOCK);
     assert_eq!(interaction.hand, InteractionHand::MainHand as u8);
     assert_eq!(interaction.block_face, BlockFace::Up as u8);
     assert_eq!(interaction.item.item_id.as_str(), "minecraft:iron_axe");
-    assert_eq!((interaction.item.count, interaction.item.damage, interaction.item.component_count), (1, 0, 0));
+    assert_eq!(
+        (
+            interaction.item.count,
+            interaction.item.damage,
+            interaction.item.component_count
+        ),
+        (1, 0, 0)
+    );
     let result = fixture.run(Ok(plan), Some(&event));
-    assert!(matches!(result.outcome, FlowOutcome::Applied(_)), "{:?}", result.outcome);
+    assert!(
+        matches!(result.outcome, FlowOutcome::Applied(_)),
+        "{:?}",
+        result.outcome
+    );
     assert_eq!(result.pre.unwrap().unwrap().dispatch.invoked_callbacks, 0);
     assert!(result.post.is_none());
     assert_eq!(fixture.world.block_state(log_pos), Some(stripped));
@@ -588,20 +920,38 @@ fn mining_ingress_start_tick_finish_and_tool_transform() {
     assert!(fixture.entities.get(drop_key).is_some());
 
     let recipient = fixture.recipient();
-    let mut sink = RecordingSink { recipient, blocked: false, frames: Vec::new() };
+    let mut sink = RecordingSink {
+        recipient,
+        blocked: false,
+        frames: Vec::new(),
+    };
     let report = publish_resync_then_ack(
-        &mut sink, recipient, log_pos, fixture.world.block_state(log_pos).unwrap(), candidate.sequence,
-    ).unwrap();
+        &mut sink,
+        recipient,
+        log_pos,
+        fixture.world.block_state(log_pos).unwrap(),
+        candidate.sequence,
+    )
+    .unwrap();
     assert_eq!(report.resync.queued_frames, 1);
     assert!(report.resync.pending.is_empty());
-    let MiningAckOutcome::Attempted(Ok(ack)) = report.ack else { panic!("resync accepted, ack expected"); };
+    let MiningAckOutcome::Attempted(Ok(ack)) = report.ack else {
+        panic!("resync accepted, ack expected");
+    };
     assert_eq!(ack.queued_frames, 1);
     assert!(ack.pending.is_empty());
     assert_resync_ack(&sink, log_pos, stripped, candidate.sequence);
 
     sink.frames.clear();
     let breaker = fixture.record().entity_id();
-    let visible = publish_crack(&mut sink, &[recipient], breaker, target, CrackStage::Visible(3)).unwrap();
+    let visible = publish_crack(
+        &mut sink,
+        &[recipient],
+        breaker,
+        target,
+        CrackStage::Visible(3),
+    )
+    .unwrap();
     let clear = publish_crack(&mut sink, &[recipient], breaker, target, CrackStage::Clear).unwrap();
     assert_eq!((visible.queued_frames, clear.queued_frames), (1, 1));
     assert!(visible.pending.is_empty() && clear.pending.is_empty());

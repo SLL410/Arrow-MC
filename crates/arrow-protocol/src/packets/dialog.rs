@@ -58,11 +58,7 @@ fn err(msg: &str) -> ProtocolError {
 }
 
 fn positive(v: i32, field: &'static str) -> ProtocolResult<()> {
-    if v <= 0 {
-        Err(bad(field, v))
-    } else {
-        Ok(())
-    }
+    if v <= 0 { Err(bad(field, v)) } else { Ok(()) }
 }
 
 fn dialog_width(v: i32, field: &'static str) -> ProtocolResult<()> {
@@ -422,7 +418,10 @@ impl DialogBase {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Action {
     /// Static custom click event (`StaticAction` wrapping `ClickEvent$Custom`).
-    Custom { id: String, payload: Option<NbtTag> },
+    Custom {
+        id: String,
+        payload: Option<NbtTag>,
+    },
     /// Dynamic custom action (`CustomAll`, `minecraft:dynamic/custom`): client collects
     /// dialog inputs and merges `additions`.
     DynamicCustom {
@@ -884,9 +883,15 @@ mod tests {
         use crate::types::Identifier;
         let dialog = Dialog {
             base: base(),
-            kind: DialogKind::Notice { action: button("OK", Some(Action::Custom {
-                id: "arrow:done".into(), payload: Some(NbtTag::String("nonce".into())),
-            })) },
+            kind: DialogKind::Notice {
+                action: button(
+                    "OK",
+                    Some(Action::Custom {
+                        id: "arrow:done".into(),
+                        payload: Some(NbtTag::String("nonce".into())),
+                    }),
+                ),
+            },
         };
         let shown = ConfigShowDialog::new(&dialog).unwrap();
         let mut bytes = BytesMut::new();
@@ -902,32 +907,61 @@ mod tests {
         assert!(ConfigClearDialog::decode_body(&mut PacketReader::new(&[0])).is_err());
 
         // This is a packet-codec witness, not a claim these IDs render effects.
-        let effects = ClientboundPostEffects { post_effects: vec![
-            Identifier::parse("minecraft:blur").unwrap(), Identifier::parse("arrow:other").unwrap(),
-        ] };
-        bytes.clear(); effects.encode(&mut bytes).unwrap();
+        let effects = ClientboundPostEffects {
+            post_effects: vec![
+                Identifier::parse("minecraft:blur").unwrap(),
+                Identifier::parse("arrow:other").unwrap(),
+            ],
+        };
+        bytes.clear();
+        effects.encode(&mut bytes).unwrap();
         assert_eq!(&bytes[..], b"\x02\x0eminecraft:blur\x0barrow:other");
-        assert_eq!(ClientboundPostEffects::decode_body(&mut PacketReader::new(&bytes)).unwrap().post_effects,
-            effects.post_effects);
+        assert_eq!(
+            ClientboundPostEffects::decode_body(&mut PacketReader::new(&bytes))
+                .unwrap()
+                .post_effects,
+            effects.post_effects
+        );
         bytes.extend_from_slice(&[0]);
         assert!(ClientboundPostEffects::decode_body(&mut PacketReader::new(&bytes)).is_err());
 
         // Actual length-prefixed optional NBT: None is one byte TAG_END.
-        let click = CustomClickAction { id: Identifier::parse("arrow:done").unwrap(), payload: None };
-        bytes.clear(); click.encode(&mut bytes).unwrap();
+        let click = CustomClickAction {
+            id: Identifier::parse("arrow:done").unwrap(),
+            payload: None,
+        };
+        bytes.clear();
+        click.encode(&mut bytes).unwrap();
         assert_eq!(&bytes[..], b"\x0aarrow:done\x01\x00");
         let mut r = PacketReader::new(&bytes);
         assert_eq!(CustomClickAction::decode_body(&mut r).unwrap(), click);
         assert!(r.is_empty());
-        let with_data = CustomClickAction { id: click.id, payload: Some(NbtTag::String("nonce".into())) };
-        bytes.clear(); with_data.encode(&mut bytes).unwrap();
+        let with_data = CustomClickAction {
+            id: click.id,
+            payload: Some(NbtTag::String("nonce".into())),
+        };
+        bytes.clear();
+        with_data.encode(&mut bytes).unwrap();
         assert_eq!(&bytes[..], b"\x0aarrow:done\x08\x08\x00\x05nonce");
-        assert_eq!(CustomClickAction::decode_body(&mut PacketReader::new(&bytes)).unwrap(), with_data);
-        let excessive = CustomClickAction { id: with_data.id,
-            payload: Some(NbtTag::ByteArray(vec![0; CustomClickAction::MAX_PAYLOAD_BYTES])) };
-        bytes.clear(); bytes.extend_from_slice(&[0x7f]);
+        assert_eq!(
+            CustomClickAction::decode_body(&mut PacketReader::new(&bytes)).unwrap(),
+            with_data
+        );
+        let excessive = CustomClickAction {
+            id: with_data.id,
+            payload: Some(NbtTag::ByteArray(vec![
+                0;
+                CustomClickAction::MAX_PAYLOAD_BYTES
+            ])),
+        };
+        bytes.clear();
+        bytes.extend_from_slice(&[0x7f]);
         assert!(excessive.encode(&mut bytes).is_err());
-        assert_eq!(&bytes[..], &[0x7f], "failed encoding must not expose a partial packet");
+        assert_eq!(
+            &bytes[..],
+            &[0x7f],
+            "failed encoding must not expose a partial packet"
+        );
     }
 
     #[test]

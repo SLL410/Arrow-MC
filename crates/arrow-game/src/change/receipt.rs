@@ -24,8 +24,18 @@ pub struct CommitReceipt {
 }
 
 impl CommitReceipt {
-    pub(super) fn mint(cause: MutationCause, footprint: Footprint, work: PostCommitWork, _: &CommitMint) -> Self {
-        Self { cause, footprint, work, _sealed: () }
+    pub(super) fn mint(
+        cause: MutationCause,
+        footprint: Footprint,
+        work: PostCommitWork,
+        _: &CommitMint,
+    ) -> Self {
+        Self {
+            cause,
+            footprint,
+            work,
+            _sealed: (),
+        }
     }
     pub fn cause(&self) -> MutationCause {
         self.cause
@@ -45,7 +55,10 @@ pub struct UnchangedEvidence {
 }
 impl UnchangedEvidence {
     pub(super) fn mint(footprint: Footprint, _: &CommitMint) -> Self {
-        Self { footprint, _sealed: () }
+        Self {
+            footprint,
+            _sealed: (),
+        }
     }
     pub fn footprint(&self) -> &Footprint {
         &self.footprint

@@ -3,18 +3,20 @@
 
 mod receipt_sink;
 
-use crate::features::drops::{run_drop_tick, DropTickInterruption, DropTickReport};
+use crate::features::drops::{DropTickInterruption, DropTickReport, run_drop_tick};
 use crate::flow::CommitExecutor;
-use crate::publish::{RecipientRead, PublishSink};
 use crate::official::OfficialData;
+use crate::publish::{PublishSink, RecipientRead};
 
+use super::EngineState;
 use super::packets::EventFreeHooks;
 use super::persistence::PersistenceQueue;
-use super::EngineState;
 
 // W9's caller keeps the same interface; actual lifecycle ownership lives next
 // to connection identity, rather than adding another tick-owned state map.
-pub(super) use super::connections::{CompletionDisposition, drain_lifecycle, drain_persistence_completions};
+pub(super) use super::connections::{
+    CompletionDisposition, drain_lifecycle, drain_persistence_completions,
+};
 
 /// Actual DropTickAndMerge phase owner. Its report is not interpreted as a
 /// successful whole tick; interruptions and publication suffixes stay owned
@@ -45,21 +47,23 @@ pub(super) fn run_drop_phase(
     if report.has_structural_mutations() {
         persistence.mark_drops_dirty();
     }
-    DropPhaseObservations { report, unexpected_event: hooks.into_fault() }
+    DropPhaseObservations {
+        report,
+        unexpected_event: hooks.into_fault(),
+    }
 }
 
 // The engine invokes these exact phase owners in TickScheduler order. A
 // failure is propagated, not converted into a successful empty tick report.
-use arrow_game::change::RejectCode;
+use super::{ArrowEngine, EngineFault};
 use crate::flow::{FlowOutcome, FlowRunner};
 use crate::publish::PublishReport;
 use crate::tick::{
     BacklogDepths, MemoryTelemetry, ThreadCpuSpan, ThreadTelemetry, TickHooks, TickPhase,
-    TickPhaseError, TickPhaseHook, TickTelemetry, TrafficCounters, WorkCounters,
-    WorkWaitTelemetry, WorldSubstepTiming, WorldSubstepTimings,
+    TickPhaseError, TickPhaseHook, TickTelemetry, TrafficCounters, WorkCounters, WorkWaitTelemetry,
+    WorldSubstepTiming, WorldSubstepTimings,
 };
-use super::{ArrowEngine, EngineFault};
-
+use arrow_game::change::RejectCode;
 
 impl ArrowEngine {
     fn ensure_reservation_ledger(&self) -> Result<(), EngineFault> {
@@ -73,10 +77,15 @@ impl ArrowEngine {
     }
 
     pub(super) fn retain_report(&mut self, report: PublishReport) -> Result<(), EngineFault> {
-        let result = self.connections.retain_publication(report, self.config.network.critical_cap);
+        let result = self
+            .connections
+            .retain_publication(report, self.config.network.critical_cap);
         if result.indeterminate_frames > 0 {
             // Delivery owner already closed the exact affected connections.
-            tracing::warn!(frames = result.indeterminate_frames, "isolated publication progress");
+            tracing::warn!(
+                frames = result.indeterminate_frames,
+                "isolated publication progress"
+            );
         }
         Ok(())
     }
@@ -84,17 +93,32 @@ impl ArrowEngine {
     fn drops(&mut self) -> Result<(), EngineFault> {
         let observations = {
             let (read, mut sink) = self.connections.publish_owners(self.inbox.metrics_mut());
-            run_drop_phase(&mut self.state, &mut self.post_commit, &self.official,
-                &mut self.persistence, &read, &mut sink)
+            run_drop_phase(
+                &mut self.state,
+                &mut self.post_commit,
+                &self.official,
+                &mut self.persistence,
+                &read,
+                &mut sink,
+            )
         };
-        if let Some(fault) = observations.unexpected_event { return Err(EngineFault::InvariantFault(fault)); }
-        self.connections.entity_isolations = self.connections.entity_isolations.saturating_add(observations.report.skipped_invalid_drops);
+        if let Some(fault) = observations.unexpected_event {
+            return Err(EngineFault::InvariantFault(fault));
+        }
+        self.connections.entity_isolations = self
+            .connections
+            .entity_isolations
+            .saturating_add(observations.report.skipped_invalid_drops);
         for (key, error) in &observations.report.invalid_drop_errors {
             tracing::warn!(?key, ?error, "isolated invalid drop wire conversion");
         }
-        for report in observations.report.pickup_publications { self.retain_report(report.map_err(|e| EngineFault::InvariantFault(e.to_string()))?)?; }
+        for report in observations.report.pickup_publications {
+            self.retain_report(report.map_err(|e| EngineFault::InvariantFault(e.to_string()))?)?;
+        }
         for (recipient, error) in observations.report.pickup_recipient_faults {
-            let _ = self.connections.isolate_publication::<(), _>(recipient, Err(error));
+            let _ = self
+                .connections
+                .isolate_publication::<(), _>(recipient, Err(error));
         }
         if let Some(error) = observations.report.interrupted {
             match &error {
@@ -102,17 +126,27 @@ impl ArrowEngine {
                     FlowOutcome::Indeterminate(ticket)
                         if self.post_commit.isolated_plan(ticket.id()).is_some() =>
                     {
-                        self.connections.entity_isolations = self.connections.entity_isolations.saturating_add(1);
+                        self.connections.entity_isolations =
+                            self.connections.entity_isolations.saturating_add(1);
                         tracing::warn!(?ticket, "isolated uncertain drop footprint");
                     }
                     FlowOutcome::Rejected(reject)
                         if reject.code == RejectCode::IsolatedFootprint =>
                     {
-                        self.connections.entity_isolations = self.connections.entity_isolations.saturating_add(1);
+                        self.connections.entity_isolations =
+                            self.connections.entity_isolations.saturating_add(1);
                     }
-                    _ => return Err(EngineFault::InvariantFault(format!("drop phase interrupted: {error:?}"))),
+                    _ => {
+                        return Err(EngineFault::InvariantFault(format!(
+                            "drop phase interrupted: {error:?}"
+                        )));
+                    }
                 },
-                _ => return Err(EngineFault::InvariantFault(format!("drop phase interrupted: {error:?}"))),
+                _ => {
+                    return Err(EngineFault::InvariantFault(format!(
+                        "drop phase interrupted: {error:?}"
+                    )));
+                }
             }
         }
         for reject in observations.report.rejected_pickups {
@@ -125,17 +159,43 @@ impl ArrowEngine {
     }
 
     pub(super) fn reconcile_visibility(&mut self) -> Result<(), EngineFault> {
-        self.player_visibility.reconcile(&self.config, &self.official, &self.state, &mut self.connections, self.inbox.metrics_mut())
+        self.player_visibility
+            .reconcile(
+                &self.config,
+                &self.official,
+                &self.state,
+                &mut self.connections,
+                self.inbox.metrics_mut(),
+            )
             .map_err(|e| EngineFault::InvariantFault(e.to_string()))?;
-        let isolated = self.drop_visibility.reconcile(&self.config, &self.official, &self.state, &mut self.connections, self.inbox.metrics_mut())
+        let isolated = self
+            .drop_visibility
+            .reconcile(
+                &self.config,
+                &self.official,
+                &self.state,
+                &mut self.connections,
+                self.inbox.metrics_mut(),
+            )
             .map_err(|e| EngineFault::InvariantFault(e.to_string()))?;
-        self.connections.entity_isolations = self.connections.entity_isolations.saturating_add(isolated.len() as u64);
-        for entity in isolated { tracing::warn!(?entity, "isolated invalid drop visibility"); }
+        self.connections.entity_isolations = self
+            .connections
+            .entity_isolations
+            .saturating_add(isolated.len() as u64);
+        for entity in isolated {
+            tracing::warn!(?entity, "isolated invalid drop visibility");
+        }
         Ok(())
     }
 
     pub(super) fn publish_player_wire(&mut self) -> Result<(), EngineFault> {
-        self.player_wire.reconcile(&self.config, &self.state, &mut self.connections, self.inbox.metrics_mut())
+        self.player_wire
+            .reconcile(
+                &self.config,
+                &self.state,
+                &mut self.connections,
+                self.inbox.metrics_mut(),
+            )
             .map_err(|e| EngineFault::InvariantFault(e.to_string()))
     }
 
@@ -148,58 +208,108 @@ impl ArrowEngine {
         let plans = crate::features::effects::plan_player_effect_ticks(&self.state.players)
             .map_err(|error| EngineFault::InvariantFault(format!("{error:?}")))?;
         for plan in plans {
-            if self.post_commit.is_footprint_isolated(plan.footprint()) { continue; }
+            if self.post_commit.is_footprint_isolated(plan.footprint()) {
+                continue;
+            }
             let mut hooks = EventFreeHooks::default();
             let result = {
-                let mut executor = CommitExecutor::new_with_official(&mut self.state.world, &mut self.state.players,
-                    &mut self.state.entities, &mut self.state.shared, &mut self.post_commit, &self.official);
+                let mut executor = CommitExecutor::new_with_official(
+                    &mut self.state.world,
+                    &mut self.state.players,
+                    &mut self.state.entities,
+                    &mut self.state.shared,
+                    &mut self.post_commit,
+                    &self.official,
+                );
                 FlowRunner::run(&mut executor, Ok(plan), &mut hooks)
             };
-            if let Some(fault) = hooks.into_fault() { return Err(EngineFault::InvariantFault(fault)); }
+            if let Some(fault) = hooks.into_fault() {
+                return Err(EngineFault::InvariantFault(fault));
+            }
             match &result {
                 FlowOutcome::Applied(_) | FlowOutcome::Unchanged(_) => {}
-                FlowOutcome::Indeterminate(ticket) if self.post_commit.isolated_plan(ticket.id()).is_some() => {
-                    self.connections.entity_isolations = self.connections.entity_isolations.saturating_add(1);
+                FlowOutcome::Indeterminate(ticket)
+                    if self.post_commit.isolated_plan(ticket.id()).is_some() =>
+                {
+                    self.connections.entity_isolations =
+                        self.connections.entity_isolations.saturating_add(1);
                 }
-                FlowOutcome::Rejected(reject) if reject.code == RejectCode::StalePrecondition
-                    || reject.code == RejectCode::IsolatedFootprint => {}
-                _ => return Err(EngineFault::InvariantFault(format!("effect tick not applied: {result:?}"))),
+                FlowOutcome::Rejected(reject)
+                    if reject.code == RejectCode::StalePrecondition
+                        || reject.code == RejectCode::IsolatedFootprint => {}
+                _ => {
+                    return Err(EngineFault::InvariantFault(format!(
+                        "effect tick not applied: {result:?}"
+                    )));
+                }
             }
         }
         self.publish_player_wire()
     }
 
     pub(super) fn advance_world_wire(&mut self) -> Result<(u64, u64), EngineFault> {
-        let completed = self.world_bakes.poll(&mut self.state.world, &mut self.initial_chunks)
+        let completed = self
+            .world_bakes
+            .poll(&mut self.state.world, &mut self.initial_chunks)
             .map_err(|error| EngineFault::InvariantFault(error.to_string()))?;
-        self.connections.chunk_encode_isolations = self.connections.chunk_encode_isolations
+        self.connections.chunk_encode_isolations = self
+            .connections
+            .chunk_encode_isolations
             .saturating_add(self.initial_chunks.take_startup_isolations())
             .saturating_add(completed.isolated_chunks.len() as u64);
-        self.connections.publish_current_chunks(
-            &self.config, &self.state, &self.initial_chunks, self.inbox.metrics_mut(), &completed.updated,
-        ).map_err(|error| EngineFault::InvariantFault(error.to_string()))?;
+        self.connections
+            .publish_current_chunks(
+                &self.config,
+                &self.state,
+                &self.initial_chunks,
+                self.inbox.metrics_mut(),
+                &completed.updated,
+            )
+            .map_err(|error| EngineFault::InvariantFault(error.to_string()))?;
         if !self.world_bakes.pending() {
-            self.world_bakes.request(&self.official, &mut self.state.world, &self.initial_chunks,
-                self.config.network.compression_threshold).map_err(|error| EngineFault::InvariantFault(error.to_string()))?;
+            self.world_bakes
+                .request(
+                    &self.official,
+                    &mut self.state.world,
+                    &self.initial_chunks,
+                    self.config.network.compression_threshold,
+                )
+                .map_err(|error| EngineFault::InvariantFault(error.to_string()))?;
         }
         Ok((completed.updated.len() as u64, completed.completed_lighting))
     }
 }
 
 impl ArrowEngine {
-    pub(super) fn persist_dispatch(&mut self, tick: u64, shutdown: bool) -> Result<(), EngineFault> {
+    pub(super) fn persist_dispatch(
+        &mut self,
+        tick: u64,
+        shutdown: bool,
+    ) -> Result<(), EngineFault> {
         use super::persistence::{CheckpointDelay, CheckpointFailure, PersistQueueError};
         let Err(error) = self.persistence.flush_periodic(
-            &mut self.state, &self.connections.ids, &self.post_commit, tick, shutdown,
-        ) else { return Ok(()); };
+            &mut self.state,
+            &self.connections.ids,
+            &self.post_commit,
+            tick,
+            shutdown,
+        ) else {
+            return Ok(());
+        };
         match error.classify() {
             CheckpointFailure::Deferred(reason) => {
                 if let CheckpointDelay::EpochTooLarge { count, limit } = reason {
                     // Never split an atomic transfer or report a clean shutdown.
                     if shutdown {
-                        return Err(EngineFault::Persistence(Box::new(PersistQueueError::Deferred(reason))));
+                        return Err(EngineFault::Persistence(Box::new(
+                            PersistQueueError::Deferred(reason),
+                        )));
                     }
-                    tracing::error!(count, limit, "checkpoint exceeds journal capacity; dirty owners retained");
+                    tracing::error!(
+                        count,
+                        limit,
+                        "checkpoint exceeds journal capacity; dirty owners retained"
+                    );
                 } else {
                     tracing::debug!(?reason, "checkpoint pending");
                 }
@@ -212,9 +322,14 @@ impl ArrowEngine {
     fn publication_flush(&mut self) -> Result<(), EngineFault> {
         let observed = self.connections.flush_publication(self.inbox.metrics_mut());
         if observed.indeterminate_frames > 0 {
-            tracing::warn!(frames = observed.indeterminate_frames, "publication retry connection isolated");
+            tracing::warn!(
+                frames = observed.indeterminate_frames,
+                "publication retry connection isolated"
+            );
         }
-        self.connections.flush_mining_acks(self.inbox.metrics_mut(), self.config.network.critical_cap).map_err(|error| EngineFault::InvariantFault(error.to_string()))?;
+        self.connections
+            .flush_mining_acks(self.inbox.metrics_mut(), self.config.network.critical_cap)
+            .map_err(|error| EngineFault::InvariantFault(error.to_string()))?;
         Ok(())
     }
 }
@@ -251,8 +366,8 @@ fn measure_world_substep<T, E>(
     let cpu_elapsed = cpu_span.elapsed();
     let wall_elapsed = wall_started.elapsed();
     let wall_us = u64::try_from(wall_elapsed.as_nanos().div_ceil(1_000)).unwrap_or(u64::MAX);
-    let cpu_us = cpu_elapsed.and_then(|duration|
-        u64::try_from(duration.as_nanos().div_ceil(1_000)).ok());
+    let cpu_us =
+        cpu_elapsed.and_then(|duration| u64::try_from(duration.as_nanos().div_ceil(1_000)).ok());
     Ok((value, WorldSubstepTiming { wall_us, cpu_us }))
 }
 
@@ -276,28 +391,42 @@ impl TickPhaseHook for RuntimePhases<'_> {
                 TickPhase::DropTickAndMerge => self.engine.drops()?,
                 TickPhase::EffectTick => self.engine.tick_effects()?,
                 TickPhase::WorldChunkStageAndLight => {
-                    let (_, tick_containers) = measure_world_substep(|| self.engine.tick_containers())?;
-                    let (wire, advance_world_wire) = measure_world_substep(|| self.engine.advance_world_wire())?;
+                    let (_, tick_containers) =
+                        measure_world_substep(|| self.engine.tick_containers())?;
+                    let (wire, advance_world_wire) =
+                        measure_world_substep(|| self.engine.advance_world_wire())?;
                     (self.encodes, self.lighting) = wire;
-                    let (_, reconcile_visibility) = measure_world_substep(|| self.engine.reconcile_visibility())?;
+                    let (_, reconcile_visibility) =
+                        measure_world_substep(|| self.engine.reconcile_visibility())?;
                     self.engine.connections.movement_dispatch = Default::default();
-                    let (neighbors, dispatch_receipts) = measure_world_substep(|| self.engine.dispatch_receipts())?;
+                    let (neighbors, dispatch_receipts) =
+                        measure_world_substep(|| self.engine.dispatch_receipts())?;
                     self.neighbors = neighbors;
                     self.world_substeps = Some(WorldSubstepTimings {
-                        tick_containers, advance_world_wire, reconcile_visibility, dispatch_receipts,
+                        tick_containers,
+                        advance_world_wire,
+                        reconcile_visibility,
+                        dispatch_receipts,
                         movement: self.engine.connections.movement_dispatch,
                     });
-                    tracing::trace!(discarded_no_rule = self.neighbors, "actual neighbor dispositions");
+                    tracing::trace!(
+                        discarded_no_rule = self.neighbors,
+                        "actual neighbor dispositions"
+                    );
                 }
                 TickPhase::PersistDispatch => self.engine.persist_dispatch(self.tick, false)?,
                 TickPhase::PublishFlush => self.engine.publication_flush()?,
                 TickPhase::MetricsFinalize => {
-                    self.engine.net.collect_overflow_metrics(self.engine.inbox.metrics_mut());
+                    self.engine
+                        .net
+                        .collect_overflow_metrics(self.engine.inbox.metrics_mut());
                 }
             }
             self.engine.ensure_reservation_ledger()
         })();
-        let cpu_us = cpu_span.elapsed().and_then(|duration| u64::try_from(duration.as_nanos().div_ceil(1_000)).ok());
+        let cpu_us = cpu_span
+            .elapsed()
+            .and_then(|duration| u64::try_from(duration.as_nanos().div_ceil(1_000)).ok());
         if let Err(error) = result {
             let phase_error = TickPhaseError::new(phase, error.to_string());
             self.failure = Some(error);
@@ -314,26 +443,39 @@ impl TickHooks for RuntimePhases<'_> {
         // sampling/history work, pacing, idle and actual phase work.
         let now = std::time::Instant::now();
         let previous = std::mem::replace(&mut engine.last_telemetry_boundary, now);
-        let interval_elapsed_us = now.checked_duration_since(previous)
+        let interval_elapsed_us = now
+            .checked_duration_since(previous)
             .and_then(|elapsed| u64::try_from(elapsed.as_nanos().div_ceil(1_000).max(1)).ok());
         // Configured non-overlapping lanes: dedicated tick owner, actual
         // alive persistence worker, supplied Tokio runtime and actual
         // dedicated world-wire Rayon pool. Not busy time or process RSS.
         // For legacy/direct callers topology is unproven and remains None.
         let threads = engine.runtime_worker_lanes.and_then(|lanes| {
-            let active_threads = lanes.checked_add(1)?
+            let active_threads = lanes
+                .checked_add(1)?
                 .checked_add(u32::from(engine.persistence.is_worker_alive()))?
                 .checked_add(engine.world_bakes.worker_thread_count())?;
-            Some(ThreadTelemetry { active_threads, interval_elapsed_us: interval_elapsed_us? })
+            Some(ThreadTelemetry {
+                active_threads,
+                interval_elapsed_us: interval_elapsed_us?,
+            })
         });
         let inbox = engine.inbox.metrics();
         let persist = engine.persistence.metrics();
         let snapshot = engine.sdk.snapshot_metrics();
         let world = engine.state.world.metrics();
         let wait = engine.inbox.wait_us_summary();
-        let pending_inputs = engine.inputs.len().checked_add(engine.inbox.pending_packets())
-            .and_then(|count| engine.connections.endpoints.values().try_fold(count, |sum, io|
-                sum.checked_add(io.pending_packets())))
+        let pending_inputs = engine
+            .inputs
+            .len()
+            .checked_add(engine.inbox.pending_packets())
+            .and_then(|count| {
+                engine
+                    .connections
+                    .endpoints
+                    .values()
+                    .try_fold(count, |sum, io| sum.checked_add(io.pending_packets()))
+            })
             .and_then(|count| u64::try_from(count).ok());
         let spawned = engine.state.entities.spawned_entities_total();
         let reservations = engine.post_commit.completed_reservation_slots();
@@ -344,8 +486,12 @@ impl TickHooks for RuntimePhases<'_> {
                 completed_bot_goals: None, // external workload owner, not inferred from packets
                 processed_inputs: u64::try_from(self.processed).ok(),
                 completed_neighbor_updates: None, // R491: discarded_no_rule is not completed work
-                completed_reservations: (reservations != u64::MAX).then(|| reservations.checked_sub(self.before_completed_reservations)).flatten(),
-                spawned_entities: (spawned != u64::MAX).then(|| spawned.checked_sub(self.before_spawned_entities)).flatten(),
+                completed_reservations: (reservations != u64::MAX)
+                    .then(|| reservations.checked_sub(self.before_completed_reservations))
+                    .flatten(),
+                spawned_entities: (spawned != u64::MAX)
+                    .then(|| spawned.checked_sub(self.before_spawned_entities))
+                    .flatten(),
                 completed_saves: Some(persist.written.saturating_sub(self.before_persist.written)),
                 completed_chunk_encodes: Some(self.encodes),
                 completed_lighting: Some(self.lighting),
@@ -357,16 +503,25 @@ impl TickHooks for RuntimePhases<'_> {
                 // Spawn operations are synchronous sealed commits, with no
                 // separate asynchronous entity spawn queue at this boundary.
                 pending_entity_spawns: Some(0),
-                pending_saves: persist.pending_saves.checked_add(engine.persistence.pending_save_commands())
+                pending_saves: persist
+                    .pending_saves
+                    .checked_add(engine.persistence.pending_save_commands())
                     .and_then(|count| u64::try_from(count).ok()),
                 pending_light_jobs: u64::try_from(world.pending_light_jobs).ok(),
                 // R506: registered Encode-kind tickets only; the combined
                 // Lighting + wire-bake queue is not measured by this gauge.
                 pending_chunk_encodes: u64::try_from(world.pending_chunk_encodes).ok(),
                 pending_snapshot_jobs: u64::try_from(engine.sdk.pending_snapshots()).ok(),
-                unsaved_changes: (dirty != usize::MAX).then(|| engine.post_commit.pending_dirty_players()
-                    .checked_add(engine.post_commit.pending_dirty_chunks())?.checked_add(dirty))
-                    .flatten().and_then(|count| u64::try_from(count).ok()),
+                unsaved_changes: (dirty != usize::MAX)
+                    .then(|| {
+                        engine
+                            .post_commit
+                            .pending_dirty_players()
+                            .checked_add(engine.post_commit.pending_dirty_chunks())?
+                            .checked_add(dirty)
+                    })
+                    .flatten()
+                    .and_then(|count| u64::try_from(count).ok()),
             },
             work_wait: Some(WorkWaitTelemetry {
                 samples_since_start: wait.samples,
@@ -377,19 +532,55 @@ impl TickHooks for RuntimePhases<'_> {
             // allocator overhead or unsnapshotted live dirty data.
             memory: MemoryTelemetry {
                 resident_bytes: u64::try_from(world.resident_chunk_bytes).ok(),
-                snapshot_bytes: world.snapshot_retained_bytes.checked_add(engine.sdk.retained_snapshot_bytes())
+                snapshot_bytes: world
+                    .snapshot_retained_bytes
+                    .checked_add(engine.sdk.retained_snapshot_bytes())
                     .and_then(|bytes| u64::try_from(bytes).ok()),
                 stale_arc_bytes: u64::try_from(world.stale_arc_bytes).ok(),
-                unsaved_bytes: (unsaved != usize::MAX).then(|| u64::try_from(unsaved).ok()).flatten(),
+                unsaved_bytes: (unsaved != usize::MAX)
+                    .then(|| u64::try_from(unsaved).ok())
+                    .flatten(),
             },
             traffic: TrafficCounters {
-                dropped_inputs: Some((self.dropped as u64).saturating_add(engine.connections.closed_input_packets.saturating_sub(self.before_closed_inputs))),
-                deferred_inputs: Some(inbox.deferred_count.saturating_sub(self.before_inbox.deferred_count)),
-                rejected_inputs: Some(inbox.rejected_count.saturating_sub(self.before_inbox.rejected_count)),
-                dropped_visual_frames: Some(inbox.visual_drops.saturating_sub(self.before_inbox.visual_drops)),
-                critical_overflows: Some(inbox.critical_overflows.saturating_sub(self.before_inbox.critical_overflows)),
-                snapshot_overflows: Some(snapshot.overflow_failures.saturating_sub(self.before_snapshot.overflow_failures)),
-                abnormal_disconnects: Some(engine.connections.abnormal_disconnects.saturating_sub(self.before_abnormal_disconnects)),
+                dropped_inputs: Some(
+                    (self.dropped as u64).saturating_add(
+                        engine
+                            .connections
+                            .closed_input_packets
+                            .saturating_sub(self.before_closed_inputs),
+                    ),
+                ),
+                deferred_inputs: Some(
+                    inbox
+                        .deferred_count
+                        .saturating_sub(self.before_inbox.deferred_count),
+                ),
+                rejected_inputs: Some(
+                    inbox
+                        .rejected_count
+                        .saturating_sub(self.before_inbox.rejected_count),
+                ),
+                dropped_visual_frames: Some(
+                    inbox
+                        .visual_drops
+                        .saturating_sub(self.before_inbox.visual_drops),
+                ),
+                critical_overflows: Some(
+                    inbox
+                        .critical_overflows
+                        .saturating_sub(self.before_inbox.critical_overflows),
+                ),
+                snapshot_overflows: Some(
+                    snapshot
+                        .overflow_failures
+                        .saturating_sub(self.before_snapshot.overflow_failures),
+                ),
+                abnormal_disconnects: Some(
+                    engine
+                        .connections
+                        .abnormal_disconnects
+                        .saturating_sub(self.before_abnormal_disconnects),
+                ),
             },
             threads,
             world_substeps: self.world_substeps,

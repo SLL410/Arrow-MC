@@ -54,17 +54,32 @@ pub struct AddEntity {
 impl AddEntity {
     /// Creates an `AddEntity` packet for an `item_display`.
     pub fn item_display(entity_id: i32, entity_uuid: Uuid, position: DVec3) -> Self {
-        Self::display(entity_id, entity_uuid, registries::entity_type::ITEM_DISPLAY, position)
+        Self::display(
+            entity_id,
+            entity_uuid,
+            registries::entity_type::ITEM_DISPLAY,
+            position,
+        )
     }
 
     /// Creates an `AddEntity` packet for a `text_display`.
     pub fn text_display(entity_id: i32, entity_uuid: Uuid, position: DVec3) -> Self {
-        Self::display(entity_id, entity_uuid, registries::entity_type::TEXT_DISPLAY, position)
+        Self::display(
+            entity_id,
+            entity_uuid,
+            registries::entity_type::TEXT_DISPLAY,
+            position,
+        )
     }
 
     /// Creates an `AddEntity` packet for a `block_display`.
     pub fn block_display(entity_id: i32, entity_uuid: Uuid, position: DVec3) -> Self {
-        Self::display(entity_id, entity_uuid, registries::entity_type::BLOCK_DISPLAY, position)
+        Self::display(
+            entity_id,
+            entity_uuid,
+            registries::entity_type::BLOCK_DISPLAY,
+            position,
+        )
     }
 
     fn display(entity_id: i32, entity_uuid: Uuid, entity_type: i32, position: DVec3) -> Self {
@@ -251,7 +266,10 @@ impl ClientboundPacket for MoveEntityPos {
     fn encode(&self, buf: &mut BytesMut) -> ProtocolResult<()> {
         let mut w = PacketWriter::new(buf);
         w.write_varint(self.entity_id);
-        w.write_varint(pack_move_properties(self.on_ground, self.delta.step_count()));
+        w.write_varint(pack_move_properties(
+            self.on_ground,
+            self.delta.step_count(),
+        ));
         self.delta.encode(&mut w);
         Ok(())
     }
@@ -302,7 +320,10 @@ impl ClientboundPacket for MoveEntityPosRot {
     fn encode(&self, buf: &mut BytesMut) -> ProtocolResult<()> {
         let mut w = PacketWriter::new(buf);
         w.write_varint(self.entity_id);
-        w.write_varint(pack_move_properties(self.on_ground, self.delta.step_count()));
+        w.write_varint(pack_move_properties(
+            self.on_ground,
+            self.delta.step_count(),
+        ));
         self.delta.encode(&mut w);
         w.write_angle(self.yaw);
         w.write_angle(self.pitch);
@@ -891,13 +912,20 @@ impl DisplayMetadataDelta {
         let mut w = PacketWriter::new(buf);
 
         if self.dirty.contains(DisplayDirtyMask::ENTITY_FLAGS) {
-            write_entry_header(&mut w, metadata_index::ENTITY_FLAGS, metadata_serializer::BYTE);
+            write_entry_header(
+                &mut w,
+                metadata_index::ENTITY_FLAGS,
+                metadata_serializer::BYTE,
+            );
             w.write_u8(self.entity_flags);
         }
 
         // CRITICAL JITTER-PREVENTION RULE:
         // Only emit `interpolation_delay` when at least one transform field actually changed!
-        if self.dirty.intersects(DisplayDirtyMask::TRANSFORM_INTERPOLATED) {
+        if self
+            .dirty
+            .intersects(DisplayDirtyMask::TRANSFORM_INTERPOLATED)
+        {
             write_entry_header(
                 &mut w,
                 metadata_index::INTERPOLATION_DELAY,
@@ -906,7 +934,10 @@ impl DisplayMetadataDelta {
             w.write_varint(self.interpolation_delay);
         }
 
-        if self.dirty.contains(DisplayDirtyMask::INTERPOLATION_DURATION) {
+        if self
+            .dirty
+            .contains(DisplayDirtyMask::INTERPOLATION_DURATION)
+        {
             write_entry_header(
                 &mut w,
                 metadata_index::INTERPOLATION_DURATION,
@@ -925,7 +956,11 @@ impl DisplayMetadataDelta {
         }
 
         if self.dirty.contains(DisplayDirtyMask::TRANSLATION) {
-            write_entry_header(&mut w, metadata_index::TRANSLATION, metadata_serializer::VECTOR3);
+            write_entry_header(
+                &mut w,
+                metadata_index::TRANSLATION,
+                metadata_serializer::VECTOR3,
+            );
             w.write_vec3(self.translation);
         }
 
@@ -960,12 +995,20 @@ impl DisplayMetadataDelta {
         }
 
         if self.dirty.contains(DisplayDirtyMask::VIEW_RANGE) {
-            write_entry_header(&mut w, metadata_index::VIEW_RANGE, metadata_serializer::FLOAT);
+            write_entry_header(
+                &mut w,
+                metadata_index::VIEW_RANGE,
+                metadata_serializer::FLOAT,
+            );
             w.write_f32(self.view_range);
         }
 
         if self.dirty.contains(DisplayDirtyMask::SHADOW_RADIUS) {
-            write_entry_header(&mut w, metadata_index::SHADOW_RADIUS, metadata_serializer::FLOAT);
+            write_entry_header(
+                &mut w,
+                metadata_index::SHADOW_RADIUS,
+                metadata_serializer::FLOAT,
+            );
             w.write_f32(self.shadow_radius);
         }
 
@@ -979,12 +1022,20 @@ impl DisplayMetadataDelta {
         }
 
         if self.dirty.contains(DisplayDirtyMask::CULLING_WIDTH) {
-            write_entry_header(&mut w, metadata_index::CULLING_WIDTH, metadata_serializer::FLOAT);
+            write_entry_header(
+                &mut w,
+                metadata_index::CULLING_WIDTH,
+                metadata_serializer::FLOAT,
+            );
             w.write_f32(self.culling_width);
         }
 
         if self.dirty.contains(DisplayDirtyMask::CULLING_HEIGHT) {
-            write_entry_header(&mut w, metadata_index::CULLING_HEIGHT, metadata_serializer::FLOAT);
+            write_entry_header(
+                &mut w,
+                metadata_index::CULLING_HEIGHT,
+                metadata_serializer::FLOAT,
+            );
             w.write_f32(self.culling_height);
         }
 
@@ -999,7 +1050,11 @@ impl DisplayMetadataDelta {
 
         // ItemDisplay subtype fields
         if self.dirty.contains(DisplayDirtyMask::ITEM_STACK) {
-            write_entry_header(&mut w, metadata_index::ITEM_STACK, metadata_serializer::SLOT);
+            write_entry_header(
+                &mut w,
+                metadata_index::ITEM_STACK,
+                metadata_serializer::SLOT,
+            );
             if let Some(slot) = &self.item_stack {
                 slot.encode(w.inner_mut())?;
             } else {
@@ -1007,7 +1062,10 @@ impl DisplayMetadataDelta {
             }
         }
 
-        if self.dirty.contains(DisplayDirtyMask::ITEM_DISPLAY_TRANSFORM) {
+        if self
+            .dirty
+            .contains(DisplayDirtyMask::ITEM_DISPLAY_TRANSFORM)
+        {
             write_entry_header(
                 &mut w,
                 metadata_index::ITEM_DISPLAY_TRANSFORM,
@@ -1049,7 +1107,11 @@ impl DisplayMetadataDelta {
         }
 
         if self.dirty.contains(DisplayDirtyMask::TEXT_OPACITY) {
-            write_entry_header(&mut w, metadata_index::TEXT_OPACITY, metadata_serializer::BYTE);
+            write_entry_header(
+                &mut w,
+                metadata_index::TEXT_OPACITY,
+                metadata_serializer::BYTE,
+            );
             w.write_i8(self.text_opacity);
         }
 
@@ -1172,80 +1234,147 @@ pub fn encode_framed_set_entity_data_with_prebaked_body<C: Compressor>(
     framer.encode_raw(play::clientbound::SET_ENTITY_DATA, payload_scratch, out)
 }
 
-use std::collections::{BTreeMap,BTreeSet};
-use crate::types::{BlockPos,PacketReader,ProtocolError,DEFAULT_MAX_ARRAY_LEN};
-use super::inventory::{ItemStack as InventoryItemStack,ItemStackTemplate,ResolvableProfile};
+use super::inventory::{ItemStack as InventoryItemStack, ItemStackTemplate, ResolvableProfile};
 use super::play_s2c_scoreboard_border::TrustedComponentWire;
+use crate::types::{BlockPos, DEFAULT_MAX_ARRAY_LEN, PacketReader, ProtocolError};
+use std::collections::{BTreeMap, BTreeSet};
 
-const MAX_METADATA_BODY:usize=DEFAULT_MAX_ARRAY_LEN;
-const MAX_METADATA_PARTICLES:usize=1024;
-fn metadata_invalid(kind:&'static str,value:i32)->ProtocolError{ProtocolError::InvalidDiscriminant{kind,value}}
-fn finite(value:f32)->ProtocolResult<f32>{
-    if !value.is_finite(){return Err(metadata_invalid("nonfinite entity data float",value.to_bits() as i32));}
+const MAX_METADATA_BODY: usize = DEFAULT_MAX_ARRAY_LEN;
+const MAX_METADATA_PARTICLES: usize = 1024;
+fn metadata_invalid(kind: &'static str, value: i32) -> ProtocolError {
+    ProtocolError::InvalidDiscriminant { kind, value }
+}
+fn finite(value: f32) -> ProtocolResult<f32> {
+    if !value.is_finite() {
+        return Err(metadata_invalid(
+            "nonfinite entity data float",
+            value.to_bits() as i32,
+        ));
+    }
     Ok(value)
 }
-fn point3(v:Vec3)->ProtocolResult<Vec3>{
-    finite(v.x)?;finite(v.y)?;finite(v.z)?;Ok(v)
+fn point3(v: Vec3) -> ProtocolResult<Vec3> {
+    finite(v.x)?;
+    finite(v.y)?;
+    finite(v.z)?;
+    Ok(v)
 }
-fn quat(q:Quat)->ProtocolResult<Quat>{for x in q.to_array(){finite(x)?;}Ok(q)}
-fn state_id(id:i32)->ProtocolResult<i32>{
-    crate::generated::blocks::block_state_info(id).ok_or(metadata_invalid("unknown metadata block state",id))?;Ok(id)
+fn quat(q: Quat) -> ProtocolResult<Quat> {
+    for x in q.to_array() {
+        finite(x)?;
+    }
+    Ok(q)
 }
-fn checked_pos(v:BlockPos)->ProtocolResult<BlockPos>{
-    if BlockPos::unpack(v.pack())!=v{return Err(metadata_invalid("metadata packed block position",v.y));}Ok(v)
+fn state_id(id: i32) -> ProtocolResult<i32> {
+    crate::generated::blocks::block_state_info(id)
+        .ok_or(metadata_invalid("unknown metadata block state", id))?;
+    Ok(id)
 }
-fn nonnegative(v:i32,kind:&'static str)->ProtocolResult<i32>{
-    if v<0{return Err(metadata_invalid(kind,v));}Ok(v)
+fn checked_pos(v: BlockPos) -> ProtocolResult<BlockPos> {
+    if BlockPos::unpack(v.pack()) != v {
+        return Err(metadata_invalid("metadata packed block position", v.y));
+    }
+    Ok(v)
 }
-fn metadata_text(s:&str)->ProtocolResult<()>{
-    if s.encode_utf16().count()>DEFAULT_MAX_STRING_CHARS||s.len()>DEFAULT_MAX_STRING_CHARS*3{
-        return Err(ProtocolError::LengthExceedsLimit{len:s.encode_utf16().count().max(s.len()/3),max:DEFAULT_MAX_STRING_CHARS})
-    }Ok(())
+fn nonnegative(v: i32, kind: &'static str) -> ProtocolResult<i32> {
+    if v < 0 {
+        return Err(metadata_invalid(kind, v));
+    }
+    Ok(v)
+}
+fn metadata_text(s: &str) -> ProtocolResult<()> {
+    if s.encode_utf16().count() > DEFAULT_MAX_STRING_CHARS || s.len() > DEFAULT_MAX_STRING_CHARS * 3
+    {
+        return Err(ProtocolError::LengthExceedsLimit {
+            len: s.encode_utf16().count().max(s.len() / 3),
+            max: DEFAULT_MAX_STRING_CHARS,
+        });
+    }
+    Ok(())
 }
 /// Exact trusted StringTag literal, using Java modified UTF-8. Rich
 /// Components need the registry-aware Component codec; do not guess
 /// their boundary or reinterpret arbitrary NBT as a valid Component.
-#[derive(Clone,Debug,PartialEq,Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MetadataLiteralComponent(pub String);
-impl MetadataLiteralComponent{
-    fn read(r:&mut PacketReader<'_>)->ProtocolResult<Self>{
-        let tag=r.read_u8()?;
-        if tag!=8{return Err(metadata_invalid("metadata Component requires native rich codec",tag.into()));}
-        let n=usize::from(r.read_u16()?);let raw=r.read_bytes(n)?;
-        let mut units=Vec::with_capacity(raw.len());let mut i=0;
-        while i<raw.len(){
-            let b=raw[i];i+=1;
-            let mut continuation=||->ProtocolResult<u8>{
-                let v=*raw.get(i).ok_or_else(||ProtocolError::Nbt("truncated MUTF-8".into()))?;
-                if v&0xc0!=0x80{return Err(ProtocolError::Nbt("invalid MUTF-8 continuation".into()));}
-                i+=1;Ok(v&0x3f)
+impl MetadataLiteralComponent {
+    fn read(r: &mut PacketReader<'_>) -> ProtocolResult<Self> {
+        let tag = r.read_u8()?;
+        if tag != 8 {
+            return Err(metadata_invalid(
+                "metadata Component requires native rich codec",
+                tag.into(),
+            ));
+        }
+        let n = usize::from(r.read_u16()?);
+        let raw = r.read_bytes(n)?;
+        let mut units = Vec::with_capacity(raw.len());
+        let mut i = 0;
+        while i < raw.len() {
+            let b = raw[i];
+            i += 1;
+            let mut continuation = || -> ProtocolResult<u8> {
+                let v = *raw
+                    .get(i)
+                    .ok_or_else(|| ProtocolError::Nbt("truncated MUTF-8".into()))?;
+                if v & 0xc0 != 0x80 {
+                    return Err(ProtocolError::Nbt("invalid MUTF-8 continuation".into()));
+                }
+                i += 1;
+                Ok(v & 0x3f)
             };
-            let unit=match b{
-                1..=0x7f=>u16::from(b),
-                0xc0..=0xdf=>{
-                    let v=(u16::from(b&0x1f)<<6)|u16::from(continuation()?);
-                    if v!=0&&v<0x80{return Err(ProtocolError::Nbt("overlong MUTF-8".into()));}v
+            let unit = match b {
+                1..=0x7f => u16::from(b),
+                0xc0..=0xdf => {
+                    let v = (u16::from(b & 0x1f) << 6) | u16::from(continuation()?);
+                    if v != 0 && v < 0x80 {
+                        return Err(ProtocolError::Nbt("overlong MUTF-8".into()));
+                    }
+                    v
                 }
-                0xe0..=0xef=>{
-                    let h=continuation()?;let l=continuation()?;
-                    let v=(u16::from(b&15)<<12)|(u16::from(h)<<6)|u16::from(l);
-                    if v<0x800{return Err(ProtocolError::Nbt("overlong MUTF-8".into()));}v
+                0xe0..=0xef => {
+                    let h = continuation()?;
+                    let l = continuation()?;
+                    let v = (u16::from(b & 15) << 12) | (u16::from(h) << 6) | u16::from(l);
+                    if v < 0x800 {
+                        return Err(ProtocolError::Nbt("overlong MUTF-8".into()));
+                    }
+                    v
                 }
-                invalid=>return Err(metadata_invalid("invalid MUTF-8 lead",i32::from(invalid))),
+                invalid => return Err(metadata_invalid("invalid MUTF-8 lead", i32::from(invalid))),
             };
             units.push(unit);
         }
-        Ok(Self(String::from_utf16(&units).map_err(|_|ProtocolError::Nbt("unpaired MUTF-8 surrogate".into()))?))
+        Ok(Self(String::from_utf16(&units).map_err(|_| {
+            ProtocolError::Nbt("unpaired MUTF-8 surrogate".into())
+        })?))
     }
-    fn write(&self,out:&mut BytesMut)->ProtocolResult<()>{
-        let literal=TrustedComponentWire::literal(&self.0)?;out.extend_from_slice(literal.raw());Ok(())
+    fn write(&self, out: &mut BytesMut) -> ProtocolResult<()> {
+        let literal = TrustedComponentWire::literal(&self.0)?;
+        out.extend_from_slice(literal.raw());
+        Ok(())
     }
 }
-fn read_optional<T>(r:&mut PacketReader<'_>,f:impl FnOnce(&mut PacketReader<'_>)->ProtocolResult<T>)->ProtocolResult<Option<T>>{
-    if r.read_bool()?{Ok(Some(f(r)?))}else{Ok(None)}
+fn read_optional<T>(
+    r: &mut PacketReader<'_>,
+    f: impl FnOnce(&mut PacketReader<'_>) -> ProtocolResult<T>,
+) -> ProtocolResult<Option<T>> {
+    if r.read_bool()? {
+        Ok(Some(f(r)?))
+    } else {
+        Ok(None)
+    }
 }
-fn write_optional<T>(out:&mut BytesMut,value:Option<&T>,f:impl FnOnce(&T,&mut BytesMut)->ProtocolResult<()>)->ProtocolResult<()>{
-    out.put_u8(u8::from(value.is_some()));if let Some(v)=value{f(v,out)?;}Ok(())
+fn write_optional<T>(
+    out: &mut BytesMut,
+    value: Option<&T>,
+    f: impl FnOnce(&T, &mut BytesMut) -> ProtocolResult<()>,
+) -> ProtocolResult<()> {
+    out.put_u8(u8::from(value.is_some()));
+    if let Some(v) = value {
+        f(v, out)?;
+    }
+    Ok(())
 }
 macro_rules! metadata_enum{
     ($name:ident {$($variant:ident=$id:literal),+$(,)?})=>{
@@ -1270,211 +1399,548 @@ metadata_enum!(MetadataDyeColor{White=0,Orange=1,Magenta=2,LightBlue=3,Yellow=4,
 
 /// Dynamic synchronized registries are not in the static registries report.
 /// Pass the exact owner snapshot for any of these IDs; absence fails closed.
-#[derive(Clone,Copy,Debug,PartialEq,Eq,PartialOrd,Ord)]
-pub enum MetadataRegistry{CatVariant,CatSoundVariant,CowVariant,CowSoundVariant,WolfVariant,WolfSoundVariant,FrogVariant,PigVariant,PigSoundVariant,ChickenVariant,ChickenSoundVariant,ZombieNautilusVariant,PaintingVariant}
-#[derive(Clone,Debug,Default)]
-pub struct MetadataRegistryContext{entries:BTreeMap<MetadataRegistry,BTreeSet<i32>>}
-impl MetadataRegistryContext{
-    pub fn new(entries:BTreeMap<MetadataRegistry,BTreeSet<i32>>)->ProtocolResult<Self>{
-        for ids in entries.values(){
-            if ids.len()>65536||ids.iter().enumerate().any(|(i,&id)|i as i32!=id){
-                return Err(metadata_invalid("invalid metadata registry context",-1));
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum MetadataRegistry {
+    CatVariant,
+    CatSoundVariant,
+    CowVariant,
+    CowSoundVariant,
+    WolfVariant,
+    WolfSoundVariant,
+    FrogVariant,
+    PigVariant,
+    PigSoundVariant,
+    ChickenVariant,
+    ChickenSoundVariant,
+    ZombieNautilusVariant,
+    PaintingVariant,
+}
+#[derive(Clone, Debug, Default)]
+pub struct MetadataRegistryContext {
+    entries: BTreeMap<MetadataRegistry, BTreeSet<i32>>,
+}
+impl MetadataRegistryContext {
+    pub fn new(entries: BTreeMap<MetadataRegistry, BTreeSet<i32>>) -> ProtocolResult<Self> {
+        for ids in entries.values() {
+            if ids.len() > 65536 || ids.iter().enumerate().any(|(i, &id)| i as i32 != id) {
+                return Err(metadata_invalid("invalid metadata registry context", -1));
             }
-        }Ok(Self{entries})
+        }
+        Ok(Self { entries })
     }
-    fn check(&self,registry:MetadataRegistry,id:i32)->ProtocolResult<i32>{
-        if !self.entries.get(&registry).is_some_and(|ids|ids.contains(&id)){
-            return Err(metadata_invalid("missing metadata registry context or holder",id));
-        }Ok(id)
-    }
-}
-#[derive(Clone,Debug,PartialEq,Eq)]
-pub struct MetadataVillagerData{pub villager_type:i32,pub profession:i32,pub level:i32}
-impl MetadataVillagerData{
-    fn valid(&self)->ProtocolResult<()>{
-        if registries::villager_type::by_id(self.villager_type).is_none()||
-            registries::villager_profession::by_id(self.profession).is_none()||!(1..=5).contains(&self.level){
-            return Err(metadata_invalid("invalid villager metadata",self.level));
-        }Ok(())
-    }
-    fn read(r:&mut PacketReader<'_>)->ProtocolResult<Self>{
-        let v=Self{villager_type:r.read_varint()?,profession:r.read_varint()?,level:r.read_varint()?};v.valid()?;Ok(v)
-    }
-    fn write(&self,out:&mut BytesMut)->ProtocolResult<()>{
-        self.valid()?;write_varint(self.villager_type,out);write_varint(self.profession,out);write_varint(self.level,out);Ok(())
+    fn check(&self, registry: MetadataRegistry, id: i32) -> ProtocolResult<i32> {
+        if !self
+            .entries
+            .get(&registry)
+            .is_some_and(|ids| ids.contains(&id))
+        {
+            return Err(metadata_invalid(
+                "missing metadata registry context or holder",
+                id,
+            ));
+        }
+        Ok(id)
     }
 }
-#[derive(Clone,Debug,PartialEq,Eq)]
-pub struct MetadataGlobalPos{pub dimension:Identifier,pub pos:BlockPos}
-impl MetadataGlobalPos{
-    fn read(r:&mut PacketReader<'_>)->ProtocolResult<Self>{Ok(Self{dimension:r.read_identifier()?,pos:r.read_block_pos()?})}
-    fn write(&self,out:&mut BytesMut)->ProtocolResult<()>{
-        let mut w=PacketWriter::new(out);w.write_identifier(&self.dimension)?;w.write_block_pos(checked_pos(self.pos)?);Ok(())
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MetadataVillagerData {
+    pub villager_type: i32,
+    pub profession: i32,
+    pub level: i32,
+}
+impl MetadataVillagerData {
+    fn valid(&self) -> ProtocolResult<()> {
+        if registries::villager_type::by_id(self.villager_type).is_none()
+            || registries::villager_profession::by_id(self.profession).is_none()
+            || !(1..=5).contains(&self.level)
+        {
+            return Err(metadata_invalid("invalid villager metadata", self.level));
+        }
+        Ok(())
+    }
+    fn read(r: &mut PacketReader<'_>) -> ProtocolResult<Self> {
+        let v = Self {
+            villager_type: r.read_varint()?,
+            profession: r.read_varint()?,
+            level: r.read_varint()?,
+        };
+        v.valid()?;
+        Ok(v)
+    }
+    fn write(&self, out: &mut BytesMut) -> ProtocolResult<()> {
+        self.valid()?;
+        write_varint(self.villager_type, out);
+        write_varint(self.profession, out);
+        write_varint(self.level, out);
+        Ok(())
     }
 }
-#[derive(Clone,Debug,PartialEq,Eq)]
-pub enum MetadataPaintingVariant{
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MetadataGlobalPos {
+    pub dimension: Identifier,
+    pub pos: BlockPos,
+}
+impl MetadataGlobalPos {
+    fn read(r: &mut PacketReader<'_>) -> ProtocolResult<Self> {
+        Ok(Self {
+            dimension: r.read_identifier()?,
+            pos: r.read_block_pos()?,
+        })
+    }
+    fn write(&self, out: &mut BytesMut) -> ProtocolResult<()> {
+        let mut w = PacketWriter::new(out);
+        w.write_identifier(&self.dimension)?;
+        w.write_block_pos(checked_pos(self.pos)?);
+        Ok(())
+    }
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MetadataPaintingVariant {
     Reference(i32),
-    Direct{width:i32,height:i32,asset_id:Identifier,title:Option<MetadataLiteralComponent>,author:Option<MetadataLiteralComponent>},
+    Direct {
+        width: i32,
+        height: i32,
+        asset_id: Identifier,
+        title: Option<MetadataLiteralComponent>,
+        author: Option<MetadataLiteralComponent>,
+    },
 }
-impl MetadataPaintingVariant{
-    fn read(r:&mut PacketReader<'_>,ctx:&MetadataRegistryContext)->ProtocolResult<Self>{
-        let tag=nonnegative(r.read_varint()?,"painting holder")?;
-        if tag!=0{return Ok(Self::Reference(ctx.check(MetadataRegistry::PaintingVariant,tag-1)?));}
-        let width=r.read_varint()?;let height=r.read_varint()?;
-        if width<=0||height<=0{return Err(metadata_invalid("painting dimensions",width.min(height)));}
-        let asset_id=r.read_identifier()?;
-        let title=read_optional(r,MetadataLiteralComponent::read)?;let author=read_optional(r,MetadataLiteralComponent::read)?;
-        Ok(Self::Direct{width,height,asset_id,title,author})
+impl MetadataPaintingVariant {
+    fn read(r: &mut PacketReader<'_>, ctx: &MetadataRegistryContext) -> ProtocolResult<Self> {
+        let tag = nonnegative(r.read_varint()?, "painting holder")?;
+        if tag != 0 {
+            return Ok(Self::Reference(
+                ctx.check(MetadataRegistry::PaintingVariant, tag - 1)?,
+            ));
+        }
+        let width = r.read_varint()?;
+        let height = r.read_varint()?;
+        if width <= 0 || height <= 0 {
+            return Err(metadata_invalid("painting dimensions", width.min(height)));
+        }
+        let asset_id = r.read_identifier()?;
+        let title = read_optional(r, MetadataLiteralComponent::read)?;
+        let author = read_optional(r, MetadataLiteralComponent::read)?;
+        Ok(Self::Direct {
+            width,
+            height,
+            asset_id,
+            title,
+            author,
+        })
     }
-    fn write(&self,out:&mut BytesMut,ctx:&MetadataRegistryContext)->ProtocolResult<()>{
-        match self{
-            Self::Reference(id)=>{let n=ctx.check(MetadataRegistry::PaintingVariant,*id)?.checked_add(1).ok_or(metadata_invalid("painting holder overflow",*id))?;write_varint(n,out);}
-            Self::Direct{width,height,asset_id,title,author}=>{
-                if *width<=0||*height<=0{return Err(metadata_invalid("painting dimensions",(*width).min(*height)));}
-                write_varint(0,out);write_varint(*width,out);write_varint(*height,out);
-                PacketWriter::new(out).write_identifier(asset_id)?;
-                write_optional(out,title.as_ref(),MetadataLiteralComponent::write)?;
-                write_optional(out,author.as_ref(),MetadataLiteralComponent::write)?;
+    fn write(&self, out: &mut BytesMut, ctx: &MetadataRegistryContext) -> ProtocolResult<()> {
+        match self {
+            Self::Reference(id) => {
+                let n = ctx
+                    .check(MetadataRegistry::PaintingVariant, *id)?
+                    .checked_add(1)
+                    .ok_or(metadata_invalid("painting holder overflow", *id))?;
+                write_varint(n, out);
             }
-        }Ok(())
+            Self::Direct {
+                width,
+                height,
+                asset_id,
+                title,
+                author,
+            } => {
+                if *width <= 0 || *height <= 0 {
+                    return Err(metadata_invalid(
+                        "painting dimensions",
+                        (*width).min(*height),
+                    ));
+                }
+                write_varint(0, out);
+                write_varint(*width, out);
+                write_varint(*height, out);
+                PacketWriter::new(out).write_identifier(asset_id)?;
+                write_optional(out, title.as_ref(), MetadataLiteralComponent::write)?;
+                write_optional(out, author.as_ref(), MetadataLiteralComponent::write)?;
+            }
+        }
+        Ok(())
     }
 }
-#[derive(Clone,Debug,PartialEq)]
-pub enum MetadataPositionSource{Block(BlockPos),Entity{entity_id:i32,y_offset:f32}}
-impl MetadataPositionSource{
-    fn read(r:&mut PacketReader<'_>)->ProtocolResult<Self>{
-        match r.read_varint()?{
-            0=>Ok(Self::Block(r.read_block_pos()?)),
-            1=>Ok(Self::Entity{entity_id:nonnegative(r.read_varint()?,"particle position entity")?,y_offset:finite(r.read_f32()?)?}),
-            invalid=>Err(metadata_invalid("particle position source",invalid)),
+#[derive(Clone, Debug, PartialEq)]
+pub enum MetadataPositionSource {
+    Block(BlockPos),
+    Entity { entity_id: i32, y_offset: f32 },
+}
+impl MetadataPositionSource {
+    fn read(r: &mut PacketReader<'_>) -> ProtocolResult<Self> {
+        match r.read_varint()? {
+            0 => Ok(Self::Block(r.read_block_pos()?)),
+            1 => Ok(Self::Entity {
+                entity_id: nonnegative(r.read_varint()?, "particle position entity")?,
+                y_offset: finite(r.read_f32()?)?,
+            }),
+            invalid => Err(metadata_invalid("particle position source", invalid)),
         }
     }
-    fn write(&self,out:&mut BytesMut)->ProtocolResult<()>{
-        match self{
-            Self::Block(pos)=>{write_varint(0,out);out.put_i64(checked_pos(*pos)?.pack());}
-            Self::Entity{entity_id,y_offset}=>{write_varint(1,out);write_varint(nonnegative(*entity_id,"particle position entity")?,out);out.put_f32(finite(*y_offset)?);}
-        }Ok(())
+    fn write(&self, out: &mut BytesMut) -> ProtocolResult<()> {
+        match self {
+            Self::Block(pos) => {
+                write_varint(0, out);
+                out.put_i64(checked_pos(*pos)?.pack());
+            }
+            Self::Entity {
+                entity_id,
+                y_offset,
+            } => {
+                write_varint(1, out);
+                write_varint(nonnegative(*entity_id, "particle position entity")?, out);
+                out.put_f32(finite(*y_offset)?);
+            }
+        }
+        Ok(())
     }
 }
 // All 106 SimpleParticleType registrations were identified by the actual
 // register(String,bool) descriptor in ParticleTypes.<clinit>.
-const SIMPLE_PARTICLES:&[&str]=&[
-    "angry_villager","bubble","sulfur_bubbles","noxious_gas","noxious_gas_cloud",
-    "cloud","copper_fire_flame","crit","damage_indicator","dripping_lava",
-    "falling_lava","landing_lava","dripping_water","falling_water","elder_guardian",
-    "enchanted_hit","enchant","end_rod","explosion_emitter","explosion",
-    "gust","small_gust","gust_emitter_large","gust_emitter_small","sonic_boom",
-    "firework","fishing","flame","infested","cherry_leaves",
-    "pale_oak_leaves","red_poplar_leaves","orange_poplar_leaves","yellow_poplar_leaves","sculk_soul",
-    "sculk_charge_pop","soul_fire_flame","soul","happy_villager","composter",
-    "heart","pause_mob_growth","reset_mob_growth","item_slime","item_cobweb",
-    "item_snowball","large_smoke","lava","mycelium","note",
-    "poof","portal","rain","smoke","white_smoke",
-    "sneeze","spit","squid_ink","sweep_attack","totem_of_undying",
-    "underwater","splash","witch","bubble_pop","current_down",
-    "bubble_column_up","nautilus","dolphin","campfire_cosy_smoke","campfire_signal_smoke",
-    "dripping_honey","falling_honey","landing_honey","falling_nectar","falling_spore_blossom",
-    "ash","crimson_spore","warped_spore","spore_blossom_air","dripping_obsidian_tear",
-    "falling_obsidian_tear","landing_obsidian_tear","reverse_portal","white_ash","small_flame",
-    "snowflake","dripping_dripstone_lava","falling_dripstone_lava","dripping_dripstone_water","falling_dripstone_water",
-    "glow_squid_ink","glow","wax_on","wax_off","electric_spark",
-    "scrape","egg_crack","dust_plume","trial_spawner_detection","trial_spawner_detection_ominous",
-    "vault_connection","ominous_spawning","raid_omen","trial_omen","firefly",
-    "sulfur_cube_goo"
+const SIMPLE_PARTICLES: &[&str] = &[
+    "angry_villager",
+    "bubble",
+    "sulfur_bubbles",
+    "noxious_gas",
+    "noxious_gas_cloud",
+    "cloud",
+    "copper_fire_flame",
+    "crit",
+    "damage_indicator",
+    "dripping_lava",
+    "falling_lava",
+    "landing_lava",
+    "dripping_water",
+    "falling_water",
+    "elder_guardian",
+    "enchanted_hit",
+    "enchant",
+    "end_rod",
+    "explosion_emitter",
+    "explosion",
+    "gust",
+    "small_gust",
+    "gust_emitter_large",
+    "gust_emitter_small",
+    "sonic_boom",
+    "firework",
+    "fishing",
+    "flame",
+    "infested",
+    "cherry_leaves",
+    "pale_oak_leaves",
+    "red_poplar_leaves",
+    "orange_poplar_leaves",
+    "yellow_poplar_leaves",
+    "sculk_soul",
+    "sculk_charge_pop",
+    "soul_fire_flame",
+    "soul",
+    "happy_villager",
+    "composter",
+    "heart",
+    "pause_mob_growth",
+    "reset_mob_growth",
+    "item_slime",
+    "item_cobweb",
+    "item_snowball",
+    "large_smoke",
+    "lava",
+    "mycelium",
+    "note",
+    "poof",
+    "portal",
+    "rain",
+    "smoke",
+    "white_smoke",
+    "sneeze",
+    "spit",
+    "squid_ink",
+    "sweep_attack",
+    "totem_of_undying",
+    "underwater",
+    "splash",
+    "witch",
+    "bubble_pop",
+    "current_down",
+    "bubble_column_up",
+    "nautilus",
+    "dolphin",
+    "campfire_cosy_smoke",
+    "campfire_signal_smoke",
+    "dripping_honey",
+    "falling_honey",
+    "landing_honey",
+    "falling_nectar",
+    "falling_spore_blossom",
+    "ash",
+    "crimson_spore",
+    "warped_spore",
+    "spore_blossom_air",
+    "dripping_obsidian_tear",
+    "falling_obsidian_tear",
+    "landing_obsidian_tear",
+    "reverse_portal",
+    "white_ash",
+    "small_flame",
+    "snowflake",
+    "dripping_dripstone_lava",
+    "falling_dripstone_lava",
+    "dripping_dripstone_water",
+    "falling_dripstone_water",
+    "glow_squid_ink",
+    "glow",
+    "wax_on",
+    "wax_off",
+    "electric_spark",
+    "scrape",
+    "egg_crack",
+    "dust_plume",
+    "trial_spawner_detection",
+    "trial_spawner_detection_ominous",
+    "vault_connection",
+    "ominous_spawning",
+    "raid_omen",
+    "trial_omen",
+    "firefly",
+    "sulfur_cube_goo",
 ];
-#[derive(Clone,Debug,PartialEq)]
-pub enum MetadataParticlePayload{
-    Simple,BlockState(i32),Geyser(i32),GeyserBase{color:i32,value:f32},
-    Power(f32),Dust{color:i32,scale:f32},DustTransition{from:i32,to:i32,scale:f32},
-    Color(i32),Spell{color:i32,power:f32},SculkCharge(f32),Item(ItemStackTemplate),
-    Vibration{source:MetadataPositionSource,arrival_ticks:i32},Trail{target:DVec3,color:i32,duration:i32},Shriek(i32),
+#[derive(Clone, Debug, PartialEq)]
+pub enum MetadataParticlePayload {
+    Simple,
+    BlockState(i32),
+    Geyser(i32),
+    GeyserBase {
+        color: i32,
+        value: f32,
+    },
+    Power(f32),
+    Dust {
+        color: i32,
+        scale: f32,
+    },
+    DustTransition {
+        from: i32,
+        to: i32,
+        scale: f32,
+    },
+    Color(i32),
+    Spell {
+        color: i32,
+        power: f32,
+    },
+    SculkCharge(f32),
+    Item(ItemStackTemplate),
+    Vibration {
+        source: MetadataPositionSource,
+        arrival_ticks: i32,
+    },
+    Trail {
+        target: DVec3,
+        color: i32,
+        duration: i32,
+    },
+    Shriek(i32),
 }
-#[derive(Clone,Debug,PartialEq)]
-pub struct MetadataParticle{pub type_id:i32,pub payload:MetadataParticlePayload}
-#[derive(Clone,Copy,PartialEq,Eq)]
-enum ParticleLayout{Simple,Block,Geyser,GeyserBase,Power,Dust,DustTransition,Color,Spell,Sculk,Item,Vibration,Trail,Shriek}
-fn particle_layout(id:i32)->ProtocolResult<ParticleLayout>{
+#[derive(Clone, Debug, PartialEq)]
+pub struct MetadataParticle {
+    pub type_id: i32,
+    pub payload: MetadataParticlePayload,
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ParticleLayout {
+    Simple,
+    Block,
+    Geyser,
+    GeyserBase,
+    Power,
+    Dust,
+    DustTransition,
+    Color,
+    Spell,
+    Sculk,
+    Item,
+    Vibration,
+    Trail,
+    Shriek,
+}
+fn particle_layout(id: i32) -> ProtocolResult<ParticleLayout> {
     use ParticleLayout::*;
-    let name=registries::particle_type::by_id(id).ok_or(metadata_invalid("unknown metadata particle",id))?;
-    let name=name.strip_prefix("minecraft:").ok_or(metadata_invalid("particle namespace",id))?;
-    Ok(match name{
-        "block"|"block_marker"|"falling_dust"|"dust_pillar"|"block_crumble"=>Block,
-        "geyser"|"geyser_plume"=>Geyser,"geyser_base"|"geyser_poof"=>GeyserBase,
-        "dragon_breath"=>Power,"dust"=>Dust,"dust_color_transition"=>DustTransition,
-        "entity_effect"|"tinted_leaves"|"flash"=>Color,"effect"|"instant_effect"=>Spell,"sculk_charge"=>Sculk,
-        "item"=>Item,"vibration"=>Vibration,"trail"=>Trail,"shriek"=>Shriek,
-        n if SIMPLE_PARTICLES.contains(&n)=>Simple,
-        n=>return Err(ProtocolError::Nbt(format!("unverified registered metadata particle {n}"))),
+    let name = registries::particle_type::by_id(id)
+        .ok_or(metadata_invalid("unknown metadata particle", id))?;
+    let name = name
+        .strip_prefix("minecraft:")
+        .ok_or(metadata_invalid("particle namespace", id))?;
+    Ok(match name {
+        "block" | "block_marker" | "falling_dust" | "dust_pillar" | "block_crumble" => Block,
+        "geyser" | "geyser_plume" => Geyser,
+        "geyser_base" | "geyser_poof" => GeyserBase,
+        "dragon_breath" => Power,
+        "dust" => Dust,
+        "dust_color_transition" => DustTransition,
+        "entity_effect" | "tinted_leaves" | "flash" => Color,
+        "effect" | "instant_effect" => Spell,
+        "sculk_charge" => Sculk,
+        "item" => Item,
+        "vibration" => Vibration,
+        "trail" => Trail,
+        "shriek" => Shriek,
+        n if SIMPLE_PARTICLES.contains(&n) => Simple,
+        n => {
+            return Err(ProtocolError::Nbt(format!(
+                "unverified registered metadata particle {n}"
+            )));
+        }
     })
 }
-fn template_check(v:&ItemStackTemplate)->ProtocolResult<()>{
-    if registries::item::by_id(v.item_id).is_none(){return Err(metadata_invalid("particle item ID",v.item_id));}Ok(())
+fn template_check(v: &ItemStackTemplate) -> ProtocolResult<()> {
+    if registries::item::by_id(v.item_id).is_none() {
+        return Err(metadata_invalid("particle item ID", v.item_id));
+    }
+    Ok(())
 }
-impl MetadataParticle{
+impl MetadataParticle {
     /// Reads exactly one registered particle: its VarInt selector and options.
     /// The enclosing reader owns any following packet fields.
-    pub fn read(r:&mut PacketReader<'_>)->ProtocolResult<Self>{
+    pub fn read(r: &mut PacketReader<'_>) -> ProtocolResult<Self> {
         use MetadataParticlePayload as P;
-        let type_id=r.read_varint()?;
-        let payload=match particle_layout(type_id)?{
-            ParticleLayout::Simple=>P::Simple,ParticleLayout::Block=>P::BlockState(state_id(r.read_varint()?)?),
-            ParticleLayout::Geyser=>P::Geyser(r.read_i32()?),
-            ParticleLayout::GeyserBase=>P::GeyserBase{color:r.read_i32()?,value:finite(r.read_f32()?)?},
-            ParticleLayout::Power=>P::Power(finite(r.read_f32()?)?),
-            ParticleLayout::Dust=>P::Dust{color:r.read_i32()?,scale:finite(r.read_f32()?)?},
-            ParticleLayout::DustTransition=>P::DustTransition{from:r.read_i32()?,to:r.read_i32()?,scale:finite(r.read_f32()?)?},
-            ParticleLayout::Color=>P::Color(r.read_i32()?),
-            ParticleLayout::Spell=>P::Spell{color:r.read_i32()?,power:finite(r.read_f32()?)?},
-            ParticleLayout::Sculk=>P::SculkCharge(finite(r.read_f32()?)?),
-            ParticleLayout::Item=>{let v=ItemStackTemplate::read(r)?;template_check(&v)?;P::Item(v)}
-            ParticleLayout::Vibration=>P::Vibration{source:MetadataPositionSource::read(r)?,arrival_ticks:nonnegative(r.read_varint()?,"particle arrival ticks")?},
-            ParticleLayout::Trail=>{
-                let target=DVec3::new(r.read_f64()?,r.read_f64()?,r.read_f64()?);
-                if !target.is_finite(){return Err(metadata_invalid("particle trail target",type_id));}
-                P::Trail{target,color:r.read_i32()?,duration:nonnegative(r.read_varint()?,"particle trail duration")?}
+        let type_id = r.read_varint()?;
+        let payload = match particle_layout(type_id)? {
+            ParticleLayout::Simple => P::Simple,
+            ParticleLayout::Block => P::BlockState(state_id(r.read_varint()?)?),
+            ParticleLayout::Geyser => P::Geyser(r.read_i32()?),
+            ParticleLayout::GeyserBase => P::GeyserBase {
+                color: r.read_i32()?,
+                value: finite(r.read_f32()?)?,
+            },
+            ParticleLayout::Power => P::Power(finite(r.read_f32()?)?),
+            ParticleLayout::Dust => P::Dust {
+                color: r.read_i32()?,
+                scale: finite(r.read_f32()?)?,
+            },
+            ParticleLayout::DustTransition => P::DustTransition {
+                from: r.read_i32()?,
+                to: r.read_i32()?,
+                scale: finite(r.read_f32()?)?,
+            },
+            ParticleLayout::Color => P::Color(r.read_i32()?),
+            ParticleLayout::Spell => P::Spell {
+                color: r.read_i32()?,
+                power: finite(r.read_f32()?)?,
+            },
+            ParticleLayout::Sculk => P::SculkCharge(finite(r.read_f32()?)?),
+            ParticleLayout::Item => {
+                let v = ItemStackTemplate::read(r)?;
+                template_check(&v)?;
+                P::Item(v)
             }
-            ParticleLayout::Shriek=>P::Shriek(nonnegative(r.read_varint()?,"particle shriek delay")?),
+            ParticleLayout::Vibration => P::Vibration {
+                source: MetadataPositionSource::read(r)?,
+                arrival_ticks: nonnegative(r.read_varint()?, "particle arrival ticks")?,
+            },
+            ParticleLayout::Trail => {
+                let target = DVec3::new(r.read_f64()?, r.read_f64()?, r.read_f64()?);
+                if !target.is_finite() {
+                    return Err(metadata_invalid("particle trail target", type_id));
+                }
+                P::Trail {
+                    target,
+                    color: r.read_i32()?,
+                    duration: nonnegative(r.read_varint()?, "particle trail duration")?,
+                }
+            }
+            ParticleLayout::Shriek => {
+                P::Shriek(nonnegative(r.read_varint()?, "particle shriek delay")?)
+            }
         };
-        Ok(Self{type_id,payload})
+        Ok(Self { type_id, payload })
     }
     /// Writes the type selector and matching typed, unframed options.
     /// Rejects a registry/layout mismatch or invalid nested payload.
-    pub fn write(&self,out:&mut BytesMut)->ProtocolResult<()>{
+    pub fn write(&self, out: &mut BytesMut) -> ProtocolResult<()> {
         use MetadataParticlePayload as P;
-        let actual=match &self.payload{
-            P::Simple=>ParticleLayout::Simple,P::BlockState(_)=>ParticleLayout::Block,P::Geyser(_)=>ParticleLayout::Geyser,
-            P::GeyserBase{..}=>ParticleLayout::GeyserBase,P::Power(_)=>ParticleLayout::Power,P::Dust{..}=>ParticleLayout::Dust,
-            P::DustTransition{..}=>ParticleLayout::DustTransition,P::Color(_)=>ParticleLayout::Color,P::Spell{..}=>ParticleLayout::Spell,
-            P::SculkCharge(_)=>ParticleLayout::Sculk,P::Item(_)=>ParticleLayout::Item,P::Vibration{..}=>ParticleLayout::Vibration,
-            P::Trail{..}=>ParticleLayout::Trail,P::Shriek(_)=>ParticleLayout::Shriek,
+        let actual = match &self.payload {
+            P::Simple => ParticleLayout::Simple,
+            P::BlockState(_) => ParticleLayout::Block,
+            P::Geyser(_) => ParticleLayout::Geyser,
+            P::GeyserBase { .. } => ParticleLayout::GeyserBase,
+            P::Power(_) => ParticleLayout::Power,
+            P::Dust { .. } => ParticleLayout::Dust,
+            P::DustTransition { .. } => ParticleLayout::DustTransition,
+            P::Color(_) => ParticleLayout::Color,
+            P::Spell { .. } => ParticleLayout::Spell,
+            P::SculkCharge(_) => ParticleLayout::Sculk,
+            P::Item(_) => ParticleLayout::Item,
+            P::Vibration { .. } => ParticleLayout::Vibration,
+            P::Trail { .. } => ParticleLayout::Trail,
+            P::Shriek(_) => ParticleLayout::Shriek,
         };
-        if particle_layout(self.type_id)?!=actual{return Err(metadata_invalid("metadata particle layout mismatch",self.type_id));}
-        write_varint(self.type_id,out);
-        match &self.payload{
-            P::Simple=>{},P::BlockState(id)=>write_varint(state_id(*id)?,out),
-            P::Geyser(v)|P::Color(v)=>out.put_i32(*v),
-            P::GeyserBase{color,value}=>{out.put_i32(*color);out.put_f32(finite(*value)?);}
-            P::Power(v)|P::SculkCharge(v)=>out.put_f32(finite(*v)?),
-            P::Dust{color,scale}=>{out.put_i32(*color);out.put_f32(finite(*scale)?);}
-            P::DustTransition{from,to,scale}=>{out.put_i32(*from);out.put_i32(*to);out.put_f32(finite(*scale)?);}
-            P::Spell{color,power}=>{out.put_i32(*color);out.put_f32(finite(*power)?);}
-            P::Item(v)=>{template_check(v)?;v.write(out)?;}
-            P::Vibration{source,arrival_ticks}=>{source.write(out)?;write_varint(nonnegative(*arrival_ticks,"particle arrival ticks")?,out);}
-            P::Trail{target,color,duration}=>{
-                if !target.is_finite(){return Err(metadata_invalid("particle trail target",self.type_id));}
-                for v in target.to_array(){out.put_f64(v);}out.put_i32(*color);write_varint(nonnegative(*duration,"particle trail duration")?,out);
+        if particle_layout(self.type_id)? != actual {
+            return Err(metadata_invalid(
+                "metadata particle layout mismatch",
+                self.type_id,
+            ));
+        }
+        write_varint(self.type_id, out);
+        match &self.payload {
+            P::Simple => {}
+            P::BlockState(id) => write_varint(state_id(*id)?, out),
+            P::Geyser(v) | P::Color(v) => out.put_i32(*v),
+            P::GeyserBase { color, value } => {
+                out.put_i32(*color);
+                out.put_f32(finite(*value)?);
             }
-            P::Shriek(v)=>write_varint(nonnegative(*v,"particle shriek delay")?,out),
-        }Ok(())
+            P::Power(v) | P::SculkCharge(v) => out.put_f32(finite(*v)?),
+            P::Dust { color, scale } => {
+                out.put_i32(*color);
+                out.put_f32(finite(*scale)?);
+            }
+            P::DustTransition { from, to, scale } => {
+                out.put_i32(*from);
+                out.put_i32(*to);
+                out.put_f32(finite(*scale)?);
+            }
+            P::Spell { color, power } => {
+                out.put_i32(*color);
+                out.put_f32(finite(*power)?);
+            }
+            P::Item(v) => {
+                template_check(v)?;
+                v.write(out)?;
+            }
+            P::Vibration {
+                source,
+                arrival_ticks,
+            } => {
+                source.write(out)?;
+                write_varint(nonnegative(*arrival_ticks, "particle arrival ticks")?, out);
+            }
+            P::Trail {
+                target,
+                color,
+                duration,
+            } => {
+                if !target.is_finite() {
+                    return Err(metadata_invalid("particle trail target", self.type_id));
+                }
+                for v in target.to_array() {
+                    out.put_f64(v);
+                }
+                out.put_i32(*color);
+                write_varint(nonnegative(*duration, "particle trail duration")?, out);
+            }
+            P::Shriek(v) => write_varint(nonnegative(*v, "particle shriek delay")?, out),
+        }
+        Ok(())
     }
 }
 
 /// IDs follow actual registerSerializer calls, not declaration order:
 /// EntityDataSerializers.<clinit> offsets 466..727, nested 26.3 JAR
 /// SHA256 a362163eec5d1612d520772bc16e5b39c09e3b234fdc045f56bf544284ee8ae6.
-#[derive(Clone,Debug,PartialEq)]
-pub enum EntityDataValue{
+#[derive(Clone, Debug, PartialEq)]
+pub enum EntityDataValue {
     Byte(i8),
     Int(i32),
     Long(i64),
@@ -1520,193 +1986,380 @@ pub enum EntityDataValue{
     HumanoidArm(MetadataHumanoidArm),
     DyeColor(MetadataDyeColor),
 }
-impl EntityDataValue{
-    pub const fn serializer_id(&self)->i32{match self{
-        Self::Byte(_)=>0,
-        Self::Int(_)=>1,
-        Self::Long(_)=>2,
-        Self::Float(_)=>3,
-        Self::String(_)=>4,
-        Self::Component(_)=>5,
-        Self::OptionalComponent(_)=>6,
-        Self::ItemStack(_)=>7,
-        Self::Boolean(_)=>8,
-        Self::Rotations(_)=>9,
-        Self::BlockPos(_)=>10,
-        Self::OptionalBlockPos(_)=>11,
-        Self::Direction(_)=>12,
-        Self::OptionalLivingEntityReference(_)=>13,
-        Self::BlockState(_)=>14,
-        Self::OptionalBlockState(_)=>15,
-        Self::Particle(_)=>16,
-        Self::Particles(_)=>17,
-        Self::VillagerData(_)=>18,
-        Self::OptionalUnsignedInt(_)=>19,
-        Self::Pose(_)=>20,
-        Self::CatVariant(_)=>21,
-        Self::CatSoundVariant(_)=>22,
-        Self::CowVariant(_)=>23,
-        Self::CowSoundVariant(_)=>24,
-        Self::WolfVariant(_)=>25,
-        Self::WolfSoundVariant(_)=>26,
-        Self::FrogVariant(_)=>27,
-        Self::PigVariant(_)=>28,
-        Self::PigSoundVariant(_)=>29,
-        Self::ChickenVariant(_)=>30,
-        Self::ChickenSoundVariant(_)=>31,
-        Self::ZombieNautilusVariant(_)=>32,
-        Self::OptionalGlobalPos(_)=>33,
-        Self::PaintingVariant(_)=>34,
-        Self::SnifferState(_)=>35,
-        Self::ArmadilloState(_)=>36,
-        Self::CopperGolemState(_)=>37,
-        Self::WeatheringCopperState(_)=>38,
-        Self::Vector3(_)=>39,
-        Self::Quaternion(_)=>40,
-        Self::ResolvableProfile(_)=>41,
-        Self::HumanoidArm(_)=>42,
-        Self::DyeColor(_)=>43,
-    }}
-    pub fn read(serializer:i32,r:&mut PacketReader<'_>,ctx:&MetadataRegistryContext)->ProtocolResult<Self>{
-        let v=match serializer{
-            0=>Self::Byte(r.read_i8()?),1=>Self::Int(r.read_varint()?),2=>Self::Long(r.read_varlong()?),
-            3=>Self::Float(finite(r.read_f32()?)?),
-            4=>{let v=r.read_string(DEFAULT_MAX_STRING_CHARS)?;metadata_text(&v)?;Self::String(v)}
-            5=>Self::Component(MetadataLiteralComponent::read(r)?),
-            6=>Self::OptionalComponent(read_optional(r,MetadataLiteralComponent::read)?),
-            7=>{let v=InventoryItemStack::read(r)?;validate_metadata_stack(&v)?;Self::ItemStack(v)}
-            8=>Self::Boolean(r.read_bool()?),9=>Self::Rotations(point3(r.read_vec3()?)?),
-            10=>Self::BlockPos(r.read_block_pos()?),11=>Self::OptionalBlockPos(read_optional(r,|r|r.read_block_pos())?),
-            12=>Self::Direction(MetadataDirection::read(r)?),13=>Self::OptionalLivingEntityReference(read_optional(r,|r|r.read_uuid())?),
-            14=>Self::BlockState(state_id(r.read_varint()?)?),
-            15=>{let n=r.read_varint()?;Self::OptionalBlockState(if n==0{None}else{Some(state_id(n)?)})}
-            16=>Self::Particle(MetadataParticle::read(r)?),
-            17=>{
-                let n=nonnegative(r.read_varint()?,"metadata particle list count")? as usize;
-                if n>MAX_METADATA_PARTICLES{return Err(ProtocolError::LengthExceedsLimit{len:n,max:MAX_METADATA_PARTICLES});}
-                let mut parts=Vec::with_capacity(n);for _ in 0..n{parts.push(MetadataParticle::read(r)?);}Self::Particles(parts)
-            }
-            18=>Self::VillagerData(MetadataVillagerData::read(r)?),
-            19=>{let wire=r.read_varint()?;let value=wire.wrapping_sub(1);Self::OptionalUnsignedInt(if wire==0{None}else{Some(nonnegative(value,"optional unsigned int")?)})}
-            20=>Self::Pose(MetadataPose::read(r)?),
-            21=>Self::CatVariant(ctx.check(MetadataRegistry::CatVariant,r.read_varint()?)?),
-            22=>Self::CatSoundVariant(ctx.check(MetadataRegistry::CatSoundVariant,r.read_varint()?)?),
-            23=>Self::CowVariant(ctx.check(MetadataRegistry::CowVariant,r.read_varint()?)?),
-            24=>Self::CowSoundVariant(ctx.check(MetadataRegistry::CowSoundVariant,r.read_varint()?)?),
-            25=>Self::WolfVariant(ctx.check(MetadataRegistry::WolfVariant,r.read_varint()?)?),
-            26=>Self::WolfSoundVariant(ctx.check(MetadataRegistry::WolfSoundVariant,r.read_varint()?)?),
-            27=>Self::FrogVariant(ctx.check(MetadataRegistry::FrogVariant,r.read_varint()?)?),
-            28=>Self::PigVariant(ctx.check(MetadataRegistry::PigVariant,r.read_varint()?)?),
-            29=>Self::PigSoundVariant(ctx.check(MetadataRegistry::PigSoundVariant,r.read_varint()?)?),
-            30=>Self::ChickenVariant(ctx.check(MetadataRegistry::ChickenVariant,r.read_varint()?)?),
-            31=>Self::ChickenSoundVariant(ctx.check(MetadataRegistry::ChickenSoundVariant,r.read_varint()?)?),
-            32=>Self::ZombieNautilusVariant(ctx.check(MetadataRegistry::ZombieNautilusVariant,r.read_varint()?)?),
-            33=>Self::OptionalGlobalPos(read_optional(r,MetadataGlobalPos::read)?),
-            34=>Self::PaintingVariant(MetadataPaintingVariant::read(r,ctx)?),
-            35=>Self::SnifferState(MetadataSnifferState::read(r)?),36=>Self::ArmadilloState(MetadataArmadilloState::read(r)?),
-            37=>Self::CopperGolemState(MetadataCopperGolemState::read(r)?),38=>Self::WeatheringCopperState(MetadataWeatheringCopperState::read(r)?),
-            39=>Self::Vector3(point3(r.read_vec3()?)?),40=>Self::Quaternion(quat(r.read_quat()?)?),
-            41=>Self::ResolvableProfile(ResolvableProfile::read(r)?),42=>Self::HumanoidArm(MetadataHumanoidArm::read(r)?),
-            43=>Self::DyeColor(MetadataDyeColor::read(r)?),
-            invalid=>return Err(metadata_invalid("unknown EntityDataSerializer",invalid)),
-        };Ok(v)
+impl EntityDataValue {
+    pub const fn serializer_id(&self) -> i32 {
+        match self {
+            Self::Byte(_) => 0,
+            Self::Int(_) => 1,
+            Self::Long(_) => 2,
+            Self::Float(_) => 3,
+            Self::String(_) => 4,
+            Self::Component(_) => 5,
+            Self::OptionalComponent(_) => 6,
+            Self::ItemStack(_) => 7,
+            Self::Boolean(_) => 8,
+            Self::Rotations(_) => 9,
+            Self::BlockPos(_) => 10,
+            Self::OptionalBlockPos(_) => 11,
+            Self::Direction(_) => 12,
+            Self::OptionalLivingEntityReference(_) => 13,
+            Self::BlockState(_) => 14,
+            Self::OptionalBlockState(_) => 15,
+            Self::Particle(_) => 16,
+            Self::Particles(_) => 17,
+            Self::VillagerData(_) => 18,
+            Self::OptionalUnsignedInt(_) => 19,
+            Self::Pose(_) => 20,
+            Self::CatVariant(_) => 21,
+            Self::CatSoundVariant(_) => 22,
+            Self::CowVariant(_) => 23,
+            Self::CowSoundVariant(_) => 24,
+            Self::WolfVariant(_) => 25,
+            Self::WolfSoundVariant(_) => 26,
+            Self::FrogVariant(_) => 27,
+            Self::PigVariant(_) => 28,
+            Self::PigSoundVariant(_) => 29,
+            Self::ChickenVariant(_) => 30,
+            Self::ChickenSoundVariant(_) => 31,
+            Self::ZombieNautilusVariant(_) => 32,
+            Self::OptionalGlobalPos(_) => 33,
+            Self::PaintingVariant(_) => 34,
+            Self::SnifferState(_) => 35,
+            Self::ArmadilloState(_) => 36,
+            Self::CopperGolemState(_) => 37,
+            Self::WeatheringCopperState(_) => 38,
+            Self::Vector3(_) => 39,
+            Self::Quaternion(_) => 40,
+            Self::ResolvableProfile(_) => 41,
+            Self::HumanoidArm(_) => 42,
+            Self::DyeColor(_) => 43,
+        }
     }
-    fn write(&self,out:&mut BytesMut,ctx:&MetadataRegistryContext)->ProtocolResult<()>{
-        match self{
-            Self::Byte(v)=>out.put_i8(*v),Self::Int(v)=>write_varint(*v,out),
-            Self::Long(v)=>PacketWriter::new(out).write_varlong(*v),Self::Float(v)=>out.put_f32(finite(*v)?),
-            Self::String(v)=>{metadata_text(v)?;PacketWriter::new(out).write_string(v,DEFAULT_MAX_STRING_CHARS)?;}
-            Self::Component(v)=>v.write(out)?,
-            Self::OptionalComponent(v)=>write_optional(out,v.as_ref(),MetadataLiteralComponent::write)?,
-            Self::ItemStack(v)=>{validate_metadata_stack(v)?;v.write(out)?;}
-            Self::Boolean(v)=>out.put_u8(u8::from(*v)),
-            Self::Rotations(v)|Self::Vector3(v)=>PacketWriter::new(out).write_vec3(point3(*v)?),
-            Self::BlockPos(v)=>out.put_i64(checked_pos(*v)?.pack()),
-            Self::OptionalBlockPos(v)=>write_optional(out,v.as_ref(),|p,o|{o.put_i64(checked_pos(*p)?.pack());Ok(())})?,
-            Self::Direction(v)=>v.write(out),
-            Self::OptionalLivingEntityReference(v)=>write_optional(out,v.as_ref(),|v,o|{o.extend_from_slice(v.as_bytes());Ok(())})?,
-            Self::BlockState(v)=>write_varint(state_id(*v)?,out),
-            Self::OptionalBlockState(v)=>{
-                let id=match v{None=>0,Some(id)=>{let id=state_id(*id)?;if id==0{return Err(metadata_invalid("optional block state zero sentinel",id));}id}};
-                write_varint(id,out);
+    pub fn read(
+        serializer: i32,
+        r: &mut PacketReader<'_>,
+        ctx: &MetadataRegistryContext,
+    ) -> ProtocolResult<Self> {
+        let v = match serializer {
+            0 => Self::Byte(r.read_i8()?),
+            1 => Self::Int(r.read_varint()?),
+            2 => Self::Long(r.read_varlong()?),
+            3 => Self::Float(finite(r.read_f32()?)?),
+            4 => {
+                let v = r.read_string(DEFAULT_MAX_STRING_CHARS)?;
+                metadata_text(&v)?;
+                Self::String(v)
             }
-            Self::Particle(v)=>v.write(out)?,
-            Self::Particles(v)=>{
-                if v.len()>MAX_METADATA_PARTICLES{return Err(ProtocolError::LengthExceedsLimit{len:v.len(),max:MAX_METADATA_PARTICLES});}
-                write_varint(v.len() as i32,out);for p in v{p.write(out)?;}
+            5 => Self::Component(MetadataLiteralComponent::read(r)?),
+            6 => Self::OptionalComponent(read_optional(r, MetadataLiteralComponent::read)?),
+            7 => {
+                let v = InventoryItemStack::read(r)?;
+                validate_metadata_stack(&v)?;
+                Self::ItemStack(v)
             }
-            Self::VillagerData(v)=>v.write(out)?,
-            Self::OptionalUnsignedInt(v)=>write_varint(match v{None=>0,Some(a)=>nonnegative(*a,"optional unsigned int")?.wrapping_add(1)},out),
-            Self::Pose(v)=>v.write(out),
-            Self::CatVariant(id)=>write_varint(ctx.check(MetadataRegistry::CatVariant,*id)?,out),
-            Self::CatSoundVariant(id)=>write_varint(ctx.check(MetadataRegistry::CatSoundVariant,*id)?,out),
-            Self::CowVariant(id)=>write_varint(ctx.check(MetadataRegistry::CowVariant,*id)?,out),
-            Self::CowSoundVariant(id)=>write_varint(ctx.check(MetadataRegistry::CowSoundVariant,*id)?,out),
-            Self::WolfVariant(id)=>write_varint(ctx.check(MetadataRegistry::WolfVariant,*id)?,out),
-            Self::WolfSoundVariant(id)=>write_varint(ctx.check(MetadataRegistry::WolfSoundVariant,*id)?,out),
-            Self::FrogVariant(id)=>write_varint(ctx.check(MetadataRegistry::FrogVariant,*id)?,out),
-            Self::PigVariant(id)=>write_varint(ctx.check(MetadataRegistry::PigVariant,*id)?,out),
-            Self::PigSoundVariant(id)=>write_varint(ctx.check(MetadataRegistry::PigSoundVariant,*id)?,out),
-            Self::ChickenVariant(id)=>write_varint(ctx.check(MetadataRegistry::ChickenVariant,*id)?,out),
-            Self::ChickenSoundVariant(id)=>write_varint(ctx.check(MetadataRegistry::ChickenSoundVariant,*id)?,out),
-            Self::ZombieNautilusVariant(id)=>write_varint(ctx.check(MetadataRegistry::ZombieNautilusVariant,*id)?,out),
-            Self::OptionalGlobalPos(v)=>write_optional(out,v.as_ref(),MetadataGlobalPos::write)?,
-            Self::PaintingVariant(v)=>v.write(out,ctx)?,
-            Self::SnifferState(v)=>v.write(out),Self::ArmadilloState(v)=>v.write(out),
-            Self::CopperGolemState(v)=>v.write(out),Self::WeatheringCopperState(v)=>v.write(out),
-            Self::Quaternion(v)=>PacketWriter::new(out).write_quat(quat(*v)?),
-            Self::ResolvableProfile(v)=>v.write(out)?,Self::HumanoidArm(v)=>v.write(out),Self::DyeColor(v)=>v.write(out),
-        }Ok(())
+            8 => Self::Boolean(r.read_bool()?),
+            9 => Self::Rotations(point3(r.read_vec3()?)?),
+            10 => Self::BlockPos(r.read_block_pos()?),
+            11 => Self::OptionalBlockPos(read_optional(r, |r| r.read_block_pos())?),
+            12 => Self::Direction(MetadataDirection::read(r)?),
+            13 => Self::OptionalLivingEntityReference(read_optional(r, |r| r.read_uuid())?),
+            14 => Self::BlockState(state_id(r.read_varint()?)?),
+            15 => {
+                let n = r.read_varint()?;
+                Self::OptionalBlockState(if n == 0 { None } else { Some(state_id(n)?) })
+            }
+            16 => Self::Particle(MetadataParticle::read(r)?),
+            17 => {
+                let n = nonnegative(r.read_varint()?, "metadata particle list count")? as usize;
+                if n > MAX_METADATA_PARTICLES {
+                    return Err(ProtocolError::LengthExceedsLimit {
+                        len: n,
+                        max: MAX_METADATA_PARTICLES,
+                    });
+                }
+                let mut parts = Vec::with_capacity(n);
+                for _ in 0..n {
+                    parts.push(MetadataParticle::read(r)?);
+                }
+                Self::Particles(parts)
+            }
+            18 => Self::VillagerData(MetadataVillagerData::read(r)?),
+            19 => {
+                let wire = r.read_varint()?;
+                let value = wire.wrapping_sub(1);
+                Self::OptionalUnsignedInt(if wire == 0 {
+                    None
+                } else {
+                    Some(nonnegative(value, "optional unsigned int")?)
+                })
+            }
+            20 => Self::Pose(MetadataPose::read(r)?),
+            21 => Self::CatVariant(ctx.check(MetadataRegistry::CatVariant, r.read_varint()?)?),
+            22 => Self::CatSoundVariant(
+                ctx.check(MetadataRegistry::CatSoundVariant, r.read_varint()?)?,
+            ),
+            23 => Self::CowVariant(ctx.check(MetadataRegistry::CowVariant, r.read_varint()?)?),
+            24 => Self::CowSoundVariant(
+                ctx.check(MetadataRegistry::CowSoundVariant, r.read_varint()?)?,
+            ),
+            25 => Self::WolfVariant(ctx.check(MetadataRegistry::WolfVariant, r.read_varint()?)?),
+            26 => Self::WolfSoundVariant(
+                ctx.check(MetadataRegistry::WolfSoundVariant, r.read_varint()?)?,
+            ),
+            27 => Self::FrogVariant(ctx.check(MetadataRegistry::FrogVariant, r.read_varint()?)?),
+            28 => Self::PigVariant(ctx.check(MetadataRegistry::PigVariant, r.read_varint()?)?),
+            29 => Self::PigSoundVariant(
+                ctx.check(MetadataRegistry::PigSoundVariant, r.read_varint()?)?,
+            ),
+            30 => {
+                Self::ChickenVariant(ctx.check(MetadataRegistry::ChickenVariant, r.read_varint()?)?)
+            }
+            31 => Self::ChickenSoundVariant(
+                ctx.check(MetadataRegistry::ChickenSoundVariant, r.read_varint()?)?,
+            ),
+            32 => Self::ZombieNautilusVariant(
+                ctx.check(MetadataRegistry::ZombieNautilusVariant, r.read_varint()?)?,
+            ),
+            33 => Self::OptionalGlobalPos(read_optional(r, MetadataGlobalPos::read)?),
+            34 => Self::PaintingVariant(MetadataPaintingVariant::read(r, ctx)?),
+            35 => Self::SnifferState(MetadataSnifferState::read(r)?),
+            36 => Self::ArmadilloState(MetadataArmadilloState::read(r)?),
+            37 => Self::CopperGolemState(MetadataCopperGolemState::read(r)?),
+            38 => Self::WeatheringCopperState(MetadataWeatheringCopperState::read(r)?),
+            39 => Self::Vector3(point3(r.read_vec3()?)?),
+            40 => Self::Quaternion(quat(r.read_quat()?)?),
+            41 => Self::ResolvableProfile(ResolvableProfile::read(r)?),
+            42 => Self::HumanoidArm(MetadataHumanoidArm::read(r)?),
+            43 => Self::DyeColor(MetadataDyeColor::read(r)?),
+            invalid => return Err(metadata_invalid("unknown EntityDataSerializer", invalid)),
+        };
+        Ok(v)
+    }
+    fn write(&self, out: &mut BytesMut, ctx: &MetadataRegistryContext) -> ProtocolResult<()> {
+        match self {
+            Self::Byte(v) => out.put_i8(*v),
+            Self::Int(v) => write_varint(*v, out),
+            Self::Long(v) => PacketWriter::new(out).write_varlong(*v),
+            Self::Float(v) => out.put_f32(finite(*v)?),
+            Self::String(v) => {
+                metadata_text(v)?;
+                PacketWriter::new(out).write_string(v, DEFAULT_MAX_STRING_CHARS)?;
+            }
+            Self::Component(v) => v.write(out)?,
+            Self::OptionalComponent(v) => {
+                write_optional(out, v.as_ref(), MetadataLiteralComponent::write)?
+            }
+            Self::ItemStack(v) => {
+                validate_metadata_stack(v)?;
+                v.write(out)?;
+            }
+            Self::Boolean(v) => out.put_u8(u8::from(*v)),
+            Self::Rotations(v) | Self::Vector3(v) => PacketWriter::new(out).write_vec3(point3(*v)?),
+            Self::BlockPos(v) => out.put_i64(checked_pos(*v)?.pack()),
+            Self::OptionalBlockPos(v) => write_optional(out, v.as_ref(), |p, o| {
+                o.put_i64(checked_pos(*p)?.pack());
+                Ok(())
+            })?,
+            Self::Direction(v) => v.write(out),
+            Self::OptionalLivingEntityReference(v) => write_optional(out, v.as_ref(), |v, o| {
+                o.extend_from_slice(v.as_bytes());
+                Ok(())
+            })?,
+            Self::BlockState(v) => write_varint(state_id(*v)?, out),
+            Self::OptionalBlockState(v) => {
+                let id = match v {
+                    None => 0,
+                    Some(id) => {
+                        let id = state_id(*id)?;
+                        if id == 0 {
+                            return Err(metadata_invalid("optional block state zero sentinel", id));
+                        }
+                        id
+                    }
+                };
+                write_varint(id, out);
+            }
+            Self::Particle(v) => v.write(out)?,
+            Self::Particles(v) => {
+                if v.len() > MAX_METADATA_PARTICLES {
+                    return Err(ProtocolError::LengthExceedsLimit {
+                        len: v.len(),
+                        max: MAX_METADATA_PARTICLES,
+                    });
+                }
+                write_varint(v.len() as i32, out);
+                for p in v {
+                    p.write(out)?;
+                }
+            }
+            Self::VillagerData(v) => v.write(out)?,
+            Self::OptionalUnsignedInt(v) => write_varint(
+                match v {
+                    None => 0,
+                    Some(a) => nonnegative(*a, "optional unsigned int")?.wrapping_add(1),
+                },
+                out,
+            ),
+            Self::Pose(v) => v.write(out),
+            Self::CatVariant(id) => {
+                write_varint(ctx.check(MetadataRegistry::CatVariant, *id)?, out)
+            }
+            Self::CatSoundVariant(id) => {
+                write_varint(ctx.check(MetadataRegistry::CatSoundVariant, *id)?, out)
+            }
+            Self::CowVariant(id) => {
+                write_varint(ctx.check(MetadataRegistry::CowVariant, *id)?, out)
+            }
+            Self::CowSoundVariant(id) => {
+                write_varint(ctx.check(MetadataRegistry::CowSoundVariant, *id)?, out)
+            }
+            Self::WolfVariant(id) => {
+                write_varint(ctx.check(MetadataRegistry::WolfVariant, *id)?, out)
+            }
+            Self::WolfSoundVariant(id) => {
+                write_varint(ctx.check(MetadataRegistry::WolfSoundVariant, *id)?, out)
+            }
+            Self::FrogVariant(id) => {
+                write_varint(ctx.check(MetadataRegistry::FrogVariant, *id)?, out)
+            }
+            Self::PigVariant(id) => {
+                write_varint(ctx.check(MetadataRegistry::PigVariant, *id)?, out)
+            }
+            Self::PigSoundVariant(id) => {
+                write_varint(ctx.check(MetadataRegistry::PigSoundVariant, *id)?, out)
+            }
+            Self::ChickenVariant(id) => {
+                write_varint(ctx.check(MetadataRegistry::ChickenVariant, *id)?, out)
+            }
+            Self::ChickenSoundVariant(id) => {
+                write_varint(ctx.check(MetadataRegistry::ChickenSoundVariant, *id)?, out)
+            }
+            Self::ZombieNautilusVariant(id) => write_varint(
+                ctx.check(MetadataRegistry::ZombieNautilusVariant, *id)?,
+                out,
+            ),
+            Self::OptionalGlobalPos(v) => {
+                write_optional(out, v.as_ref(), MetadataGlobalPos::write)?
+            }
+            Self::PaintingVariant(v) => v.write(out, ctx)?,
+            Self::SnifferState(v) => v.write(out),
+            Self::ArmadilloState(v) => v.write(out),
+            Self::CopperGolemState(v) => v.write(out),
+            Self::WeatheringCopperState(v) => v.write(out),
+            Self::Quaternion(v) => PacketWriter::new(out).write_quat(quat(*v)?),
+            Self::ResolvableProfile(v) => v.write(out)?,
+            Self::HumanoidArm(v) => v.write(out),
+            Self::DyeColor(v) => v.write(out),
+        }
+        Ok(())
     }
 }
-fn validate_metadata_stack(v:&InventoryItemStack)->ProtocolResult<()>{
-    match v{
-        InventoryItemStack::Present{item_id,..} if registries::item::by_id(*item_id).is_none()=>Err(metadata_invalid("unknown metadata item",*item_id)),
-        InventoryItemStack::Present{..}|InventoryItemStack::Empty=>Ok(()),
+fn validate_metadata_stack(v: &InventoryItemStack) -> ProtocolResult<()> {
+    match v {
+        InventoryItemStack::Present { item_id, .. }
+            if registries::item::by_id(*item_id).is_none() =>
+        {
+            Err(metadata_invalid("unknown metadata item", *item_id))
+        }
+        InventoryItemStack::Present { .. } | InventoryItemStack::Empty => Ok(()),
     }
 }
-#[derive(Clone,Debug,PartialEq)]
-pub struct EntityDataEntry{pub index:u8,pub value:EntityDataValue}
-#[derive(Clone,Debug,PartialEq)]
-pub struct SetEntityDataTyped{pub entity_id:i32,pub entries:Vec<EntityDataEntry>}
-impl SetEntityDataTyped{
+#[derive(Clone, Debug, PartialEq)]
+pub struct EntityDataEntry {
+    pub index: u8,
+    pub value: EntityDataValue,
+}
+#[derive(Clone, Debug, PartialEq)]
+pub struct SetEntityDataTyped {
+    pub entity_id: i32,
+    pub entries: Vec<EntityDataEntry>,
+}
+impl SetEntityDataTyped {
     /// Full body, not a streaming prefix; 255 terminates, not an index.
-    pub fn decode_body(reader:&mut PacketReader<'_>)->ProtocolResult<Self>{
-        Self::decode_with_context(reader,&MetadataRegistryContext::default())
+    pub fn decode_body(reader: &mut PacketReader<'_>) -> ProtocolResult<Self> {
+        Self::decode_with_context(reader, &MetadataRegistryContext::default())
     }
-    pub fn decode_with_context(reader:&mut PacketReader<'_>,ctx:&MetadataRegistryContext)->ProtocolResult<Self>{
-        if reader.remaining()>MAX_METADATA_BODY{return Err(ProtocolError::LengthExceedsLimit{len:reader.remaining(),max:MAX_METADATA_BODY});}
-        let entity_id=nonnegative(reader.read_varint()?,"metadata entity")?;
-        let mut seen=BTreeSet::new();let mut entries=Vec::new();
-        loop{
-            let index=reader.read_u8()?;
-            if index==255{break;}
-            if !seen.insert(index){return Err(metadata_invalid("duplicate entity data index",index.into()));}
-            let serializer=reader.read_varint()?;
-            let value=EntityDataValue::read(serializer,reader,ctx)?;entries.push(EntityDataEntry{index,value});
+    pub fn decode_with_context(
+        reader: &mut PacketReader<'_>,
+        ctx: &MetadataRegistryContext,
+    ) -> ProtocolResult<Self> {
+        if reader.remaining() > MAX_METADATA_BODY {
+            return Err(ProtocolError::LengthExceedsLimit {
+                len: reader.remaining(),
+                max: MAX_METADATA_BODY,
+            });
         }
-        if !reader.is_empty(){return Err(ProtocolError::TrailingBytes{packet_id:Self::PACKET_ID,remaining:reader.remaining()});}
-        Ok(Self{entity_id,entries})
-    }
-    pub fn encode_body(&self,out:&mut BytesMut)->ProtocolResult<()>{
-        self.encode_with_context(out,&MetadataRegistryContext::default())
-    }
-    pub fn encode_with_context(&self,out:&mut BytesMut,ctx:&MetadataRegistryContext)->ProtocolResult<()>{
-        if self.entries.len()>255{return Err(ProtocolError::LengthExceedsLimit{len:self.entries.len(),max:255});}
-        let mut temp=BytesMut::new();write_varint(nonnegative(self.entity_id,"metadata entity")?,&mut temp);
-        let mut seen=BTreeSet::new();
-        for entry in &self.entries{
-            if entry.index==255||!seen.insert(entry.index){return Err(metadata_invalid("invalid or duplicate entity data index",entry.index.into()));}
-            temp.put_u8(entry.index);write_varint(entry.value.serializer_id(),&mut temp);entry.value.write(&mut temp,ctx)?;
-            if temp.len()>=MAX_METADATA_BODY{return Err(ProtocolError::LengthExceedsLimit{len:temp.len()+1,max:MAX_METADATA_BODY});}
+        let entity_id = nonnegative(reader.read_varint()?, "metadata entity")?;
+        let mut seen = BTreeSet::new();
+        let mut entries = Vec::new();
+        loop {
+            let index = reader.read_u8()?;
+            if index == 255 {
+                break;
+            }
+            if !seen.insert(index) {
+                return Err(metadata_invalid(
+                    "duplicate entity data index",
+                    index.into(),
+                ));
+            }
+            let serializer = reader.read_varint()?;
+            let value = EntityDataValue::read(serializer, reader, ctx)?;
+            entries.push(EntityDataEntry { index, value });
         }
-        temp.put_u8(255);out.extend_from_slice(&temp);Ok(())
+        if !reader.is_empty() {
+            return Err(ProtocolError::TrailingBytes {
+                packet_id: Self::PACKET_ID,
+                remaining: reader.remaining(),
+            });
+        }
+        Ok(Self { entity_id, entries })
+    }
+    pub fn encode_body(&self, out: &mut BytesMut) -> ProtocolResult<()> {
+        self.encode_with_context(out, &MetadataRegistryContext::default())
+    }
+    pub fn encode_with_context(
+        &self,
+        out: &mut BytesMut,
+        ctx: &MetadataRegistryContext,
+    ) -> ProtocolResult<()> {
+        if self.entries.len() > 255 {
+            return Err(ProtocolError::LengthExceedsLimit {
+                len: self.entries.len(),
+                max: 255,
+            });
+        }
+        let mut temp = BytesMut::new();
+        write_varint(nonnegative(self.entity_id, "metadata entity")?, &mut temp);
+        let mut seen = BTreeSet::new();
+        for entry in &self.entries {
+            if entry.index == 255 || !seen.insert(entry.index) {
+                return Err(metadata_invalid(
+                    "invalid or duplicate entity data index",
+                    entry.index.into(),
+                ));
+            }
+            temp.put_u8(entry.index);
+            write_varint(entry.value.serializer_id(), &mut temp);
+            entry.value.write(&mut temp, ctx)?;
+            if temp.len() >= MAX_METADATA_BODY {
+                return Err(ProtocolError::LengthExceedsLimit {
+                    len: temp.len() + 1,
+                    max: MAX_METADATA_BODY,
+                });
+            }
+        }
+        temp.put_u8(255);
+        out.extend_from_slice(&temp);
+        Ok(())
     }
 }
-impl ClientboundPacket for SetEntityDataTyped{
-    const STATE:ProtocolState=ProtocolState::Play;
-    const PACKET_ID:i32=play::clientbound::SET_ENTITY_DATA;
-    fn encode(&self,out:&mut BytesMut)->ProtocolResult<()>{self.encode_body(out)}
+impl ClientboundPacket for SetEntityDataTyped {
+    const STATE: ProtocolState = ProtocolState::Play;
+    const PACKET_ID: i32 = play::clientbound::SET_ENTITY_DATA;
+    fn encode(&self, out: &mut BytesMut) -> ProtocolResult<()> {
+        self.encode_body(out)
+    }
 }
 
 #[cfg(test)]
@@ -1767,7 +2420,10 @@ mod set_entity_data_typed_tests {
         let decoded = SetEntityDataTyped::decode_with_context(&mut reader, ctx)
             .expect("decode SetEntityDataTyped");
         assert!(reader.is_empty(), "reader must consume full packet body");
-        assert_eq!(&decoded, packet, "decoded SetEntityDataTyped must match original");
+        assert_eq!(
+            &decoded, packet,
+            "decoded SetEntityDataTyped must match original"
+        );
 
         let mut reencoded = BytesMut::new();
         decoded
@@ -1923,10 +2579,7 @@ mod set_entity_data_typed_tests {
                 EntityDataValue::Quaternion(Quat::from_xyzw(0.25, -0.5, 0.5, 0.661_437_8)),
             ),
             (41, EntityDataValue::ResolvableProfile(profile)),
-            (
-                42,
-                EntityDataValue::HumanoidArm(MetadataHumanoidArm::Right),
-            ),
+            (42, EntityDataValue::HumanoidArm(MetadataHumanoidArm::Right)),
             (43, EntityDataValue::DyeColor(MetadataDyeColor::Black)),
         ]
     }
@@ -2275,7 +2928,10 @@ mod set_entity_data_typed_tests {
         assert_eq!(direct_wire[0], 99);
         assert_eq!(direct_wire[1], 4);
         assert_eq!(direct_wire[2], 34);
-        assert_eq!(direct_wire[3], 0, "Direct PaintingVariant must start with holder tag 0");
+        assert_eq!(
+            direct_wire[3], 0,
+            "Direct PaintingVariant must start with holder tag 0"
+        );
 
         let direct_minimal = SetEntityDataTyped {
             entity_id: 99,
@@ -2319,7 +2975,10 @@ mod set_entity_data_typed_tests {
         // including both PositionSource variants (0=block, 1=entity) for Vibration.
         let complex_cases: Vec<(&str, MetadataParticlePayload)> = vec![
             // 1. BlockState (5)
-            ("minecraft:block", MetadataParticlePayload::BlockState(stone)),
+            (
+                "minecraft:block",
+                MetadataParticlePayload::BlockState(stone),
+            ),
             (
                 "minecraft:block_marker",
                 MetadataParticlePayload::BlockState(stone),
@@ -2337,7 +2996,10 @@ mod set_entity_data_typed_tests {
                 MetadataParticlePayload::BlockState(stone),
             ),
             // 2. Geyser (26.3, 2)
-            ("minecraft:geyser", MetadataParticlePayload::Geyser(0x00FF_AA11)),
+            (
+                "minecraft:geyser",
+                MetadataParticlePayload::Geyser(0x00FF_AA11),
+            ),
             (
                 "minecraft:geyser_plume",
                 MetadataParticlePayload::Geyser(-123_456),

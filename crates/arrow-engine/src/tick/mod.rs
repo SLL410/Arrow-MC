@@ -4,17 +4,16 @@ pub mod cpu_clock;
 mod metrics;
 mod schedule;
 
-pub use cpu_clock::{current_thread_cpu_time, ThreadCpuSpan};
+pub use cpu_clock::{ThreadCpuSpan, current_thread_cpu_time};
 pub use metrics::{
-    MovementDispatch,
-    BacklogDepths, DurationStats, MemoryTelemetry, MemoryTrend, PhaseTimingSummary, ThreadTelemetry,
-    ThreadThroughput, TickMetrics, TickReport, TickSummaryReport, TickTelemetry, TrafficCounters,
-    WorkCounters, WorkWaitTelemetry, WorldSubstepTiming, WorldSubstepTimings, TICK_BUDGET_US,
+    BacklogDepths, DurationStats, MemoryTelemetry, MemoryTrend, MovementDispatch,
+    PhaseTimingSummary, TICK_BUDGET_US, ThreadTelemetry, ThreadThroughput, TickMetrics, TickReport,
+    TickSummaryReport, TickTelemetry, TrafficCounters, WorkCounters, WorkWaitTelemetry,
+    WorldSubstepTiming, WorldSubstepTimings,
 };
 pub use schedule::{
-    TickHooks, TickPhase, TickPhaseCpuTimings, TickPhaseError, TickPhaseHook, TickPhaseTimings,
-    TickScheduler,
-    TICK_PHASE_ORDER,
+    TICK_PHASE_ORDER, TickHooks, TickPhase, TickPhaseCpuTimings, TickPhaseError, TickPhaseHook,
+    TickPhaseTimings, TickScheduler,
 };
 
 #[cfg(test)]

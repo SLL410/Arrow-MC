@@ -25,6 +25,7 @@ mod tests {
         status as status_ids,
     };
     use arrow_protocol::nbt::NbtTag;
+    use arrow_protocol::packets::ServerboundPacket;
     use arrow_protocol::packets::chat_commands::{ChatMessage, CommandSuggestion};
     use arrow_protocol::packets::config::{
         ClientInformation, ConfigKeepAliveC2S, ConfigurationAcknowledged, CustomClickAction,
@@ -63,8 +64,7 @@ mod tests {
     };
     use arrow_protocol::packets::play_c2s_session_chat::{
         ChatAckC2S, ChatCommandSignedC2S, ChatSessionUpdateC2S, ClientTickEndC2S,
-        ConfigurationAcknowledgedC2S, CookieResponseC2S, CustomPayloadC2S, PingRequestC2S,
-        PongC2S,
+        ConfigurationAcknowledgedC2S, CookieResponseC2S, CustomPayloadC2S, PingRequestC2S, PongC2S,
     };
     use arrow_protocol::packets::play_c2s_world_vehicles::{
         DifficultyValue, SeenActionKind, ServerboundChangeDifficulty,
@@ -80,7 +80,6 @@ mod tests {
         ChangeGameModeC2S, ClientCommandAction, ClientCommandC2S, PlayerAbilitiesC2S,
         PlayerCommandAction, PlayerCommandC2S, SetCreativeModeSlotC2S, SwingC2S,
     };
-    use arrow_protocol::packets::ServerboundPacket;
     use arrow_protocol::types::{
         BlockPos, Identifier, PacketReader, PacketWriter, ProtocolError, ProtocolResult,
         peek_varint, read_optional_varint, read_varint, write_varint,
@@ -106,8 +105,7 @@ mod tests {
     const WORKER_TEST: &str = "tests::fuzz_worker_child";
 
     fn no_unwind<T>(label: &str, f: impl FnOnce() -> T) -> T {
-        catch_unwind(AssertUnwindSafe(f))
-            .unwrap_or_else(|_| panic!("decoder unwound in {label}"))
+        catch_unwind(AssertUnwindSafe(f)).unwrap_or_else(|_| panic!("decoder unwound in {label}"))
     }
     fn decode_exact_direct<P: ServerboundPacket>(body: &[u8]) -> ProtocolResult<()> {
         let mut r = PacketReader::new(body);
@@ -240,10 +238,13 @@ mod tests {
         let b = login_seed();
         assert!(decode_exact_direct::<LoginHello>(&b).is_ok());
         for n in 0..b.len() {
-            assert!(no_unwind("login hello truncation", || decode_exact_direct::<
-                LoginHello,
-            >(&b[..n]))
-            .is_err());
+            assert!(
+                no_unwind(
+                    "login hello truncation",
+                    || decode_exact_direct::<LoginHello>(&b[..n])
+                )
+                .is_err()
+            );
         }
     }
     #[test]
@@ -251,10 +252,12 @@ mod tests {
         let b = [1, 0x11, 1, 0x22];
         assert!(decode_exact_direct::<LoginKey>(&b).is_ok());
         for n in 0..b.len() {
-            assert!(no_unwind("login key truncation", || decode_exact_direct::<
-                LoginKey,
-            >(&b[..n]))
-            .is_err());
+            assert!(
+                no_unwind("login key truncation", || decode_exact_direct::<LoginKey>(
+                    &b[..n]
+                ))
+                .is_err()
+            );
         }
         assert!(decode_exact_direct::<LoginKey>(&vi(513)).is_err());
     }
@@ -297,7 +300,9 @@ mod tests {
         let f = fixture_framer();
         for b in [vi(-1), vi(65), vi(i32::MAX), vec![0x80; 6], vec![0]] {
             let mut input = BytesMut::from(b.as_slice());
-            assert!(no_unwind("malformed frame header", || f.try_decode_frame(&mut input)).is_err());
+            assert!(
+                no_unwind("malformed frame header", || f.try_decode_frame(&mut input)).is_err()
+            );
         }
     }
     #[test]
@@ -419,8 +424,14 @@ mod tests {
                 && nonzero(m.dispatcher_digest)
                 && nonzero(m.schema_inventory_digest)
         );
-        assert!(m.fixture_context.connection_generation > 0 && m.fixture_context.registry_epoch > 0);
-        assert_eq!(m.catalog.len(), EXPECTED_ALL, "generated packet count differs");
+        assert!(
+            m.fixture_context.connection_generation > 0 && m.fixture_context.registry_epoch > 0
+        );
+        assert_eq!(
+            m.catalog.len(),
+            EXPECTED_ALL,
+            "generated packet count differs"
+        );
         let mut all = BTreeSet::new();
         for x in &m.catalog {
             assert!(x.key.id >= 0 && !x.name.is_empty() && x.name.len() <= 256);
@@ -458,7 +469,10 @@ mod tests {
                 assert!(s.accepts_empty);
             }
         }
-        assert_eq!(seeds, c2s, "BLOCKED: missing independently accepted fixture");
+        assert_eq!(
+            seeds, c2s,
+            "BLOCKED: missing independently accepted fixture"
+        );
         assert!(m.fields.len() <= MAX_TARGETS);
         let fields: BTreeSet<_> = m.fields.iter().cloned().collect();
         assert_eq!(fields.len(), m.fields.len());
@@ -889,7 +903,11 @@ mod tests {
         Ok(body.len())
     }
 
-    fn dispatch_registered_c2s(state: State, id: i32, body: &[u8]) -> Result<usize, (ProtocolError, bool)> {
+    fn dispatch_registered_c2s(
+        state: State,
+        id: i32,
+        body: &[u8],
+    ) -> Result<usize, (ProtocolError, bool)> {
         let codecs = Native263NestedCodecs;
         let run = || -> ProtocolResult<Option<usize>> {
             match state {
@@ -898,20 +916,31 @@ mod tests {
                     _ => Ok(None),
                 },
                 State::Status => match id {
-                    status_ids::serverbound::STATUS_REQUEST => decode_exact_c2s::<StatusRequest>(body).map(Some),
-                    status_ids::serverbound::PING_REQUEST => decode_exact_c2s::<PingRequest>(body).map(Some),
+                    status_ids::serverbound::STATUS_REQUEST => {
+                        decode_exact_c2s::<StatusRequest>(body).map(Some)
+                    }
+                    status_ids::serverbound::PING_REQUEST => {
+                        decode_exact_c2s::<PingRequest>(body).map(Some)
+                    }
                     _ => Ok(None),
                 },
                 State::Login => match id {
                     login_ids::serverbound::HELLO => decode_exact_c2s::<LoginHello>(body).map(Some),
                     login_ids::serverbound::KEY => decode_exact_c2s::<LoginKey>(body).map(Some),
-                    login_ids::serverbound::CUSTOM_QUERY_ANSWER => decode_exact_c2s::<CustomQueryAnswer>(body).map(Some),
-                    login_ids::serverbound::LOGIN_ACKNOWLEDGED => decode_exact_c2s::<LoginAcknowledged>(body).map(Some),
+                    login_ids::serverbound::CUSTOM_QUERY_ANSWER => {
+                        decode_exact_c2s::<CustomQueryAnswer>(body).map(Some)
+                    }
+                    login_ids::serverbound::LOGIN_ACKNOWLEDGED => {
+                        decode_exact_c2s::<LoginAcknowledged>(body).map(Some)
+                    }
                     login_ids::serverbound::COOKIE_RESPONSE => {
                         let mut r = PacketReader::new(body);
                         LoginCookieResponse::decode_with(&mut r, &codecs)?;
                         if !r.is_empty() {
-                            Err(ProtocolError::TrailingBytes { packet_id: id, remaining: r.remaining() })
+                            Err(ProtocolError::TrailingBytes {
+                                packet_id: id,
+                                remaining: r.remaining(),
+                            })
                         } else {
                             Ok(Some(body.len()))
                         }
@@ -919,127 +948,263 @@ mod tests {
                     _ => Ok(None),
                 },
                 State::Configuration => match id {
-                    cfg_ids::serverbound::CLIENT_INFORMATION => decode_exact_c2s::<ClientInformation>(body).map(Some),
+                    cfg_ids::serverbound::CLIENT_INFORMATION => {
+                        decode_exact_c2s::<ClientInformation>(body).map(Some)
+                    }
                     cfg_ids::serverbound::COOKIE_RESPONSE => {
                         let mut r = PacketReader::new(body);
                         ServerboundCookieResponse::decode_with_codec(&mut r, &codecs)?;
                         Ok(Some(body.len()))
                     }
-                    cfg_ids::serverbound::CUSTOM_PAYLOAD => decode_exact_c2s::<ServerboundCustomPayload>(body).map(Some),
-                    cfg_ids::serverbound::FINISH_CONFIGURATION => decode_exact_c2s::<ConfigurationAcknowledged>(body).map(Some),
-                    cfg_ids::serverbound::KEEP_ALIVE => decode_exact_c2s::<ConfigKeepAliveC2S>(body).map(Some),
-                    cfg_ids::serverbound::PONG => decode_exact_c2s::<ServerboundPong>(body).map(Some),
-                    cfg_ids::serverbound::RESOURCE_PACK => decode_exact_c2s::<ResourcePackResponse>(body).map(Some),
-                    cfg_ids::serverbound::SELECT_KNOWN_PACKS => decode_exact_c2s::<SelectKnownPacksC2S>(body).map(Some),
-                    cfg_ids::serverbound::CUSTOM_CLICK_ACTION => decode_exact_c2s::<CustomClickAction>(body).map(Some),
-                    cfg_ids::serverbound::ACCEPT_CODE_OF_CONDUCT => decode_exact_c2s::<ServerboundAcceptCodeOfConduct>(body).map(Some),
+                    cfg_ids::serverbound::CUSTOM_PAYLOAD => {
+                        decode_exact_c2s::<ServerboundCustomPayload>(body).map(Some)
+                    }
+                    cfg_ids::serverbound::FINISH_CONFIGURATION => {
+                        decode_exact_c2s::<ConfigurationAcknowledged>(body).map(Some)
+                    }
+                    cfg_ids::serverbound::KEEP_ALIVE => {
+                        decode_exact_c2s::<ConfigKeepAliveC2S>(body).map(Some)
+                    }
+                    cfg_ids::serverbound::PONG => {
+                        decode_exact_c2s::<ServerboundPong>(body).map(Some)
+                    }
+                    cfg_ids::serverbound::RESOURCE_PACK => {
+                        decode_exact_c2s::<ResourcePackResponse>(body).map(Some)
+                    }
+                    cfg_ids::serverbound::SELECT_KNOWN_PACKS => {
+                        decode_exact_c2s::<SelectKnownPacksC2S>(body).map(Some)
+                    }
+                    cfg_ids::serverbound::CUSTOM_CLICK_ACTION => {
+                        decode_exact_c2s::<CustomClickAction>(body).map(Some)
+                    }
+                    cfg_ids::serverbound::ACCEPT_CODE_OF_CONDUCT => {
+                        decode_exact_c2s::<ServerboundAcceptCodeOfConduct>(body).map(Some)
+                    }
                     _ => Ok(None),
                 },
                 State::Play => match id {
-                    play_ids::serverbound::ACCEPT_TELEPORTATION => decode_exact_c2s::<AcceptTeleportation>(body).map(Some),
+                    play_ids::serverbound::ACCEPT_TELEPORTATION => {
+                        decode_exact_c2s::<AcceptTeleportation>(body).map(Some)
+                    }
                     play_ids::serverbound::ATTACK => decode_exact_c2s::<Attack>(body).map(Some),
-                    play_ids::serverbound::BLOCK_ENTITY_TAG_QUERY => decode_exact_c2s::<BlockEntityTagQueryC2S>(body).map(Some),
-                    play_ids::serverbound::BUNDLE_ITEM_SELECTED => decode_exact_c2s::<BundleItemSelectedC2S>(body).map(Some),
+                    play_ids::serverbound::BLOCK_ENTITY_TAG_QUERY => {
+                        decode_exact_c2s::<BlockEntityTagQueryC2S>(body).map(Some)
+                    }
+                    play_ids::serverbound::BUNDLE_ITEM_SELECTED => {
+                        decode_exact_c2s::<BundleItemSelectedC2S>(body).map(Some)
+                    }
                     play_ids::serverbound::CHANGE_DIFFICULTY => {
                         let mut r = PacketReader::new(body);
                         ServerboundChangeDifficulty::decode_with_codecs(&mut r, &codecs)?;
                         Ok(Some(body.len()))
                     }
-                    play_ids::serverbound::CHANGE_GAME_MODE => decode_exact_c2s::<ChangeGameModeC2S>(body).map(Some),
-                    play_ids::serverbound::CHAT_ACK => decode_exact_c2s::<ChatAckC2S>(body).map(Some),
-                    play_ids::serverbound::CHAT_COMMAND => decode_exact_c2s::<ChatCommand>(body).map(Some),
-                    play_ids::serverbound::CHAT_COMMAND_SIGNED => decode_exact_c2s::<ChatCommandSignedC2S>(body).map(Some),
+                    play_ids::serverbound::CHANGE_GAME_MODE => {
+                        decode_exact_c2s::<ChangeGameModeC2S>(body).map(Some)
+                    }
+                    play_ids::serverbound::CHAT_ACK => {
+                        decode_exact_c2s::<ChatAckC2S>(body).map(Some)
+                    }
+                    play_ids::serverbound::CHAT_COMMAND => {
+                        decode_exact_c2s::<ChatCommand>(body).map(Some)
+                    }
+                    play_ids::serverbound::CHAT_COMMAND_SIGNED => {
+                        decode_exact_c2s::<ChatCommandSignedC2S>(body).map(Some)
+                    }
                     play_ids::serverbound::CHAT => decode_exact_c2s::<ChatMessage>(body).map(Some),
-                    play_ids::serverbound::CHAT_SESSION_UPDATE => decode_exact_c2s::<ChatSessionUpdateC2S>(body).map(Some),
-                    play_ids::serverbound::CHUNK_BATCH_RECEIVED => decode_exact_c2s::<ChunkBatchReceived>(body).map(Some),
-                    play_ids::serverbound::CLIENT_COMMAND => decode_exact_c2s::<ClientCommandC2S>(body).map(Some),
-                    play_ids::serverbound::CLIENT_TICK_END => decode_exact_c2s::<ClientTickEndC2S>(body).map(Some),
-                    play_ids::serverbound::CLIENT_INFORMATION => decode_exact_c2s::<PlayClientInformation>(body).map(Some),
-                    play_ids::serverbound::COMMAND_SUGGESTION => decode_exact_c2s::<CommandSuggestion>(body).map(Some),
-                    play_ids::serverbound::CONFIGURATION_ACKNOWLEDGED => decode_exact_c2s::<ConfigurationAcknowledgedC2S>(body).map(Some),
-                    play_ids::serverbound::CONTAINER_BUTTON_CLICK => decode_exact_c2s::<ContainerButtonClickC2S>(body).map(Some),
-                    play_ids::serverbound::CONTAINER_CLICK => decode_exact_c2s::<ContainerClickC2S>(body).map(Some),
-                    play_ids::serverbound::CONTAINER_CLOSE => decode_exact_c2s::<ContainerCloseC2S>(body).map(Some),
-                    play_ids::serverbound::CONTAINER_SLOT_STATE_CHANGED => decode_exact_c2s::<ContainerSlotStateChangedC2S>(body).map(Some),
-                    play_ids::serverbound::COOKIE_RESPONSE => decode_exact_c2s::<CookieResponseC2S>(body).map(Some),
-                    play_ids::serverbound::CUSTOM_PAYLOAD => decode_exact_c2s::<CustomPayloadC2S>(body).map(Some),
+                    play_ids::serverbound::CHAT_SESSION_UPDATE => {
+                        decode_exact_c2s::<ChatSessionUpdateC2S>(body).map(Some)
+                    }
+                    play_ids::serverbound::CHUNK_BATCH_RECEIVED => {
+                        decode_exact_c2s::<ChunkBatchReceived>(body).map(Some)
+                    }
+                    play_ids::serverbound::CLIENT_COMMAND => {
+                        decode_exact_c2s::<ClientCommandC2S>(body).map(Some)
+                    }
+                    play_ids::serverbound::CLIENT_TICK_END => {
+                        decode_exact_c2s::<ClientTickEndC2S>(body).map(Some)
+                    }
+                    play_ids::serverbound::CLIENT_INFORMATION => {
+                        decode_exact_c2s::<PlayClientInformation>(body).map(Some)
+                    }
+                    play_ids::serverbound::COMMAND_SUGGESTION => {
+                        decode_exact_c2s::<CommandSuggestion>(body).map(Some)
+                    }
+                    play_ids::serverbound::CONFIGURATION_ACKNOWLEDGED => {
+                        decode_exact_c2s::<ConfigurationAcknowledgedC2S>(body).map(Some)
+                    }
+                    play_ids::serverbound::CONTAINER_BUTTON_CLICK => {
+                        decode_exact_c2s::<ContainerButtonClickC2S>(body).map(Some)
+                    }
+                    play_ids::serverbound::CONTAINER_CLICK => {
+                        decode_exact_c2s::<ContainerClickC2S>(body).map(Some)
+                    }
+                    play_ids::serverbound::CONTAINER_CLOSE => {
+                        decode_exact_c2s::<ContainerCloseC2S>(body).map(Some)
+                    }
+                    play_ids::serverbound::CONTAINER_SLOT_STATE_CHANGED => {
+                        decode_exact_c2s::<ContainerSlotStateChangedC2S>(body).map(Some)
+                    }
+                    play_ids::serverbound::COOKIE_RESPONSE => {
+                        decode_exact_c2s::<CookieResponseC2S>(body).map(Some)
+                    }
+                    play_ids::serverbound::CUSTOM_PAYLOAD => {
+                        decode_exact_c2s::<CustomPayloadC2S>(body).map(Some)
+                    }
                     play_ids::serverbound::DEBUG_SUBSCRIPTION_REQUEST => {
                         let mut r = PacketReader::new(body);
                         ServerboundDebugSubscriptionRequest::decode_with_codecs(&mut r, &codecs)?;
                         Ok(Some(body.len()))
                     }
-                    play_ids::serverbound::EDIT_BOOK => decode_exact_c2s::<EditBookC2S>(body).map(Some),
-                    play_ids::serverbound::ENTITY_TAG_QUERY => decode_exact_c2s::<EntityTagQueryC2S>(body).map(Some),
+                    play_ids::serverbound::EDIT_BOOK => {
+                        decode_exact_c2s::<EditBookC2S>(body).map(Some)
+                    }
+                    play_ids::serverbound::ENTITY_TAG_QUERY => {
+                        decode_exact_c2s::<EntityTagQueryC2S>(body).map(Some)
+                    }
                     play_ids::serverbound::INTERACT => decode_exact_c2s::<Interact>(body).map(Some),
-                    play_ids::serverbound::JIGSAW_GENERATE => decode_exact_c2s::<JigsawGenerateC2S>(body).map(Some),
-                    play_ids::serverbound::KEEP_ALIVE => decode_exact_c2s::<PlayKeepAliveC2S>(body).map(Some),
-                    play_ids::serverbound::LOCK_DIFFICULTY => decode_exact_c2s::<ServerboundLockDifficulty>(body).map(Some),
-                    play_ids::serverbound::MOVE_PLAYER_POS => decode_exact_c2s::<MovePlayerPos>(body).map(Some),
-                    play_ids::serverbound::MOVE_PLAYER_POS_ROT => decode_exact_c2s::<MovePlayerPosRot>(body).map(Some),
-                    play_ids::serverbound::MOVE_PLAYER_ROT => decode_exact_c2s::<MovePlayerRot>(body).map(Some),
-                    play_ids::serverbound::MOVE_PLAYER_STATUS_ONLY => decode_exact_c2s::<MovePlayerStatusOnly>(body).map(Some),
+                    play_ids::serverbound::JIGSAW_GENERATE => {
+                        decode_exact_c2s::<JigsawGenerateC2S>(body).map(Some)
+                    }
+                    play_ids::serverbound::KEEP_ALIVE => {
+                        decode_exact_c2s::<PlayKeepAliveC2S>(body).map(Some)
+                    }
+                    play_ids::serverbound::LOCK_DIFFICULTY => {
+                        decode_exact_c2s::<ServerboundLockDifficulty>(body).map(Some)
+                    }
+                    play_ids::serverbound::MOVE_PLAYER_POS => {
+                        decode_exact_c2s::<MovePlayerPos>(body).map(Some)
+                    }
+                    play_ids::serverbound::MOVE_PLAYER_POS_ROT => {
+                        decode_exact_c2s::<MovePlayerPosRot>(body).map(Some)
+                    }
+                    play_ids::serverbound::MOVE_PLAYER_ROT => {
+                        decode_exact_c2s::<MovePlayerRot>(body).map(Some)
+                    }
+                    play_ids::serverbound::MOVE_PLAYER_STATUS_ONLY => {
+                        decode_exact_c2s::<MovePlayerStatusOnly>(body).map(Some)
+                    }
                     play_ids::serverbound::MOVE_VEHICLE => {
                         let mut r = PacketReader::new(body);
                         ServerboundMoveVehicle::decode_with_codecs(&mut r, &codecs)?;
                         Ok(Some(body.len()))
                     }
-                    play_ids::serverbound::PADDLE_BOAT => decode_exact_c2s::<ServerboundPaddleBoat>(body).map(Some),
-                    play_ids::serverbound::PICK_ITEM_FROM_BLOCK => decode_exact_c2s::<ServerboundPickItemFromBlock>(body).map(Some),
-                    play_ids::serverbound::PICK_ITEM_FROM_ENTITY => decode_exact_c2s::<ServerboundPickItemFromEntity>(body).map(Some),
-                    play_ids::serverbound::PING_REQUEST => decode_exact_c2s::<PingRequestC2S>(body).map(Some),
-                    play_ids::serverbound::PLACE_RECIPE => decode_exact_c2s::<PlaceRecipeC2S>(body).map(Some),
-                    play_ids::serverbound::PLAYER_ABILITIES => decode_exact_c2s::<PlayerAbilitiesC2S>(body).map(Some),
-                    play_ids::serverbound::PLAYER_ACTION => decode_exact_c2s::<PlayerAction>(body).map(Some),
-                    play_ids::serverbound::PLAYER_COMMAND => decode_exact_c2s::<PlayerCommandC2S>(body).map(Some),
-                    play_ids::serverbound::PLAYER_INPUT => decode_exact_c2s::<PlayerInput>(body).map(Some),
-                    play_ids::serverbound::PLAYER_LOADED => decode_exact_c2s::<PlayerLoaded>(body).map(Some),
+                    play_ids::serverbound::PADDLE_BOAT => {
+                        decode_exact_c2s::<ServerboundPaddleBoat>(body).map(Some)
+                    }
+                    play_ids::serverbound::PICK_ITEM_FROM_BLOCK => {
+                        decode_exact_c2s::<ServerboundPickItemFromBlock>(body).map(Some)
+                    }
+                    play_ids::serverbound::PICK_ITEM_FROM_ENTITY => {
+                        decode_exact_c2s::<ServerboundPickItemFromEntity>(body).map(Some)
+                    }
+                    play_ids::serverbound::PING_REQUEST => {
+                        decode_exact_c2s::<PingRequestC2S>(body).map(Some)
+                    }
+                    play_ids::serverbound::PLACE_RECIPE => {
+                        decode_exact_c2s::<PlaceRecipeC2S>(body).map(Some)
+                    }
+                    play_ids::serverbound::PLAYER_ABILITIES => {
+                        decode_exact_c2s::<PlayerAbilitiesC2S>(body).map(Some)
+                    }
+                    play_ids::serverbound::PLAYER_ACTION => {
+                        decode_exact_c2s::<PlayerAction>(body).map(Some)
+                    }
+                    play_ids::serverbound::PLAYER_COMMAND => {
+                        decode_exact_c2s::<PlayerCommandC2S>(body).map(Some)
+                    }
+                    play_ids::serverbound::PLAYER_INPUT => {
+                        decode_exact_c2s::<PlayerInput>(body).map(Some)
+                    }
+                    play_ids::serverbound::PLAYER_LOADED => {
+                        decode_exact_c2s::<PlayerLoaded>(body).map(Some)
+                    }
                     play_ids::serverbound::PONG => decode_exact_c2s::<PongC2S>(body).map(Some),
-                    play_ids::serverbound::RECIPE_BOOK_CHANGE_SETTINGS => decode_exact_c2s::<RecipeBookChangeSettingsC2S>(body).map(Some),
-                    play_ids::serverbound::RECIPE_BOOK_SEEN_RECIPE => decode_exact_c2s::<RecipeBookSeenRecipeC2S>(body).map(Some),
-                    play_ids::serverbound::RENAME_ITEM => decode_exact_c2s::<RenameItemC2S>(body).map(Some),
-                    play_ids::serverbound::RESOURCE_PACK => decode_exact_c2s::<PlayResourcePackResponse>(body).map(Some),
+                    play_ids::serverbound::RECIPE_BOOK_CHANGE_SETTINGS => {
+                        decode_exact_c2s::<RecipeBookChangeSettingsC2S>(body).map(Some)
+                    }
+                    play_ids::serverbound::RECIPE_BOOK_SEEN_RECIPE => {
+                        decode_exact_c2s::<RecipeBookSeenRecipeC2S>(body).map(Some)
+                    }
+                    play_ids::serverbound::RENAME_ITEM => {
+                        decode_exact_c2s::<RenameItemC2S>(body).map(Some)
+                    }
+                    play_ids::serverbound::RESOURCE_PACK => {
+                        decode_exact_c2s::<PlayResourcePackResponse>(body).map(Some)
+                    }
                     play_ids::serverbound::SEEN_ADVANCEMENTS => {
                         let mut r = PacketReader::new(body);
                         ServerboundSeenAdvancements::decode_with_codecs(&mut r, &codecs)?;
                         Ok(Some(body.len()))
                     }
-                    play_ids::serverbound::SELECT_TRADE => decode_exact_c2s::<SelectTradeC2S>(body).map(Some),
-                    play_ids::serverbound::SET_BEACON => decode_exact_c2s::<SetBeaconC2S>(body).map(Some),
-                    play_ids::serverbound::SET_CARRIED_ITEM => decode_exact_c2s::<SetCarriedItemC2S>(body).map(Some),
-                    play_ids::serverbound::SET_COMMAND_BLOCK => decode_exact_c2s::<SetCommandBlockC2S>(body).map(Some),
-                    play_ids::serverbound::SET_COMMAND_MINECART => decode_exact_c2s::<SetCommandMinecartC2S>(body).map(Some),
-                    play_ids::serverbound::SET_CREATIVE_MODE_SLOT => decode_exact_c2s::<SetCreativeModeSlotC2S>(body).map(Some),
+                    play_ids::serverbound::SELECT_TRADE => {
+                        decode_exact_c2s::<SelectTradeC2S>(body).map(Some)
+                    }
+                    play_ids::serverbound::SET_BEACON => {
+                        decode_exact_c2s::<SetBeaconC2S>(body).map(Some)
+                    }
+                    play_ids::serverbound::SET_CARRIED_ITEM => {
+                        decode_exact_c2s::<SetCarriedItemC2S>(body).map(Some)
+                    }
+                    play_ids::serverbound::SET_COMMAND_BLOCK => {
+                        decode_exact_c2s::<SetCommandBlockC2S>(body).map(Some)
+                    }
+                    play_ids::serverbound::SET_COMMAND_MINECART => {
+                        decode_exact_c2s::<SetCommandMinecartC2S>(body).map(Some)
+                    }
+                    play_ids::serverbound::SET_CREATIVE_MODE_SLOT => {
+                        decode_exact_c2s::<SetCreativeModeSlotC2S>(body).map(Some)
+                    }
                     play_ids::serverbound::SET_GAME_RULE => {
                         let mut r = PacketReader::new(body);
                         ServerboundSetGameRule::decode_with_codecs(&mut r, &codecs)?;
                         Ok(Some(body.len()))
                     }
-                    play_ids::serverbound::SET_JIGSAW_BLOCK => decode_exact_c2s::<SetJigsawBlockC2S>(body).map(Some),
-                    play_ids::serverbound::SET_STRUCTURE_BLOCK => decode_exact_c2s::<SetStructureBlockC2S>(body).map(Some),
+                    play_ids::serverbound::SET_JIGSAW_BLOCK => {
+                        decode_exact_c2s::<SetJigsawBlockC2S>(body).map(Some)
+                    }
+                    play_ids::serverbound::SET_STRUCTURE_BLOCK => {
+                        decode_exact_c2s::<SetStructureBlockC2S>(body).map(Some)
+                    }
                     play_ids::serverbound::SET_TEST_BLOCK => {
                         let mut r = PacketReader::new(body);
                         ServerboundSetTestBlock::decode_with_codecs(&mut r, &codecs)?;
                         Ok(Some(body.len()))
                     }
-                    play_ids::serverbound::SIGN_UPDATE => decode_exact_c2s::<SignUpdateC2S>(body).map(Some),
-                    play_ids::serverbound::SPECTATOR_ACTION => decode_exact_c2s::<ServerboundSpectatorAction>(body).map(Some),
+                    play_ids::serverbound::SIGN_UPDATE => {
+                        decode_exact_c2s::<SignUpdateC2S>(body).map(Some)
+                    }
+                    play_ids::serverbound::SPECTATOR_ACTION => {
+                        decode_exact_c2s::<ServerboundSpectatorAction>(body).map(Some)
+                    }
                     play_ids::serverbound::PUNCH => decode_exact_c2s::<SwingC2S>(body).map(Some),
-                    play_ids::serverbound::TELEPORT_TO_ENTITY => decode_exact_c2s::<ServerboundTeleportToEntity>(body).map(Some),
+                    play_ids::serverbound::TELEPORT_TO_ENTITY => {
+                        decode_exact_c2s::<ServerboundTeleportToEntity>(body).map(Some)
+                    }
                     play_ids::serverbound::TEST_INSTANCE_BLOCK_ACTION => {
                         let mut r = PacketReader::new(body);
                         ServerboundTestInstanceBlockAction::decode_with_codecs(&mut r, &codecs)?;
                         Ok(Some(body.len()))
                     }
-                    play_ids::serverbound::USE_ITEM_ON => decode_exact_c2s::<UseItemOn>(body).map(Some),
+                    play_ids::serverbound::USE_ITEM_ON => {
+                        decode_exact_c2s::<UseItemOn>(body).map(Some)
+                    }
                     play_ids::serverbound::USE_ITEM => decode_exact_c2s::<UseItem>(body).map(Some),
-                    play_ids::serverbound::CUSTOM_CLICK_ACTION => decode_exact_c2s::<PlayCustomClickAction>(body).map(Some),
+                    play_ids::serverbound::CUSTOM_CLICK_ACTION => {
+                        decode_exact_c2s::<PlayCustomClickAction>(body).map(Some)
+                    }
                     _ => Ok(None),
                 },
             }
         };
         match run() {
             Ok(Some(n)) => Ok(n),
-            Ok(None) => Err((ProtocolError::InvalidDiscriminant { kind: "unregistered", value: id }, true)),
+            Ok(None) => Err((
+                ProtocolError::InvalidDiscriminant {
+                    kind: "unregistered",
+                    value: id,
+                },
+                true,
+            )),
             Err(e) => Err((e, false)),
         }
     }
@@ -1115,7 +1280,13 @@ mod tests {
         );
 
         // Status (2)
-        add(State::Status, status_ids::serverbound::STATUS_REQUEST, vec![], true, TrailingPolicy::RejectExtra);
+        add(
+            State::Status,
+            status_ids::serverbound::STATUS_REQUEST,
+            vec![],
+            true,
+            TrailingPolicy::RejectExtra,
+        );
         add(
             State::Status,
             status_ids::serverbound::PING_REQUEST,
@@ -1125,7 +1296,13 @@ mod tests {
         );
 
         // Login (5)
-        add(State::Login, login_ids::serverbound::HELLO, login_seed(), false, TrailingPolicy::RejectExtra);
+        add(
+            State::Login,
+            login_ids::serverbound::HELLO,
+            login_seed(),
+            false,
+            TrailingPolicy::RejectExtra,
+        );
         add(
             State::Login,
             login_ids::serverbound::KEY,
@@ -1142,11 +1319,21 @@ mod tests {
         add(
             State::Login,
             login_ids::serverbound::CUSTOM_QUERY_ANSWER,
-            enc(|b| CustomQueryAnswer::from_captured_tail(1, vec![0]).unwrap().encode_body(b)),
+            enc(|b| {
+                CustomQueryAnswer::from_captured_tail(1, vec![0])
+                    .unwrap()
+                    .encode_body(b)
+            }),
             false,
             TrailingPolicy::ConsumeRemainderOrReject,
         );
-        add(State::Login, login_ids::serverbound::LOGIN_ACKNOWLEDGED, vec![], true, TrailingPolicy::RejectExtra);
+        add(
+            State::Login,
+            login_ids::serverbound::LOGIN_ACKNOWLEDGED,
+            vec![],
+            true,
+            TrailingPolicy::RejectExtra,
+        );
         add(
             State::Login,
             login_ids::serverbound::COOKIE_RESPONSE,
@@ -1160,7 +1347,13 @@ mod tests {
         );
 
         // Configuration (10)
-        add(State::Configuration, cfg_ids::serverbound::CLIENT_INFORMATION, client_info_seed(), false, TrailingPolicy::RejectExtra);
+        add(
+            State::Configuration,
+            cfg_ids::serverbound::CLIENT_INFORMATION,
+            client_info_seed(),
+            false,
+            TrailingPolicy::RejectExtra,
+        );
         add(
             State::Configuration,
             cfg_ids::serverbound::COOKIE_RESPONSE,
@@ -1186,7 +1379,13 @@ mod tests {
             false,
             TrailingPolicy::ConsumeRemainderOrReject,
         );
-        add(State::Configuration, cfg_ids::serverbound::FINISH_CONFIGURATION, vec![], true, TrailingPolicy::RejectExtra);
+        add(
+            State::Configuration,
+            cfg_ids::serverbound::FINISH_CONFIGURATION,
+            vec![],
+            true,
+            TrailingPolicy::RejectExtra,
+        );
         add(
             State::Configuration,
             cfg_ids::serverbound::KEEP_ALIVE,
@@ -1242,17 +1441,105 @@ mod tests {
             false,
             TrailingPolicy::RejectExtra,
         );
-        add(State::Configuration, cfg_ids::serverbound::ACCEPT_CODE_OF_CONDUCT, vec![], true, TrailingPolicy::RejectExtra);
+        add(
+            State::Configuration,
+            cfg_ids::serverbound::ACCEPT_CODE_OF_CONDUCT,
+            vec![],
+            true,
+            TrailingPolicy::RejectExtra,
+        );
 
         // Play (69)
-        add(State::Play, play_ids::serverbound::ACCEPT_TELEPORTATION, enc(|b| AcceptTeleportation { teleport_id: 1, position: DVec3::ZERO, yaw: 0.0, pitch: 0.0 }.encode(b)), false, TrailingPolicy::RejectExtra);
-        add(State::Play, play_ids::serverbound::ATTACK, enc(|b| Attack { entity_id: 1 }.encode_body(b)), false, TrailingPolicy::RejectExtra);
-        add(State::Play, play_ids::serverbound::BLOCK_ENTITY_TAG_QUERY, enc(|b| BlockEntityTagQueryC2S { transaction_id: 1, pos: pos0 }.encode_body(b)), false, TrailingPolicy::RejectExtra);
-        add(State::Play, play_ids::serverbound::BUNDLE_ITEM_SELECTED, enc(|b| BundleItemSelectedC2S { slot_id: 0, selected_item_index: -1 }.encode(b)), false, TrailingPolicy::RejectExtra);
-        add(State::Play, play_ids::serverbound::CHANGE_DIFFICULTY, enc(|b| ServerboundChangeDifficulty::new_checked(&[2], &codecs).unwrap().encode_body(b)), false, TrailingPolicy::RejectExtra);
-        add(State::Play, play_ids::serverbound::CHANGE_GAME_MODE, enc(|b| ChangeGameModeC2S { mode: ProtoGameMode::Survival }.encode_body(b)), false, TrailingPolicy::RejectExtra);
-        add(State::Play, play_ids::serverbound::CHAT_ACK, enc(|b| ChatAckC2S { offset: 0 }.encode_body(b)), false, TrailingPolicy::RejectExtra);
-        add(State::Play, play_ids::serverbound::CHAT_COMMAND, enc(|b| ChatCommand { command: "help".into() }.encode(b)), false, TrailingPolicy::RejectExtra);
+        add(
+            State::Play,
+            play_ids::serverbound::ACCEPT_TELEPORTATION,
+            enc(|b| {
+                AcceptTeleportation {
+                    teleport_id: 1,
+                    position: DVec3::ZERO,
+                    yaw: 0.0,
+                    pitch: 0.0,
+                }
+                .encode(b)
+            }),
+            false,
+            TrailingPolicy::RejectExtra,
+        );
+        add(
+            State::Play,
+            play_ids::serverbound::ATTACK,
+            enc(|b| Attack { entity_id: 1 }.encode_body(b)),
+            false,
+            TrailingPolicy::RejectExtra,
+        );
+        add(
+            State::Play,
+            play_ids::serverbound::BLOCK_ENTITY_TAG_QUERY,
+            enc(|b| {
+                BlockEntityTagQueryC2S {
+                    transaction_id: 1,
+                    pos: pos0,
+                }
+                .encode_body(b)
+            }),
+            false,
+            TrailingPolicy::RejectExtra,
+        );
+        add(
+            State::Play,
+            play_ids::serverbound::BUNDLE_ITEM_SELECTED,
+            enc(|b| {
+                BundleItemSelectedC2S {
+                    slot_id: 0,
+                    selected_item_index: -1,
+                }
+                .encode(b)
+            }),
+            false,
+            TrailingPolicy::RejectExtra,
+        );
+        add(
+            State::Play,
+            play_ids::serverbound::CHANGE_DIFFICULTY,
+            enc(|b| {
+                ServerboundChangeDifficulty::new_checked(&[2], &codecs)
+                    .unwrap()
+                    .encode_body(b)
+            }),
+            false,
+            TrailingPolicy::RejectExtra,
+        );
+        add(
+            State::Play,
+            play_ids::serverbound::CHANGE_GAME_MODE,
+            enc(|b| {
+                ChangeGameModeC2S {
+                    mode: ProtoGameMode::Survival,
+                }
+                .encode_body(b)
+            }),
+            false,
+            TrailingPolicy::RejectExtra,
+        );
+        add(
+            State::Play,
+            play_ids::serverbound::CHAT_ACK,
+            enc(|b| ChatAckC2S { offset: 0 }.encode_body(b)),
+            false,
+            TrailingPolicy::RejectExtra,
+        );
+        add(
+            State::Play,
+            play_ids::serverbound::CHAT_COMMAND,
+            enc(|b| {
+                ChatCommand {
+                    command: "help".into(),
+                }
+                .encode(b)
+            }),
+            false,
+            TrailingPolicy::RejectExtra,
+        );
         add(
             State::Play,
             play_ids::serverbound::CHAT_COMMAND_SIGNED,
@@ -1304,13 +1591,77 @@ mod tests {
             false,
             TrailingPolicy::RejectExtra,
         );
-        add(State::Play, play_ids::serverbound::CHUNK_BATCH_RECEIVED, enc(|b| ChunkBatchReceived { chunks_per_tick: 16.0 }.encode(b)), false, TrailingPolicy::RejectExtra);
-        add(State::Play, play_ids::serverbound::CLIENT_COMMAND, enc(|b| ClientCommandC2S { action: ClientCommandAction::PerformRespawn }.encode_body(b)), false, TrailingPolicy::RejectExtra);
-        add(State::Play, play_ids::serverbound::CLIENT_TICK_END, vec![], true, TrailingPolicy::RejectExtra);
-        add(State::Play, play_ids::serverbound::CLIENT_INFORMATION, client_info_seed(), false, TrailingPolicy::RejectExtra);
-        add(State::Play, play_ids::serverbound::COMMAND_SUGGESTION, enc(|b| CommandSuggestion { transaction_id: 1, command: "/h".into() }.encode_body(b)), false, TrailingPolicy::RejectExtra);
-        add(State::Play, play_ids::serverbound::CONFIGURATION_ACKNOWLEDGED, vec![], true, TrailingPolicy::RejectExtra);
-        add(State::Play, play_ids::serverbound::CONTAINER_BUTTON_CLICK, enc(|b| ContainerButtonClickC2S { container_id: 1, button_id: 0 }.encode(b)), false, TrailingPolicy::RejectExtra);
+        add(
+            State::Play,
+            play_ids::serverbound::CHUNK_BATCH_RECEIVED,
+            enc(|b| {
+                ChunkBatchReceived {
+                    chunks_per_tick: 16.0,
+                }
+                .encode(b)
+            }),
+            false,
+            TrailingPolicy::RejectExtra,
+        );
+        add(
+            State::Play,
+            play_ids::serverbound::CLIENT_COMMAND,
+            enc(|b| {
+                ClientCommandC2S {
+                    action: ClientCommandAction::PerformRespawn,
+                }
+                .encode_body(b)
+            }),
+            false,
+            TrailingPolicy::RejectExtra,
+        );
+        add(
+            State::Play,
+            play_ids::serverbound::CLIENT_TICK_END,
+            vec![],
+            true,
+            TrailingPolicy::RejectExtra,
+        );
+        add(
+            State::Play,
+            play_ids::serverbound::CLIENT_INFORMATION,
+            client_info_seed(),
+            false,
+            TrailingPolicy::RejectExtra,
+        );
+        add(
+            State::Play,
+            play_ids::serverbound::COMMAND_SUGGESTION,
+            enc(|b| {
+                CommandSuggestion {
+                    transaction_id: 1,
+                    command: "/h".into(),
+                }
+                .encode_body(b)
+            }),
+            false,
+            TrailingPolicy::RejectExtra,
+        );
+        add(
+            State::Play,
+            play_ids::serverbound::CONFIGURATION_ACKNOWLEDGED,
+            vec![],
+            true,
+            TrailingPolicy::RejectExtra,
+        );
+        add(
+            State::Play,
+            play_ids::serverbound::CONTAINER_BUTTON_CLICK,
+            enc(|b| {
+                ContainerButtonClickC2S {
+                    container_id: 1,
+                    button_id: 0,
+                }
+                .encode(b)
+            }),
+            false,
+            TrailingPolicy::RejectExtra,
+        );
         add(
             State::Play,
             play_ids::serverbound::CONTAINER_CLICK,
@@ -1329,10 +1680,51 @@ mod tests {
             false,
             TrailingPolicy::RejectExtra,
         );
-        add(State::Play, play_ids::serverbound::CONTAINER_CLOSE, enc(|b| ContainerCloseC2S { container_id: 0 }.encode_body(b)), false, TrailingPolicy::RejectExtra);
-        add(State::Play, play_ids::serverbound::CONTAINER_SLOT_STATE_CHANGED, enc(|b| ContainerSlotStateChangedC2S { slot_id: 0, container_id: 1, new_state: true }.encode(b)), false, TrailingPolicy::RejectExtra);
-        add(State::Play, play_ids::serverbound::COOKIE_RESPONSE, enc(|b| CookieResponseC2S { key: id_test.clone(), payload: None }.encode_body(b)), false, TrailingPolicy::RejectExtra);
-        add(State::Play, play_ids::serverbound::CUSTOM_PAYLOAD, enc(|b| CustomPayloadC2S::new_envelope(id_test.clone(), vec![1]).unwrap().encode_body(b)), false, TrailingPolicy::ConsumeRemainderOrReject);
+        add(
+            State::Play,
+            play_ids::serverbound::CONTAINER_CLOSE,
+            enc(|b| ContainerCloseC2S { container_id: 0 }.encode_body(b)),
+            false,
+            TrailingPolicy::RejectExtra,
+        );
+        add(
+            State::Play,
+            play_ids::serverbound::CONTAINER_SLOT_STATE_CHANGED,
+            enc(|b| {
+                ContainerSlotStateChangedC2S {
+                    slot_id: 0,
+                    container_id: 1,
+                    new_state: true,
+                }
+                .encode(b)
+            }),
+            false,
+            TrailingPolicy::RejectExtra,
+        );
+        add(
+            State::Play,
+            play_ids::serverbound::COOKIE_RESPONSE,
+            enc(|b| {
+                CookieResponseC2S {
+                    key: id_test.clone(),
+                    payload: None,
+                }
+                .encode_body(b)
+            }),
+            false,
+            TrailingPolicy::RejectExtra,
+        );
+        add(
+            State::Play,
+            play_ids::serverbound::CUSTOM_PAYLOAD,
+            enc(|b| {
+                CustomPayloadC2S::new_envelope(id_test.clone(), vec![1])
+                    .unwrap()
+                    .encode_body(b)
+            }),
+            false,
+            TrailingPolicy::ConsumeRemainderOrReject,
+        );
         add(
             State::Play,
             play_ids::serverbound::DEBUG_SUBSCRIPTION_REQUEST,
@@ -1346,16 +1738,130 @@ mod tests {
             false,
             TrailingPolicy::RejectExtra,
         );
-        add(State::Play, play_ids::serverbound::EDIT_BOOK, enc(|b| EditBookC2S { slot: 0, pages: vec!["p".into()], title: None }.encode_body(b)), false, TrailingPolicy::RejectExtra);
-        add(State::Play, play_ids::serverbound::ENTITY_TAG_QUERY, enc(|b| EntityTagQueryC2S { transaction_id: 1, entity_id: 2 }.encode_body(b)), false, TrailingPolicy::RejectExtra);
-        add(State::Play, play_ids::serverbound::INTERACT, enc(|b| Interact { entity_id: 1, hand: InteractionHand::MainHand, location: DVec3::ZERO, using_secondary_action: false }.encode_body(b)), false, TrailingPolicy::RejectExtra);
-        add(State::Play, play_ids::serverbound::JIGSAW_GENERATE, enc(|b| JigsawGenerateC2S { pos: pos0, levels: 1, keep_jigsaws: false }.encode_body(b)), false, TrailingPolicy::RejectExtra);
-        add(State::Play, play_ids::serverbound::KEEP_ALIVE, enc(|b| PlayKeepAliveC2S { id: 7 }.encode(b)), false, TrailingPolicy::RejectExtra);
-        add(State::Play, play_ids::serverbound::LOCK_DIFFICULTY, enc(|b| ServerboundLockDifficulty { locked: true }.encode_body(b)), false, TrailingPolicy::RejectExtra);
-        add(State::Play, play_ids::serverbound::MOVE_PLAYER_POS, enc(|b| MovePlayerPos { position: DVec3::new(0.0, 64.0, 0.0), flags: MovePlayerFlags::ON_GROUND }.encode(b)), false, TrailingPolicy::RejectExtra);
-        add(State::Play, play_ids::serverbound::MOVE_PLAYER_POS_ROT, enc(|b| MovePlayerPosRot { position: DVec3::new(0.0, 64.0, 0.0), yaw: 0.0, pitch: 0.0, flags: MovePlayerFlags::ON_GROUND }.encode(b)), false, TrailingPolicy::RejectExtra);
-        add(State::Play, play_ids::serverbound::MOVE_PLAYER_ROT, enc(|b| MovePlayerRot { yaw: 0.0, pitch: 0.0, flags: MovePlayerFlags::ON_GROUND }.encode(b)), false, TrailingPolicy::RejectExtra);
-        add(State::Play, play_ids::serverbound::MOVE_PLAYER_STATUS_ONLY, enc(|b| MovePlayerStatusOnly { flags: MovePlayerFlags::ON_GROUND }.encode(b)), false, TrailingPolicy::RejectExtra);
+        add(
+            State::Play,
+            play_ids::serverbound::EDIT_BOOK,
+            enc(|b| {
+                EditBookC2S {
+                    slot: 0,
+                    pages: vec!["p".into()],
+                    title: None,
+                }
+                .encode_body(b)
+            }),
+            false,
+            TrailingPolicy::RejectExtra,
+        );
+        add(
+            State::Play,
+            play_ids::serverbound::ENTITY_TAG_QUERY,
+            enc(|b| {
+                EntityTagQueryC2S {
+                    transaction_id: 1,
+                    entity_id: 2,
+                }
+                .encode_body(b)
+            }),
+            false,
+            TrailingPolicy::RejectExtra,
+        );
+        add(
+            State::Play,
+            play_ids::serverbound::INTERACT,
+            enc(|b| {
+                Interact {
+                    entity_id: 1,
+                    hand: InteractionHand::MainHand,
+                    location: DVec3::ZERO,
+                    using_secondary_action: false,
+                }
+                .encode_body(b)
+            }),
+            false,
+            TrailingPolicy::RejectExtra,
+        );
+        add(
+            State::Play,
+            play_ids::serverbound::JIGSAW_GENERATE,
+            enc(|b| {
+                JigsawGenerateC2S {
+                    pos: pos0,
+                    levels: 1,
+                    keep_jigsaws: false,
+                }
+                .encode_body(b)
+            }),
+            false,
+            TrailingPolicy::RejectExtra,
+        );
+        add(
+            State::Play,
+            play_ids::serverbound::KEEP_ALIVE,
+            enc(|b| PlayKeepAliveC2S { id: 7 }.encode(b)),
+            false,
+            TrailingPolicy::RejectExtra,
+        );
+        add(
+            State::Play,
+            play_ids::serverbound::LOCK_DIFFICULTY,
+            enc(|b| ServerboundLockDifficulty { locked: true }.encode_body(b)),
+            false,
+            TrailingPolicy::RejectExtra,
+        );
+        add(
+            State::Play,
+            play_ids::serverbound::MOVE_PLAYER_POS,
+            enc(|b| {
+                MovePlayerPos {
+                    position: DVec3::new(0.0, 64.0, 0.0),
+                    flags: MovePlayerFlags::ON_GROUND,
+                }
+                .encode(b)
+            }),
+            false,
+            TrailingPolicy::RejectExtra,
+        );
+        add(
+            State::Play,
+            play_ids::serverbound::MOVE_PLAYER_POS_ROT,
+            enc(|b| {
+                MovePlayerPosRot {
+                    position: DVec3::new(0.0, 64.0, 0.0),
+                    yaw: 0.0,
+                    pitch: 0.0,
+                    flags: MovePlayerFlags::ON_GROUND,
+                }
+                .encode(b)
+            }),
+            false,
+            TrailingPolicy::RejectExtra,
+        );
+        add(
+            State::Play,
+            play_ids::serverbound::MOVE_PLAYER_ROT,
+            enc(|b| {
+                MovePlayerRot {
+                    yaw: 0.0,
+                    pitch: 0.0,
+                    flags: MovePlayerFlags::ON_GROUND,
+                }
+                .encode(b)
+            }),
+            false,
+            TrailingPolicy::RejectExtra,
+        );
+        add(
+            State::Play,
+            play_ids::serverbound::MOVE_PLAYER_STATUS_ONLY,
+            enc(|b| {
+                MovePlayerStatusOnly {
+                    flags: MovePlayerFlags::ON_GROUND,
+                }
+                .encode(b)
+            }),
+            false,
+            TrailingPolicy::RejectExtra,
+        );
         add(
             State::Play,
             play_ids::serverbound::MOVE_VEHICLE,
@@ -1374,27 +1880,248 @@ mod tests {
             false,
             TrailingPolicy::RejectExtra,
         );
-        add(State::Play, play_ids::serverbound::PADDLE_BOAT, enc(|b| ServerboundPaddleBoat { left: true, right: false }.encode_body(b)), false, TrailingPolicy::RejectExtra);
-        add(State::Play, play_ids::serverbound::PICK_ITEM_FROM_BLOCK, enc(|b| ServerboundPickItemFromBlock { pos: pos0, include_data: false }.encode_body(b)), false, TrailingPolicy::RejectExtra);
-        add(State::Play, play_ids::serverbound::PICK_ITEM_FROM_ENTITY, enc(|b| ServerboundPickItemFromEntity { id: 1, include_data: false }.encode_body(b)), false, TrailingPolicy::RejectExtra);
-        add(State::Play, play_ids::serverbound::PING_REQUEST, enc(|b| PingRequestC2S { time: 1 }.encode_body(b)), false, TrailingPolicy::RejectExtra);
-        add(State::Play, play_ids::serverbound::PLACE_RECIPE, enc(|b| PlaceRecipeC2S { container_id: 1, recipe_display_id: 0, use_max_items: false }.encode(b)), false, TrailingPolicy::RejectExtra);
-        add(State::Play, play_ids::serverbound::PLAYER_ABILITIES, enc(|b| PlayerAbilitiesC2S::new(false).encode_body(b)), false, TrailingPolicy::RejectExtra);
-        add(State::Play, play_ids::serverbound::PLAYER_ACTION, enc(|b| PlayerAction { status: PlayerActionStatus::StartDestroyBlock, location: pos0, face: BlockFace::Up, sequence: 1 }.encode(b)), false, TrailingPolicy::RejectExtra);
-        add(State::Play, play_ids::serverbound::PLAYER_COMMAND, enc(|b| PlayerCommandC2S { entity_id: 1, action: PlayerCommandAction::StartSprinting, data: 0 }.encode_body(b)), false, TrailingPolicy::RejectExtra);
-        add(State::Play, play_ids::serverbound::PLAYER_INPUT, enc(|b| PlayerInput { flags: PlayerInputFlags::FORWARD }.encode(b)), false, TrailingPolicy::RejectExtra);
-        add(State::Play, play_ids::serverbound::PLAYER_LOADED, vec![], true, TrailingPolicy::RejectExtra);
-        add(State::Play, play_ids::serverbound::PONG, enc(|b| PongC2S { id: 1 }.encode_body(b)), false, TrailingPolicy::RejectExtra);
-        add(State::Play, play_ids::serverbound::RECIPE_BOOK_CHANGE_SETTINGS, enc(|b| RecipeBookChangeSettingsC2S { book_type: RecipeBookType::Crafting, is_open: true, is_filtering: false }.encode(b)), false, TrailingPolicy::RejectExtra);
-        add(State::Play, play_ids::serverbound::RECIPE_BOOK_SEEN_RECIPE, enc(|b| RecipeBookSeenRecipeC2S { recipe_display_id: 0 }.encode(b)), false, TrailingPolicy::RejectExtra);
-        add(State::Play, play_ids::serverbound::RENAME_ITEM, enc(|b| RenameItemC2S { name: "sword".into() }.encode(b)), false, TrailingPolicy::RejectExtra);
-        add(State::Play, play_ids::serverbound::RESOURCE_PACK, enc(|b| ResourcePackResponse { uuid: u1, status: ResourcePackStatus::Accepted }.encode(b)), false, TrailingPolicy::RejectExtra);
-        add(State::Play, play_ids::serverbound::SEEN_ADVANCEMENTS, enc(|b| ServerboundSeenAdvancements::new_checked(&[1], None, &codecs).unwrap().encode_body(b)), false, TrailingPolicy::RejectExtra);
-        add(State::Play, play_ids::serverbound::SELECT_TRADE, enc(|b| SelectTradeC2S { selected_slot: 0 }.encode(b)), false, TrailingPolicy::RejectExtra);
-        add(State::Play, play_ids::serverbound::SET_BEACON, enc(|b| SetBeaconC2S { primary_effect_id: None, secondary_effect_id: None }.encode(b)), false, TrailingPolicy::RejectExtra);
-        add(State::Play, play_ids::serverbound::SET_CARRIED_ITEM, enc(|b| SetCarriedItemC2S { slot: 0 }.encode_body(b)), false, TrailingPolicy::RejectExtra);
-        add(State::Play, play_ids::serverbound::SET_COMMAND_BLOCK, enc(|b| SetCommandBlockC2S { pos: pos0, command: "say a".into(), mode: CommandBlockMode::Redstone, track_output: true, conditional: false, automatic: false }.encode_body(b)), false, TrailingPolicy::RejectExtra);
-        add(State::Play, play_ids::serverbound::SET_COMMAND_MINECART, enc(|b| SetCommandMinecartC2S { entity_id: 1, command: "say a".into(), track_output: true }.encode_body(b)), false, TrailingPolicy::RejectExtra);
+        add(
+            State::Play,
+            play_ids::serverbound::PADDLE_BOAT,
+            enc(|b| {
+                ServerboundPaddleBoat {
+                    left: true,
+                    right: false,
+                }
+                .encode_body(b)
+            }),
+            false,
+            TrailingPolicy::RejectExtra,
+        );
+        add(
+            State::Play,
+            play_ids::serverbound::PICK_ITEM_FROM_BLOCK,
+            enc(|b| {
+                ServerboundPickItemFromBlock {
+                    pos: pos0,
+                    include_data: false,
+                }
+                .encode_body(b)
+            }),
+            false,
+            TrailingPolicy::RejectExtra,
+        );
+        add(
+            State::Play,
+            play_ids::serverbound::PICK_ITEM_FROM_ENTITY,
+            enc(|b| {
+                ServerboundPickItemFromEntity {
+                    id: 1,
+                    include_data: false,
+                }
+                .encode_body(b)
+            }),
+            false,
+            TrailingPolicy::RejectExtra,
+        );
+        add(
+            State::Play,
+            play_ids::serverbound::PING_REQUEST,
+            enc(|b| PingRequestC2S { time: 1 }.encode_body(b)),
+            false,
+            TrailingPolicy::RejectExtra,
+        );
+        add(
+            State::Play,
+            play_ids::serverbound::PLACE_RECIPE,
+            enc(|b| {
+                PlaceRecipeC2S {
+                    container_id: 1,
+                    recipe_display_id: 0,
+                    use_max_items: false,
+                }
+                .encode(b)
+            }),
+            false,
+            TrailingPolicy::RejectExtra,
+        );
+        add(
+            State::Play,
+            play_ids::serverbound::PLAYER_ABILITIES,
+            enc(|b| PlayerAbilitiesC2S::new(false).encode_body(b)),
+            false,
+            TrailingPolicy::RejectExtra,
+        );
+        add(
+            State::Play,
+            play_ids::serverbound::PLAYER_ACTION,
+            enc(|b| {
+                PlayerAction {
+                    status: PlayerActionStatus::StartDestroyBlock,
+                    location: pos0,
+                    face: BlockFace::Up,
+                    sequence: 1,
+                }
+                .encode(b)
+            }),
+            false,
+            TrailingPolicy::RejectExtra,
+        );
+        add(
+            State::Play,
+            play_ids::serverbound::PLAYER_COMMAND,
+            enc(|b| {
+                PlayerCommandC2S {
+                    entity_id: 1,
+                    action: PlayerCommandAction::StartSprinting,
+                    data: 0,
+                }
+                .encode_body(b)
+            }),
+            false,
+            TrailingPolicy::RejectExtra,
+        );
+        add(
+            State::Play,
+            play_ids::serverbound::PLAYER_INPUT,
+            enc(|b| {
+                PlayerInput {
+                    flags: PlayerInputFlags::FORWARD,
+                }
+                .encode(b)
+            }),
+            false,
+            TrailingPolicy::RejectExtra,
+        );
+        add(
+            State::Play,
+            play_ids::serverbound::PLAYER_LOADED,
+            vec![],
+            true,
+            TrailingPolicy::RejectExtra,
+        );
+        add(
+            State::Play,
+            play_ids::serverbound::PONG,
+            enc(|b| PongC2S { id: 1 }.encode_body(b)),
+            false,
+            TrailingPolicy::RejectExtra,
+        );
+        add(
+            State::Play,
+            play_ids::serverbound::RECIPE_BOOK_CHANGE_SETTINGS,
+            enc(|b| {
+                RecipeBookChangeSettingsC2S {
+                    book_type: RecipeBookType::Crafting,
+                    is_open: true,
+                    is_filtering: false,
+                }
+                .encode(b)
+            }),
+            false,
+            TrailingPolicy::RejectExtra,
+        );
+        add(
+            State::Play,
+            play_ids::serverbound::RECIPE_BOOK_SEEN_RECIPE,
+            enc(|b| {
+                RecipeBookSeenRecipeC2S {
+                    recipe_display_id: 0,
+                }
+                .encode(b)
+            }),
+            false,
+            TrailingPolicy::RejectExtra,
+        );
+        add(
+            State::Play,
+            play_ids::serverbound::RENAME_ITEM,
+            enc(|b| {
+                RenameItemC2S {
+                    name: "sword".into(),
+                }
+                .encode(b)
+            }),
+            false,
+            TrailingPolicy::RejectExtra,
+        );
+        add(
+            State::Play,
+            play_ids::serverbound::RESOURCE_PACK,
+            enc(|b| {
+                ResourcePackResponse {
+                    uuid: u1,
+                    status: ResourcePackStatus::Accepted,
+                }
+                .encode(b)
+            }),
+            false,
+            TrailingPolicy::RejectExtra,
+        );
+        add(
+            State::Play,
+            play_ids::serverbound::SEEN_ADVANCEMENTS,
+            enc(|b| {
+                ServerboundSeenAdvancements::new_checked(&[1], None, &codecs)
+                    .unwrap()
+                    .encode_body(b)
+            }),
+            false,
+            TrailingPolicy::RejectExtra,
+        );
+        add(
+            State::Play,
+            play_ids::serverbound::SELECT_TRADE,
+            enc(|b| SelectTradeC2S { selected_slot: 0 }.encode(b)),
+            false,
+            TrailingPolicy::RejectExtra,
+        );
+        add(
+            State::Play,
+            play_ids::serverbound::SET_BEACON,
+            enc(|b| {
+                SetBeaconC2S {
+                    primary_effect_id: None,
+                    secondary_effect_id: None,
+                }
+                .encode(b)
+            }),
+            false,
+            TrailingPolicy::RejectExtra,
+        );
+        add(
+            State::Play,
+            play_ids::serverbound::SET_CARRIED_ITEM,
+            enc(|b| SetCarriedItemC2S { slot: 0 }.encode_body(b)),
+            false,
+            TrailingPolicy::RejectExtra,
+        );
+        add(
+            State::Play,
+            play_ids::serverbound::SET_COMMAND_BLOCK,
+            enc(|b| {
+                SetCommandBlockC2S {
+                    pos: pos0,
+                    command: "say a".into(),
+                    mode: CommandBlockMode::Redstone,
+                    track_output: true,
+                    conditional: false,
+                    automatic: false,
+                }
+                .encode_body(b)
+            }),
+            false,
+            TrailingPolicy::RejectExtra,
+        );
+        add(
+            State::Play,
+            play_ids::serverbound::SET_COMMAND_MINECART,
+            enc(|b| {
+                SetCommandMinecartC2S {
+                    entity_id: 1,
+                    command: "say a".into(),
+                    track_output: true,
+                }
+                .encode_body(b)
+            }),
+            false,
+            TrailingPolicy::RejectExtra,
+        );
         add(
             State::Play,
             play_ids::serverbound::SET_CREATIVE_MODE_SLOT,
@@ -1409,7 +2136,11 @@ mod tests {
         add(
             State::Play,
             play_ids::serverbound::SET_GAME_RULE,
-            enc(|b| ServerboundSetGameRule::new_checked(&[], &codecs).unwrap().encode_body(b)),
+            enc(|b| {
+                ServerboundSetGameRule::new_checked(&[], &codecs)
+                    .unwrap()
+                    .encode_body(b)
+            }),
             false,
             TrailingPolicy::RejectExtra,
         );
@@ -1470,10 +2201,46 @@ mod tests {
             false,
             TrailingPolicy::RejectExtra,
         );
-        add(State::Play, play_ids::serverbound::SIGN_UPDATE, enc(|b| SignUpdateC2S { pos: pos0, lines: ["a".into(), "b".into(), "c".into(), "d".into()], slot: SignTextSlot::Front }.encode_body(b)), false, TrailingPolicy::RejectExtra);
-        add(State::Play, play_ids::serverbound::SPECTATOR_ACTION, enc(|b| ServerboundSpectatorAction { spectate_entity_id: None }.encode_body(b)), false, TrailingPolicy::RejectExtra);
-        add(State::Play, play_ids::serverbound::PUNCH, Vec::new(), true, TrailingPolicy::RejectExtra);
-        add(State::Play, play_ids::serverbound::TELEPORT_TO_ENTITY, enc(|b| ServerboundTeleportToEntity { uuid: u1 }.encode_body(b)), false, TrailingPolicy::RejectExtra);
+        add(
+            State::Play,
+            play_ids::serverbound::SIGN_UPDATE,
+            enc(|b| {
+                SignUpdateC2S {
+                    pos: pos0,
+                    lines: ["a".into(), "b".into(), "c".into(), "d".into()],
+                    slot: SignTextSlot::Front,
+                }
+                .encode_body(b)
+            }),
+            false,
+            TrailingPolicy::RejectExtra,
+        );
+        add(
+            State::Play,
+            play_ids::serverbound::SPECTATOR_ACTION,
+            enc(|b| {
+                ServerboundSpectatorAction {
+                    spectate_entity_id: None,
+                }
+                .encode_body(b)
+            }),
+            false,
+            TrailingPolicy::RejectExtra,
+        );
+        add(
+            State::Play,
+            play_ids::serverbound::PUNCH,
+            Vec::new(),
+            true,
+            TrailingPolicy::RejectExtra,
+        );
+        add(
+            State::Play,
+            play_ids::serverbound::TELEPORT_TO_ENTITY,
+            enc(|b| ServerboundTeleportToEntity { uuid: u1 }.encode_body(b)),
+            false,
+            TrailingPolicy::RejectExtra,
+        );
         add(
             State::Play,
             play_ids::serverbound::TEST_INSTANCE_BLOCK_ACTION,
@@ -1667,12 +2434,13 @@ mod tests {
     fn execute_probe_in_worker(probe: &Probe) -> WorkerResponse {
         let result = catch_unwind(AssertUnwindSafe(|| match probe {
             Probe::C2s {
-                key,
-                body,
-                target,
-                ..
+                key, body, target, ..
             } => match dispatch_registered_c2s(key.state, key.id, body) {
-                Ok(consumed) => (Outcome::Accepted { consumed }, None, body.len() as u64 + 256),
+                Ok(consumed) => (
+                    Outcome::Accepted { consumed },
+                    None,
+                    body.len() as u64 + 256,
+                ),
                 Err((err, unregistered)) => {
                     let guard = if unregistered {
                         Some(GuardEvidence {
@@ -1727,7 +2495,8 @@ mod tests {
                                 let mut r = PacketReader::new(body);
                                 let _ = r.read_varint();
                                 let _ = r.read_varint();
-                                let bits = r.read_f32().ok().map(|v| (32u8, u64::from(v.to_bits())));
+                                let bits =
+                                    r.read_f32().ok().map(|v| (32u8, u64::from(v.to_bits())));
                                 GuardEvidence {
                                     field: Some(field.clone()),
                                     kind: GuardKind::Nonfinite,
@@ -1947,7 +2716,9 @@ mod tests {
             if let Some(sr) = env::var_os("SystemRoot") {
                 cmd.env("SystemRoot", sr);
             }
-            let mut child = cmd.spawn().map_err(|e| format!("worker spawn failed: {e}"))?;
+            let mut child = cmd
+                .spawn()
+                .map_err(|e| format!("worker spawn failed: {e}"))?;
             let stdin = child.stdin.take().ok_or("worker stdin missing")?;
             let mut stdout = BufReader::new(child.stdout.take().ok_or("worker stdout missing")?);
             let mut ready = String::new();
@@ -2020,9 +2791,8 @@ mod tests {
             let seeds = build_all_87_seeds();
             let actual_c2s_dispatch_keys: Vec<PacketKey> = seeds.iter().map(|s| s.key).collect();
             let (fields, targets) = build_fields_and_targets();
-            let dispatcher_digest = sha256(
-                &serde_json::to_vec(&actual_c2s_dispatch_keys).map_err(|e| e.to_string())?,
-            );
+            let dispatcher_digest =
+                sha256(&serde_json::to_vec(&actual_c2s_dispatch_keys).map_err(|e| e.to_string())?);
             let schema_inventory_digest =
                 sha256(&serde_json::to_vec(&fields).map_err(|e| e.to_string())?);
 
@@ -2199,10 +2969,7 @@ mod tests {
             _ => {}
         }
         assert!(
-            r.isolated_child
-                && r.network_disabled
-                && r.preexec_limit_applied
-                && r.timeout_enforced,
+            r.isolated_child && r.network_disabled && r.preexec_limit_applied && r.timeout_enforced,
             "isolation not proved"
         );
         assert!(matches!(

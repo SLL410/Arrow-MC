@@ -11,7 +11,6 @@ pub mod hud_audio;
 pub mod inventory;
 pub mod login;
 pub mod login_ext;
-pub mod play_ext;
 pub mod multiplayer;
 pub mod nested_codecs_verified_a;
 pub mod nested_codecs_verified_b;
@@ -20,6 +19,7 @@ pub mod play_c2s_blocks_books;
 pub mod play_c2s_inventory_recipe;
 pub mod play_c2s_session_chat;
 pub mod play_c2s_world_vehicles;
+pub mod play_ext;
 pub mod play_s2c_chat_screens;
 pub mod play_s2c_combat_effects;
 pub mod play_s2c_common_links;
@@ -83,9 +83,9 @@ pub fn decode_serverbound(
         ProtocolState::Status => Ok(DecodedServerbound::Status(
             status::StatusServerbound::decode(packet_id, payload)?,
         )),
-        ProtocolState::Login => Ok(DecodedServerbound::Login(
-            login::LoginServerbound::decode(packet_id, payload)?,
-        )),
+        ProtocolState::Login => Ok(DecodedServerbound::Login(login::LoginServerbound::decode(
+            packet_id, payload,
+        )?)),
         ProtocolState::Configuration => Ok(DecodedServerbound::Configuration(
             config::ConfigServerbound::decode(packet_id, payload)?,
         )),

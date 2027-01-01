@@ -90,7 +90,9 @@ impl NbtCompound {
 
     #[inline]
     pub fn get(&self, key: &str) -> Option<&NbtTag> {
-        self.entries.iter().find_map(|(k, v)| (k == key).then_some(v))
+        self.entries
+            .iter()
+            .find_map(|(k, v)| (k == key).then_some(v))
     }
 
     #[inline]
@@ -349,8 +351,9 @@ pub fn decode_named_compound(
 }
 
 fn write_nbt_string(s: &str, buf: &mut BytesMut) -> ProtocolResult<()> {
-    let len = u16::try_from(s.len())
-        .map_err(|_| ProtocolError::Nbt(format!("NBT string length {} exceeds u16::MAX", s.len())))?;
+    let len = u16::try_from(s.len()).map_err(|_| {
+        ProtocolError::Nbt(format!("NBT string length {} exceeds u16::MAX", s.len()))
+    })?;
     buf.put_u16(len);
     buf.extend_from_slice(s.as_bytes());
     Ok(())
@@ -441,7 +444,11 @@ fn encode_compound_body(
     Ok(())
 }
 
-fn decode_payload(tag_id: u8, reader: &mut PacketReader<'_>, depth: usize) -> ProtocolResult<NbtTag> {
+fn decode_payload(
+    tag_id: u8,
+    reader: &mut PacketReader<'_>,
+    depth: usize,
+) -> ProtocolResult<NbtTag> {
     if depth > MAX_NBT_DEPTH {
         return Err(ProtocolError::Nbt("NBT nesting depth exceeded".into()));
     }
@@ -503,7 +510,10 @@ fn decode_payload(tag_id: u8, reader: &mut PacketReader<'_>, depth: usize) -> Pr
     }
 }
 
-fn decode_compound_body(reader: &mut PacketReader<'_>, depth: usize) -> ProtocolResult<NbtCompound> {
+fn decode_compound_body(
+    reader: &mut PacketReader<'_>,
+    depth: usize,
+) -> ProtocolResult<NbtCompound> {
     if depth > MAX_NBT_DEPTH {
         return Err(ProtocolError::Nbt("NBT nesting depth exceeded".into()));
     }

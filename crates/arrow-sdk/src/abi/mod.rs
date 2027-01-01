@@ -5,11 +5,11 @@
 pub mod codec;
 mod generated;
 
+pub use crate::data_components::DataComponentPatch;
 pub use codec::{
     BlockCoord, ChunkCoord, ComponentEntrySpec, DecodeError, EncodeError, EntityRef, EventReply,
     FrameBuffer, FrameHeader, FrameKind, HostCommandBatch, ItemStackSpec,
     MAX_DATA_COMPONENT_PATCH_WIRE_BYTES, NamespacedId, OpaqueBytes, ShortText, TagList, TextList,
     Vec3F64, WorldRef,
 };
-pub use crate::data_components::DataComponentPatch;
 pub use generated::*;

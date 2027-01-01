@@ -84,7 +84,11 @@ impl FlowRunner {
                 let cause = receipt.cause();
                 let footprint = receipt.footprint().clone();
                 let post_events = executor.accept_receipt(receipt, hooks);
-                FlowOutcome::Applied(FlowApplied { cause, footprint, post_events })
+                FlowOutcome::Applied(FlowApplied {
+                    cause,
+                    footprint,
+                    post_events,
+                })
             }
             CommitOutcome::Unchanged(evidence) => FlowOutcome::Unchanged(evidence),
             CommitOutcome::Scheduled(ticket) => FlowOutcome::Scheduled(ticket),
@@ -113,7 +117,11 @@ impl FlowRunner {
         if decision == PreEventDecision::Cancel {
             return Self::reject(
                 executor,
-                Reject::new(RejectCode::Cancelled, "chained pre-event cancelled", first_resync),
+                Reject::new(
+                    RejectCode::Cancelled,
+                    "chained pre-event cancelled",
+                    first_resync,
+                ),
             );
         }
         let result = plan_next(decision, executor.read());

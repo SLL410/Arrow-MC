@@ -17,37 +17,59 @@ use crate::types::{
 /// Width-checked signed C2S VarInt. The common reader accepts high bits in
 /// byte five through integer truncation; do not let a malformed client
 /// alias a smaller length, enum, registry ID or transaction.
-pub(super) fn strict_c2s_varint(r:&mut PacketReader<'_>)->ProtocolResult<i32>{
-    let mut bits=0u32;
-    for i in 0..5{
-        let b=r.read_u8()?;
-        if i==4&&b&0xf0!=0{return Err(ProtocolError::VarIntTooLong);}
-        bits|=u32::from(b&0x7f)<<(7*i);
-        if b&0x80==0{return Ok(bits as i32);}
+pub(super) fn strict_c2s_varint(r: &mut PacketReader<'_>) -> ProtocolResult<i32> {
+    let mut bits = 0u32;
+    for i in 0..5 {
+        let b = r.read_u8()?;
+        if i == 4 && b & 0xf0 != 0 {
+            return Err(ProtocolError::VarIntTooLong);
+        }
+        bits |= u32::from(b & 0x7f) << (7 * i);
+        if b & 0x80 == 0 {
+            return Ok(bits as i32);
+        }
     }
     Err(ProtocolError::VarIntTooLong)
 }
 
 /// Width-checked signed C2S VarLong, accepting all canonical i64 values.
-pub(super) fn strict_c2s_varlong(r:&mut PacketReader<'_>)->ProtocolResult<i64>{
-    let mut bits=0u64;
-    for i in 0..10{
-        let b=r.read_u8()?;
-        if i==9&&b&0xfe!=0{return Err(ProtocolError::VarLongTooLong);}
-        bits|=u64::from(b&0x7f)<<(7*i);
-        if b&0x80==0{return Ok(bits as i64);}
+pub(super) fn strict_c2s_varlong(r: &mut PacketReader<'_>) -> ProtocolResult<i64> {
+    let mut bits = 0u64;
+    for i in 0..10 {
+        let b = r.read_u8()?;
+        if i == 9 && b & 0xfe != 0 {
+            return Err(ProtocolError::VarLongTooLong);
+        }
+        bits |= u64::from(b & 0x7f) << (7 * i);
+        if b & 0x80 == 0 {
+            return Ok(bits as i64);
+        }
     }
     Err(ProtocolError::VarLongTooLong)
 }
-fn c2s_string(r:&mut PacketReader<'_>,max:usize)->ProtocolResult<String>{
-    let n=strict_c2s_varint(r)?;
-    if n<0{return Err(ProtocolError::NegativeLength(n));}
-    let len=n as usize;
-    let max_bytes=max.saturating_mul(3);
-    if len>max_bytes{return Err(ProtocolError::StringTooLong{len,max:max_bytes,max_chars:max});}
-    let text=std::str::from_utf8(r.read_bytes(len)?)?;
-    let units=text.encode_utf16().count();
-    if units>max{return Err(ProtocolError::StringTooLong{len:units,max,max_chars:max});}
+fn c2s_string(r: &mut PacketReader<'_>, max: usize) -> ProtocolResult<String> {
+    let n = strict_c2s_varint(r)?;
+    if n < 0 {
+        return Err(ProtocolError::NegativeLength(n));
+    }
+    let len = n as usize;
+    let max_bytes = max.saturating_mul(3);
+    if len > max_bytes {
+        return Err(ProtocolError::StringTooLong {
+            len,
+            max: max_bytes,
+            max_chars: max,
+        });
+    }
+    let text = std::str::from_utf8(r.read_bytes(len)?)?;
+    let units = text.encode_utf16().count();
+    if units > max {
+        return Err(ProtocolError::StringTooLong {
+            len: units,
+            max,
+            max_chars: max,
+        });
+    }
     Ok(text.to_owned())
 }
 
@@ -239,7 +261,7 @@ impl ChatMessage {
 
     pub fn encode_body(&self, buf: &mut BytesMut) -> ProtocolResult<()> {
         self.validate()?;
-        let mut staged=BytesMut::new();
+        let mut staged = BytesMut::new();
         let mut w = PacketWriter::new(&mut staged);
         put_string(&mut w, &self.message, 256)?;
         w.write_i64(self.timestamp);
@@ -300,7 +322,7 @@ impl CommandSuggestion {
     pub const MAX_COMMAND_CHARS: usize = 32_500;
 
     pub fn encode_body(&self, buf: &mut BytesMut) -> ProtocolResult<()> {
-        let mut staged=BytesMut::new();
+        let mut staged = BytesMut::new();
         let mut w = PacketWriter::new(&mut staged);
         w.write_varint(self.transaction_id);
         put_string(&mut w, &self.command, Self::MAX_COMMAND_CHARS)?;
@@ -521,20 +543,42 @@ pub const fn parser_schema_26_3(parser_id: i32) -> Option<ParserSchema> {
 #[derive(Debug, Clone, PartialEq)]
 pub enum ParserProperties {
     Empty,
-    Float { min: Option<f32>, max: Option<f32> },
-    Double { min: Option<f64>, max: Option<f64> },
-    Integer { min: Option<i32>, max: Option<i32> },
-    Long { min: Option<i64>, max: Option<i64> },
+    Float {
+        min: Option<f32>,
+        max: Option<f32>,
+    },
+    Double {
+        min: Option<f64>,
+        max: Option<f64>,
+    },
+    Integer {
+        min: Option<i32>,
+        max: Option<i32>,
+    },
+    Long {
+        min: Option<i64>,
+        max: Option<i64>,
+    },
     /// `SINGLE_WORD = 0`, `QUOTABLE_PHRASE = 1`, `GREEDY_PHRASE = 2`.
-    String { mode: i32 },
+    String {
+        mode: i32,
+    },
     /// `SINGLE = 0x01`, `PLAYERS_ONLY = 0x02`.
-    Entity { flags: u8 },
+    Entity {
+        flags: u8,
+    },
     /// `MULTIPLE = 0x01`.
-    ScoreHolder { flags: u8 },
+    ScoreHolder {
+        flags: u8,
+    },
     /// Signed big-endian `i32` minimum ticks (`TimeArgument$Info.serializeToNetwork`).
-    Time { minimum: i32 },
+    Time {
+        minimum: i32,
+    },
     /// Target registry `Identifier` (`FriendlyByteBuf.writeResourceKey`).
-    Registry { registry: String },
+    Registry {
+        registry: String,
+    },
 }
 
 fn range_flags<T>(min: &Option<T>, max: &Option<T>) -> u8 {
@@ -1089,33 +1133,86 @@ mod tests {
     }
 
     #[test]
-    fn s11k_play_c2s_rejects_malformed_and_oversized_client_frames(){
-        use crate::packets::inventory::{Attack,ContainerClickC2S,HashedStack,Interact,UseItem};
+    fn s11k_play_c2s_rejects_malformed_and_oversized_client_frames() {
+        use crate::packets::inventory::{
+            Attack, ContainerClickC2S, HashedStack, Interact, UseItem,
+        };
         use crate::packets::play::InteractionHand;
         use crate::packets::play_c2s_blocks_books::BlockEntityTagQueryC2S;
-        let overflow=[0x80,0x80,0x80,0x80,0x10];
-        let bad_suggestion=[overflow.as_slice(),&[0]].concat();
-        assert!(matches!(CommandSuggestion::decode(&mut PacketReader::new(&bad_suggestion)),Err(ProtocolError::VarIntTooLong)));
-        let bad_chat=[overflow.as_slice(),&[0;22]].concat();
-        assert!(matches!(ChatMessage::decode(&mut PacketReader::new(&bad_chat)),Err(ProtocolError::VarIntTooLong)));
-        assert!(matches!(ChatMessage::decode(&mut PacketReader::new(&[0x81,6])),Err(ProtocolError::StringTooLong{len:769,max:768,..})));
-        assert!(matches!(Attack::decode(&mut PacketReader::new(&overflow)),Err(ProtocolError::VarIntTooLong)));
-        let bad_tag=[overflow.as_slice(),&[0;8]].concat();
-        assert!(matches!(BlockEntityTagQueryC2S::decode(&mut PacketReader::new(&bad_tag)),Err(ProtocolError::VarIntTooLong)));
-        let bad_lp=[&[1,0,4,0,0,0,0,0][..],overflow.as_slice(),&[0]].concat();
-        assert!(matches!(Interact::decode(&mut PacketReader::new(&bad_lp)),Err(ProtocolError::VarIntTooLong)));
-        let bad_hash=[&[1,1,1][..],overflow.as_slice(),&[0]].concat();
-        assert!(matches!(HashedStack::decode_exact(&bad_hash),Err(ProtocolError::VarIntTooLong)));
-        let bad_click=[0,0,0,0,0,0,0x81,1];
-        assert!(matches!(ContainerClickC2S::decode(&mut PacketReader::new(&bad_click)),Err(ProtocolError::LengthExceedsLimit{len:129,max:128})));
-        let huge=vec![0;8*1024*1024+1];
-        assert!(matches!(ContainerClickC2S::decode(&mut PacketReader::new(&huge)),Err(ProtocolError::LengthExceedsLimit{..})));
-        let mut out=BytesMut::from(&b"keep"[..]);
-        let bad=CommandSuggestion{transaction_id:1,command:"x".repeat(32_501)};
-        assert!(bad.encode_body(&mut out).is_err());assert_eq!(out.as_ref(),b"keep");
-        let bad=UseItem{hand:InteractionHand::MainHand,sequence:0,yaw:0.0,pitch:f32::NAN};
-        assert!(bad.encode_body(&mut out).is_err());assert_eq!(out.as_ref(),b"keep");
-        let mut oversized=BytesMut::new();let mut w=PacketWriter::new(&mut oversized);w.write_varint(0);w.write_varint(97_501);
-        assert!(matches!(CommandSuggestion::decode(&mut PacketReader::new(&oversized)),Err(ProtocolError::StringTooLong{len:97_501,max:97_500,..})));
+        let overflow = [0x80, 0x80, 0x80, 0x80, 0x10];
+        let bad_suggestion = [overflow.as_slice(), &[0]].concat();
+        assert!(matches!(
+            CommandSuggestion::decode(&mut PacketReader::new(&bad_suggestion)),
+            Err(ProtocolError::VarIntTooLong)
+        ));
+        let bad_chat = [overflow.as_slice(), &[0; 22]].concat();
+        assert!(matches!(
+            ChatMessage::decode(&mut PacketReader::new(&bad_chat)),
+            Err(ProtocolError::VarIntTooLong)
+        ));
+        assert!(matches!(
+            ChatMessage::decode(&mut PacketReader::new(&[0x81, 6])),
+            Err(ProtocolError::StringTooLong {
+                len: 769,
+                max: 768,
+                ..
+            })
+        ));
+        assert!(matches!(
+            Attack::decode(&mut PacketReader::new(&overflow)),
+            Err(ProtocolError::VarIntTooLong)
+        ));
+        let bad_tag = [overflow.as_slice(), &[0; 8]].concat();
+        assert!(matches!(
+            BlockEntityTagQueryC2S::decode(&mut PacketReader::new(&bad_tag)),
+            Err(ProtocolError::VarIntTooLong)
+        ));
+        let bad_lp = [&[1, 0, 4, 0, 0, 0, 0, 0][..], overflow.as_slice(), &[0]].concat();
+        assert!(matches!(
+            Interact::decode(&mut PacketReader::new(&bad_lp)),
+            Err(ProtocolError::VarIntTooLong)
+        ));
+        let bad_hash = [&[1, 1, 1][..], overflow.as_slice(), &[0]].concat();
+        assert!(matches!(
+            HashedStack::decode_exact(&bad_hash),
+            Err(ProtocolError::VarIntTooLong)
+        ));
+        let bad_click = [0, 0, 0, 0, 0, 0, 0x81, 1];
+        assert!(matches!(
+            ContainerClickC2S::decode(&mut PacketReader::new(&bad_click)),
+            Err(ProtocolError::LengthExceedsLimit { len: 129, max: 128 })
+        ));
+        let huge = vec![0; 8 * 1024 * 1024 + 1];
+        assert!(matches!(
+            ContainerClickC2S::decode(&mut PacketReader::new(&huge)),
+            Err(ProtocolError::LengthExceedsLimit { .. })
+        ));
+        let mut out = BytesMut::from(&b"keep"[..]);
+        let bad = CommandSuggestion {
+            transaction_id: 1,
+            command: "x".repeat(32_501),
+        };
+        assert!(bad.encode_body(&mut out).is_err());
+        assert_eq!(out.as_ref(), b"keep");
+        let bad = UseItem {
+            hand: InteractionHand::MainHand,
+            sequence: 0,
+            yaw: 0.0,
+            pitch: f32::NAN,
+        };
+        assert!(bad.encode_body(&mut out).is_err());
+        assert_eq!(out.as_ref(), b"keep");
+        let mut oversized = BytesMut::new();
+        let mut w = PacketWriter::new(&mut oversized);
+        w.write_varint(0);
+        w.write_varint(97_501);
+        assert!(matches!(
+            CommandSuggestion::decode(&mut PacketReader::new(&oversized)),
+            Err(ProtocolError::StringTooLong {
+                len: 97_501,
+                max: 97_500,
+                ..
+            })
+        ));
     }
 }

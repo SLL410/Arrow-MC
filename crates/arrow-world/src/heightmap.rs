@@ -18,7 +18,8 @@ pub const HEIGHTMAP_BITS_PER_ENTRY: usize = 9;
 pub const HEIGHTMAP_VALUES_PER_LONG: usize = 64 / HEIGHTMAP_BITS_PER_ENTRY;
 
 /// Number of 64-bit words required for 256 columns (`ceil(256 / 7) = 37`).
-pub const HEIGHTMAP_LONGS_LEN: usize = (CHUNK_WIDTH * CHUNK_WIDTH).div_ceil(HEIGHTMAP_VALUES_PER_LONG);
+pub const HEIGHTMAP_LONGS_LEN: usize =
+    (CHUNK_WIDTH * CHUNK_WIDTH).div_ceil(HEIGHTMAP_VALUES_PER_LONG);
 
 /// Minecraft 26.3 `Heightmap$Types` network enum IDs sent to clients.
 pub mod heightmap_type_id {
@@ -72,35 +73,54 @@ pub struct ColumnHeightmaps {
 }
 
 fn highest_non_air_section(chunk: &DecodedChunk) -> Option<usize> {
-    (0..SECTION_COUNT).rev().find(|&i| !chunk.sections[i].is_all_air())
+    (0..SECTION_COUNT)
+        .rev()
+        .find(|&i| !chunk.sections[i].is_all_air())
 }
 
 fn scan_column(chunk: &DecodedChunk, x: usize, z: usize, top: Option<usize>) -> ColumnHeightmaps {
     let mut out = ColumnHeightmaps::default();
-    let Some(top) = top else { return out; };
+    let Some(top) = top else {
+        return out;
+    };
     for sec_idx in (0..=top).rev() {
         let sec = &chunk.sections[sec_idx];
-        if sec.is_all_air() { continue; }
+        if sec.is_all_air() {
+            continue;
+        }
         for ly in (0..16).rev() {
             let id = sec.get_block_by_index(section_block_index(x, ly, z));
-            if id == 0 { continue; }
+            if id == 0 {
+                continue;
+            }
             // block_meta uses the pinned official per-state physics table.
             // Retain existing conservative unknown-state semantics for this
             // infallible legacy client-map API.
             let meta = block_meta(id);
-            if meta.is_air() { continue; }
+            if meta.is_air() {
+                continue;
+            }
             let h = (sec_idx * 16 + ly + 1) as u16;
             debug_assert!(usize::from(h) <= WORLD_HEIGHT);
-            if out.world_surface == 0 { out.world_surface = h; }
-            if out.ocean_floor == 0 && meta.blocks_motion() { out.ocean_floor = h; }
+            if out.world_surface == 0 {
+                out.world_surface = h;
+            }
+            if out.ocean_floor == 0 && meta.blocks_motion() {
+                out.ocean_floor = h;
+            }
             if out.motion_blocking == 0 && (meta.blocks_motion() || meta.has_fluid()) {
                 out.motion_blocking = h;
             }
             if out.motion_blocking_no_leaves == 0 && meta.is_motion_blocking_no_leaves() {
                 out.motion_blocking_no_leaves = h;
             }
-            if out.world_surface != 0 && out.ocean_floor != 0 && out.motion_blocking != 0
-                && out.motion_blocking_no_leaves != 0 { return out; }
+            if out.world_surface != 0
+                && out.ocean_floor != 0
+                && out.motion_blocking != 0
+                && out.motion_blocking_no_leaves != 0
+            {
+                return out;
+            }
         }
     }
     out
@@ -154,15 +174,29 @@ impl ChunkHeightmaps {
     /// Recompute just one changed column from the actual updated chunk.
     /// Return all four heights, replacing only the three client-map entries.
     /// Invalid coordinates or malformed map storage do not mutate anything.
-    pub fn recompute_column(&mut self, chunk: &DecodedChunk, x: usize, z: usize) -> Option<ColumnHeightmaps> {
-        if x >= CHUNK_WIDTH || z >= CHUNK_WIDTH ||
-            self.world_surface.len() != HEIGHTMAP_LONGS_LEN ||
-            self.motion_blocking.len() != HEIGHTMAP_LONGS_LEN ||
-            self.motion_blocking_no_leaves.len() != HEIGHTMAP_LONGS_LEN { return None; }
+    pub fn recompute_column(
+        &mut self,
+        chunk: &DecodedChunk,
+        x: usize,
+        z: usize,
+    ) -> Option<ColumnHeightmaps> {
+        if x >= CHUNK_WIDTH
+            || z >= CHUNK_WIDTH
+            || self.world_surface.len() != HEIGHTMAP_LONGS_LEN
+            || self.motion_blocking.len() != HEIGHTMAP_LONGS_LEN
+            || self.motion_blocking_no_leaves.len() != HEIGHTMAP_LONGS_LEN
+        {
+            return None;
+        }
         let column = scan_column(chunk, x, z, highest_non_air_section(chunk));
         set_packed_column(&mut self.world_surface, x, z, column.world_surface);
         set_packed_column(&mut self.motion_blocking, x, z, column.motion_blocking);
-        set_packed_column(&mut self.motion_blocking_no_leaves, x, z, column.motion_blocking_no_leaves);
+        set_packed_column(
+            &mut self.motion_blocking_no_leaves,
+            x,
+            z,
+            column.motion_blocking_no_leaves,
+        );
         Some(column)
     }
 
@@ -243,11 +277,19 @@ mod tests {
         let stone = state("minecraft:stone", &[]);
         let dry_leaves = state(
             "minecraft:oak_leaves",
-            &[("distance", "7"), ("persistent", "false"), ("waterlogged", "false")],
+            &[
+                ("distance", "7"),
+                ("persistent", "false"),
+                ("waterlogged", "false"),
+            ],
         );
         let wet_leaves = state(
             "minecraft:oak_leaves",
-            &[("distance", "7"), ("persistent", "false"), ("waterlogged", "true")],
+            &[
+                ("distance", "7"),
+                ("persistent", "false"),
+                ("waterlogged", "true"),
+            ],
         );
         let cobweb = state("minecraft:cobweb", &[]);
         let kelp = state("minecraft:kelp", &[("age", "0")]);
@@ -316,42 +358,87 @@ mod tests {
         let stone = state("minecraft:stone", &[]);
         let water = state("minecraft:water", &[("level", "0")]);
         let flower = state("minecraft:poppy", &[]);
-        let leaves = state("minecraft:oak_leaves",
-            &[("distance", "7"), ("persistent", "false"), ("waterlogged", "true")]);
-        let dry = state("minecraft:oak_leaves",
-            &[("distance", "7"), ("persistent", "false"), ("waterlogged", "false")]);
-        for (id,expected) in [(stone,[true,true,true,true]),(water,[true,false,true,true]),
-            (flower,[true,false,false,false]),(leaves,[true,true,true,true]),(dry,[true,true,true,false])] {
-            let actual = [HeightmapKind::WorldSurface, HeightmapKind::OceanFloor,
-                HeightmapKind::MotionBlocking, HeightmapKind::MotionBlockingNoLeaves]
-                .map(|kind| kind.matches_state(id).unwrap());
-            assert_eq!(actual,expected);
+        let leaves = state(
+            "minecraft:oak_leaves",
+            &[
+                ("distance", "7"),
+                ("persistent", "false"),
+                ("waterlogged", "true"),
+            ],
+        );
+        let dry = state(
+            "minecraft:oak_leaves",
+            &[
+                ("distance", "7"),
+                ("persistent", "false"),
+                ("waterlogged", "false"),
+            ],
+        );
+        for (id, expected) in [
+            (stone, [true, true, true, true]),
+            (water, [true, false, true, true]),
+            (flower, [true, false, false, false]),
+            (leaves, [true, true, true, true]),
+            (dry, [true, true, true, false]),
+        ] {
+            let actual = [
+                HeightmapKind::WorldSurface,
+                HeightmapKind::OceanFloor,
+                HeightmapKind::MotionBlocking,
+                HeightmapKind::MotionBlockingNoLeaves,
+            ]
+            .map(|kind| kind.matches_state(id).unwrap());
+            assert_eq!(actual, expected);
         }
-        assert_eq!(HeightmapKind::OceanFloor.matches_state(u32::MAX),None);
+        assert_eq!(HeightmapKind::OceanFloor.matches_state(u32::MAX), None);
         chunk.set_block(6, MIN_Y, 0, stone);
         chunk.set_block(6, 70, 0, water);
         chunk.set_block(6, 75, 0, flower);
         chunk.set_block(7, MAX_Y, 0, stone); // crosses the packed-word boundary
         let mut maps = ChunkHeightmaps::compute(&chunk);
-        let column = maps.recompute_column(&chunk,6,0).unwrap();
-        assert_eq!(column,ColumnHeightmaps{world_surface:140,ocean_floor:1,motion_blocking:135,motion_blocking_no_leaves:135});
-        assert_eq!(maps.world_surface_y(7,0),MAX_Y+1);
-        assert_eq!(maps.as_i64_entries().map(|(id,_)|id),[1,4,5]);
-        chunk.set_block(6,75,0,0);
-        chunk.set_block(6,70,0,leaves);
-        let column = maps.recompute_column(&chunk,6,0).unwrap();
-        assert_eq!(column,ColumnHeightmaps{world_surface:135,ocean_floor:135,motion_blocking:135,motion_blocking_no_leaves:135});
-        assert_eq!(maps,ChunkHeightmaps::compute(&chunk));
-        chunk.set_block(6,70,0,0);
-        let column = maps.recompute_column(&chunk,6,0).unwrap();
-        assert_eq!(column,ColumnHeightmaps{world_surface:1,ocean_floor:1,motion_blocking:1,motion_blocking_no_leaves:1});
-        assert_eq!(maps,ChunkHeightmaps::compute(&chunk));
-        let original=maps.clone();
-        assert_eq!(maps.recompute_column(&chunk,16,0),None);
-        assert_eq!(maps,original);
+        let column = maps.recompute_column(&chunk, 6, 0).unwrap();
+        assert_eq!(
+            column,
+            ColumnHeightmaps {
+                world_surface: 140,
+                ocean_floor: 1,
+                motion_blocking: 135,
+                motion_blocking_no_leaves: 135
+            }
+        );
+        assert_eq!(maps.world_surface_y(7, 0), MAX_Y + 1);
+        assert_eq!(maps.as_i64_entries().map(|(id, _)| id), [1, 4, 5]);
+        chunk.set_block(6, 75, 0, 0);
+        chunk.set_block(6, 70, 0, leaves);
+        let column = maps.recompute_column(&chunk, 6, 0).unwrap();
+        assert_eq!(
+            column,
+            ColumnHeightmaps {
+                world_surface: 135,
+                ocean_floor: 135,
+                motion_blocking: 135,
+                motion_blocking_no_leaves: 135
+            }
+        );
+        assert_eq!(maps, ChunkHeightmaps::compute(&chunk));
+        chunk.set_block(6, 70, 0, 0);
+        let column = maps.recompute_column(&chunk, 6, 0).unwrap();
+        assert_eq!(
+            column,
+            ColumnHeightmaps {
+                world_surface: 1,
+                ocean_floor: 1,
+                motion_blocking: 1,
+                motion_blocking_no_leaves: 1
+            }
+        );
+        assert_eq!(maps, ChunkHeightmaps::compute(&chunk));
+        let original = maps.clone();
+        assert_eq!(maps.recompute_column(&chunk, 16, 0), None);
+        assert_eq!(maps, original);
         maps.world_surface.pop();
-        let malformed=maps.clone();
-        assert_eq!(maps.recompute_column(&chunk,0,0),None);
-        assert_eq!(maps,malformed);
+        let malformed = maps.clone();
+        assert_eq!(maps.recompute_column(&chunk, 0, 0), None);
+        assert_eq!(maps, malformed);
     }
 }

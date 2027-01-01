@@ -74,7 +74,10 @@ impl Default for SharedStore {
 impl SharedStore {
     pub fn new() -> Self {
         Self {
-            rules: BTreeMap::from([("minecraft:block_drops".to_owned(), GameRuleValue::Bool(true))]),
+            rules: BTreeMap::from([(
+                "minecraft:block_drops".to_owned(),
+                GameRuleValue::Bool(true),
+            )]),
             operators: BTreeSet::new(),
             scores: BTreeMap::new(),
         }
@@ -146,11 +149,26 @@ impl SharedStore {
         }
     }
 
-    pub fn set_game_rule(&mut self, name: String, value: GameRuleValue, _mint: &CommitMint) -> bool {
+    pub fn set_game_rule(
+        &mut self,
+        name: String,
+        value: GameRuleValue,
+        _mint: &CommitMint,
+    ) -> bool {
         self.rules.insert(name, value) != Some(value)
     }
 
-    pub fn set_score(&mut self, objective: String, player: PlayerId, value: i32, _mint: &CommitMint) -> bool {
-        self.scores.entry(objective).or_default().insert(player, value) != Some(value)
+    pub fn set_score(
+        &mut self,
+        objective: String,
+        player: PlayerId,
+        value: i32,
+        _mint: &CommitMint,
+    ) -> bool {
+        self.scores
+            .entry(objective)
+            .or_default()
+            .insert(player, value)
+            != Some(value)
     }
 }

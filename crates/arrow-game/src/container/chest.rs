@@ -16,41 +16,75 @@ pub struct ChestView<'a> {
 impl<'a> ChestView<'a> {
     pub fn single(primary: ContainerView<'a>) -> Result<Self, ContainerPlanError> {
         Self::check_half(primary)?;
-        Ok(Self { primary, secondary: None })
+        Ok(Self {
+            primary,
+            secondary: None,
+        })
     }
 
     /// Caller supplies the canonical menu ordering of its actual paired halves.
     /// Only distinct, horizontally adjacent, same-height block positions qualify.
-    pub fn double(primary: ContainerView<'a>, secondary: ContainerView<'a>) -> Result<Self, ContainerPlanError> {
+    pub fn double(
+        primary: ContainerView<'a>,
+        secondary: ContainerView<'a>,
+    ) -> Result<Self, ContainerPlanError> {
         Self::check_half(primary)?;
         Self::check_half(secondary)?;
-        let (ContainerTarget::Container(a), ContainerTarget::Container(b)) = (primary.target, secondary.target) else {
+        let (ContainerTarget::Container(a), ContainerTarget::Container(b)) =
+            (primary.target, secondary.target)
+        else {
             return Err(ContainerPlanError::InvalidTarget);
         };
-        if a.y != b.y || i64::from(a.x).abs_diff(i64::from(b.x)) + i64::from(a.z).abs_diff(i64::from(b.z)) != 1 {
+        if a.y != b.y
+            || i64::from(a.x).abs_diff(i64::from(b.x)) + i64::from(a.z).abs_diff(i64::from(b.z))
+                != 1
+        {
             return Err(ContainerPlanError::InvalidPair);
         }
-        Ok(Self { primary, secondary: Some(secondary) })
+        Ok(Self {
+            primary,
+            secondary: Some(secondary),
+        })
     }
 
     fn check_half(view: ContainerView<'_>) -> Result<(), ContainerPlanError> {
-        if !matches!(view.target, ContainerTarget::Container(_)) { return Err(ContainerPlanError::InvalidTarget); }
+        if !matches!(view.target, ContainerTarget::Container(_)) {
+            return Err(ContainerPlanError::InvalidTarget);
+        }
         view.require_capacity(CHEST_CAPACITY)
     }
 
-    pub fn capacity(&self) -> usize { if self.secondary.is_some() { 2 * CHEST_CAPACITY } else { CHEST_CAPACITY } }
+    pub fn capacity(&self) -> usize {
+        if self.secondary.is_some() {
+            2 * CHEST_CAPACITY
+        } else {
+            CHEST_CAPACITY
+        }
+    }
 
-    pub(super) fn locate(&self, logical: usize) -> Result<(ContainerView<'a>, usize), ContainerPlanError> {
-        if logical < CHEST_CAPACITY { return Ok((self.primary, logical)); }
-        if let Some(secondary) = self.secondary && logical < self.capacity() {
+    pub(super) fn locate(
+        &self,
+        logical: usize,
+    ) -> Result<(ContainerView<'a>, usize), ContainerPlanError> {
+        if logical < CHEST_CAPACITY {
+            return Ok((self.primary, logical));
+        }
+        if let Some(secondary) = self.secondary
+            && logical < self.capacity()
+        {
             return Ok((secondary, logical - CHEST_CAPACITY));
         }
-        Err(ContainerPlanError::SlotOutOfBounds { target: self.primary.target, index: logical })
+        Err(ContainerPlanError::SlotOutOfBounds {
+            target: self.primary.target,
+            index: logical,
+        })
     }
 
     pub(super) fn fence(&self, plan: &mut ContainerTransferPlan) -> Result<(), ContainerPlanError> {
         plan.expect(self.primary)?;
-        if let Some(secondary) = self.secondary { plan.expect(secondary)?; }
+        if let Some(secondary) = self.secondary {
+            plan.expect(secondary)?;
+        }
         Ok(())
     }
 }
@@ -64,15 +98,24 @@ pub enum ChestSlot {
 }
 
 fn validate_player(player: ContainerView<'_>) -> Result<(), ContainerPlanError> {
-    if player.target != ContainerTarget::PlayerMain { return Err(ContainerPlanError::InvalidTarget); }
+    if player.target != ContainerTarget::PlayerMain {
+        return Err(ContainerPlanError::InvalidTarget);
+    }
     player.require_capacity(PLAYER_CAPACITY)
 }
 
-fn locate<'a>(chest: &ChestView<'a>, player: ContainerView<'a>, slot: ChestSlot) -> Result<(ContainerView<'a>, usize), ContainerPlanError> {
+fn locate<'a>(
+    chest: &ChestView<'a>,
+    player: ContainerView<'a>,
+    slot: ChestSlot,
+) -> Result<(ContainerView<'a>, usize), ContainerPlanError> {
     match slot {
         ChestSlot::Chest(index) => chest.locate(index),
         ChestSlot::Player(index) if index < PLAYER_STORAGE => Ok((player, index)),
-        ChestSlot::Player(index) => Err(ContainerPlanError::SlotOutOfBounds { target: player.target, index }),
+        ChestSlot::Player(index) => Err(ContainerPlanError::SlotOutOfBounds {
+            target: player.target,
+            index,
+        }),
     }
 }
 
@@ -90,32 +133,44 @@ pub fn plan_chest_shift_click(
     let mut plan = ContainerTransferPlan::default();
     plan.expect(player)?;
     chest.fence(&mut plan)?;
-    let Some(stack) = src.read(index)? else { return Ok(plan); };
+    let Some(stack) = src.read(index)? else {
+        return Ok(plan);
+    };
     let max = stack_limit(rules, stack)?;
     let mut left = stack.count;
     let mut destinations = Vec::with_capacity(chest.capacity().max(PLAYER_STORAGE));
     match source {
         ChestSlot::Player(_) => {
-            for slot in 0..chest.capacity() { destinations.push(chest.locate(slot)?); }
+            for slot in 0..chest.capacity() {
+                destinations.push(chest.locate(slot)?);
+            }
         }
         ChestSlot::Chest(_) => {
-            for slot in (0..9).rev().chain((9..PLAYER_STORAGE).rev()) { destinations.push((player, slot)); }
+            for slot in (0..9).rev().chain((9..PLAYER_STORAGE).rev()) {
+                destinations.push((player, slot));
+            }
         }
     }
     // First compatible present stacks, then empty slots. Each destination is
     // read from the one immutable owner snapshot; no duplicate write or view.
     for empty_pass in [false, true] {
         for &(dst, slot) in &destinations {
-            if left == 0 { break; }
+            if left == 0 {
+                break;
+            }
             let old = dst.read(slot)?;
-            if old.is_none() != empty_pass { continue; }
+            if old.is_none() != empty_pass {
+                continue;
+            }
             if let Some((moved, replacement)) = merge_slot(old, stack, left, max)? {
                 plan.write(dst, slot, Some(replacement))?;
                 left -= moved;
             }
         }
     }
-    if left != stack.count { plan.write(src, index, remaining(stack, stack.count - left)?)?; }
+    if left != stack.count {
+        plan.write(src, index, remaining(stack, stack.count - left)?)?;
+    }
     Ok(plan)
 }
 
@@ -131,14 +186,20 @@ pub fn plan_chest_slot_click(
     rules: &(impl ContainerItemRead + ?Sized),
 ) -> Result<ContainerTransferPlan, ContainerPlanError> {
     validate_player(player)?;
-    if count == 0 { return Err(ContainerPlanError::InvalidCount); }
+    if count == 0 {
+        return Err(ContainerPlanError::InvalidCount);
+    }
     let (src, from) = locate(chest, player, source)?;
     let (dst, to) = locate(chest, player, destination)?;
     let mut plan = ContainerTransferPlan::default();
     plan.expect(player)?;
     chest.fence(&mut plan)?;
-    if src.target == dst.target && from == to { return Ok(plan); }
-    let Some(stack) = src.read(from)? else { return Ok(plan); };
+    if src.target == dst.target && from == to {
+        return Ok(plan);
+    }
+    let Some(stack) = src.read(from)? else {
+        return Ok(plan);
+    };
     let max = stack_limit(rules, stack)?;
     if let Some((moved, updated)) = merge_slot(dst.read(to)?, stack, count.min(stack.count), max)? {
         plan.write(dst, to, Some(updated))?;

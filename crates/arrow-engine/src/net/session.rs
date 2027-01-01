@@ -1,8 +1,11 @@
 //! One accepted socket's negotiation, Play handoff and terminal lifecycle event.
 
-use super::{BoundaryCounters, DisconnectReason, KeepAliveConfig, LifecycleEvent, ListenerConfig, SocketQueues, SocketTask};
 use super::super::codec::{PacketCodec, PreparedConfiguration, negotiate, transport_error};
 use super::super::{ConnId, ConnPhase};
+use super::{
+    BoundaryCounters, DisconnectReason, KeepAliveConfig, LifecycleEvent, ListenerConfig,
+    SocketQueues, SocketTask,
+};
 use crossbeam_channel::Sender;
 use tokio::net::TcpStream;
 
@@ -18,8 +21,18 @@ impl SocketTask {
         self.queues.delivery.close();
         // Unbounded independent control channel: no packet saturation can
         // suppress disconnect. If the owner is gone, there is no recipient.
-        if self.events.send(LifecycleEvent::Disconnected { conn: self.conn, reason }).is_err() {
-            tracing::warn!(conn = self.conn.0, "tick lifecycle receiver closed before disconnect delivery");
+        if self
+            .events
+            .send(LifecycleEvent::Disconnected {
+                conn: self.conn,
+                reason,
+            })
+            .is_err()
+        {
+            tracing::warn!(
+                conn = self.conn.0,
+                "tick lifecycle receiver closed before disconnect delivery"
+            );
         }
     }
 }
@@ -37,9 +50,20 @@ async fn session(
         return transport_error(error);
     }
     let mut codec = PacketCodec::new();
-    let phase = match tokio::time::timeout(config.negotiation_timeout, negotiate(
-        conn, socket, &mut codec, events, configuration, config.compression_threshold, config.offline_login,
-    )).await {
+    let phase = match tokio::time::timeout(
+        config.negotiation_timeout,
+        negotiate(
+            conn,
+            socket,
+            &mut codec,
+            events,
+            configuration,
+            config.compression_threshold,
+            config.offline_login,
+        ),
+    )
+    .await
+    {
         Ok(Ok(phase)) => phase,
         Ok(Err(reason)) => return reason,
         Err(_) => return DisconnectReason::NegotiationTimeout,
@@ -47,15 +71,25 @@ async fn session(
     if phase == ConnPhase::Closed {
         return DisconnectReason::StatusComplete;
     }
-    let ConnPhase::Play { player_id, conn_gen } = phase else {
+    let ConnPhase::Play {
+        player_id,
+        conn_gen,
+    } = phase
+    else {
         return DisconnectReason::Protocol("negotiation did not reach play".into());
     };
     if !queues.begin_play(conn, player_id, conn_gen) {
         return DisconnectReason::Protocol("socket Play identity already bound".into());
     }
     let (mut reader, mut writer) = socket.split();
-    queues.play(
-        &mut reader, &mut writer, &mut codec, counters,
-        config.compression_threshold, KeepAliveConfig::default(),
-    ).await
+    queues
+        .play(
+            &mut reader,
+            &mut writer,
+            &mut codec,
+            counters,
+            config.compression_threshold,
+            KeepAliveConfig::default(),
+        )
+        .await
 }

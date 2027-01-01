@@ -2,9 +2,7 @@ use bytes::{Bytes, BytesMut};
 use glam::{DVec3, Quat, Vec3};
 use uuid::Uuid;
 
-use crate::framing::{
-    EncodedPacket, Flate2Compressor, PacketFramer, StreamCipher,
-};
+use crate::framing::{EncodedPacket, Flate2Compressor, PacketFramer, StreamCipher};
 use crate::generated::{self, blocks, packet_ids, registries, reports};
 use crate::nbt::{
     NbtCompound, NbtTag, TAG_COMPOUND, decode_named_compound, decode_network_compound,
@@ -44,14 +42,16 @@ use crate::packets::play::{
     MovePlayerFlags, MovePlayerPos, MovePlayerPosRot, MovePlayerRot, MovePlayerStatusOnly,
     PlayCustomClickAction, PlayKeepAliveC2S, PlayKeepAliveS2C, PlayLogin, PlayServerbound,
     PlayerAbilities, PlayerAbilityFlags, PlayerAction, PlayerActionStatus, PlayerInput,
-    PlayerInputFlags, PlayerLoaded, PlayerPosition, PlayerPositionFlags, Respawn,
-    SetActionBarText, SetChunkCacheCenter, SetSubtitleText, SetTime, SetTitleText,
-    SetTitlesAnimation, SystemChat, TickingState, UseItemOn,
+    PlayerInputFlags, PlayerLoaded, PlayerPosition, PlayerPositionFlags, Respawn, SetActionBarText,
+    SetChunkCacheCenter, SetSubtitleText, SetTime, SetTitleText, SetTitlesAnimation, SystemChat,
+    TickingState, UseItemOn,
 };
 use crate::packets::status::{
     PingRequest, PongResponse, StatusPayload, StatusRequest, StatusResponse, StatusServerbound,
 };
-use crate::packets::{ClientboundPacket, DecodedServerbound, ServerboundPacket, decode_serverbound};
+use crate::packets::{
+    ClientboundPacket, DecodedServerbound, ServerboundPacket, decode_serverbound,
+};
 use crate::state::{
     DATA_VERSION, DATAPACK_FORMAT, MINECRAFT_VERSION, PROTOCOL_VERSION, PacketDirection,
     ProtocolState, RESOURCE_PACK_FORMAT,
@@ -82,7 +82,10 @@ fn version_constants_match_minecraft_26_3() {
     assert_eq!(packet_ids::play::clientbound::SET_ENTITY_DATA, 101);
     assert_eq!(packet_ids::play::clientbound::LOGIN, 50);
     assert_eq!(packet_ids::play::clientbound::PLAYER_POSITION, 73);
-    assert_eq!(packet_ids::configuration::clientbound::SELECT_KNOWN_PACKS, 15);
+    assert_eq!(
+        packet_ids::configuration::clientbound::SELECT_KNOWN_PACKS,
+        15
+    );
     assert_eq!(registries::entity_type::ITEM_DISPLAY, 73);
     assert_eq!(registries::entity_type::TEXT_DISPLAY, 135);
     assert_eq!(registries::entity_type::BLOCK_DISPLAY, 15);
@@ -312,10 +315,7 @@ fn wire_types_roundtrip_and_bounds() {
     assert_eq!(offline, offline_player_uuid("Notch"));
     assert_ne!(offline, offline_player_uuid("Steve"));
     // Well-known offline UUID for "OfflinePlayer:Notch"
-    assert_eq!(
-        offline.to_string(),
-        "b50ad385-829d-3141-a216-7e7d7539ba7f"
-    );
+    assert_eq!(offline.to_string(), "b50ad385-829d-3141-a216-7e7d7539ba7f");
 
     // BitSet & FixedBitSet
     let mut bs = BitSet::new();
@@ -411,7 +411,8 @@ fn lp_vec3_zero_small_large_and_nan_roundtrip() {
     let mut expected_bytes = [0u8; 6];
     expected_bytes[0] = (expected_packed & 0xFF) as u8;
     expected_bytes[1] = ((expected_packed >> 8) & 0xFF) as u8;
-    expected_bytes[2..6].copy_from_slice(&(((expected_packed >> 16) & 0xFFFF_FFFF) as u32).to_be_bytes());
+    expected_bytes[2..6]
+        .copy_from_slice(&(((expected_packed >> 16) & 0xFFFF_FFFF) as u32).to_be_bytes());
     assert_eq!(&buf[..], &expected_bytes[..]);
     let mut s: &[u8] = &buf;
     let dec_med = read_lp_vec3(&mut s).unwrap();
@@ -518,7 +519,10 @@ fn framing_uncompressed_and_streaming_byte_by_byte() {
     let encoded: EncodedPacket = framer.encode_to_encoded(&ping).unwrap();
     // Zero-copy clone shares exact backing pointer.
     let cloned = encoded.clone();
-    assert!(std::ptr::eq(encoded.as_bytes().as_ptr(), cloned.as_bytes().as_ptr()));
+    assert!(std::ptr::eq(
+        encoded.as_bytes().as_ptr(),
+        cloned.as_bytes().as_ptr()
+    ));
 
     // Feed 1 byte at a time into streaming buffer to verify partial VarInt / frame handling.
     let mut rx = BytesMut::new();
@@ -546,7 +550,9 @@ fn compression_threshold_fast_path_and_compressed_path() {
     // Case 1: Below threshold (small payload) -> uncompressed fast-path (DataLength == 0x00).
     let small_payload = vec![0xAB; 32];
     let mut small_wire = BytesMut::new();
-    framer.encode_raw(0x26, &small_payload, &mut small_wire).unwrap();
+    framer
+        .encode_raw(0x26, &small_payload, &mut small_wire)
+        .unwrap();
 
     // Verify wire bytes have DataLength == 0 right after frame length VarInt!
     let mut inspect: &[u8] = &small_wire;
@@ -565,7 +571,9 @@ fn compression_threshold_fast_path_and_compressed_path() {
     // Case 2: At/above threshold (repetitive payload) -> actually zlib-compressed.
     let large_payload = vec![0x42; 1024];
     let mut large_wire = BytesMut::new();
-    framer.encode_raw(0x27, &large_payload, &mut large_wire).unwrap();
+    framer
+        .encode_raw(0x27, &large_payload, &mut large_wire)
+        .unwrap();
     assert!(
         large_wire.len() < 200,
         "repetitive 1024-byte payload should compress dramatically, got {} bytes",
@@ -703,11 +711,21 @@ fn handshake_status_login_config_play_packets_and_unknown_skip() {
     let mut p_buf = BytesMut::new();
     ping.encode(&mut p_buf).unwrap();
     assert_eq!(
-        decode_serverbound(ProtocolState::Status, PingRequest::PACKET_ID, p_buf.freeze()).unwrap(),
+        decode_serverbound(
+            ProtocolState::Status,
+            PingRequest::PACKET_ID,
+            p_buf.freeze()
+        )
+        .unwrap(),
         DecodedServerbound::Status(StatusServerbound::PingRequest(ping))
     );
     assert_eq!(
-        decode_serverbound(ProtocolState::Status, StatusRequest::PACKET_ID, Bytes::new()).unwrap(),
+        decode_serverbound(
+            ProtocolState::Status,
+            StatusRequest::PACKET_ID,
+            Bytes::new()
+        )
+        .unwrap(),
         DecodedServerbound::Status(StatusServerbound::StatusRequest(StatusRequest))
     );
 
@@ -750,7 +768,10 @@ fn handshake_status_login_config_play_packets_and_unknown_skip() {
     let comp = LoginCompression { threshold: 256 };
     let mut c_buf = BytesMut::new();
     comp.encode(&mut c_buf).unwrap();
-    assert_eq!(LoginCompression::decode(&mut PacketReader::new(&c_buf)).unwrap(), comp);
+    assert_eq!(
+        LoginCompression::decode(&mut PacketReader::new(&c_buf)).unwrap(),
+        comp
+    );
 
     let fin = LoginFinished {
         uuid: offline_player_uuid("ArrowTester"),
@@ -764,12 +785,18 @@ fn handshake_status_login_config_play_packets_and_unknown_skip() {
     };
     let mut f_buf = BytesMut::new();
     fin.encode(&mut f_buf).unwrap();
-    assert_eq!(LoginFinished::decode(&mut PacketReader::new(&f_buf)).unwrap(), fin);
+    assert_eq!(
+        LoginFinished::decode(&mut PacketReader::new(&f_buf)).unwrap(),
+        fin
+    );
 
     let disc = LoginDisconnect::plain("Server restarting");
     let mut d_buf = BytesMut::new();
     disc.encode(&mut d_buf).unwrap();
-    assert_eq!(LoginDisconnect::decode(&mut PacketReader::new(&d_buf)).unwrap(), disc);
+    assert_eq!(
+        LoginDisconnect::decode(&mut PacketReader::new(&d_buf)).unwrap(),
+        disc
+    );
 
     assert_eq!(
         decode_serverbound(
@@ -1041,7 +1068,12 @@ fn handshake_status_login_config_play_packets_and_unknown_skip() {
     };
     accept_tp.encode(&mut b).unwrap();
     assert_eq!(
-        decode_serverbound(ProtocolState::Play, AcceptTeleportation::PACKET_ID, b.freeze()).unwrap(),
+        decode_serverbound(
+            ProtocolState::Play,
+            AcceptTeleportation::PACKET_ID,
+            b.freeze()
+        )
+        .unwrap(),
         DecodedServerbound::Play(PlayServerbound::AcceptTeleportation(accept_tp))
     );
 
@@ -1052,7 +1084,12 @@ fn handshake_status_login_config_play_packets_and_unknown_skip() {
     .encode(&mut b)
     .unwrap();
     assert!(matches!(
-        decode_serverbound(ProtocolState::Play, ChunkBatchReceived::PACKET_ID, b.freeze()).unwrap(),
+        decode_serverbound(
+            ProtocolState::Play,
+            ChunkBatchReceived::PACKET_ID,
+            b.freeze()
+        )
+        .unwrap(),
         DecodedServerbound::Play(PlayServerbound::ChunkBatchReceived(_))
     ));
 
@@ -1109,7 +1146,12 @@ fn handshake_status_login_config_play_packets_and_unknown_skip() {
     .encode(&mut b)
     .unwrap();
     assert!(matches!(
-        decode_serverbound(ProtocolState::Play, MovePlayerStatusOnly::PACKET_ID, b.freeze()).unwrap(),
+        decode_serverbound(
+            ProtocolState::Play,
+            MovePlayerStatusOnly::PACKET_ID,
+            b.freeze()
+        )
+        .unwrap(),
         DecodedServerbound::Play(PlayServerbound::MovePlayerStatusOnly(_))
     ));
 
@@ -1216,7 +1258,10 @@ fn inspect_metadata_entries(body: &[u8]) -> Vec<(u8, i32)> {
     loop {
         let index = r.read_u8().expect("metadata index or 0xFF terminator");
         if index == metadata_index::TERMINATOR {
-            assert!(r.is_empty(), "trailing bytes after 0xFF metadata terminator");
+            assert!(
+                r.is_empty(),
+                "trailing bytes after 0xFF metadata terminator"
+            );
             break;
         }
         let serializer = r.read_varint().expect("metadata serializer");
@@ -1312,7 +1357,9 @@ fn display_non_transform_update_omits_interpolation_delay_and_right_rotation() {
 
     // Must NOT contain interpolation_delay (index 8) because no transform field changed!
     assert!(
-        !entries.iter().any(|&(idx, _)| idx == metadata_index::INTERPOLATION_DELAY),
+        !entries
+            .iter()
+            .any(|&(idx, _)| idx == metadata_index::INTERPOLATION_DELAY),
         "non-transform update MUST NOT emit interpolation_delay (causes client jitter!)"
     );
     // Must NEVER contain right_rotation (index 14).
@@ -1405,14 +1452,24 @@ fn display_item_data_component_patch_and_prebaked_body_slicing() {
     // Pre-bake body once.
     let prebaked = delta.bake_body().unwrap().expect("non-empty delta");
     let entries = inspect_metadata_entries(&prebaked);
-    assert!(entries.iter().any(|&(idx, _)| idx == metadata_index::INTERPOLATION_DELAY));
-    assert!(entries.iter().any(|&(idx, _)| idx == metadata_index::ITEM_STACK));
+    assert!(
+        entries
+            .iter()
+            .any(|&(idx, _)| idx == metadata_index::INTERPOLATION_DELAY)
+    );
+    assert!(
+        entries
+            .iter()
+            .any(|&(idx, _)| idx == metadata_index::ITEM_STACK)
+    );
     assert!(!entries.iter().any(|&(idx, _)| idx == 14));
 
     // Reuse pre-baked slice across multiple entity IDs with zero floating-point math.
     for entity_id in [1, 128, 99_999] {
         let mut expected = BytesMut::new();
-        delta.encode_set_entity_data(entity_id, &mut expected).unwrap();
+        delta
+            .encode_set_entity_data(entity_id, &mut expected)
+            .unwrap();
 
         let mut fast = BytesMut::new();
         encode_set_entity_data_with_prebaked_body(entity_id, &prebaked, &mut fast);
@@ -1457,7 +1514,10 @@ fn display_entity_lifecycle_and_movement_packets() {
         let mut r = PacketReader::new(&add_buf);
         assert_eq!(r.read_varint().unwrap(), 10);
         assert_eq!(r.read_uuid().unwrap(), entity_uuid);
-        assert_eq!(r.read_varint().unwrap(), registries::entity_type::ITEM_DISPLAY);
+        assert_eq!(
+            r.read_varint().unwrap(),
+            registries::entity_type::ITEM_DISPLAY
+        );
         assert_eq!(r.read_dvec3().unwrap(), DVec3::new(1.0, 65.0, -2.0));
         assert_eq!(r.read_lp_vec3().unwrap(), DVec3::ZERO); // 1 byte 0x00 right after pos!
         assert_eq!(r.read_angle().unwrap(), Angle(0));
@@ -1694,7 +1754,10 @@ fn custom_biome_26_3_nbt_matches_network_codec_and_roundtrips() {
     .unwrap();
 
     let mut r = PacketReader::new(&wire);
-    assert_eq!(r.read_identifier().unwrap().as_str(), "minecraft:worldgen/biome");
+    assert_eq!(
+        r.read_identifier().unwrap().as_str(),
+        "minecraft:worldgen/biome"
+    );
     assert_eq!(r.read_varint().unwrap(), 1);
     assert_eq!(r.read_identifier().unwrap().as_str(), "sddun:floor01_abyss");
     assert!(r.read_bool().unwrap());
@@ -1708,7 +1771,9 @@ fn non_spanning_bit_packing_and_heightmaps_match_26_3() {
     for bits in [1u8, 2, 3, 4, 5, 6, 8, 9, 15, 16] {
         let max_val = (1u32 << bits) - 1;
         let count = 257;
-        let input: Vec<u32> = (0..count).map(|i| ((i as u32) * 37 + 11) & max_val).collect();
+        let input: Vec<u32> = (0..count)
+            .map(|i| ((i as u32) * 37 + 11) & max_val)
+            .collect();
         let packed = pack_non_spanning_longs(&input, bits);
         assert_eq!(packed.len(), packed_long_count(count, bits));
         let unpacked = unpack_non_spanning_longs(&packed, count, bits);
@@ -1948,7 +2013,10 @@ fn level_chunk_with_light_full_encoder_wire_verification() {
             assert_eq!(sr.read_varint().unwrap(), 0);
         }
     }
-    assert!(sr.is_empty(), "section buffer must have zero trailing bytes");
+    assert!(
+        sr.is_empty(),
+        "section buffer must have zero trailing bytes"
+    );
 
     // Block entities
     assert_eq!(r.read_varint().unwrap(), 2);
@@ -2064,8 +2132,14 @@ fn block_revert_and_use_item_on_packets_roundtrip() {
 #[test]
 fn block_state_lookup_table_resolves_and_inspects_26_3_states() {
     // Works in both official-reports and fallback modes.
-    assert_eq!(generated::resolve_block_state("minecraft:air", &[]), Some(0));
-    assert_eq!(generated::resolve_block_state("stone", &[]), Some(blocks::STONE));
+    assert_eq!(
+        generated::resolve_block_state("minecraft:air", &[]),
+        Some(0)
+    );
+    assert_eq!(
+        generated::resolve_block_state("stone", &[]),
+        Some(blocks::STONE)
+    );
     assert_eq!(
         generated::block_state_info(blocks::STONE),
         Some(("minecraft:stone", &[][..]))
@@ -2075,7 +2149,10 @@ fn block_state_lookup_table_resolves_and_inspects_26_3_states() {
         Some("15")
     );
     assert_eq!(
-        generated::resolve_block_state("minecraft:light", &[("level", "15"), ("waterlogged", "false")]),
+        generated::resolve_block_state(
+            "minecraft:light",
+            &[("level", "15"), ("waterlogged", "false")]
+        ),
         Some(blocks::LIGHT)
     );
     assert_eq!(
@@ -2105,8 +2182,7 @@ fn block_state_lookup_table_resolves_and_inspects_26_3_states() {
     let snow_5 = generated::resolve_block_state("snow", &[("layers", "5")]).unwrap();
     assert_eq!(generated::block_state_property(snow_5, "layers"), Some("5"));
 
-    let light_12 =
-        generated::resolve_block_state("minecraft:light", &[("level", "12")]).unwrap();
+    let light_12 = generated::resolve_block_state("minecraft:light", &[("level", "12")]).unwrap();
     assert_eq!(
         generated::block_state_property(light_12, "level"),
         Some("12")

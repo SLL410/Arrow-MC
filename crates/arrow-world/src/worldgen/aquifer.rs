@@ -33,6 +33,38 @@ impl AquiferSample {
         }
     }
 }
+#[derive(Debug, Clone, Copy)]
+pub(super) struct AquiferConfig {
+    pub(super) random: WorldgenRandomFactory,
+    pub(super) sea: i32,
+    pub(super) air: u32,
+    pub(super) water: u32,
+    pub(super) lava: u32,
+}
+impl AquiferConfig {
+    pub(super) fn from_overworld(assets: &WorldgenAssets, seed: i64) -> AssetResult<Self> {
+        let settings = assets
+            .noise_settings
+            .get("minecraft:overworld")
+            .ok_or_else(|| invalid("missing overworld settings"))?;
+        let air = json_default_state(&Value::String("minecraft:air".into()), &assets.transforms)?;
+        let lava = json_default_state(&Value::String("minecraft:lava".into()), &assets.transforms)?;
+        let water =
+            json_default_state(&Value::String("minecraft:water".into()), &assets.transforms)?;
+        checked(
+            water == settings.default_fluid,
+            "unexpected overworld default fluid",
+        )?;
+        Ok(Self {
+            random: WorldgenRandomFactory::from_world_seed(seed).named_factory("minecraft:aquifer"),
+            sea: settings.sea_level,
+            air,
+            water,
+            lava,
+        })
+    }
+}
+
 #[derive(Debug)]
 pub struct NoiseBasedAquifer {
     random: WorldgenRandomFactory,
@@ -84,6 +116,69 @@ pub(super) fn aq_coords(cx: i32, cz: i32) -> AssetResult<[i32; 2]> {
     Ok([x, z])
 }
 impl NoiseBasedAquifer {
+    pub(super) fn new_empty(cfg: &AquiferConfig) -> Self {
+        Self {
+            random: cfg.random,
+            sea: cfg.sea,
+            air: cfg.air,
+            water: cfg.water,
+            lava: cfg.lava,
+            start: [0, 0],
+            size: [16, 16],
+            skip_above: 0,
+            grid_min: [0, 0, 0],
+            grid_size: [0, 0, 0],
+            positions: Vec::with_capacity(3 * 36 * 3),
+            statuses: Vec::with_capacity(3 * 36 * 3),
+            surfaces: Grid2Cache::with_capacity(512),
+        }
+    }
+    pub(super) fn reset_for_chunk(
+        &mut self,
+        cfg: &AquiferConfig,
+        start: [i32; 2],
+        density: &mut DensityCursor<'_>,
+    ) -> AssetResult<()> {
+        let size = [16, 16];
+        let min_gx = (start[0] - 5).div_euclid(16);
+        let max_gx = (start[0] + size[0] - 1 - 5).div_euclid(16) + 1;
+        let min_gy = (-64 + 1i32).div_euclid(12) - 1;
+        let max_gy = (319 + 1i32).div_euclid(12) + 1;
+        let min_gz = (start[1] - 5).div_euclid(16);
+        let max_gz = (start[1] + size[1] - 1 - 5).div_euclid(16) + 1;
+        let grid_size = [
+            (max_gx - min_gx + 1) as usize,
+            (max_gy - min_gy + 1) as usize,
+            (max_gz - min_gz + 1) as usize,
+        ];
+        let grid_len = grid_size[0] * grid_size[1] * grid_size[2];
+        self.random = cfg.random;
+        self.sea = cfg.sea;
+        self.air = cfg.air;
+        self.water = cfg.water;
+        self.lava = cfg.lava;
+        self.start = start;
+        self.size = size;
+        self.grid_min = [min_gx, min_gy, min_gz];
+        self.grid_size = grid_size;
+        self.positions.clear();
+        self.positions.resize(grid_len, None);
+        self.statuses.clear();
+        self.statuses.resize(grid_len, None);
+        self.surfaces.clear();
+        let min_x = (start[0] - 5).div_euclid(16) * 16;
+        let min_z = (start[1] - 5).div_euclid(16) * 16;
+        let max_x = ((start[0] + size[0] - 1 - 5).div_euclid(16) + 1) * 16 + 9;
+        let max_z = ((start[1] + size[1] - 1 - 5).div_euclid(16) + 1) * 16 + 9;
+        let mut max = i32::MIN;
+        for qz in min_z.div_euclid(4)..=max_z.div_euclid(4) {
+            for qx in min_x.div_euclid(4)..=max_x.div_euclid(4) {
+                max = max.max(self.surface(density, qx * 4, qz * 4)?);
+            }
+        }
+        self.skip_above = ((max + 8 + 12).div_euclid(12) - 1) * 12 + 10;
+        Ok(())
+    }
     pub fn for_chunk(
         assets: &WorldgenAssets,
         seed: i64,

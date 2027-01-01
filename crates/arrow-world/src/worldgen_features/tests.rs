@@ -617,7 +617,7 @@ fn wg3b2_leaf_bfs_distances_1_to_7_and_persistent_preservation() {
             tx.write(p, leaf_dist7_persist).unwrap();
             leaves.insert(p);
         }
-        update_leaf_distance(&mut tx, &logs, &leaves).expect("leaf BFS must succeed");
+        update_leaves(&mut tx, &logs, &leaves).expect("leaf BFS must succeed");
         tx.commit().unwrap();
     }
 

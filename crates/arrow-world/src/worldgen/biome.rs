@@ -133,6 +133,35 @@ impl ClimateNode {
             branch: ClimateBranch::Children(children),
         })
     }
+    #[inline(always)]
+    fn distance_fast(bounds: &ClimateBounds, target: &[i64; 7]) -> i64 {
+        let mut total = 0i64;
+        let mut i = 0;
+        while i < 7 {
+            let (lo, hi) = bounds[i];
+            let p = target[i];
+            let d = (p - hi).max(lo - p).max(0);
+            total += d * d;
+            i += 1;
+        }
+        total
+    }
+    fn nearest_fast(&self, target: &[i64; 7], best: &mut (usize, i64)) {
+        let bound = Self::distance_fast(&self.bounds, target);
+        if bound >= best.1 {
+            return;
+        }
+        match &self.branch {
+            ClimateBranch::Leaf(i) => {
+                *best = (*i, bound);
+            }
+            ClimateBranch::Children(children) => {
+                for child in children {
+                    child.nearest_fast(target, best);
+                }
+            }
+        }
+    }
     fn nearest(&self, target: &[i64; 7], best: &mut Option<(usize, i64)>) -> AssetResult<()> {
         let bound = climate_distance(&self.bounds, target)?;
         if best.is_some_and(|(_, d)| bound >= d) {
@@ -240,12 +269,29 @@ impl<'a> BiomeClimateCursor<'a> {
         for (out, v) in target.iter_mut().zip(coordinates) {
             *out = quantize_climate_coordinate(v);
         }
-        let mut best = self
-            .last
-            .map(|i| climate_distance(&self.tree.leaves[i].bounds, &target).map(|d| (i, d)))
-            .transpose()?;
-        self.tree.root.nearest(&target, &mut best)?;
-        let (idx, _) = best.ok_or_else(|| invalid("empty climate search"))?;
+        let safe_fast = target
+            .iter()
+            .all(|&v| (-100_000_000..=100_000_000).contains(&v));
+        let idx = if safe_fast {
+            let mut best = if let Some(i) = self.last {
+                (
+                    i,
+                    ClimateNode::distance_fast(&self.tree.leaves[i].bounds, &target),
+                )
+            } else {
+                (usize::MAX, i64::MAX)
+            };
+            self.tree.root.nearest_fast(&target, &mut best);
+            checked(best.0 != usize::MAX, "empty climate search")?;
+            best.0
+        } else {
+            let mut best = self
+                .last
+                .map(|i| climate_distance(&self.tree.leaves[i].bounds, &target).map(|d| (i, d)))
+                .transpose()?;
+            self.tree.root.nearest(&target, &mut best)?;
+            best.ok_or_else(|| invalid("empty climate search"))?.0
+        };
         self.last = Some(idx);
         Ok(idx)
     }

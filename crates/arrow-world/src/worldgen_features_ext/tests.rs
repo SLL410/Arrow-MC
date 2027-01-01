@@ -574,7 +574,7 @@ fn wg3b3_plan_feature_attempt_ore_gateway_monster_room_and_negative_guards() {
         Err(ExtFeatureError::MissingContext(_))
     ));
 
-    // stage_aquatic with schedule_tick=true -> TickIntent rejected by finish_staged_plan!
+    // stage_aquatic with schedule_tick=true -> TickIntent rejected by finish_staged!
     let sand = block_id("minecraft:sand");
     let water = block_id("minecraft:water");
     let seagrass = block_id("minecraft:seagrass");

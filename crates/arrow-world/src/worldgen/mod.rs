@@ -32,7 +32,9 @@ pub use assets_schema::{
 };
 pub use biome::{BiomeClimateCursor, BiomeClimateTree, quantize_climate_coordinate};
 pub use density::{CompiledDensityGraph, DensityCursor};
-pub use generator::{GeneratedOverworldChunk, OverworldGenerator, WorldgenError};
+pub use generator::{
+    ChunkGenWorkspace, GeneratedOverworldChunk, OverworldGenerator, WorldgenError,
+};
 pub use material::{DimensionMaterialPoint, DimensionMaterialProgram};
 pub use noise::{
     BlendedTerrainNoise, LegacyWorldgenRandom, NamedWorldgenNoise, WorldgenRandom,

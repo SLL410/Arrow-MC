@@ -1,15 +1,15 @@
 use super::*;
 use serde_json::Value;
-use sha2::{Digest, Sha256};
+
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug)]
-pub(super) struct BiomeBitSet {
-    mask: u128,
-    extra: Vec<usize>,
+pub(in crate::worldgen) struct BiomeBitSet {
+    pub(super) mask: u128,
+    pub(super) extra: Vec<usize>,
 }
 impl BiomeBitSet {
-    fn from_indices(indices: impl IntoIterator<Item = usize>) -> Self {
+    pub(super) fn from_indices(indices: impl IntoIterator<Item = usize>) -> Self {
         let mut mask = 0u128;
         let mut extra = Vec::new();
         for idx in indices {
@@ -24,7 +24,7 @@ impl BiomeBitSet {
         Self { mask, extra }
     }
     #[inline(always)]
-    fn contains(&self, idx: usize) -> bool {
+    pub(super) fn contains(&self, idx: usize) -> bool {
         if idx < 128 {
             (self.mask & (1u128 << idx)) != 0
         } else {
@@ -33,7 +33,7 @@ impl BiomeBitSet {
     }
 }
 #[derive(Debug)]
-pub(super) enum MaterialConditionNode {
+pub(in crate::worldgen) enum MaterialConditionNode {
     AboveSurface,
     Biome(BiomeBitSet),
     Hole,
@@ -69,7 +69,7 @@ pub(super) enum MaterialConditionNode {
     Not(Box<MaterialConditionNode>),
 }
 #[derive(Debug)]
-pub(super) enum MaterialRuleNode {
+pub(in crate::worldgen) enum MaterialRuleNode {
     Block(u32),
     Bands,
     Sequence(Vec<MaterialRuleNode>),
@@ -81,6 +81,10 @@ pub(super) enum MaterialRuleNode {
         density: String,
         richness: String,
         gap: String,
+        density_id: Option<DensityNodeId>,
+        richness_id: Option<DensityNodeId>,
+        gap_id: Option<DensityNodeId>,
+        fast_guard: Option<OreDensityFastGuard>,
         raw_chance: f32,
         ore: u32,
         raw: u32,
@@ -88,7 +92,7 @@ pub(super) enum MaterialRuleNode {
     },
 }
 #[derive(Debug)]
-pub(super) struct MaterialCompiler<'a> {
+pub(in crate::worldgen) struct MaterialCompiler<'a> {
     assets: &'a WorldgenAssets,
     biome_ids: &'a BTreeMap<String, usize>,
     noise_ids: &'a BTreeMap<String, usize>,
@@ -97,7 +101,10 @@ pub(super) struct MaterialCompiler<'a> {
     height: i32,
     visiting: BTreeSet<(String, String)>,
 }
-pub(super) fn material_block(assets: &WorldgenAssets, name: &Value) -> AssetResult<u32> {
+pub(in crate::worldgen) fn material_block(
+    assets: &WorldgenAssets,
+    name: &Value,
+) -> AssetResult<u32> {
     if name.is_string() {
         return json_default_state(name, &assets.transforms);
     }
@@ -118,14 +125,14 @@ pub(super) fn material_block(assets: &WorldgenAssets, name: &Value) -> AssetResu
         .ok_or_else(|| invalid("material result block state absent from pinned registry"))
 }
 impl MaterialCompiler<'_> {
-    fn get_ref(&self, registry: &str, name: &str) -> AssetResult<&Value> {
+    pub(super) fn get_ref(&self, registry: &str, name: &str) -> AssetResult<&Value> {
         self.assets
             .registries
             .get(registry)
             .and_then(|r| r.get(name))
             .ok_or_else(|| invalid(format!("missing {registry} reference {name}")))
     }
-    fn anchor(&self, v: &Value) -> AssetResult<i32> {
+    pub(super) fn anchor(&self, v: &Value) -> AssetResult<i32> {
         let o = object(v)?;
         checked(o.len() == 1, "vertical anchor must have a single key")?;
         if let Some(n) = o.get("absolute") {
@@ -142,7 +149,7 @@ impl MaterialCompiler<'_> {
             Err(invalid("unknown vertical anchor"))
         }
     }
-    fn condition(&mut self, v: &Value) -> AssetResult<MaterialConditionNode> {
+    pub(super) fn condition(&mut self, v: &Value) -> AssetResult<MaterialConditionNode> {
         if v.is_string() {
             let name = id(v)?;
             let key = ("material_condition".to_owned(), name.clone());
@@ -239,7 +246,7 @@ impl MaterialCompiler<'_> {
             other => return Err(invalid(format!("unknown material condition {other}"))),
         })
     }
-    fn rule(&mut self, v: &Value) -> AssetResult<MaterialRuleNode> {
+    pub(super) fn rule(&mut self, v: &Value) -> AssetResult<MaterialRuleNode> {
         if v.is_string() {
             let name = id(v)?;
             let key = ("material_rule".to_owned(), name.clone());
@@ -288,6 +295,10 @@ impl MaterialCompiler<'_> {
                     density,
                     richness,
                     gap,
+                    density_id: None,
+                    richness_id: None,
+                    gap_id: None,
+                    fast_guard: None,
                     raw_chance,
                     ore: material_block(self.assets, get(o, "ore_block")?)?,
                     raw: material_block(self.assets, get(o, "raw_ore_block")?)?,
@@ -299,13 +310,13 @@ impl MaterialCompiler<'_> {
     }
 }
 #[derive(Debug)]
-pub(super) struct LegacyBiomeTemperatures {
+pub(in crate::worldgen) struct LegacyBiomeTemperatures {
     temperature: EndIslandNoise,
     info: EndIslandNoise,
     frozen: [EndIslandNoise; 3],
 }
 impl LegacyBiomeTemperatures {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let mut frozen = EndIslandNoise::legacy_state(3456);
         Self {
             temperature: EndIslandNoise::from_legacy_state(&mut EndIslandNoise::legacy_state(1234)),
@@ -313,7 +324,7 @@ impl LegacyBiomeTemperatures {
             frozen: std::array::from_fn(|_| EndIslandNoise::from_legacy_state(&mut frozen)),
         }
     }
-    pub(super) fn temperature(
+    pub(in crate::worldgen) fn temperature(
         &self,
         biome: &BiomeDefinition,
         x: i32,
@@ -356,55 +367,12 @@ impl LegacyBiomeTemperatures {
         Ok(v)
     }
 }
-#[derive(Debug)]
-pub struct DimensionMaterialProgram {
-    pub(super) root: MaterialRuleNode,
-    pub(super) random: DimensionRandomFactory,
-    pub(super) noise_ids: BTreeMap<String, usize>,
-    pub(super) noises_vec: Vec<NamedWorldgenNoise>,
-    pub(super) biome_ids: BTreeMap<String, usize>,
-    pub(super) biome_defs: Vec<BiomeDefinition>,
-    pub(super) clay_bands_noise: Option<usize>,
-    pub(super) surface_noise: Option<usize>,
-    pub(super) secondary_noise: Option<usize>,
-    pub(super) bands: [u32; 192],
-    pub(super) ore_random: DimensionRandomFactory,
-    pub(super) temperature: LegacyBiomeTemperatures,
-    pub(super) sea: i32,
-    pub(super) ice: u32,
-    pub(super) snow: u32,
-}
-pub(super) struct FastMaterialPoint {
-    pub pos: [i32; 3],
-    pub above: i32,
-    pub below: i32,
-    pub water_height: i32,
-    pub surface_depth: i32,
-    pub secondary: f64,
-    pub min_surface: i32,
-    pub gradient_x: i32,
-    pub gradient_z: i32,
-    pub biome_idx: Option<usize>,
-}
-/// Actual MaterialRuleContext column and point quantities. Use the sampled
-/// biome and the current dimension's heightmap/solid-depth/fluid data.
-/// water_height=i32::MIN means there is no fluid above the point.
-#[derive(Debug)]
-pub struct DimensionMaterialPoint<'a> {
-    pub pos: [i32; 3],
-    pub above: i32,
-    pub below: i32,
-    pub water_height: i32,
-    pub surface_depth: i32,
-    pub secondary: f64,
-    pub min_surface: i32,
-    pub gradient_x: i32,
-    pub gradient_z: i32,
-    pub biome: &'a str,
-}
-pub(super) type MaterialProgram = DimensionMaterialProgram;
+
 impl DimensionMaterialProgram {
-    pub(super) fn from_assets(assets: &WorldgenAssets, seed: i64) -> AssetResult<Self> {
+    pub(in crate::worldgen) fn from_assets(
+        assets: &WorldgenAssets,
+        seed: i64,
+    ) -> AssetResult<Self> {
         Self::for_dimension(assets, "minecraft:overworld", seed)
     }
     /// Compile the pinned dimension's material rule registry. Vertical
@@ -510,305 +478,47 @@ impl DimensionMaterialProgram {
             snow: block("snow_block")?,
         })
     }
-    #[inline(always)]
-    pub(super) fn biome_idx(&self, name: &str) -> Option<usize> {
-        self.biome_ids.get(name).copied()
-    }
-    pub(super) fn noise(&self, id: &str, x: f64, y: f64, z: f64) -> AssetResult<f32> {
-        let idx = *self
-            .noise_ids
-            .get(id)
-            .ok_or_else(|| invalid(format!("missing seeded material noise {id}")))?;
-        Ok(self.noises_vec[idx].sample(x, y, z))
-    }
-    #[inline(always)]
-    pub(super) fn surface_noise_sample(&self, x: f64, y: f64, z: f64) -> AssetResult<f32> {
-        let idx = self
-            .surface_noise
-            .ok_or_else(|| invalid("missing seeded material noise minecraft:surface"))?;
-        Ok(self.noises_vec[idx].sample(x, y, z))
-    }
-    #[inline(always)]
-    pub(super) fn secondary_noise_sample(&self, x: f64, y: f64, z: f64) -> AssetResult<f32> {
-        let idx = self
-            .secondary_noise
-            .ok_or_else(|| invalid("missing seeded material noise minecraft:surface_secondary"))?;
-        Ok(self.noises_vec[idx].sample(x, y, z))
-    }
-    pub fn surface_depth(&self, x: i32, z: i32) -> AssetResult<i32> {
-        Ok(
-            (f64::from(self.surface_noise_sample(f64::from(x), 0.0, f64::from(z))?) * 2.75
-                + 3.0
-                + self.random.at(x, 0, z).next_double() * 0.25) as i32,
-        )
-    }
-    pub fn surface_secondary(&self, x: i32, z: i32) -> AssetResult<f64> {
-        Ok(f64::from(self.secondary_noise_sample(
-            f64::from(x),
-            0.0,
-            f64::from(z),
-        )?))
-    }
-    pub fn min_surface_level(
-        &self,
-        d: &mut DensityCursor<'_>,
-        x: i32,
-        z: i32,
-        surface_depth: i32,
-    ) -> AssetResult<i32> {
-        let level = d.chunk_surface_level(x, z);
-        checked(level.is_finite(), "nonfinite preliminary surface")?;
-        (level.floor() as i32)
-            .checked_add(surface_depth)
-            .and_then(|y| y.checked_sub(8))
-            .ok_or_else(|| invalid("minimum surface overflow"))
-    }
-    pub fn sample_column_point(
-        &self,
-        assets: &WorldgenAssets,
-        d: &mut DensityCursor<'_>,
-        point: &DimensionMaterialPoint<'_>,
-    ) -> AssetResult<Option<u32>> {
-        let biome_idx = self.biome_ids.get(point.biome).copied();
-        checked(
-            point.secondary.is_finite()
-                && assets.biomes.contains_key(point.biome)
-                && biome_idx.is_some(),
-            "invalid material point",
-        )?;
-        let idx = biome_idx.unwrap();
-        let mut fast = FastMaterialPoint {
-            pos: point.pos,
-            above: point.above,
-            below: point.below,
-            water_height: point.water_height,
-            surface_depth: point.surface_depth,
-            secondary: point.secondary,
-            min_surface: point.min_surface,
-            gradient_x: point.gradient_x,
-            gradient_z: point.gradient_z,
-            biome_idx: Some(idx),
-        };
-        self.eval_lazy(&self.root, &mut fast, d, &mut |_| Ok(idx))
-    }
-    #[inline]
-    fn resolve_biome_idx<F>(
-        point: &mut FastMaterialPoint,
-        d: &mut DensityCursor<'_>,
-        resolve_biome: &mut F,
-    ) -> AssetResult<usize>
-    where
-        F: FnMut(&mut DensityCursor<'_>) -> AssetResult<usize>,
-    {
-        if let Some(idx) = point.biome_idx {
-            return Ok(idx);
-        }
-        let idx = resolve_biome(d)?;
-        point.biome_idx = Some(idx);
-        Ok(idx)
-    }
-    fn condition_lazy<F>(
-        &self,
-        condition: &MaterialConditionNode,
-        point: &mut FastMaterialPoint,
-        d: &mut DensityCursor<'_>,
-        resolve_biome: &mut F,
-    ) -> AssetResult<bool>
-    where
-        F: FnMut(&mut DensityCursor<'_>) -> AssetResult<usize>,
-    {
-        let [x, y, z] = point.pos;
-        Ok(match condition {
-            MaterialConditionNode::AboveSurface => y >= point.min_surface,
-            MaterialConditionNode::Biome(set) => {
-                let idx = Self::resolve_biome_idx(point, d, resolve_biome)?;
-                set.contains(idx)
-            }
-            MaterialConditionNode::Hole => point.surface_depth <= 0,
-            MaterialConditionNode::Steep => point.gradient_x <= -4 || point.gradient_z >= 4,
-            MaterialConditionNode::Temperature => {
-                let idx = Self::resolve_biome_idx(point, d, resolve_biome)?;
-                self.temperature
-                    .temperature(&self.biome_defs[idx], x, y, z, self.sea)?
-                    < 0.15
-            }
-            MaterialConditionNode::Noise {
-                noise_idx,
-                min,
-                max,
-                three_d,
-            } => {
-                let v = f64::from(self.noises_vec[*noise_idx].sample(
-                    f64::from(x),
-                    if *three_d { f64::from(y) } else { 0.0 },
-                    f64::from(z),
-                ));
-                v >= *min && v <= *max
-            }
-            MaterialConditionNode::StoneDepth {
-                ceiling,
-                offset,
-                add_depth,
-                secondary,
-            } => {
-                let d_val = if *ceiling { point.below } else { point.above };
-                let depth = if *add_depth { point.surface_depth } else { 0 };
-                let extra = if *secondary == 0 {
-                    0
-                } else {
-                    ((point.secondary + 1.0) / 2.0 * f64::from(*secondary)) as i32
-                };
-                d_val <= 1 + offset + depth + extra
-            }
-            MaterialConditionNode::Water {
-                add_depth,
-                offset,
-                multiplier,
-            } => {
-                point.water_height == i32::MIN
-                    || y + (if *add_depth { point.above } else { 0 })
-                        >= point.water_height + offset + point.surface_depth * multiplier
-            }
-            MaterialConditionNode::Y {
-                add_depth,
-                anchor,
-                multiplier,
-            } => {
-                y + (if *add_depth { point.above } else { 0 })
-                    >= anchor + point.surface_depth * multiplier
-            }
-            MaterialConditionNode::Vertical {
-                true_y,
-                false_y,
-                random,
-            } => {
-                if y <= *true_y {
-                    true
-                } else if y >= *false_y {
-                    false
-                } else {
-                    let prob = 1.0 - (f64::from(y - true_y) / f64::from(false_y - true_y));
-                    f64::from(random.at(x, y, z).next_float()) < prob
-                }
-            }
-            MaterialConditionNode::Not(inner) => {
-                !self.condition_lazy(inner, point, d, resolve_biome)?
-            }
-        })
-    }
-    pub(super) fn eval_lazy<F>(
-        &self,
-        rule: &MaterialRuleNode,
-        point: &mut FastMaterialPoint,
-        d: &mut DensityCursor<'_>,
-        resolve_biome: &mut F,
-    ) -> AssetResult<Option<u32>>
-    where
-        F: FnMut(&mut DensityCursor<'_>) -> AssetResult<usize>,
-    {
-        let [x, y, z] = point.pos;
-        Ok(match rule {
-            MaterialRuleNode::Block(id) => Some(*id),
-            MaterialRuleNode::Bands => {
-                let idx = self.clay_bands_noise.ok_or_else(|| {
-                    invalid("missing seeded material noise minecraft:clay_bands_offset")
-                })?;
-                let n = self.noises_vec[idx].sample(f64::from(x), 0.0, f64::from(z)) * 4.0;
-                let offset = (f64::from(n) + 0.5).floor() as i32;
-                Some(self.bands[(y + offset).rem_euclid(self.bands.len() as i32) as usize])
-            }
-            MaterialRuleNode::Sequence(rules) => {
-                for r in rules {
-                    if let Some(state) = self.eval_lazy(r, point, d, resolve_biome)? {
-                        return Ok(Some(state));
+    pub(in crate::worldgen) fn bind_density_graph(
+        &mut self,
+        graph: &CompiledDensityGraph,
+    ) -> AssetResult<()> {
+        fn bind_node(node: &mut MaterialRuleNode, graph: &CompiledDensityGraph) -> AssetResult<()> {
+            match node {
+                MaterialRuleNode::Block(_) | MaterialRuleNode::Bands => Ok(()),
+                MaterialRuleNode::Sequence(rules) => {
+                    for r in rules {
+                        bind_node(r, graph)?;
                     }
+                    Ok(())
                 }
-                None
-            }
-            MaterialRuleNode::Conditional { condition, rule } => {
-                if self.condition_lazy(condition, point, d, resolve_biome)? {
-                    self.eval_lazy(rule, point, d, resolve_biome)?
-                } else {
-                    None
+                MaterialRuleNode::Conditional { rule, .. } => bind_node(rule, graph),
+                MaterialRuleNode::Ore {
+                    density,
+                    richness,
+                    gap,
+                    density_id,
+                    richness_id,
+                    gap_id,
+                    fast_guard,
+                    ..
+                } => {
+                    let did = graph
+                        .named_id(density)
+                        .ok_or_else(|| invalid(format!("unknown compiled density {density}")))?;
+                    let rid = graph
+                        .named_id(richness)
+                        .ok_or_else(|| invalid(format!("unknown compiled density {richness}")))?;
+                    let gid = graph
+                        .named_id(gap)
+                        .ok_or_else(|| invalid(format!("unknown compiled density {gap}")))?;
+                    *density_id = Some(did);
+                    *richness_id = Some(rid);
+                    *gap_id = Some(gid);
+                    *fast_guard = graph.analyze_ore_density(did);
+                    Ok(())
                 }
-            }
-            MaterialRuleNode::Ore {
-                density,
-                richness,
-                gap,
-                raw_chance,
-                ore,
-                raw,
-                filler,
-            } => {
-                let q = d.named(density, x, y, z)?;
-                if q <= 0.0 {
-                    None
-                } else {
-                    let mut rng = self.ore_random.at(x, y, z);
-                    if rng.next_float() > q {
-                        None
-                    } else if rng.next_float() < d.named(richness, x, y, z)?
-                        && d.named(gap, x, y, z)? < 0.0
-                    {
-                        Some(if rng.next_float() < *raw_chance {
-                            *raw
-                        } else {
-                            *ore
-                        })
-                    } else {
-                        Some(*filler)
-                    }
-                }
-            }
-        })
-    }
-}
-
-pub(super) fn biome_zoom_seed(seed: i64) -> i64 {
-    let bytes = Sha256::digest(seed.to_le_bytes());
-    i64::from_le_bytes([
-        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
-    ])
-}
-pub(super) fn biome_zoom_corner(seed: i64, p: [i32; 3]) -> [i32; 3] {
-    fn mix(s: i64, n: i64) -> i64 {
-        s.wrapping_mul(
-            s.wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407),
-        )
-        .wrapping_add(n)
-    }
-    fn fiddle(s: i64) -> f64 {
-        (f64::from(((s >> 24).rem_euclid(1024)) as i32) / 1024.0 - 0.5) * 0.9
-    }
-    let shifted = p.map(|v| v.wrapping_sub(2));
-    let base = shifted.map(|v| v >> 2);
-    let frac = shifted.map(|v| f64::from(v & 3) / 4.0);
-    let mut best = base;
-    let mut distance = f64::INFINITY;
-    for i in 0..8 {
-        let bit = [(i >> 2) & 1, (i >> 1) & 1, i & 1];
-        let corner: [i32; 3] = std::array::from_fn(|j| base[j] + bit[j]);
-        let mut s = seed;
-        for _ in 0..2 {
-            for c in corner {
-                s = mix(s, i64::from(c));
             }
         }
-        let jitter_x = fiddle(s);
-        s = mix(s, seed);
-        let jitter_y = fiddle(s);
-        s = mix(s, seed);
-        let jitter_z = fiddle(s);
-        let dx = frac[0] - f64::from(bit[0]) + jitter_x;
-        let dy = frac[1] - f64::from(bit[1]) + jitter_y;
-        let dz = frac[2] - f64::from(bit[2]) + jitter_z;
-        let d = dz * dz + dy * dy + dx * dx;
-        if d < distance {
-            distance = d;
-            best = corner;
-        }
+        bind_node(&mut self.root, graph)
     }
-    best
 }

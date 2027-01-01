@@ -53,13 +53,6 @@ fn hash_node_coord(id: usize, p: [i32; 3]) -> usize {
 }
 
 #[inline(always)]
-fn hash_coord3(p: [i32; 3]) -> usize {
-    let a = (u64::from(p[0] as u32) << 32) | u64::from(p[1] as u32);
-    let b = u64::from(p[2] as u32);
-    (mix_u64(a) ^ mix_u64(b.wrapping_add(0x9e37_79b9))) as usize
-}
-
-#[inline(always)]
 fn hash_coord2(p: [i32; 2]) -> usize {
     let a = (u64::from(p[0] as u32) << 32) | u64::from(p[1] as u32);
     mix_u64(a) as usize
@@ -207,119 +200,6 @@ impl NodeCoordCache {
 }
 
 #[derive(Debug, Clone, Copy)]
-struct Grid3Slot<V: Copy> {
-    occupied: bool,
-    key: [i32; 3],
-    val: V,
-}
-
-/// Flat open-addressed `[i32; 3] -> V` cache.
-#[derive(Debug)]
-pub(super) struct Grid3Cache<V: Copy + Default> {
-    slots: Vec<Grid3Slot<V>>,
-    mask: usize,
-    len: usize,
-    growth_failed: bool,
-}
-
-impl<V: Copy + Default> Grid3Cache<V> {
-    pub(super) fn with_capacity(cap_pow2: usize) -> Self {
-        let empty = Grid3Slot {
-            occupied: false,
-            key: [0; 3],
-            val: V::default(),
-        };
-        let slots = initial_slots(cap_pow2, empty);
-        let mask = slots.len().saturating_sub(1);
-        Self {
-            slots,
-            mask,
-            len: 0,
-            growth_failed: false,
-        }
-    }
-
-    #[inline(always)]
-    pub(super) fn get(&self, key: [i32; 3]) -> Option<V> {
-        if self.slots.is_empty() {
-            return None;
-        }
-        let mut idx = hash_coord3(key) & self.mask;
-        loop {
-            let s = self.slots[idx];
-            if !s.occupied {
-                return None;
-            }
-            if s.key == key {
-                return Some(s.val);
-            }
-            idx = (idx + 1) & self.mask;
-        }
-    }
-
-    #[inline(always)]
-    pub(super) fn insert(&mut self, key: [i32; 3], val: V) {
-        if self.slots.is_empty() {
-            return;
-        }
-        let mut idx = hash_coord3(key) & self.mask;
-        loop {
-            let s = self.slots[idx];
-            if !s.occupied {
-                if needs_growth(self.len, self.slots.len()) {
-                    if !self.grow() {
-                        return;
-                    }
-                    idx = hash_coord3(key) & self.mask;
-                    continue;
-                }
-                self.slots[idx] = Grid3Slot {
-                    occupied: true,
-                    key,
-                    val,
-                };
-                self.len += 1;
-                return;
-            }
-            if s.key == key {
-                self.slots[idx].val = val;
-                return;
-            }
-            idx = (idx + 1) & self.mask;
-        }
-    }
-
-    #[cold]
-    fn grow(&mut self) -> bool {
-        if self.growth_failed {
-            return false;
-        }
-        let empty = Grid3Slot {
-            occupied: false,
-            key: [0; 3],
-            val: V::default(),
-        };
-        let Some(mut new_slots) = grown_slots(&self.slots, empty) else {
-            self.growth_failed = true;
-            return false;
-        };
-        let new_mask = new_slots.len() - 1;
-        for s in &self.slots {
-            if s.occupied {
-                let mut idx = hash_coord3(s.key) & new_mask;
-                while new_slots[idx].occupied {
-                    idx = (idx + 1) & new_mask;
-                }
-                new_slots[idx] = *s;
-            }
-        }
-        self.slots = new_slots;
-        self.mask = new_mask;
-        true
-    }
-}
-
-#[derive(Debug, Clone, Copy)]
 struct Grid2Slot<V: Copy> {
     occupied: bool,
     key: [i32; 2],
@@ -350,6 +230,16 @@ impl<V: Copy + Default> Grid2Cache<V> {
             len: 0,
             growth_failed: false,
         }
+    }
+
+    pub(super) fn clear(&mut self) {
+        if self.len > 0 {
+            for s in &mut self.slots {
+                s.occupied = false;
+            }
+            self.len = 0;
+        }
+        self.growth_failed = false;
     }
 
     #[inline(always)]

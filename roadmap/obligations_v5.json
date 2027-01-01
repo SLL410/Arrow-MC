@@ -6584,7 +6584,7 @@
       "domain": "engine",
       "name": ".arw Background Compactor: 온라인 압축, 중단 복구",
       "source_framework": "core",
-      "target_stage": "N3"
+      "target_stage": "N4"
     },
     {
       "id": "VAN-ENGINE-AUTOSAVE",

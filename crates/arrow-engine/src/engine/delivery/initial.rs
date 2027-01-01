@@ -460,6 +460,7 @@ impl ConnectionLifecycle {
                 ChunkView::initial(center, visible),
             );
             self.all_chunks_idle_proof = None;
+            self.complete_initial_inventory(recipient, player, &observed, count);
         }
         Ok(Some(observed))
     }

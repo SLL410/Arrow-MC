@@ -27,6 +27,23 @@ pub struct MoveInput {
     pub on_ground: bool,
 }
 
+// MC 26.3 Mth.wrapDegrees(float) uses signed remainder, then adjusts
+// the two endpoints. Avoid adding 180 before remainder (which rounds
+// ordinary small angles and can erase the sign of zero).
+fn wrap_degrees(angle: f32) -> f32 {
+    if (-180.0..180.0).contains(&angle) {
+        return angle;
+    }
+    let wrapped = angle % 360.0;
+    if wrapped >= 180.0 {
+        wrapped - 360.0
+    } else if wrapped < -180.0 {
+        wrapped + 360.0
+    } else {
+        wrapped
+    }
+}
+
 pub fn plan_move(input: MoveInput, player_read: &impl MovementRead) -> Result<PlannedTx, Reject> {
     let reject = |code, message| {
         Reject::new(
@@ -90,7 +107,10 @@ pub fn plan_move(input: MoveInput, player_read: &impl MovementRead) -> Result<Pl
     plan.push(StateOp::SetPlayerPosition {
         player: input.player,
         position: input.target_pos,
-        rotation: input.target_rot,
+        rotation: Rotation {
+            yaw: wrap_degrees(input.target_rot.yaw),
+            pitch: wrap_degrees(input.target_rot.pitch).clamp(-90.0, 90.0),
+        },
         on_ground: Some(input.on_ground),
     })?;
     Ok(plan.build())

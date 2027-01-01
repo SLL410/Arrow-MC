@@ -90,6 +90,8 @@ pub(super) struct ConnectionLifecycle {
     /// ConnectionIo until transferred or this generation is disconnected.
     pub(super) pending_frames: BTreeMap<ConnId, VecDeque<OutboundFrame>>,
     pub(super) mining_acks: BTreeMap<ConnId, (Recipient, i32)>,
+    /// Last completely queued player inventory image; not a gameplay owner.
+    pub(super) inventory_baselines: BTreeMap<ConnId, super::connections::InventoryBaseline>,
     pub(super) block_corrections:
         BTreeMap<(PlayerId, ConnGen, arrow_game::types::BlockPos), arrow_game::types::BlockStateId>,
     pub(super) chunk_views: BTreeMap<(PlayerId, ConnGen), super::delivery::ChunkView>,

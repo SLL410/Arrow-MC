@@ -482,7 +482,9 @@ impl<C: Compressor> PacketFramer<C> {
                             max: self.max_uncompressed_len,
                         });
                     }
-                    let mut decompressed = Vec::with_capacity(data_len);
+                    // The peer's declared length is only a validation bound.
+                    // Allocate output as the decoder actually produces it.
+                    let mut decompressed = Vec::new();
                     self.compressor
                         .decompress(cursor, data_len, &mut decompressed)?;
                     decode_uncompressed_packet(Bytes::from(decompressed)).map(Some)

@@ -704,3 +704,165 @@ async fn play_write_timeout_disconnects_stalled_peer() {
     assert!(!partial.is_empty() && partial.len() < frame.len());
     assert_eq!(partial, frame.as_bytes()[..partial.len()]);
 }
+
+#[tokio::test]
+async fn packet_codec_pre_play_limits_restore_for_buffered_play() {
+    use super::codec::PacketCodec;
+    use arrow_protocol::packets::config::ConfigurationAcknowledged;
+    use arrow_protocol::packets::config_ext::ServerboundCustomPayload;
+    use arrow_protocol::{
+        Compressor, Flate2Compressor, Identifier, PacketFramer, PacketWriter, ProtocolError,
+    };
+
+    // R599 amended wire limit; explicit expected values, independent of
+    // the production constants. Frame length excludes its outer VarInt.
+    const PRE: usize = 131_072;
+    const PLAY_FRAME: usize = 2_097_151;
+    const PLAY_BODY: usize = 8_388_608;
+
+    fn frame(framer: &PacketFramer, id: i32, payload: &[u8]) -> BytesMut {
+        let mut wire = BytesMut::new();
+        framer.encode_raw(id, payload, &mut wire).unwrap();
+        wire
+    }
+    fn prefix(len: usize) -> BytesMut {
+        let mut wire = BytesMut::new();
+        PacketWriter::new(&mut wire).write_varint(i32::try_from(len).unwrap());
+        wire
+    }
+    fn claim(len: usize, compressed: &[u8]) -> BytesMut {
+        let mut body = prefix(len);
+        body.extend_from_slice(compressed);
+        let mut wire = prefix(body.len());
+        wire.extend_from_slice(&body);
+        wire
+    }
+    async fn read(codec: &mut PacketCodec, wire: &[u8]) -> Result<RawPacket, DisconnectReason> {
+        let mut source = wire;
+        codec.read_raw(&mut source).await
+    }
+    async fn accepts(codec: &mut PacketCodec, wire: &[u8], payload: &[u8]) {
+        assert_eq!(read(codec, wire).await.unwrap().payload.as_ref(), payload);
+    }
+    fn limit(result: Result<RawPacket, DisconnectReason>, len: usize, max: usize) {
+        assert_eq!(
+            result.unwrap_err(),
+            DisconnectReason::Protocol(ProtocolError::FrameTooLarge { len, max }.to_string())
+        );
+    }
+
+    // The real configuration codecs accept these worst-case legitimate
+    // envelopes: 32,767 three-byte UTF-16 units of brand, or a maximum
+    // ASCII identifier plus the 32,767-byte discarded opaque message.
+    let brand = "\u{0800}".repeat(32_767);
+    let mut brand_body = BytesMut::new();
+    ServerboundCustomPayload::new_brand(brand.clone())
+        .unwrap()
+        .encode_body(&mut brand_body)
+        .unwrap();
+    let channel = Identifier::parse(&format!("x:{}", "a".repeat(32_765))).unwrap();
+    let mut discarded_body = BytesMut::new();
+    PacketWriter::new(&mut discarded_body)
+        .write_identifier(&channel)
+        .unwrap();
+    discarded_body.resize(discarded_body.len() + 32_767, 0xa5);
+    for compression in [None, Some(256)] {
+        let mut framer = PacketFramer::new();
+        framer.set_compression_threshold(compression);
+        let mut codec = PacketCodec::new();
+        codec.set_compression_threshold(compression);
+        for (body, expected_brand) in [(&brand_body, Some(brand.as_str())), (&discarded_body, None)]
+        {
+            let wire = frame(&framer, ServerboundCustomPayload::PACKET_ID, body);
+            let raw = read(&mut codec, &wire).await.unwrap();
+            assert_eq!(raw.id, ServerboundCustomPayload::PACKET_ID);
+            let mut reader = PacketReader::new(&raw.payload);
+            let packet = ServerboundCustomPayload::decode(&mut reader).unwrap();
+            assert!(reader.is_empty());
+            assert_eq!(packet.payload().brand(), expected_brand);
+            if expected_brand.is_none() {
+                assert_eq!(packet.payload().channel(), &channel);
+                assert_eq!(packet.payload().discarded_bytes(), 32_767);
+            }
+        }
+    }
+
+    // Raw transport framing only; these synthetic bodies do not claim to
+    // be valid application-level Play packets.
+    let framer = PacketFramer::new();
+    let mut pre = PacketCodec::new();
+    let payload = vec![0xa5; PRE - 1];
+    accepts(&mut pre, &frame(&framer, 1, &payload), &payload).await;
+    // Oversized frame rejected immediately from its length header alone.
+    limit(read(&mut pre, &prefix(PRE + 1)).await, PRE + 1, PRE);
+
+    let mut compressed = PacketFramer::new();
+    compressed.set_compression_threshold(Some(256));
+    let mut pre = PacketCodec::new();
+    pre.set_compression_threshold(Some(256));
+    accepts(&mut pre, &frame(&compressed, 1, &payload), &payload).await;
+    let next_payload = vec![0xb6; PRE];
+    let next = frame(&compressed, 1, &next_payload);
+    limit(read(&mut pre, &next).await, PRE + 1, PRE);
+
+    // Last configuration acknowledgement and first compressed Play frame
+    // share one read. Prove part of Play is already buffered when widening.
+    let mut codec = PacketCodec::new();
+    codec.set_compression_threshold(Some(256));
+    let mut coalesced = frame(&compressed, ConfigurationAcknowledged::PACKET_ID, &[]);
+    coalesced.extend_from_slice(&next);
+    let mut source: &[u8] = &coalesced;
+    let finish = codec.read_raw(&mut source).await.unwrap();
+    assert_eq!(finish.id, ConfigurationAcknowledged::PACKET_ID);
+    assert!(finish.payload.is_empty() && source.len() < next.len());
+    codec.enter_play();
+    let first_play = codec.read_raw(&mut source).await.unwrap();
+    assert_eq!(first_play.id, 1);
+    assert_eq!(first_play.payload.as_ref(), next_payload);
+    assert!(source.is_empty());
+
+    // Existing Play wire and inflated maxima still apply exactly.
+    let mut play = PacketCodec::new();
+    play.enter_play();
+    let payload = vec![0x5a; PLAY_FRAME - 1];
+    accepts(&mut play, &frame(&framer, 1, &payload), &payload).await;
+    let mut play = PacketCodec::new();
+    play.enter_play();
+    limit(
+        read(&mut play, &prefix(PLAY_FRAME + 1)).await,
+        PLAY_FRAME + 1,
+        PLAY_FRAME,
+    );
+
+    let payload = vec![0x5a; PLAY_BODY - 1];
+    accepts(&mut codec, &frame(&compressed, 1, &payload), &payload).await;
+    let compressor = Flate2Compressor::fast();
+    let tiny = [1_u8, 0x5a];
+    let mut zlib = Vec::new();
+    compressor.compress(&tiny, &mut zlib).unwrap();
+    limit(
+        read(&mut codec, &claim(PLAY_BODY + 1, &zlib)).await,
+        PLAY_BODY + 1,
+        PLAY_BODY,
+    );
+
+    // A valid tiny zlib stream lying about its output length still fails,
+    // and the actual decoder output Vec does not reserve the claimed 8 MiB.
+    let mut out = Vec::new();
+    assert!(compressor.decompress(&zlib, PLAY_BODY, &mut out).is_err());
+    assert_eq!(out, tiny);
+    assert!(
+        out.capacity() < 64 * 1024,
+        "eager declared-length allocation: {}",
+        out.capacity()
+    );
+    let mut codec = PacketCodec::new();
+    codec.set_compression_threshold(Some(256));
+    codec.enter_play();
+    let error = read(&mut codec, &claim(PLAY_BODY, &zlib))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, DisconnectReason::Protocol(message) if message.contains("decompressed size mismatch"))
+    );
+}

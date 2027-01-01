@@ -38,6 +38,7 @@ impl ConnectionLifecycle {
             active_by_player: BTreeMap::new(),
             pending_frames: BTreeMap::new(),
             mining_acks: BTreeMap::new(),
+            inventory_baselines: BTreeMap::new(),
             block_corrections: BTreeMap::new(),
             chunk_views: BTreeMap::new(),
             ready_topology_rev: 0,
@@ -412,6 +413,7 @@ impl ConnectionLifecycle {
                 .saturating_add(io.pending_packets() as u64);
         }
         self.mining_acks.remove(&conn);
+        self.inventory_baselines.remove(&conn);
         self.closed_unsent_frames = self.closed_unsent_frames.saturating_add(unsent);
         self.initial_eligible.remove(&conn);
         let Some(entry) = self.entries.remove(&conn) else {

@@ -395,6 +395,9 @@ impl MenuDelivery<'_> {
             .then(|| current_coverage(self.state, recipient, projected, bound))
             .transpose()?;
         self.retain(recipient, frames)?;
+        if matches!(publication, MenuPublication::Open) {
+            self.connections.invalidate_inventory_baseline(recipient);
+        }
         if matches!(publication, MenuPublication::ContentChanged) {
             let bumped = self.connections.menus_mut().bump_state(
                 &self.state.players,
@@ -425,7 +428,9 @@ impl MenuDelivery<'_> {
         let packet = build_container_close(&menu)?;
         let mut frames = Vec::with_capacity(1);
         critical(&framer(recipient), &mut frames, &packet)?;
-        self.retain(recipient, frames)
+        self.retain(recipient, frames)?;
+        self.connections.invalidate_inventory_baseline(recipient);
+        Ok(())
     }
 }
 

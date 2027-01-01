@@ -1000,6 +1000,48 @@
         "tick_driver_gate::t2_one_tick_thread_resumes_after_a_stall_without_catch_up",
         "tick_driver_gate::t2_every_overrun_account_names_the_same_slow_tick"
       ]
+    },
+    {
+      "obligation_id": "VAN-CONTAINER-HOPPER_UI",
+      "tier": "T2",
+      "source": "verify/v5-contracts/tests/t2_n3_wiring_suite/small_menu_gate.rs",
+      "tests": [
+        "small_menu_gate::t2_live_hopper_menu_pickup_quick_move_stale_close_restart"
+      ]
+    },
+    {
+      "obligation_id": "VAN-ENGINE-INVENTORY_DIFF",
+      "tier": "T2",
+      "source": "crates/arrow-engine/src/engine/inventory_diff_tests.rs",
+      "tests": [
+        "engine::tests::inventory_diff_tests::player_inventory_receipts_diff_refusal_reconnect_and_menu"
+      ]
+    },
+    {
+      "obligation_id": "VAN-BLOCK_ENTITY-HOPPER",
+      "tier": "T2",
+      "source": "verify/v5-contracts/tests/t2_n3_wiring_suite/hopper_pickup_gate.rs",
+      "tests": [
+        "hopper_pickup_gate::t2_live_hopper_pickup_full_partial_priority_and_restart"
+      ]
+    },
+    {
+      "obligation_id": "VAN-PERSISTENCE-ARW_REGION",
+      "tier": "T2",
+      "source": "crates/arrow-engine/src/persist/tests.rs",
+      "tests": [
+        "persist::tests::arw_journal_eight_mib_container_epoch_roundtrip",
+        "persist::tests::arw_journal_legacy_json_recovery_and_corrupt_refusal",
+        "persist::tests::arw_journal_oversize_retains_whole_epoch_without_partial_publish"
+      ]
+    },
+    {
+      "obligation_id": "VAN-PERSISTENCE-ARW_REGION",
+      "tier": "T2",
+      "source": "verify/v5-contracts/tests/t2_n3_wiring_suite/startup_area_gate.rs",
+      "tests": [
+        "startup_area_gate::t2_startup_area_identity_wire_and_crash"
+      ]
     }
   ]
 }

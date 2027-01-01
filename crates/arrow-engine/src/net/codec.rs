@@ -1,5 +1,6 @@
 use super::listener::{DisconnectReason, LifecycleEvent, LoginDecision};
 use super::{ConnId, ConnPhase};
+use arrow_protocol::framing::{DEFAULT_MAX_FRAME_LEN, DEFAULT_MAX_UNCOMPRESSED_LEN};
 use arrow_protocol::packets::config::{
     ClientInformation, ConfigServerbound, FinishConfiguration, KnownPack, RegistryData,
     SelectKnownPacksS2C, UpdateEnabledFeatures, UpdateTags,
@@ -118,17 +119,42 @@ pub(super) struct PreparedConfiguration {
     known_packs: Vec<KnownPack>,
 }
 
+// R599: a 128 KiB pre-Play wire and inflated bound admits the real
+// configuration brand and discarded-channel codec maxima. An earlier
+// proposed 64 KiB wire bound could reject those legitimate envelopes.
+const PRE_PLAY_LIMIT: usize = 128 * 1024;
+
 pub(super) struct PacketCodec {
-    framer: PacketFramer<Flate2Compressor>,
+    inbound: PacketFramer<Flate2Compressor>,
+    outbound: PacketFramer<Flate2Compressor>,
     buffer: BytesMut,
 }
 
 impl PacketCodec {
     pub(super) fn new() -> Self {
+        let mut inbound = PacketFramer::new();
+        inbound.set_max_frame_len(PRE_PLAY_LIMIT);
+        inbound.set_max_uncompressed_len(PRE_PLAY_LIMIT);
         Self {
-            framer: PacketFramer::new(),
+            inbound,
+            // Receive budgets do not restrict the server's outbound status
+            // or login packets. Configuration bursts are prepared separately.
+            outbound: PacketFramer::new(),
             buffer: BytesMut::with_capacity(4096),
         }
+    }
+
+    pub(super) fn set_compression_threshold(&mut self, threshold: Option<usize>) {
+        self.inbound.set_compression_threshold(threshold);
+        self.outbound.set_compression_threshold(threshold);
+    }
+
+    pub(super) fn enter_play(&mut self) {
+        self.inbound.set_max_frame_len(DEFAULT_MAX_FRAME_LEN);
+        self.inbound
+            .set_max_uncompressed_len(DEFAULT_MAX_UNCOMPRESSED_LEN);
+        // Keep the existing compression state and buffer: the last
+        // configuration frame and first Play frame may share a socket read.
     }
 
     pub(super) async fn read_raw(
@@ -137,7 +163,7 @@ impl PacketCodec {
     ) -> Result<RawPacket, DisconnectReason> {
         loop {
             if let Some(packet) = self
-                .framer
+                .inbound
                 .try_decode_frame(&mut self.buffer)
                 .map_err(|error| DisconnectReason::Protocol(error.to_string()))?
             {
@@ -190,7 +216,7 @@ impl PacketCodec {
         packet: &P,
     ) -> Result<(), DisconnectReason> {
         let frame = self
-            .framer
+            .outbound
             .encode_to_encoded(packet)
             .map_err(|error| DisconnectReason::Protocol(error.to_string()))?;
         write_frame(stream, &frame).await
@@ -318,7 +344,7 @@ pub(super) async fn negotiate(
                 },
             )
             .await?;
-        codec.framer.set_compression_threshold(Some(threshold));
+        codec.set_compression_threshold(Some(threshold));
     }
     let phase = ConnPhase::Login {
         username: Some(username.clone()),

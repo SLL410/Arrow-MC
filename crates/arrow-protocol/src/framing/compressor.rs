@@ -65,13 +65,20 @@ impl Compressor for Flate2Compressor {
         out: &mut Vec<u8>,
     ) -> ProtocolResult<()> {
         out.clear();
-        out.reserve(expected_len);
         let decoder = ZlibDecoder::new(input);
         // Cap read to expected_len + 1 to detect oversized zip-bomb payloads safely.
         let mut limited = decoder.take((expected_len as u64).saturating_add(1));
-        limited
-            .read_to_end(out)
-            .map_err(|e| ProtocolError::Compression(e.to_string()))?;
+        // Grow the output only for bytes the decoder actually yielded.
+        // A short stream with a large claimed length never reserves that length.
+        let mut scratch = [0_u8; 8192];
+        loop {
+            match limited.read(&mut scratch) {
+                Ok(0) => break,
+                Ok(n) => out.extend_from_slice(&scratch[..n]),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(ProtocolError::Compression(e.to_string())),
+            }
+        }
         if out.len() != expected_len {
             return Err(ProtocolError::Compression(format!(
                 "decompressed size mismatch: expected {expected_len}, got {}",

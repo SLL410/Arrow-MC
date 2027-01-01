@@ -1905,3 +1905,6 @@ async fn n3_arw_checkpoint_stats_count_only_durable_saves() {
     assert!(stats.peak_payload_bytes > 0);
     assert_mixed_arw_stop(engine.shutdown().await.unwrap(), true);
 }
+
+#[path = "inventory_diff_tests.rs"]
+mod inventory_diff_tests;

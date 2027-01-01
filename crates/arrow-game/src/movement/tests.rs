@@ -180,3 +180,46 @@ fn stale_connection_move_does_not_apply() {
     assert_eq!(actual.rotation, START_ROT);
     assert!(!actual.on_ground);
 }
+
+#[test]
+fn movement_wraps_yaw_clamps_pitch_and_preserves_normal_bits() {
+    // The normal values include values that lose low bits if shifted by
+    // 180 before taking a remainder, and signed zero/subnormal values.
+    let negative_subnormal = f32::from_bits(0x8000_0001);
+    let cases: [(f32, f32, f32, f32); 11] = [
+        (45.123_45, -20.987_65, 45.123_45, -20.987_65),
+        (-0.0, negative_subnormal, -0.0, negative_subnormal),
+        (-180.0, 90.0, -180.0, 90.0),
+        (180.0, -90.0, -180.0, -90.0),
+        (540.0, 270.0, -180.0, -90.0),
+        (-541.0, -270.0, 179.0, 90.0),
+        (721.0, 181.0, 1.0, -90.0),
+        (-721.0, -181.0, -1.0, 90.0),
+        (1.0e30, -1.0e30, 120.0, -90.0),
+        (-1.0e30, 1.0e30, -120.0, 90.0),
+        (f32::MAX, -f32::MAX, 0.0, -0.0),
+    ];
+    for (yaw, pitch, expected_yaw, expected_pitch) in cases {
+        let mut runner = fixture(START);
+        let mut input = movement(Vec3d::new(1.0, 64.0, 0.0));
+        input.target_rot = Rotation { yaw, pitch };
+        let plan = plan_move(input, &runner.players).unwrap();
+        assert!(matches!(
+            runner.run(plan, PreEventDecision::Continue),
+            CommitOutcome::Applied(_)
+        ));
+        let player = runner.players.get(PLAYER).unwrap();
+        assert_eq!(player.position, input.target_pos);
+        assert!(player.on_ground);
+        assert_eq!(
+            player.rotation.yaw.to_bits(),
+            expected_yaw.to_bits(),
+            "yaw {yaw}"
+        );
+        assert_eq!(
+            player.rotation.pitch.to_bits(),
+            expected_pitch.to_bits(),
+            "pitch {pitch}"
+        );
+    }
+}

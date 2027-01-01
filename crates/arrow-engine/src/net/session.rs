@@ -81,6 +81,9 @@ async fn session(
     if !queues.begin_play(conn, player_id, conn_gen) {
         return DisconnectReason::Protocol("socket Play identity already bound".into());
     }
+    // Negotiation finished and the socket's real Play identity is bound.
+    // Widen only now, without discarding any already buffered Play bytes.
+    codec.enter_play();
     let (mut reader, mut writer) = socket.split();
     queues
         .play(

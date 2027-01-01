@@ -16,7 +16,7 @@ use crate::official::OfficialData;
 use crate::publish::{PublishError, PublishReport, Recipient, RecipientRead, VISIBILITY_RADIUS};
 use crate::state::world::SpatialId;
 
-use super::super::delivery::{chunk_of, inventory_content, within_view};
+use super::super::delivery::{chunk_of, within_view};
 use super::super::ingress::ConnectionLifecycle;
 use super::super::persistence::PersistenceQueue;
 use super::super::{ArrowEngine, EngineFault, EngineState};
@@ -67,7 +67,7 @@ impl ReceiptSink<'_> {
     ) -> Result<(), EngineFault> {
         match hint {
             PublishHint::Resync(ResyncHint::PlayerInventory(player)) => {
-                self.publication_inventory(generation, *player)
+                self.publication_inventory(origin, generation, *player)
             }
             PublishHint::Resync(ResyncHint::PlayerPosition(player)) => {
                 self.publication_position(origin, generation, *player)
@@ -116,13 +116,11 @@ impl ReceiptSink<'_> {
 
     fn publication_inventory(
         &mut self,
+        origin: PublicationOrigin,
         generation: Option<ConnGen>,
         player: PlayerId,
     ) -> Result<(), EngineFault> {
-        use crate::features::inventory::{
-            publish_current_cursor, publish_current_held_slot, publish_current_inventory_slot,
-        };
-        use crate::publish::publish_inventory_content;
+        use crate::features::inventory::publish_current_inventory_slot;
         let Some(record) = self.state.players.get(player) else {
             return Ok(());
         };
@@ -150,6 +148,9 @@ impl ReceiptSink<'_> {
             else {
                 return Ok(());
             };
+            // R586: nonzero menu publication remains the existing full
+            // content owner. Its window-zero baseline is not meaningful.
+            self.connections.invalidate_inventory_baseline(recipient);
             let report = {
                 let (_, mut sink) = self.connections.publish_owners(self.metrics);
                 publish_current_inventory_slot(
@@ -172,46 +173,15 @@ impl ReceiptSink<'_> {
         let Some(recipient) = self.connections.read_directory().recipient(player) else {
             return Ok(());
         };
-        let content = inventory_content(record, self.official);
-        let Some(content) = self.connections.isolate_publication(recipient, content) else {
-            return Ok(());
-        };
-        let report = {
-            let (_, mut sink) = self.connections.publish_owners(self.metrics);
-            publish_inventory_content(&mut sink, &[recipient], &content)
-        };
-        let Some(report) = self.connections.isolate_publication(recipient, report) else {
-            return Ok(());
-        };
-        self.retain(report)?;
-        let report = {
-            let (_, mut sink) = self.connections.publish_owners(self.metrics);
-            publish_current_held_slot(
-                &self.state.players,
-                player,
-                generation,
-                recipient,
-                &mut sink,
-            )
-        };
-        let Some(report) = self.connections.isolate_publication(recipient, report) else {
-            return Ok(());
-        };
-        self.retain(report)?;
-        let report = {
-            let (_, mut sink) = self.connections.publish_owners(self.metrics);
-            publish_current_cursor(
-                &self.state.players,
-                player,
-                generation,
-                recipient,
-                self.official,
-                &mut sink,
-            )
-        };
-        if let Some(report) = self.connections.isolate_publication(recipient, report) {
-            self.retain(report)?;
-        }
+        let result = self.connections.refresh_player_inventory(
+            recipient,
+            record,
+            self.official,
+            origin == PublicationOrigin::Rejected,
+            self.metrics,
+            self.config.network.critical_cap,
+        );
+        let _ = self.connections.isolate_publication(recipient, result);
         Ok(())
     }
 

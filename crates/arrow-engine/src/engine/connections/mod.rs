@@ -1,7 +1,10 @@
 //! Connection configuration, admission IDs and shared lifecycle observations.
 
 mod admission;
+mod inventory;
 mod publish;
+
+pub(super) use inventory::InventoryBaseline;
 
 pub(super) use admission::{
     AdmissionError, AdmittedSession, OfflineLoginRequest, admit_loaded_offline, drain_lifecycle,

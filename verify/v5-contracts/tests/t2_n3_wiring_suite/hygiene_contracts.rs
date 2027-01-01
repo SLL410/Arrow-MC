@@ -562,17 +562,66 @@ async fn t2_n3_cursor_return_unloaded_pose_fallback_preserves_item() {
         .send_packet(ContainerClickC2S::PACKET_ID, &payload)
         .await
         .unwrap();
-    let after = peer
-        .wait(from, "actual cursor transaction inventory", |packet| {
-            content(packet).filter(|value| wire_count(&value.carried_item, diamond_wire) == 1)
-        })
-        .await;
-    assert_eq!(after.items[45], WireStack::Empty);
-    assert!(
-        after.items[9..45]
-            .iter()
-            .all(|stack| wire_count(stack, stone_wire) == 64)
-    );
+    let stone_stack = StackSummary::Present {
+        item_id: stone_wire,
+        count: 64,
+    };
+    let diamond_stack = StackSummary::Present {
+        item_id: diamond_wire,
+        count: 1,
+    };
+    let summarize = |stack: &WireStack| match stack {
+        WireStack::Empty => StackSummary::Empty,
+        WireStack::Present { item_id, count, .. } => StackSummary::Present {
+            item_id: *item_id,
+            count: *count,
+        },
+    };
+    let mut offhand_empty = false;
+    let mut cursor_diamond = false;
+    peer.wait(from, "actual cursor transaction inventory", |packet| {
+        let mut observe = |slot: i32, value: StackSummary| match slot {
+            9..=44 => assert_eq!(value, stone_stack, "storage slot {slot} changed"),
+            45 if value == StackSummary::Empty => offhand_empty = true,
+            45 => assert!(!offhand_empty && value == diamond_stack, "invalid offhand"),
+            _ => {}
+        };
+        if let Some(full) = content(packet) {
+            assert_eq!(full.items.len(), 46);
+            for slot in 9..=45 {
+                observe(slot, summarize(&full.items[usize::try_from(slot).unwrap()]));
+            }
+            if full.items[45] == WireStack::Empty {
+                assert_eq!(wire_count(&full.carried_item, diamond_wire), 1);
+            }
+        } else if packet.id == play::clientbound::CONTAINER_SET_SLOT {
+            let mut reader = PacketReader::new(&packet.payload);
+            let update =
+                arrow_protocol::packets::inventory::ContainerSetSlot::decode_body(&mut reader)
+                    .unwrap();
+            assert!(reader.is_empty());
+            if update.container_id == 0 {
+                observe(i32::from(update.slot), summarize(&update.item));
+            }
+        } else if packet.id == play::clientbound::SET_PLAYER_INVENTORY {
+            let update =
+                arrow_protocol::packets::play_s2c_items_trade_map::SetPlayerInventoryS2C::decode(
+                    &mut PacketReader::new(&packet.payload),
+                )
+                .unwrap();
+            match update.slot {
+                0..=8 => observe(update.slot + 36, update.contents.summary()),
+                9..=35 => observe(update.slot, update.contents.summary()),
+                40 => observe(45, update.contents.summary()),
+                _ => {}
+            }
+        } else if packet.id == play::clientbound::SET_CURSOR_ITEM {
+            let cursor = SetCursorItemS2C::decode(&mut PacketReader::new(&packet.payload)).unwrap();
+            cursor_diamond |= cursor.contents.summary() == diamond_stack;
+        }
+        (offhand_empty && cursor_diamond).then_some(())
+    })
+    .await;
     peer.wait(from, "actual cursor item frame", |packet| {
         if packet.id != play::clientbound::SET_CURSOR_ITEM {
             return None;

@@ -52,6 +52,9 @@ impl ArrowEngine {
             .filter(|p| p.conn_gen() == recipient.conn_gen)
             .ok_or_else(|| ActionFault::protocol(conn, "inventory correction recipient stale"))?;
         let held = current.inventory().held_slot();
+        // This direct correction is outside receipt publication. Any queued
+        // prefix may change the client's view before the next receipt.
+        self.connections.invalidate_inventory_baseline(recipient);
         // Actual InventoryBox coordinates (0..8 hotbar, 40 offhand).
         let slots = [Some(held), swap.then_some(SlotIndex(40))];
         for slot in slots.into_iter().flatten() {

@@ -14,6 +14,8 @@ mod chest_obstruction_gate;
 mod chunk_and_arw_contracts;
 #[path = "t2_n3_wiring_suite/common.rs"]
 mod common;
+#[path = "t2_n3_wiring_suite/container_break_crash_gate.rs"]
+mod container_break_crash_gate;
 #[path = "t2_n3_wiring_suite/container_break_gate.rs"]
 mod container_break_gate;
 #[path = "t2_n3_wiring_suite/container_crash_gate.rs"]

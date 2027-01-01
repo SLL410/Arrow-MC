@@ -361,6 +361,51 @@ impl PlayerStore {
         PlayerStage { owner: self, edits: BTreeMap::new() }
     }
 
+    /// Preflight-verified single-player pose update without allocating a
+    /// temporary edit map on the hot movement commit path.
+    pub(crate) fn prepare_single_move(
+        &self,
+        player: PlayerId,
+        position: Vec3d,
+        rotation: Rotation,
+        on_ground: Option<bool>,
+    ) -> Result<Option<PreparedPlayerMove>, StoreError> {
+        if !valid_pose(position, rotation) {
+            return Err(StoreError::InvalidInput);
+        }
+        let record = self.players.get(&player).ok_or(StoreError::MissingPlayer)?;
+        if record.restore_pending {
+            return Err(StoreError::RestoreClosed);
+        }
+        let ground = on_ground.unwrap_or(record.on_ground);
+        if record.pos == position && record.rot == rotation && record.on_ground == ground {
+            return Ok(None);
+        }
+        Ok(Some(PreparedPlayerMove {
+            player,
+            from: record.pos,
+            to: position,
+            rot: rotation,
+            on_ground: ground,
+        }))
+    }
+
+    pub(crate) fn commit_single_move(&mut self, prepared: PreparedPlayerMove, _mint: &CommitMint) {
+        let Some(record) = self.players.get_mut(&prepared.player) else {
+            debug_assert!(false, "prepared player must remain present");
+            return;
+        };
+        let old_cell = player_cell(record.pos);
+        let cell_changed = old_cell.is_none() || old_cell != player_cell(prepared.to);
+        let old_chunk = player_chunk(record.pos);
+        let chunk_changed = old_chunk.is_none() || old_chunk != player_chunk(prepared.to);
+        record.pos = prepared.to;
+        record.rot = prepared.rot;
+        record.on_ground = prepared.on_ground;
+        if cell_changed { bump_owner_rev(&mut self.cell_rev, &mut self.owner_revisions_wrapped); }
+        if chunk_changed { bump_owner_rev(&mut self.chunk_rev, &mut self.owner_revisions_wrapped); }
+    }
+
     /// Shared R20 behavior contract borrows the actual owner's sealed storage.
     /// Production mutations use PlayerStage, not this test-only entrypoint.
     #[cfg(test)]
@@ -701,4 +746,20 @@ impl InventoryContractStore for EngineInventory<'_> {
     fn damage_held_tool(&mut self, delta: u32, max_damage: u32) -> Result<ToolDamageResult, InventoryError> {
         self.inventory.damage_held_tool(delta, max_damage)
     }
+}
+
+/// Move-only preflight-verified single-player pose update for zero-alloc
+/// movement commits. Cannot be cloned, mutated, or replayed across commits.
+#[derive(Debug)]
+pub(crate) struct PreparedPlayerMove {
+    player: PlayerId,
+    from: Vec3d,
+    to: Vec3d,
+    rot: Rotation,
+    on_ground: bool,
+}
+
+impl PreparedPlayerMove {
+    pub(crate) fn from(&self) -> Vec3d { self.from }
+    pub(crate) fn to(&self) -> Vec3d { self.to }
 }

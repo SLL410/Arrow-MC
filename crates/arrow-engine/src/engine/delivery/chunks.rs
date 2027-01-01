@@ -2,13 +2,13 @@
 
 use std::{collections::BTreeSet, num::NonZeroU64};
 use arrow_game::types::{ChunkPos, Vec3d, WorldRev};
-use arrow_protocol::PacketFramer;
+use arrow_protocol::{PacketFramer, TaggedPacket};
 use arrow_protocol::packets::play::{ChunkBatchFinished, ChunkBatchStart, SetChunkCacheCenter};
 use crate::config::EngineConfig;
 use crate::net::InboxMetrics;
 use crate::state::world::WorldState;
-use crate::publish::{OutboundFrame, Recipient, RecipientRead};
-use super::{WireError, critical};
+use crate::publish::{Recipient, RecipientRead};
+use super::WireError;
 use super::super::{EngineState, world_wire::InitialChunkFrames, ingress::ConnectionLifecycle};
 
 pub(in crate::engine) fn chunk_of(pos: Vec3d) -> Result<ChunkPos, WireError> {
@@ -93,7 +93,8 @@ impl ConnectionLifecycle {
                 .map(|r| (r, record.position()))).collect::<Vec<_>>();
         // Every accepted bake is a fresh delivery event, not a memoizable
         // set identity. On idle ticks there is no dirty-set allocation.
-        let updated = (!updated.is_empty()).then(|| updated.iter().copied().collect::<BTreeSet<_>>());
+        let updated_slice = updated;
+        let updated = (!updated_slice.is_empty()).then(|| updated_slice.iter().copied().collect::<BTreeSet<_>>());
         let mut all_idle = updated.is_none() && viewers.len() == state.players.len()
             && self.chunk_views.len() == state.players.len();
         // A full unchanged view can be proved from direct owner lookups.
@@ -129,7 +130,9 @@ impl ConnectionLifecycle {
             // Cache adoption supplies every newly current frame in updated;
             // removal/isolation alone cannot make another frame eligible.
             // Advance the real ACK timer first, including on every idle pass.
-            let proof = if updated.is_none() {
+            let has_visible_update = updated_slice.iter()
+                .any(|&pos| within_view(center, pos, config.view_distance));
+            let proof = if !has_visible_update {
                 world_incarnation.map(|incarnation| IdleViewProof {
                     incarnation, world_revision, center, distance: config.view_distance,
                     compression: recipient.compression_threshold, outer_cap,
@@ -139,7 +142,7 @@ impl ConnectionLifecycle {
             };
             if proof.is_some() && previous.idle_proof == proof { continue; }
             previous.idle_proof = None;
-            let unchanged_center = previous.center == center && updated.is_none();
+            let unchanged_center = previous.center == center && !has_visible_update;
             if unchanged_center && previous.visible.len() == view_area(config.view_distance)
                 && previous.visible.iter().all(|&pos| within_view(center, pos, config.view_distance)
                     && state.world.chunk(pos).is_some())
@@ -212,30 +215,30 @@ impl ConnectionLifecycle {
                 continue;
             }
             all_idle = false; // a publication attempt is not an idle proof
-            let built = (|| -> Result<Vec<OutboundFrame>, WireError> {
+            let built = (|| -> Result<Vec<TaggedPacket>, WireError> {
                 let mut framer = PacketFramer::new();
                 framer.set_compression_threshold(recipient.compression_threshold);
-                let mut frames = Vec::new();
+                let mut frames = Vec::with_capacity(additions.len() + 3);
                 if previous.center != center {
-                    critical(&framer, &mut frames, &SetChunkCacheCenter { chunk_x: center.x, chunk_z: center.z })?;
+                    frames.push(framer.encode_tagged(&SetChunkCacheCenter { chunk_x: center.x, chunk_z: center.z })?);
                 }
                 for removed in previous.visible.difference(&desired) {
-                    critical(&framer, &mut frames, &ForgetLevelChunk { chunk_x: removed.x, chunk_z: removed.z })?;
+                    frames.push(framer.encode_tagged(&ForgetLevelChunk { chunk_x: removed.x, chunk_z: removed.z })?);
                 }
                 if !additions.is_empty() {
-                    critical(&framer, &mut frames, &ChunkBatchStart)?;
+                    frames.push(framer.encode_tagged(&ChunkBatchStart)?);
                     for pos in &additions {
-                        frames.push(OutboundFrame::Critical(cache.frame_if_current(&state.world, *pos, recipient.compression_threshold)
-                            .ok_or(WireError::Unavailable("current view chunk"))?.clone()));
+                        frames.push(cache.tagged_frame_if_current(&state.world, *pos, recipient.compression_threshold)
+                            .ok_or(WireError::Unavailable("current view chunk"))?.clone());
                         visible.insert(*pos);
                     }
-                    critical(&framer, &mut frames, &ChunkBatchFinished {
+                    frames.push(framer.encode_tagged(&ChunkBatchFinished {
                         batch_size: i32::try_from(additions.len()).map_err(|_| WireError::Unavailable("chunk batch count outside i32"))?,
-                    })?;
+                    })?);
                 }
                 Ok(frames)
             })();
-            let frames = match built {
+            let mut frames = match built {
                 Ok(frames) => frames,
                 Err(error @ (WireError::Protocol(_) | WireError::Publish(_))) => {
                     let _ = self.isolate_publication::<(), _>(recipient, Err(error));
@@ -246,7 +249,7 @@ impl ConnectionLifecycle {
                 Err(error) => return Err(error),
             };
             let next = previous.after_publication(center, visible, !additions.is_empty());
-            let observed = self.publish_critical_frames(recipient, frames, metrics, config.network.critical_cap);
+            let observed = self.publish_critical_tagged_slice(recipient, &mut frames, metrics, config.network.critical_cap);
             // retain_publication already closed the exact affected connection.
             if observed.closed_connections == 0 && observed.stale_frames == 0 && observed.indeterminate_frames == 0 {
                 self.chunk_views.insert(key, next);

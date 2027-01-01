@@ -127,6 +127,60 @@ impl SpatialCellGrid {
         Ok(())
     }
 
+    /// Preflight-verified single-entity relocation without temporary overlay
+    /// maps on the hot movement commit path.
+    pub(super) fn prepare_single_relocate(
+        &self,
+        from: SpatialEntry,
+        to: Vec3d,
+    ) -> Result<PreparedSingleRelocate, SpatialError> {
+        let from_key = Self::cell(from.position)?;
+        let to_key = Self::cell(to)?;
+        if self.locations.get(&from.id) != Some(&from_key) {
+            return Err(SpatialError::MissingOrStaleEntry);
+        }
+        if !self.cells.get(&from_key)
+            .and_then(|bucket| bucket.get(&from))
+            .is_some_and(|stored| stored.position == from.position)
+        {
+            return Err(SpatialError::MissingOrStaleEntry);
+        }
+        if from_key != to_key
+            && self.cells.get(&to_key).is_some_and(|bucket| bucket.contains(&from))
+        {
+            return Err(SpatialError::AlreadyIndexed);
+        }
+        Ok(PreparedSingleRelocate {
+            from,
+            to: SpatialEntry { id: from.id, position: to },
+            from_key,
+            to_key,
+        })
+    }
+
+    pub(super) fn commit_single_relocate(
+        &mut self,
+        prepared: PreparedSingleRelocate,
+        _mint: &arrow_game::change::CommitMint,
+    ) {
+        if prepared.from_key == prepared.to_key {
+            if let Some(bucket) = self.cells.get_mut(&prepared.to_key) {
+                bucket.replace(prepared.to);
+            } else {
+                self.cells.entry(prepared.to_key).or_default().replace(prepared.to);
+            }
+        } else {
+            if let Some(bucket) = self.cells.get_mut(&prepared.from_key) {
+                bucket.remove(&prepared.from);
+                if bucket.is_empty() {
+                    self.cells.remove(&prepared.from_key);
+                }
+            }
+            self.cells.entry(prepared.to_key).or_default().replace(prepared.to);
+            self.locations.insert(prepared.to.id, prepared.to_key);
+        }
+    }
+
     /// Preflight all edits in supplied order against the live index and the
     /// sparse entry/locator overlay. No bucket or untouched entry is copied.
     pub(super) fn prepare_changes(
@@ -302,4 +356,14 @@ impl PreparedSpatial {
             }
         }
     }
+}
+
+/// Move-only preflight result for a single validated spatial relocation.
+/// Cannot be cloned, mutated, or replayed across commits.
+#[derive(Debug)]
+pub(crate) struct PreparedSingleRelocate {
+    from: SpatialEntry,
+    to: SpatialEntry,
+    from_key: BucketKey,
+    to_key: BucketKey,
 }

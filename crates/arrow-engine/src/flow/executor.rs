@@ -109,7 +109,49 @@ impl<'a> CommitExecutor<'a> {
         self.dispatcher.accept_receipt(receipt, reserved, hooks, view, scope)
     }
 
-
+    fn apply_single_move(
+        &mut self,
+        tx: &PreparedTx,
+        mint: &CommitMint,
+        player: arrow_game::types::PlayerId,
+        position: Vec3d,
+        rotation: arrow_game::types::Rotation,
+        on_ground: Option<bool>,
+    ) -> BackendOutcome {
+        let move_edit = match self.players.prepare_single_move(player, position, rotation, on_ground) {
+            Ok(Some(edit)) => edit,
+            Ok(None) => return BackendOutcome::Unchanged,
+            Err(error) => return BackendOutcome::Rejected(backend_reject(error)),
+        };
+        let relocate = if move_edit.from() != move_edit.to() {
+            let from = crate::state::world::SpatialEntry {
+                id: crate::state::world::SpatialId::Player(player),
+                position: move_edit.from(),
+            };
+            match self.world.prepare_single_spatial_relocate(from, move_edit.to()) {
+                Ok(relocate) => Some(relocate),
+                Err(error) => return BackendOutcome::Rejected(backend_reject(error)),
+            }
+        } else {
+            None
+        };
+        let installed = catch_unwind(AssertUnwindSafe(|| {
+            self.world.commit_single_spatial_relocate(relocate, mint);
+            self.players.commit_single_move(move_edit, mint);
+        }));
+        let Some(grant) = self.active.as_mut() else {
+            return BackendOutcome::Rejected(backend_reject("no active reservation"));
+        };
+        if installed.is_err() {
+            let actual = ActualCommitWork::default();
+            grant.state = GrantState::Indeterminate;
+            self.dispatcher.isolate_transaction(grant.ticket, tx, &actual.footprint);
+            return BackendOutcome::Indeterminate(grant.ticket);
+        }
+        grant.dirty_scope.players.insert(player);
+        grant.state = GrantState::Applied;
+        BackendOutcome::Applied(ActualCommitWork::default())
+    }
 }
 
 impl Drop for CommitExecutor<'_> {
@@ -284,6 +326,9 @@ impl TransactionBackend for CommitExecutor<'_> {
         // footprint here, then the actual owner additions before installation.
         if self.dispatcher.is_footprint_isolated(tx.footprint()) {
             return BackendOutcome::Rejected(isolated_reject());
+        }
+        if let [StateOp::SetPlayerPosition { player, position, rotation, on_ground }] = tx.operations() {
+            return self.apply_single_move(tx, mint, *player, *position, *rotation, *on_ground);
         }
         let mut block_preimages = BTreeMap::new();
         let mut placements = BTreeSet::new();

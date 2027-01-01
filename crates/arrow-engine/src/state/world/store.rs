@@ -122,6 +122,29 @@ impl WorldState {
     /// Close the startup restore gate permanently before live processing.
     pub fn finish_startup_restore(&mut self) { self.restore_open = false; }
 
+    /// Preflight-verified single-entity relocation on the hot movement path.
+    pub(crate) fn prepare_single_spatial_relocate(
+        &self,
+        from: super::SpatialEntry,
+        to: arrow_game::types::Vec3d,
+    ) -> Result<super::spatial::PreparedSingleRelocate, super::SpatialError> {
+        self.spatial.prepare_single_relocate(from, to)
+    }
+
+    /// Commit a single preflight-verified spatial relocation while preserving
+    /// the general transaction commit contract (restore gate + pending gauges).
+    pub(crate) fn commit_single_spatial_relocate(
+        &mut self,
+        relocate: Option<super::spatial::PreparedSingleRelocate>,
+        mint: &arrow_game::change::CommitMint,
+    ) {
+        if let Some(relocate) = relocate {
+            self.spatial.commit_single_relocate(relocate, mint);
+        }
+        self.finish_startup_restore();
+        self.refresh_pending();
+    }
+
     pub fn revision(&self) -> WorldRev { self.revision }
 
     /// The durable restore owner supplies the historical floor, including

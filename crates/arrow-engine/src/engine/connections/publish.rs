@@ -120,6 +120,9 @@ impl ConnectionLifecycle {
         }], ..PublishReport::default() };
         self.retain_publication(report, capacity)
     }
+    pub(in crate::engine) fn publish_critical_tagged_slice(&mut self, recipient: Recipient, frames: &mut Vec<TaggedPacket>, metrics: &mut InboxMetrics, capacity: usize) -> DeliveryObservations {
+        self.publish_critical_tagged_frames(recipient, frames, None, metrics, capacity)
+    }
 }
 
 /// Real player entity identity and profile visibility, separate from drop
@@ -496,12 +499,19 @@ impl PlayerVisibility {
         let same_recipients = self.viewers.len() == self.last_positions.len()
             && self.viewers.iter().zip(&self.last_positions).all(|(now, before)| now.0 == before.0);
         // Exact stationary state or a proven complete visible cluster only;
-        // arbitrary same-cell movement can cross the 3D radius boundary.
-        if self.pending_retry.is_empty() && same_cells && same_recipients
-            && (self.viewers == self.last_positions || (self.all_pairs_seen && cluster_in_radius(&self.viewers)))
-        {
-            self.last_positions.clone_from(&self.viewers);
-            return true;
+        // when all pairs are seen and stay in radius, cell crossings still emit an empty delta.
+        if self.pending_retry.is_empty() && same_recipients {
+            if same_cells && self.viewers == self.last_positions { return true; }
+            if self.all_pairs_seen && cluster_in_radius(&self.viewers) {
+                if !same_cells {
+                    self.last_cells.clear();
+                    for &(recipient, pos) in &self.viewers {
+                        if let Some(cell) = visibility_cell(pos) { self.last_cells.insert((recipient.player, recipient.conn_gen), cell); }
+                    }
+                }
+                self.last_positions.clone_from(&self.viewers);
+                return true;
+            }
         }
         false
     }

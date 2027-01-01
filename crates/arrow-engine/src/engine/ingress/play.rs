@@ -10,12 +10,11 @@ use arrow_game::drops::player_toss_velocity;
 use arrow_game::item::{InventoryError, InventoryRead};
 use arrow_game::types::{ConnGen, DeterministicRng, PlayerId, Vec3d};
 use arrow_protocol::ProtocolState;
-use crossbeam_channel::TryRecvError;
 use thiserror::Error;
 
 use crate::features::inventory::{effective_max_stack, ItemWireError};
 use crate::flow::{CommitExecutor, FlowOutcome, FlowRunner, PostEventHook, PreEventHook};
-use crate::net::{ConnId, DisconnectReason, OverloadAction};
+use crate::net::{ConnId, DisconnectReason};
 use crate::official::OfficialData;
 use crate::publish::{Recipient, RecipientRead};
 use crate::state::player::PlayerRecord;
@@ -235,33 +234,14 @@ impl ArrowEngine {
             if io.pending_packets() == 0 {
                 continue;
             }
-            let mut remaining = match self.inbox.remaining_capacity(conn) {
-                Some(remaining) => remaining,
-                None => {
-                    if !self.inbox.register(conn) {
-                        faults.push(ActionFault::protocol(conn, "inbox registration inconsistent"));
-                        continue;
-                    }
-                    let Some(remaining) = self.inbox.remaining_capacity(conn) else {
-                        faults.push(ActionFault::protocol(conn, "inbox registration inconsistent"));
-                        continue;
-                    };
-                    remaining
-                }
-            };
+            if self.inbox.remaining_capacity(conn).is_none() && !self.inbox.register(conn) {
+                faults.push(ActionFault::protocol(conn, "inbox registration inconsistent"));
+                continue;
+            }
             // Only this owner can enqueue into the scheduler, and no drain
             // happens until this collection pass finishes.
-            while remaining != 0 {
-                match io.try_recv_packet() {
-                    Ok(packet) => {
-                        if let Err(error) = self.inbox.enqueue(conn, packet, OverloadAction::DeferToNextTick) {
-                            faults.push(ActionFault::protocol(conn, format!("inbox enqueue: {error:?}")));
-                            break;
-                        }
-                        remaining -= 1;
-                    }
-                    Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
-                }
+            if self.inbox.enqueue_available(conn, || io.try_recv_packet().ok()).is_none() {
+                faults.push(ActionFault::protocol(conn, "inbox registration inconsistent"));
             }
         }
         for fault in faults { self.dispose_action_fault(fault)?; }
@@ -289,12 +269,15 @@ impl ArrowEngine {
         // without limit or block unrelated connections.
         let mut counts = BTreeMap::<ConnId, usize>::new();
         for (conn, _) in &self.inputs { *counts.entry(*conn).or_default() += 1; }
-        for (conn, count) in counts {
-            if count > self.config.network.per_conn_inbox {
+        let overflowed = counts.into_iter()
+            .filter(|&(_, count)| count > self.config.network.per_conn_inbox)
+            .collect::<BTreeMap<_, _>>();
+        if !overflowed.is_empty() {
+            let before = self.inputs.len();
+            self.inputs.retain(|(id, _)| !overflowed.contains_key(id));
+            dropped += before - self.inputs.len();
+            for (conn, count) in overflowed {
                 tracing::warn!(?conn, count, "disconnecting bounded deferred input overflow");
-                let before = self.inputs.len();
-                self.inputs.retain(|(id, _)| *id != conn);
-                dropped += before - self.inputs.len();
                 if let Some(inbox) = self.inbox.remove(conn) { dropped += inbox.len(); }
                 let unsent = self.connections.disconnected(conn);
                 tracing::debug!(?conn, unsent, "discarded exact closed connection suffix");

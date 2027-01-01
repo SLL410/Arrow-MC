@@ -1,0 +1,2033 @@
+{
+ "schema": 1,
+ "note": "Every N4 obligation of obligations_v5.json in exactly one package. Batch = one dispatch.",
+ "packages": [
+  {
+   "id": "N4-A01",
+   "wave": "A",
+   "title": "청크 수명 주기: 이동 중 불러오기·내리기, 티켓, 생성 단계 연결",
+   "depends_on": [],
+   "related_tickets": [],
+   "load_gate": null,
+   "count": 13,
+   "batches": [
+    [
+     "VAN-WORLD-CHUNK_TICKETS",
+     "VAN-WORLDGEN-CHUNK_STATUS",
+     "VAN-WORLDGEN-FLAT_VOID",
+     "PKT-PLAY-S2C-FORGET_LEVEL_CHUNK",
+     "PKT-PLAY-S2C-LEVEL_CHUNK_WITH_LIGHT",
+     "PKT-PLAY-S2C-SET_CHUNK_CACHE_CENTER",
+     "PKT-PLAY-S2C-SET_CHUNK_CACHE_RADIUS",
+     "PKT-PLAY-S2C-CHUNK_BATCH_START",
+     "PKT-PLAY-S2C-CHUNK_BATCH_FINISHED",
+     "PKT-PLAY-S2C-SET_SIMULATION_DISTANCE",
+     "PKT-PLAY-S2C-CHUNKS_BIOMES",
+     "PKT-PLAY-C2S-CHUNK_BATCH_RECEIVED",
+     "PKT-PLAY-C2S-PLAYER_LOADED"
+    ]
+   ]
+  },
+  {
+   "id": "N4-A02",
+   "wave": "A",
+   "title": "이웃 갱신·예약 틱·블록 이벤트 펌프(재귀 금지)",
+   "depends_on": [
+    "N4-A01"
+   ],
+   "related_tickets": [],
+   "load_gate": null,
+   "count": 10,
+   "batches": [
+    [
+     "VAN-WORLD-NEIGHBOR_UPDATES",
+     "VAN-WORLD-SCHEDULED_TICKS",
+     "VAN-WORLD-BLOCK_EVENTS",
+     "VAN-WORLD-GAME_EVENTS",
+     "VAN-WORLD-SUPPORT_BREAKING",
+     "VAN-ENGINE-REENTRANCY_QUEUE",
+     "PKT-PLAY-S2C-BLOCK_EVENT",
+     "PKT-PLAY-S2C-LEVEL_EVENT",
+     "PKT-PLAY-S2C-SECTION_BLOCKS_UPDATE",
+     "PKT-PLAY-S2C-BLOCK_UPDATE"
+    ]
+   ]
+  },
+  {
+   "id": "N4-A03",
+   "wave": "A",
+   "title": "블록 성질 표와 설치·파괴 규칙",
+   "depends_on": [],
+   "related_tickets": [
+    "MC-N4-AUDIT-BLOCK-PLACEMENT",
+    "MC-N4-AUDIT-MINING-DETAIL",
+    "MC-N4-MINING-CANCEL-RETRY"
+   ],
+   "load_gate": null,
+   "count": 29,
+   "batches": [
+    [
+     "VAN-BLOCK_LIGHT-COLLISION_SHAPES",
+     "VAN-BLOCK_LIGHT-FLAMMABILITY_TABLE",
+     "VAN-BLOCK_LIGHT-FRICTION_SPEED",
+     "VAN-BLOCK_LIGHT-HARDNESS_TOOLS",
+     "VAN-BLOCK_LIGHT-OCCLUDES_TABLE",
+     "VAN-BLOCK_LIGHT-RANDOM_TICK_FLAGS",
+     "VAN-PLAYER-BLOCK_PLACING",
+     "VAN-PLAYER-BLOCK_BREAKING",
+     "VAN-PLAYER-BLOCK_INTERACTION_REACH",
+     "PKT-PLAY-C2S-USE_ITEM_ON",
+     "PKT-PLAY-C2S-PLAYER_ACTION",
+     "PKT-PLAY-C2S-PUNCH",
+     "PKT-PLAY-S2C-BLOCK_CHANGED_ACK",
+     "PKT-PLAY-S2C-BLOCK_DESTRUCTION",
+     "PKT-PLAY-S2C-ADD_TRANSIENT_BLOCK"
+    ],
+    [
+     "VAN-WORLD-BLOCK_ENTITY_NBT",
+     "PKT-PLAY-S2C-BLOCK_ENTITY_DATA",
+     "PKT-PLAY-C2S-BLOCK_ENTITY_TAG_QUERY",
+     "PKT-PLAY-S2C-TAG_QUERY",
+     "VAN-PERSISTENCE-BLOCK_EDIT_COMMIT",
+     "VAN-BLOCK_LIGHT-OPACITY_FLOWER_POT",
+     "VAN-BLOCK_LIGHT-OPACITY_LEAVES_ICE",
+     "VAN-BLOCK_LIGHT-OPACITY_PARTIAL_CONTAINER",
+     "VAN-BLOCK_LIGHT-OPACITY_PARTIAL_DECO",
+     "VAN-BLOCK_LIGHT-OPACITY_PARTIAL_DOOR_TRAPDOOR",
+     "VAN-BLOCK_LIGHT-OPACITY_PARTIAL_SLAB_STAIR",
+     "VAN-BLOCK_LIGHT-OPACITY_PARTIAL_WALL_FENCE",
+     "VAN-BLOCK_LIGHT-OPACITY_SNOW_FARMLAND",
+     "VAN-BLOCK_LIGHT-OPACITY_TABLE"
+    ]
+   ]
+  },
+  {
+   "id": "N4-A04",
+   "wave": "A",
+   "title": "조명: 블록광·천공광 전파, 높이맵, 전송",
+   "depends_on": [
+    "N4-A01",
+    "N4-A03"
+   ],
+   "related_tickets": [],
+   "load_gate": null,
+   "count": 8,
+   "batches": [
+    [
+     "PKT-PLAY-S2C-LIGHT_UPDATE",
+     "VAN-BLOCK_LIGHT-AMBIENT_DARKNESS",
+     "VAN-BLOCK_LIGHT-BLOCK_LIGHT_BFS",
+     "VAN-BLOCK_LIGHT-CROSS_CHUNK_LIGHT",
+     "VAN-BLOCK_LIGHT-HEIGHTMAPS",
+     "VAN-BLOCK_LIGHT-LIGHT_EMISSION",
+     "VAN-BLOCK_LIGHT-LIGHT_PUBLISH",
+     "VAN-BLOCK_LIGHT-SKY_LIGHT_BFS"
+    ]
+   ]
+  },
+  {
+   "id": "N4-A05",
+   "wave": "A",
+   "title": "엔티티 기반: 추적·이동 전송·저장·정리",
+   "depends_on": [
+    "N4-A01"
+   ],
+   "related_tickets": [],
+   "load_gate": null,
+   "count": 33,
+   "batches": [
+    [
+     "VAN-ENGINE-ENTITY_TRACKER",
+     "VAN-ENGINE-ENTITY_BOUND_REAPER",
+     "VAN-ENGINE-STATE_SNAPSHOT",
+     "VAN-ENGINE-TELEPORT_REVISION_FENCE",
+     "VAN-ENGINE-DISCONNECT_CLEANUP",
+     "VAN-PERSISTENCE-ENTITY_SAVE",
+     "VAN-MOB-MOB_PHYSICS",
+     "VAN-MOB-CRAMMING",
+     "VAN-MOB-ITEM_ENTITIES",
+     "PKT-PLAY-S2C-ADD_ENTITY",
+     "PKT-PLAY-S2C-REMOVE_ENTITIES",
+     "PKT-PLAY-S2C-ENTITY_POSITION_SYNC",
+     "PKT-PLAY-S2C-TELEPORT_ENTITY",
+     "PKT-PLAY-S2C-ROTATE_HEAD",
+     "PKT-PLAY-S2C-SET_ENTITY_DATA"
+    ],
+    [
+     "PKT-PLAY-S2C-SET_ENTITY_MOTION",
+     "PKT-PLAY-S2C-SET_EQUIPMENT",
+     "PKT-PLAY-S2C-SET_ENTITY_LINK",
+     "PKT-PLAY-S2C-SET_PASSENGERS",
+     "PKT-PLAY-S2C-BUNDLE_DELIMITER",
+     "PKT-PLAY-S2C-ENTITY_EVENT",
+     "PKT-PLAY-S2C-ANIMATE",
+     "PKT-PLAY-S2C-SWING_ANIMATION",
+     "PKT-PLAY-S2C-TAKE_ITEM_ENTITY",
+     "PKT-PLAY-C2S-ENTITY_TAG_QUERY",
+     "VAN-ENTITY_TYPE-PLAYER",
+     "VAN-ENTITY_TYPE-ITEM",
+     "VAN-ENTITY_TYPE-EXPERIENCE_ORB",
+     "VAN-ENTITY_TYPE-MARKER",
+     "VAN-ENTITY_TYPE-INTERACTION"
+    ],
+    [
+     "PKT-PLAY-S2C-MOVE_ENTITY_POS",
+     "PKT-PLAY-S2C-MOVE_ENTITY_POS_ROT",
+     "PKT-PLAY-S2C-MOVE_ENTITY_ROT"
+    ]
+   ]
+  },
+  {
+   "id": "N4-A06",
+   "wave": "A",
+   "title": "생명력·피해 기반: 피해 계산, 사망, 부활",
+   "depends_on": [
+    "N4-A05"
+   ],
+   "related_tickets": [
+    "MC-N4-AUDIT-COMBAT-LIFE-SURVIVAL"
+   ],
+   "load_gate": null,
+   "count": 65,
+   "batches": [
+    [
+     "VAN-COMBAT-DAMAGE_TYPES",
+     "VAN-COMBAT-ARMOR_REDUCTION",
+     "VAN-COMBAT-COMBAT_TRACKING",
+     "VAN-PLAYER-DEATH",
+     "VAN-PLAYER-RESPAWN",
+     "VAN-PLAYER-INVULNERABILITY",
+     "VAN-PLAYER-KNOCKBACK",
+     "PKT-PLAY-S2C-DAMAGE_EVENT",
+     "PKT-PLAY-S2C-HURT_ANIMATION",
+     "PKT-PLAY-S2C-SET_HEALTH",
+     "PKT-PLAY-S2C-RESPAWN",
+     "PKT-PLAY-S2C-PLAYER_COMBAT_END",
+     "PKT-PLAY-S2C-PLAYER_COMBAT_ENTER",
+     "PKT-PLAY-S2C-PLAYER_COMBAT_KILL",
+     "VAN-DAMAGE_TYPE-ARROW"
+    ],
+    [
+     "VAN-DAMAGE_TYPE-BAD_RESPAWN_POINT",
+     "VAN-DAMAGE_TYPE-CACTUS",
+     "VAN-DAMAGE_TYPE-CAMPFIRE",
+     "VAN-DAMAGE_TYPE-CRAMMING",
+     "VAN-DAMAGE_TYPE-DRAGON_BREATH",
+     "VAN-DAMAGE_TYPE-DROWN",
+     "VAN-DAMAGE_TYPE-DRY_OUT",
+     "VAN-DAMAGE_TYPE-ENDER_PEARL",
+     "VAN-DAMAGE_TYPE-EXPLOSION",
+     "VAN-DAMAGE_TYPE-FALL",
+     "VAN-DAMAGE_TYPE-FALLING_ANVIL",
+     "VAN-DAMAGE_TYPE-FALLING_BLOCK",
+     "VAN-DAMAGE_TYPE-FALLING_STALACTITE",
+     "VAN-DAMAGE_TYPE-FIREBALL",
+     "VAN-DAMAGE_TYPE-FIREWORKS"
+    ],
+    [
+     "VAN-DAMAGE_TYPE-FLY_INTO_WALL",
+     "VAN-DAMAGE_TYPE-FREEZE",
+     "VAN-DAMAGE_TYPE-GENERIC",
+     "VAN-DAMAGE_TYPE-GENERIC_KILL",
+     "VAN-DAMAGE_TYPE-HOT_FLOOR",
+     "VAN-DAMAGE_TYPE-INDIRECT_MAGIC",
+     "VAN-DAMAGE_TYPE-IN_FIRE",
+     "VAN-DAMAGE_TYPE-IN_WALL",
+     "VAN-DAMAGE_TYPE-LAVA",
+     "VAN-DAMAGE_TYPE-LIGHTNING_BOLT",
+     "VAN-DAMAGE_TYPE-MACE_SMASH",
+     "VAN-DAMAGE_TYPE-MAGIC",
+     "VAN-DAMAGE_TYPE-MOB_ATTACK",
+     "VAN-DAMAGE_TYPE-MOB_ATTACK_NO_AGGRO",
+     "VAN-DAMAGE_TYPE-MOB_PROJECTILE"
+    ],
+    [
+     "VAN-DAMAGE_TYPE-ON_FIRE",
+     "VAN-DAMAGE_TYPE-OUTSIDE_BORDER",
+     "VAN-DAMAGE_TYPE-OUT_OF_WORLD",
+     "VAN-DAMAGE_TYPE-PLAYER_ATTACK",
+     "VAN-DAMAGE_TYPE-PLAYER_EXPLOSION",
+     "VAN-DAMAGE_TYPE-SONIC_BOOM",
+     "VAN-DAMAGE_TYPE-SPEAR",
+     "VAN-DAMAGE_TYPE-SPIT",
+     "VAN-DAMAGE_TYPE-STALAGMITE",
+     "VAN-DAMAGE_TYPE-STARVE",
+     "VAN-DAMAGE_TYPE-STING",
+     "VAN-DAMAGE_TYPE-SULFUR_CUBE_HOT",
+     "VAN-DAMAGE_TYPE-SWEET_BERRY_BUSH",
+     "VAN-DAMAGE_TYPE-THORNS",
+     "VAN-DAMAGE_TYPE-THROWN"
+    ],
+    [
+     "VAN-DAMAGE_TYPE-TRIDENT",
+     "VAN-DAMAGE_TYPE-UNATTRIBUTED_FIREBALL",
+     "VAN-DAMAGE_TYPE-WIND_CHARGE",
+     "VAN-DAMAGE_TYPE-WITHER",
+     "VAN-DAMAGE_TYPE-WITHER_SKULL"
+    ]
+   ]
+  },
+  {
+   "id": "N4-A07",
+   "wave": "A",
+   "title": "아이템·데이터 기반: 아이템 저장, 전리품, 조건, 데이터팩",
+   "depends_on": [],
+   "related_tickets": [],
+   "load_gate": null,
+   "count": 13,
+   "batches": [
+    [
+     "VAN-PERSISTENCE-ITEM_CODEC",
+     "VAN-PERSISTENCE-DATAFIX_POLICY",
+     "VAN-SERVER_META-DATAPACK_LOADING",
+     "VAN-SERVER_META-LOOT_TABLES",
+     "VAN-SERVER_META-PREDICATES",
+     "VAN-CONTAINER-RECIPE_MATCHING",
+     "VAN-CONTAINER-CONTAINER_LOCK",
+     "VAN-COMBAT-DURABILITY",
+     "VAN-COMBAT-ITEM_COOLDOWN",
+     "PKT-PLAY-S2C-COOLDOWN",
+     "PKT-PLAY-S2C-UPDATE_TAGS",
+     "PKT-PLAY-S2C-UPDATE_RECIPES",
+     "PKT-PLAY-C2S-USE_ITEM"
+    ]
+   ]
+  },
+  {
+   "id": "N4-A08",
+   "wave": "A",
+   "title": "명령어 기반: 명령 트리, 권한, 대상 선택, 자동 완성",
+   "depends_on": [],
+   "related_tickets": [],
+   "load_gate": null,
+   "count": 18,
+   "batches": [
+    [
+     "VAN-SERVER_META-COMMAND_TREE",
+     "VAN-SERVER_META-PERMISSION_LEVELS",
+     "VAN-SERVER_META-TARGET_SELECTORS",
+     "VAN-SERVER_META-TAB_COMPLETE",
+     "VAN-SERVER_META-EXECUTE_CHAIN",
+     "VAN-SERVER_META-TEXT_COMPONENTS",
+     "VAN-SERVER_META-CHAT_COMMANDS",
+     "PKT-PLAY-S2C-COMMANDS",
+     "PKT-PLAY-S2C-COMMAND_SUGGESTIONS",
+     "PKT-PLAY-C2S-CHAT_COMMAND",
+     "PKT-PLAY-C2S-CHAT_COMMAND_SIGNED",
+     "PKT-PLAY-C2S-COMMAND_SUGGESTION",
+     "VAN-COMMAND-HELP",
+     "VAN-COMMAND-SAY",
+     "VAN-COMMAND-ME"
+    ],
+    [
+     "VAN-COMMAND-MSG",
+     "VAN-COMMAND-VERSION",
+     "VAN-COMMAND-LIST"
+    ]
+   ]
+  },
+  {
+   "id": "N4-A09",
+   "wave": "A",
+   "title": "저장 형식: level.dat, 플레이어 데이터, 백업",
+   "depends_on": [],
+   "related_tickets": [
+    "MC-N4-AUDIT-ARW-PREAD",
+    "MC-N4-AUDIT-ARW-NBT",
+    "MC-N4-AUDIT-ARW-POOL-HASH"
+   ],
+   "load_gate": null,
+   "count": 8,
+   "batches": [
+    [
+     "VAN-PERSISTENCE-LEVEL_DAT",
+     "VAN-PERSISTENCE-VANILLA_DAT_IMPORT",
+     "VAN-PERSISTENCE-ANVIL_IMPORT",
+     "VAN-ENGINE-BACKUP_RECOVERY",
+     "VAN-PERSISTENCE-PLAYERDATA_FORMAT",
+     "VAN-PERSISTENCE-PLAYERDATA_INVENTORY",
+     "VAN-PERSISTENCE-PLAYERDATA_STATE",
+     "VAN-PERSISTENCE-PLAYERDATA_UNKNOWN"
+    ]
+   ]
+  },
+  {
+   "id": "N4-B01",
+   "wave": "B",
+   "title": "플레이어 이동·물리",
+   "depends_on": [
+    "N4-A03"
+   ],
+   "related_tickets": [
+    "MC-N4-AUDIT-PLAYER-PHYSICS",
+    "MC-N4-AUDIT-NC-PP-ACTUAL-RULES"
+   ],
+   "load_gate": null,
+   "count": 19,
+   "batches": [
+    [
+     "VAN-PLAYER-MOVEMENT_VALIDATION",
+     "VAN-PLAYER-GRAVITY_JUMP",
+     "VAN-PLAYER-COLLISION",
+     "VAN-PLAYER-SPRINT_SNEAK",
+     "VAN-PLAYER-SWIMMING",
+     "VAN-PLAYER-CLIMBING",
+     "VAN-PLAYER-CRAWL_POSE",
+     "VAN-PLAYER-ELYTRA",
+     "PKT-PLAY-C2S-ACCEPT_TELEPORTATION",
+     "PKT-PLAY-C2S-PLAYER_INPUT",
+     "PKT-PLAY-C2S-PLAYER_COMMAND",
+     "PKT-PLAY-C2S-CLIENT_TICK_END",
+     "PKT-PLAY-S2C-PLAYER_POSITION",
+     "PKT-PLAY-S2C-PLAYER_ROTATION",
+     "PKT-PLAY-S2C-PLAYER_LOOK_AT"
+    ],
+    [
+     "PKT-PLAY-C2S-MOVE_PLAYER_POS",
+     "PKT-PLAY-C2S-MOVE_PLAYER_POS_ROT",
+     "PKT-PLAY-C2S-MOVE_PLAYER_ROT",
+     "PKT-PLAY-C2S-MOVE_PLAYER_STATUS_ONLY"
+    ]
+   ]
+  },
+  {
+   "id": "N4-B02",
+   "wave": "B",
+   "title": "플레이어 생존: 허기·경험치·환경 피해·수면",
+   "depends_on": [
+    "N4-A06"
+   ],
+   "related_tickets": [],
+   "load_gate": null,
+   "count": 15,
+   "batches": [
+    [
+     "VAN-PLAYER-HUNGER",
+     "VAN-PLAYER-NATURAL_REGEN",
+     "VAN-PLAYER-EXPERIENCE",
+     "VAN-PLAYER-FALL_DAMAGE",
+     "VAN-PLAYER-FIRE_LAVA",
+     "VAN-PLAYER-DROWNING",
+     "VAN-PLAYER-FREEZING",
+     "VAN-PLAYER-SUFFOCATION_VOID",
+     "VAN-PLAYER-SLEEP",
+     "VAN-PLAYER-NIGHT_SKIP",
+     "VAN-PLAYER-PLAYER_ATTRIBUTES",
+     "PKT-PLAY-S2C-SET_EXPERIENCE",
+     "PKT-PLAY-S2C-UPDATE_ATTRIBUTES",
+     "VAN-COMBAT-FOOD_CONSUME",
+     "VAN-COMBAT-MILK_CLEAR"
+    ]
+   ]
+  },
+  {
+   "id": "N4-B03",
+   "wave": "B",
+   "title": "게임 모드·능력·관전·창작 인벤토리",
+   "depends_on": [
+    "N4-A03"
+   ],
+   "related_tickets": [],
+   "load_gate": null,
+   "count": 17,
+   "batches": [
+    [
+     "VAN-CONTAINER-CREATIVE_INVENTORY",
+     "PKT-PLAY-C2S-PLAYER_ABILITIES",
+     "PKT-PLAY-C2S-CHANGE_GAME_MODE",
+     "PKT-PLAY-C2S-SET_CREATIVE_MODE_SLOT",
+     "PKT-PLAY-C2S-SPECTATOR_ACTION",
+     "PKT-PLAY-C2S-TELEPORT_TO_ENTITY",
+     "PKT-PLAY-S2C-PLAYER_ABILITIES",
+     "PKT-PLAY-S2C-SET_CAMERA",
+     "VAN-COMMAND-GAMEMODE",
+     "VAN-COMMAND-DEFAULTGAMEMODE",
+     "VAN-COMMAND-SPECTATE",
+     "PKT-PLAY-C2S-PICK_ITEM_FROM_BLOCK",
+     "PKT-PLAY-C2S-PICK_ITEM_FROM_ENTITY",
+     "VAN-PLAYER-ABILITIES",
+     "VAN-PLAYER-GAMEMODES"
+    ],
+    [
+     "VAN-PLAYER-ITEM_PICKUP",
+     "VAN-PLAYER-SPECTATOR_CAMERA"
+    ]
+   ]
+  },
+  {
+   "id": "N4-B04",
+   "wave": "B",
+   "title": "근접 전투와 무기 기술",
+   "depends_on": [
+    "N4-A06"
+   ],
+   "related_tickets": [],
+   "load_gate": null,
+   "count": 9,
+   "batches": [
+    [
+     "VAN-COMBAT-MELEE",
+     "VAN-COMBAT-SWEEPING",
+     "VAN-COMBAT-MACE_SMASH",
+     "VAN-COMBAT-SPEAR_KINETIC",
+     "VAN-COMBAT-SHIELD",
+     "VAN-COMBAT-ENCHANT_REDUCTION",
+     "VAN-COMBAT-MINING_SPEED",
+     "PKT-PLAY-C2S-ATTACK",
+     "PKT-PLAY-C2S-INTERACT"
+    ]
+   ]
+  },
+  {
+   "id": "N4-B05",
+   "wave": "B",
+   "title": "투사체와 원거리 무기",
+   "depends_on": [
+    "N4-A05",
+    "N4-A06"
+   ],
+   "related_tickets": [],
+   "load_gate": null,
+   "count": 31,
+   "batches": [
+    [
+     "VAN-COMBAT-PROJECTILE_PHYSICS",
+     "VAN-COMBAT-BOW",
+     "VAN-COMBAT-CROSSBOW",
+     "VAN-COMBAT-TRIDENT",
+     "VAN-COMBAT-ENDER_PEARL",
+     "VAN-COMBAT-WIND_CHARGE",
+     "VAN-COMBAT-FIREWORK",
+     "VAN-MOB-ARROWS",
+     "VAN-MOB-THROWN_ITEMS",
+     "VAN-MOB-MOB_PROJECTILES",
+     "PKT-PLAY-S2C-PROJECTILE_POWER",
+     "VAN-ENTITY_TYPE-FISHING_BOBBER",
+     "VAN-ENTITY_TYPE-ARROW",
+     "VAN-ENTITY_TYPE-SPECTRAL_ARROW",
+     "VAN-ENTITY_TYPE-TRIDENT"
+    ],
+    [
+     "VAN-ENTITY_TYPE-SNOWBALL",
+     "VAN-ENTITY_TYPE-EGG",
+     "VAN-ENTITY_TYPE-ENDER_PEARL",
+     "VAN-ENTITY_TYPE-WIND_CHARGE",
+     "VAN-ENTITY_TYPE-BREEZE_WIND_CHARGE",
+     "VAN-ENTITY_TYPE-FIREWORK_ROCKET",
+     "VAN-ENTITY_TYPE-DRAGON_FIREBALL",
+     "VAN-ENTITY_TYPE-WITHER_SKULL",
+     "VAN-ENTITY_TYPE-SHULKER_BULLET",
+     "VAN-ENTITY_TYPE-LLAMA_SPIT",
+     "VAN-ENTITY_TYPE-EXPERIENCE_BOTTLE",
+     "VAN-ENTITY_TYPE-EYE_OF_ENDER",
+     "VAN-ENTITY_TYPE-FIREBALL",
+     "VAN-ENTITY_TYPE-SMALL_FIREBALL",
+     "VAN-ENTITY_TYPE-LINGERING_POTION"
+    ],
+    [
+     "VAN-ENTITY_TYPE-SPLASH_POTION"
+    ]
+   ]
+  },
+  {
+   "id": "N4-B06",
+   "wave": "B",
+   "title": "폭발·TNT",
+   "depends_on": [
+    "N4-A06",
+    "N4-A02"
+   ],
+   "related_tickets": [],
+   "load_gate": "100명 동시 전투와 폭발",
+   "count": 5,
+   "batches": [
+    [
+     "VAN-COMBAT-EXPLOSIONS",
+     "PKT-PLAY-S2C-EXPLODE",
+     "VAN-REDSTONE-TNT",
+     "VAN-ENTITY_TYPE-TNT",
+     "VAN-ENTITY_TYPE-END_CRYSTAL"
+    ]
+   ]
+  },
+  {
+   "id": "N4-B07",
+   "wave": "B",
+   "title": "상태 효과와 물약",
+   "depends_on": [
+    "N4-A06"
+   ],
+   "related_tickets": [],
+   "load_gate": null,
+   "count": 46,
+   "batches": [
+    [
+     "VAN-COMBAT-EFFECTS_ENGINE",
+     "VAN-COMBAT-POTIONS",
+     "PKT-PLAY-S2C-UPDATE_MOB_EFFECT",
+     "PKT-PLAY-S2C-REMOVE_MOB_EFFECT",
+     "VAN-ENTITY_TYPE-AREA_EFFECT_CLOUD",
+     "VAN-COMMAND-EFFECT",
+     "VAN-MOB_EFFECT-ABSORPTION",
+     "VAN-MOB_EFFECT-BAD_OMEN",
+     "VAN-MOB_EFFECT-BLINDNESS",
+     "VAN-MOB_EFFECT-BREATH_OF_THE_NAUTILUS",
+     "VAN-MOB_EFFECT-CONDUIT_POWER",
+     "VAN-MOB_EFFECT-DARKNESS",
+     "VAN-MOB_EFFECT-DOLPHINS_GRACE",
+     "VAN-MOB_EFFECT-FIRE_RESISTANCE",
+     "VAN-MOB_EFFECT-GLOWING"
+    ],
+    [
+     "VAN-MOB_EFFECT-HASTE",
+     "VAN-MOB_EFFECT-HEALTH_BOOST",
+     "VAN-MOB_EFFECT-HERO_OF_THE_VILLAGE",
+     "VAN-MOB_EFFECT-HUNGER",
+     "VAN-MOB_EFFECT-INFESTED",
+     "VAN-MOB_EFFECT-INSTANT_DAMAGE",
+     "VAN-MOB_EFFECT-INSTANT_HEALTH",
+     "VAN-MOB_EFFECT-INVISIBILITY",
+     "VAN-MOB_EFFECT-JUMP_BOOST",
+     "VAN-MOB_EFFECT-LEVITATION",
+     "VAN-MOB_EFFECT-LUCK",
+     "VAN-MOB_EFFECT-MINING_FATIGUE",
+     "VAN-MOB_EFFECT-NAUSEA",
+     "VAN-MOB_EFFECT-NIGHT_VISION",
+     "VAN-MOB_EFFECT-OOZING"
+    ],
+    [
+     "VAN-MOB_EFFECT-POISON",
+     "VAN-MOB_EFFECT-RAID_OMEN",
+     "VAN-MOB_EFFECT-REGENERATION",
+     "VAN-MOB_EFFECT-RESISTANCE",
+     "VAN-MOB_EFFECT-SATURATION",
+     "VAN-MOB_EFFECT-SLOWNESS",
+     "VAN-MOB_EFFECT-SLOW_FALLING",
+     "VAN-MOB_EFFECT-SPEED",
+     "VAN-MOB_EFFECT-STRENGTH",
+     "VAN-MOB_EFFECT-TRIAL_OMEN",
+     "VAN-MOB_EFFECT-UNLUCK",
+     "VAN-MOB_EFFECT-WATER_BREATHING",
+     "VAN-MOB_EFFECT-WEAKNESS",
+     "VAN-MOB_EFFECT-WEAVING",
+     "VAN-MOB_EFFECT-WIND_CHARGED"
+    ],
+    [
+     "VAN-MOB_EFFECT-WITHER"
+    ]
+   ]
+  },
+  {
+   "id": "N4-B08",
+   "wave": "B",
+   "title": "인챈트 처리 기반과 전투·도구·방어구 인챈트",
+   "depends_on": [
+    "N4-A06",
+    "N4-A07"
+   ],
+   "related_tickets": [],
+   "load_gate": null,
+   "count": 45,
+   "batches": [
+    [
+     "VAN-COMBAT-ENCHANT_RUNTIME",
+     "VAN-COMMAND-ENCHANT",
+     "VAN-ENCHANTMENT-AQUA_AFFINITY",
+     "VAN-ENCHANTMENT-BANE_OF_ARTHROPODS",
+     "VAN-ENCHANTMENT-BINDING_CURSE",
+     "VAN-ENCHANTMENT-BLAST_PROTECTION",
+     "VAN-ENCHANTMENT-BREACH",
+     "VAN-ENCHANTMENT-CHANNELING",
+     "VAN-ENCHANTMENT-DENSITY",
+     "VAN-ENCHANTMENT-DEPTH_STRIDER",
+     "VAN-ENCHANTMENT-EFFICIENCY",
+     "VAN-ENCHANTMENT-FEATHER_FALLING",
+     "VAN-ENCHANTMENT-FIRE_ASPECT",
+     "VAN-ENCHANTMENT-FIRE_PROTECTION",
+     "VAN-ENCHANTMENT-FLAME"
+    ],
+    [
+     "VAN-ENCHANTMENT-FORTUNE",
+     "VAN-ENCHANTMENT-FROST_WALKER",
+     "VAN-ENCHANTMENT-IMPALING",
+     "VAN-ENCHANTMENT-INFINITY",
+     "VAN-ENCHANTMENT-KNOCKBACK",
+     "VAN-ENCHANTMENT-LOOTING",
+     "VAN-ENCHANTMENT-LOYALTY",
+     "VAN-ENCHANTMENT-LUCK_OF_THE_SEA",
+     "VAN-ENCHANTMENT-LUNGE",
+     "VAN-ENCHANTMENT-LURE",
+     "VAN-ENCHANTMENT-MENDING",
+     "VAN-ENCHANTMENT-MULTISHOT",
+     "VAN-ENCHANTMENT-PIERCING",
+     "VAN-ENCHANTMENT-POWER",
+     "VAN-ENCHANTMENT-PROJECTILE_PROTECTION"
+    ],
+    [
+     "VAN-ENCHANTMENT-PROTECTION",
+     "VAN-ENCHANTMENT-PUNCH",
+     "VAN-ENCHANTMENT-QUICK_CHARGE",
+     "VAN-ENCHANTMENT-RESPIRATION",
+     "VAN-ENCHANTMENT-RIPTIDE",
+     "VAN-ENCHANTMENT-SHARPNESS",
+     "VAN-ENCHANTMENT-SILK_TOUCH",
+     "VAN-ENCHANTMENT-SMITE",
+     "VAN-ENCHANTMENT-SOUL_SPEED",
+     "VAN-ENCHANTMENT-SWEEPING_EDGE",
+     "VAN-ENCHANTMENT-SWIFT_SNEAK",
+     "VAN-ENCHANTMENT-THORNS",
+     "VAN-ENCHANTMENT-UNBREAKING",
+     "VAN-ENCHANTMENT-VANISHING_CURSE",
+     "VAN-ENCHANTMENT-WIND_BURST"
+    ]
+   ]
+  },
+  {
+   "id": "N4-B09",
+   "wave": "B",
+   "title": "도구와 사용 아이템",
+   "depends_on": [
+    "N4-A03",
+    "N4-A07"
+   ],
+   "related_tickets": [],
+   "load_gate": null,
+   "count": 8,
+   "batches": [
+    [
+     "PKT-PLAY-C2S-BUNDLE_ITEM_SELECTED",
+     "VAN-COMBAT-BUCKET",
+     "VAN-COMBAT-BUNDLE",
+     "VAN-COMBAT-FISHING",
+     "VAN-COMBAT-FLINT_STEEL",
+     "VAN-COMBAT-LODESTONE_RECOVERY",
+     "VAN-COMBAT-SPYGLASS_GOAT_HORN",
+     "VAN-COMBAT-TOOL_TRANSFORM"
+    ]
+   ]
+  },
+  {
+   "id": "N4-B10",
+   "wave": "B",
+   "title": "제작·레시피 책",
+   "depends_on": [
+    "N4-A07"
+   ],
+   "related_tickets": [
+    "MC-N4-AUDIT-CRAFTING-WORKSTATIONS"
+   ],
+   "load_gate": null,
+   "count": 15,
+   "batches": [
+    [
+     "VAN-CONTAINER-CRAFTING_2X2",
+     "VAN-CONTAINER-CRAFTING_3X3",
+     "VAN-CONTAINER-RECIPE_BOOK",
+     "VAN-CONTAINER-CRAFTER",
+     "VAN-CONTAINER-STONECUTTER",
+     "VAN-BLOCK_ENTITY-CRAFTER",
+     "PKT-PLAY-C2S-PLACE_RECIPE",
+     "PKT-PLAY-C2S-CONTAINER_SLOT_STATE_CHANGED",
+     "PKT-PLAY-S2C-PLACE_GHOST_RECIPE",
+     "VAN-COMMAND-RECIPE",
+     "PKT-PLAY-C2S-RECIPE_BOOK_CHANGE_SETTINGS",
+     "PKT-PLAY-C2S-RECIPE_BOOK_SEEN_RECIPE",
+     "PKT-PLAY-S2C-RECIPE_BOOK_ADD",
+     "PKT-PLAY-S2C-RECIPE_BOOK_REMOVE",
+     "PKT-PLAY-S2C-RECIPE_BOOK_SETTINGS"
+    ]
+   ]
+  },
+  {
+   "id": "N4-B11",
+   "wave": "B",
+   "title": "작업대류: 모루·인챈트 탁자·숫돌·대장장이·베틀·지도",
+   "depends_on": [
+    "N4-A07",
+    "N4-B08"
+   ],
+   "related_tickets": [],
+   "load_gate": null,
+   "count": 12,
+   "batches": [
+    [
+     "VAN-CONTAINER-ENCHANTING_TABLE",
+     "VAN-CONTAINER-BOOKSHELF_MATRIX",
+     "VAN-CONTAINER-GRINDSTONE",
+     "VAN-CONTAINER-SMITHING",
+     "VAN-CONTAINER-LOOM",
+     "VAN-CONTAINER-CARTOGRAPHY",
+     "VAN-BLOCK_ENTITY-ENCHANTING_TABLE",
+     "PKT-PLAY-C2S-RENAME_ITEM",
+     "PKT-PLAY-C2S-CONTAINER_BUTTON_CLICK",
+     "VAN-CONTAINER-ANVIL_COMBINE",
+     "VAN-CONTAINER-ANVIL_RENAME",
+     "VAN-CONTAINER-ANVIL_REPAIR"
+    ]
+   ]
+  },
+  {
+   "id": "N4-B12",
+   "wave": "B",
+   "title": "저장·가공 컨테이너: 셜커·엔더·양조·모닥불",
+   "depends_on": [
+    "N4-A07"
+   ],
+   "related_tickets": [
+    "MC-N4-FURNACE-BREAK-XP"
+   ],
+   "load_gate": null,
+   "count": 28,
+   "batches": [
+    [
+     "VAN-CONTAINER-SHULKER_BOX",
+     "VAN-CONTAINER-ENDER_CHEST",
+     "VAN-CONTAINER-BREWING_STAND",
+     "VAN-CONTAINER-CAMPFIRE_COOKING",
+     "VAN-CONTAINER-CLOSE_RETURN",
+     "VAN-CONTAINER-CLICK_TRANSACTIONS",
+     "VAN-CONTAINER-PLAYER_INVENTORY",
+     "VAN-BLOCK_ENTITY-SHULKER_BOX",
+     "VAN-BLOCK_ENTITY-ENDER_CHEST",
+     "VAN-BLOCK_ENTITY-BREWING_STAND",
+     "VAN-BLOCK_ENTITY-CAMPFIRE",
+     "VAN-BLOCK_ENTITY-SHELF",
+     "VAN-BLOCK_ENTITY-CHISELED_BOOKSHELF",
+     "VAN-BLOCK_ENTITY-DECORATED_POT",
+     "VAN-WORLD-DECORATED_POT"
+    ],
+    [
+     "PKT-PLAY-C2S-SET_CARRIED_ITEM",
+     "PKT-PLAY-S2C-OPEN_SCREEN",
+     "PKT-PLAY-S2C-SET_CURSOR_ITEM",
+     "PKT-PLAY-S2C-SET_HELD_SLOT",
+     "PKT-PLAY-S2C-SET_PLAYER_INVENTORY",
+     "VAN-PLAYER-OFFHAND_SWAP",
+     "VAN-ENGINE-MENU_GUARD",
+     "PKT-PLAY-C2S-CONTAINER_CLICK",
+     "PKT-PLAY-C2S-CONTAINER_CLOSE",
+     "PKT-PLAY-S2C-CONTAINER_CLOSE",
+     "PKT-PLAY-S2C-CONTAINER_SET_CONTENT",
+     "PKT-PLAY-S2C-CONTAINER_SET_DATA",
+     "PKT-PLAY-S2C-CONTAINER_SET_SLOT"
+    ]
+   ]
+  },
+  {
+   "id": "N4-B13",
+   "wave": "B",
+   "title": "책·표지판·독서대·깃발·머리",
+   "depends_on": [
+    "N4-A03"
+   ],
+   "related_tickets": [],
+   "load_gate": null,
+   "count": 13,
+   "batches": [
+    [
+     "VAN-CONTAINER-BOOK_SIGN",
+     "VAN-CONTAINER-LECTERN",
+     "VAN-BLOCK_ENTITY-SIGN",
+     "VAN-BLOCK_ENTITY-HANGING_SIGN",
+     "VAN-BLOCK_ENTITY-LECTERN",
+     "VAN-BLOCK_ENTITY-BANNER",
+     "VAN-BLOCK_ENTITY-SKULL",
+     "VAN-BLOCK_ENTITY-COPPER_GOLEM_STATUE",
+     "VAN-WORLD-SIGN_TEXT",
+     "PKT-PLAY-C2S-SIGN_UPDATE",
+     "PKT-PLAY-C2S-EDIT_BOOK",
+     "PKT-PLAY-S2C-OPEN_SIGN_EDITOR",
+     "PKT-PLAY-S2C-OPEN_BOOK"
+    ]
+   ]
+  },
+  {
+   "id": "N4-B14",
+   "wave": "B",
+   "title": "신호기·전달체·종·주크박스 등 기능 블록",
+   "depends_on": [
+    "N4-A02"
+   ],
+   "related_tickets": [],
+   "load_gate": null,
+   "count": 18,
+   "batches": [
+    [
+     "VAN-CONTAINER-BEACON_UI",
+     "VAN-BLOCK_ENTITY-BEACON",
+     "VAN-BLOCK_ENTITY-CONDUIT",
+     "VAN-BLOCK_ENTITY-BELL",
+     "VAN-BLOCK_ENTITY-JUKEBOX",
+     "VAN-BLOCK_ENTITY-BEEHIVE",
+     "VAN-BLOCK_ENTITY-POTENT_SULFUR",
+     "VAN-WORLD-BEACON_EFFECT",
+     "VAN-WORLD-CONDUIT",
+     "VAN-WORLD-BELL",
+     "VAN-WORLD-JUKEBOX",
+     "VAN-WORLD-POTENT_SULFUR",
+     "VAN-WORLD-CAULDRON_COMPOSTER",
+     "VAN-WORLD-COPPER_OXIDATION",
+     "VAN-WORLD-SPONGE_BUBBLE"
+    ],
+    [
+     "VAN-WORLD-BRUSHABLE",
+     "VAN-BLOCK_ENTITY-BRUSHABLE_BLOCK",
+     "PKT-PLAY-C2S-SET_BEACON"
+    ]
+   ]
+  },
+  {
+   "id": "N4-B15",
+   "wave": "B",
+   "title": "레드스톤 신호 핵심: 가루·횃불·중계기·비교기",
+   "depends_on": [
+    "N4-A02"
+   ],
+   "related_tickets": [],
+   "load_gate": null,
+   "count": 7,
+   "batches": [
+    [
+     "VAN-REDSTONE-DUST",
+     "VAN-REDSTONE-TORCH",
+     "VAN-REDSTONE-REPEATER",
+     "VAN-REDSTONE-COMPARATOR",
+     "VAN-REDSTONE-LEVER",
+     "VAN-REDSTONE-BUTTON",
+     "VAN-BLOCK_ENTITY-COMPARATOR"
+    ]
+   ]
+  },
+  {
+   "id": "N4-B16",
+   "wave": "B",
+   "title": "레드스톤 장치: 감지기·문·레일·발사기·호퍼 잠금",
+   "depends_on": [
+    "N4-B15"
+   ],
+   "related_tickets": [],
+   "load_gate": "회로 다수·대규모 전파·예약 작업 집중",
+   "count": 14,
+   "batches": [
+    [
+     "VAN-BLOCK_ENTITY-DAYLIGHT_DETECTOR",
+     "VAN-BLOCK_ENTITY-DISPENSER",
+     "VAN-BLOCK_ENTITY-DROPPER",
+     "VAN-REDSTONE-DISPENSER",
+     "VAN-REDSTONE-DOORS",
+     "VAN-REDSTONE-DROPPER",
+     "VAN-REDSTONE-HOPPER",
+     "VAN-REDSTONE-LAMP_BULB",
+     "VAN-REDSTONE-NOTE_BLOCK",
+     "VAN-REDSTONE-OBSERVER",
+     "VAN-REDSTONE-PRESSURE_PLATE",
+     "VAN-REDSTONE-RAILS",
+     "VAN-REDSTONE-TARGET_DAYLIGHT",
+     "VAN-REDSTONE-TRIPWIRE"
+    ]
+   ]
+  },
+  {
+   "id": "N4-B17",
+   "wave": "B",
+   "title": "피스톤과 이동 블록",
+   "depends_on": [
+    "N4-B15"
+   ],
+   "related_tickets": [],
+   "load_gate": null,
+   "count": 4,
+   "batches": [
+    [
+     "VAN-REDSTONE-PISTON",
+     "VAN-REDSTONE-STICKY_PISTON",
+     "VAN-REDSTONE-MOVING_BLOCK",
+     "VAN-BLOCK_ENTITY-PISTON"
+    ]
+   ]
+  },
+  {
+   "id": "N4-B18",
+   "wave": "B",
+   "title": "유체: 물·용암 흐름과 혼합",
+   "depends_on": [
+    "N4-A02"
+   ],
+   "related_tickets": [
+    "MC-N4-WATERLOGGED-CONTAINER-BREAK"
+   ],
+   "load_gate": null,
+   "count": 3,
+   "batches": [
+    [
+     "VAN-WORLD-WATER_FLOW",
+     "VAN-WORLD-LAVA_FLOW",
+     "VAN-WORLD-FLUID_MIXING"
+    ]
+   ]
+  },
+  {
+   "id": "N4-B19",
+   "wave": "B",
+   "title": "불·낙하 블록·확산·부패",
+   "depends_on": [
+    "N4-A02"
+   ],
+   "related_tickets": [],
+   "load_gate": null,
+   "count": 6,
+   "batches": [
+    [
+     "VAN-WORLD-FIRE_BURN",
+     "VAN-WORLD-FIRE_SPREAD",
+     "VAN-WORLD-FALLING_SAND",
+     "VAN-WORLD-FALLING_ANVIL",
+     "VAN-WORLD-SPREAD_DECAY",
+     "VAN-ENTITY_TYPE-FALLING_BLOCK"
+    ]
+   ]
+  },
+  {
+   "id": "N4-B20",
+   "wave": "B",
+   "title": "식물 성장",
+   "depends_on": [
+    "N4-A02",
+    "N4-A04"
+   ],
+   "related_tickets": [],
+   "load_gate": null,
+   "count": 4,
+   "batches": [
+    [
+     "VAN-WORLD-CROP_GROWTH",
+     "VAN-WORLD-PLANT_GROWTH",
+     "VAN-WORLD-SAPLING_GROWTH",
+     "VAN-COMBAT-BONE_MEAL"
+    ]
+   ]
+  },
+  {
+   "id": "N4-B21",
+   "wave": "B",
+   "title": "스컬크·진동",
+   "depends_on": [
+    "N4-A02"
+   ],
+   "related_tickets": [],
+   "load_gate": null,
+   "count": 5,
+   "batches": [
+    [
+     "VAN-WORLD-SCULK",
+     "VAN-BLOCK_ENTITY-CALIBRATED_SCULK_SENSOR",
+     "VAN-BLOCK_ENTITY-SCULK_CATALYST",
+     "VAN-BLOCK_ENTITY-SCULK_SENSOR",
+     "VAN-BLOCK_ENTITY-SCULK_SHRIEKER"
+    ]
+   ]
+  },
+  {
+   "id": "N4-B22",
+   "wave": "B",
+   "title": "시간·날씨·난이도·월드 경계",
+   "depends_on": [
+    "N4-A08"
+   ],
+   "related_tickets": [
+    "MC-N4-AUDIT-ENVIRONMENT-FLUID-TIME"
+   ],
+   "load_gate": null,
+   "count": 25,
+   "batches": [
+    [
+     "VAN-ENVIRONMENT-DAY_NIGHT",
+     "VAN-ENVIRONMENT-WEATHER_CYCLE",
+     "VAN-ENVIRONMENT-PRECIPITATION",
+     "VAN-ENVIRONMENT-LIGHTNING",
+     "VAN-ENVIRONMENT-DIFFICULTY",
+     "PKT-PLAY-S2C-SET_TIME",
+     "PKT-PLAY-S2C-GAME_EVENT",
+     "PKT-PLAY-S2C-CHANGE_DIFFICULTY",
+     "PKT-PLAY-C2S-CHANGE_DIFFICULTY",
+     "PKT-PLAY-C2S-LOCK_DIFFICULTY",
+     "VAN-COMMAND-TIME",
+     "VAN-COMMAND-WEATHER",
+     "VAN-COMMAND-DIFFICULTY",
+     "VAN-COMMAND-WORLDBORDER",
+     "VAN-MOB-LIGHTNING_ENTITY"
+    ],
+    [
+     "VAN-MOB-DIFFICULTY_SCALING",
+     "VAN-ENTITY_TYPE-LIGHTNING_BOLT",
+     "VAN-ENVIRONMENT-BORDER_CLAMP",
+     "VAN-ENVIRONMENT-BORDER_DAMAGE",
+     "PKT-PLAY-S2C-INITIALIZE_BORDER",
+     "PKT-PLAY-S2C-SET_BORDER_CENTER",
+     "PKT-PLAY-S2C-SET_BORDER_LERP_SIZE",
+     "PKT-PLAY-S2C-SET_BORDER_SIZE",
+     "PKT-PLAY-S2C-SET_BORDER_WARNING_DELAY",
+     "PKT-PLAY-S2C-SET_BORDER_WARNING_DISTANCE"
+    ]
+   ]
+  },
+  {
+   "id": "N4-B23",
+   "wave": "B",
+   "title": "차원·포털·소환 위치",
+   "depends_on": [
+    "N4-A01"
+   ],
+   "related_tickets": [],
+   "load_gate": null,
+   "count": 11,
+   "batches": [
+    [
+     "VAN-ENVIRONMENT-INSTANCES",
+     "VAN-WORLD-NETHER_PORTAL",
+     "VAN-WORLD-END_PORTAL",
+     "VAN-BLOCK_ENTITY-END_PORTAL",
+     "VAN-BLOCK_ENTITY-END_GATEWAY",
+     "PKT-PLAY-S2C-SET_DEFAULT_SPAWN_POSITION",
+     "VAN-COMMAND-SETWORLDSPAWN",
+     "VAN-COMMAND-SPAWNPOINT",
+     "VAN-COMMAND-SEED",
+     "VAN-ENGINE-REGION_HANDOFF",
+     "VAN-WORLDGEN-SPAWN_POINT"
+    ]
+   ]
+  },
+  {
+   "id": "N4-B24",
+   "wave": "B",
+   "title": "지형 생성: 잡음·생물군계·지표·동굴",
+   "depends_on": [
+    "N4-A01"
+   ],
+   "related_tickets": [],
+   "load_gate": null,
+   "count": 6,
+   "batches": [
+    [
+     "VAN-WORLDGEN-NOISE_TERRAIN",
+     "VAN-WORLDGEN-BIOME_SOURCE",
+     "VAN-WORLDGEN-BIOME_EFFECTS",
+     "VAN-WORLDGEN-SURFACE_RULES",
+     "VAN-WORLDGEN-CARVERS",
+     "VAN-WORLDGEN-AQUIFERS_ORES"
+    ]
+   ]
+  },
+  {
+   "id": "N4-B25",
+   "wave": "B",
+   "title": "지형 생성: 식생·네더·엔드",
+   "depends_on": [
+    "N4-B24"
+   ],
+   "related_tickets": [
+    "MC-N4-LOAD-WORLDGEN-LIVE"
+   ],
+   "load_gate": "100명이 미생성 지형으로 이동",
+   "count": 4,
+   "batches": [
+    [
+     "VAN-WORLDGEN-FEATURES",
+     "VAN-WORLDGEN-TREES",
+     "VAN-WORLDGEN-NETHER_GEN",
+     "VAN-WORLDGEN-END_GEN"
+    ]
+   ]
+  },
+  {
+   "id": "N4-B26",
+   "wave": "B",
+   "title": "구조물 배치 기반과 직소",
+   "depends_on": [
+    "N4-B24"
+   ],
+   "related_tickets": [],
+   "load_gate": null,
+   "count": 10,
+   "batches": [
+    [
+     "VAN-WORLDGEN-STRUCTURE_PLACEMENT",
+     "VAN-WORLDGEN-STRUCTURE_TEMPLATES",
+     "VAN-WORLDGEN-JIGSAW",
+     "VAN-BLOCK_ENTITY-JIGSAW",
+     "VAN-BLOCK_ENTITY-STRUCTURE_BLOCK",
+     "PKT-PLAY-C2S-SET_JIGSAW_BLOCK",
+     "PKT-PLAY-C2S-JIGSAW_GENERATE",
+     "PKT-PLAY-C2S-SET_STRUCTURE_BLOCK",
+     "VAN-COMMAND-PLACE",
+     "VAN-COMMAND-LOCATE"
+    ]
+   ]
+  },
+  {
+   "id": "N4-B27",
+   "wave": "B",
+   "title": "몹 AI 기반: 목표·길찾기·두뇌",
+   "depends_on": [
+    "N4-A05",
+    "N4-A06"
+   ],
+   "related_tickets": [
+    "MC-N4-AUDIT-LIVING-AI"
+   ],
+   "load_gate": null,
+   "count": 7,
+   "batches": [
+    [
+     "VAN-MOB-GOAL_SELECTOR",
+     "VAN-MOB-PATHFINDING",
+     "VAN-MOB-TARGET_AI",
+     "VAN-MOB-BRAIN_SYSTEM",
+     "VAN-MOB-EQUIPMENT_DROPS",
+     "VAN-MOB-DESPAWNING",
+     "VAN-MOB-CONVERSION"
+    ]
+   ]
+  },
+  {
+   "id": "N4-B28",
+   "wave": "B",
+   "title": "몹 스폰",
+   "depends_on": [
+    "N4-B27",
+    "N4-B24"
+   ],
+   "related_tickets": [],
+   "load_gate": "몹 500 / 1,000 / 2,000",
+   "count": 10,
+   "batches": [
+    [
+     "VAN-MOB-NATURAL_SPAWNING",
+     "VAN-MOB-SPECIAL_SPAWNING",
+     "VAN-WORLDGEN-INITIAL_MOBS",
+     "VAN-ENTITY_TYPE-OMINOUS_ITEM_SPAWNER",
+     "VAN-WORLD-MOB_SPAWNER",
+     "VAN-WORLD-TRIAL_SPAWNER",
+     "VAN-WORLD-VAULT",
+     "VAN-BLOCK_ENTITY-MOB_SPAWNER",
+     "VAN-BLOCK_ENTITY-TRIAL_SPAWNER",
+     "VAN-BLOCK_ENTITY-VAULT"
+    ]
+   ]
+  },
+  {
+   "id": "N4-B29",
+   "wave": "B",
+   "title": "동물 상호작용: 번식·길들이기·탑승",
+   "depends_on": [
+    "N4-B27"
+   ],
+   "related_tickets": [],
+   "load_gate": null,
+   "count": 14,
+   "batches": [
+    [
+     "VAN-MOB-BREEDING",
+     "VAN-MOB-TAMING",
+     "VAN-MOB-TEMPTING",
+     "VAN-MOB-ANIMAL_PRODUCTS",
+     "VAN-MOB-RIDING",
+     "VAN-MOB-HORSES",
+     "VAN-MOB-LEASH_KNOT",
+     "VAN-CONTAINER-HORSE_INVENTORY",
+     "VAN-COMBAT-LEASH",
+     "VAN-COMBAT-SHEARS",
+     "PKT-PLAY-S2C-MOUNT_SCREEN_OPEN",
+     "PKT-PLAY-S2C-MOVE_VEHICLE",
+     "PKT-PLAY-C2S-MOVE_VEHICLE",
+     "VAN-ENTITY_TYPE-LEASH_KNOT"
+    ]
+   ]
+  },
+  {
+   "id": "N4-B30",
+   "wave": "B",
+   "title": "탈것: 보트·광산 수레",
+   "depends_on": [
+    "N4-A05",
+    "N4-B16"
+   ],
+   "related_tickets": [],
+   "load_gate": null,
+   "count": 13,
+   "batches": [
+    [
+     "VAN-MOB-BOATS",
+     "VAN-MOB-MINECARTS",
+     "PKT-PLAY-C2S-PADDLE_BOAT",
+     "PKT-PLAY-S2C-MOVE_MINECART_ALONG_TRACK",
+     "VAN-ENTITY_TYPE-BOAT",
+     "VAN-ENTITY_TYPE-CHEST_BOAT",
+     "VAN-ENTITY_TYPE-CHEST_MINECART",
+     "VAN-ENTITY_TYPE-COMMAND_BLOCK_MINECART",
+     "VAN-ENTITY_TYPE-FURNACE_MINECART",
+     "VAN-ENTITY_TYPE-HOPPER_MINECART",
+     "VAN-ENTITY_TYPE-MINECART",
+     "VAN-ENTITY_TYPE-SPAWNER_MINECART",
+     "VAN-ENTITY_TYPE-TNT_MINECART"
+    ]
+   ]
+  },
+  {
+   "id": "N4-B31",
+   "wave": "B",
+   "title": "장식 엔티티: 액자·그림·갑옷 거치대·디스플레이",
+   "depends_on": [
+    "N4-A05"
+   ],
+   "related_tickets": [],
+   "load_gate": null,
+   "count": 15,
+   "batches": [
+    [
+     "VAN-MOB-ITEM_FRAMES",
+     "VAN-MOB-PAINTINGS",
+     "VAN-MOB-ARMOR_STANDS",
+     "VAN-MOB-MANNEQUIN_DISPLAY",
+     "VAN-ENTITY_TYPE-ITEM_FRAME",
+     "VAN-ENTITY_TYPE-GLOW_ITEM_FRAME",
+     "VAN-ENTITY_TYPE-PAINTING",
+     "VAN-ENTITY_TYPE-ARMOR_STAND",
+     "VAN-ENTITY_TYPE-CUSHION",
+     "VAN-ENTITY_TYPE-MANNEQUIN",
+     "VAN-ENGINE-DISPLAY_LOD",
+     "VAN-ENGINE-PRESENTATION_OVERLAY",
+     "VAN-ENTITY_TYPE-BLOCK_DISPLAY",
+     "VAN-ENTITY_TYPE-ITEM_DISPLAY",
+     "VAN-ENTITY_TYPE-TEXT_DISPLAY"
+    ]
+   ]
+  },
+  {
+   "id": "N4-B32",
+   "wave": "B",
+   "title": "주민·거래·습격",
+   "depends_on": [
+    "N4-B27"
+   ],
+   "related_tickets": [],
+   "load_gate": null,
+   "count": 6,
+   "batches": [
+    [
+     "VAN-MOB-VILLAGER_AI",
+     "VAN-MOB-RAIDS",
+     "VAN-CONTAINER-VILLAGER_TRADING",
+     "VAN-PERSISTENCE-POI_RAIDS_SAVE",
+     "PKT-PLAY-S2C-MERCHANT_OFFERS",
+     "PKT-PLAY-C2S-SELECT_TRADE"
+    ]
+   ]
+  },
+  {
+   "id": "N4-B33",
+   "wave": "B",
+   "title": "채팅·접속·인증",
+   "depends_on": [
+    "N4-A08"
+   ],
+   "related_tickets": [],
+   "load_gate": null,
+   "count": 48,
+   "batches": [
+    [
+     "PKT-PLAY-S2C-PLAYER_CHAT",
+     "PKT-PLAY-S2C-SYSTEM_CHAT",
+     "PKT-PLAY-S2C-DISGUISED_CHAT",
+     "PKT-PLAY-S2C-DELETE_CHAT",
+     "PKT-PLAY-S2C-CUSTOM_CHAT_COMPLETIONS",
+     "PKT-PLAY-S2C-DISCONNECT",
+     "PKT-PLAY-S2C-LOGIN",
+     "PKT-PLAY-S2C-KEEP_ALIVE",
+     "PKT-PLAY-S2C-PING",
+     "PKT-PLAY-S2C-PONG_RESPONSE",
+     "PKT-PLAY-S2C-START_CONFIGURATION",
+     "PKT-PLAY-S2C-COOKIE_REQUEST",
+     "PKT-PLAY-S2C-STORE_COOKIE",
+     "PKT-PLAY-S2C-TRANSFER",
+     "PKT-PLAY-S2C-SERVER_DATA"
+    ],
+    [
+     "PKT-PLAY-S2C-SERVER_LINKS",
+     "PKT-PLAY-S2C-CUSTOM_REPORT_DETAILS",
+     "PKT-PLAY-C2S-CHAT",
+     "PKT-PLAY-C2S-CHAT_ACK",
+     "PKT-PLAY-C2S-CHAT_SESSION_UPDATE",
+     "PKT-PLAY-C2S-CLIENT_INFORMATION",
+     "PKT-PLAY-C2S-CLIENT_COMMAND",
+     "PKT-PLAY-C2S-CONFIGURATION_ACKNOWLEDGED",
+     "PKT-PLAY-C2S-COOKIE_RESPONSE",
+     "PKT-PLAY-C2S-KEEP_ALIVE",
+     "PKT-PLAY-C2S-PING_REQUEST",
+     "PKT-PLAY-C2S-PONG",
+     "PKT-PLAY-C2S-RESOURCE_PACK",
+     "VAN-ENGINE-NET_CRYPTO_COMPRESS",
+     "VAN-ENGINE-PACK_HOSTING"
+    ],
+    [
+     "VAN-COMMAND-TRANSFER",
+     "VAN-SERVER_META-LOGIN_ADMISSION",
+     "PKT-PLAY-S2C-PLAYER_INFO_REMOVE",
+     "PKT-PLAY-S2C-PLAYER_INFO_UPDATE",
+     "PKT-PLAY-S2C-RESOURCE_PACK_POP",
+     "PKT-PLAY-S2C-RESOURCE_PACK_PUSH",
+     "VAN-SESSION-CLIENT_SETTINGS",
+     "VAN-SESSION-CODE_OF_CONDUCT",
+     "VAN-SESSION-COOKIES_TRANSFER",
+     "VAN-SESSION-DUPLICATE_LOGIN",
+     "VAN-SESSION-HANDSHAKE_LOGIN",
+     "VAN-SESSION-KEEPALIVE_TIMEOUT",
+     "VAN-SESSION-OFFLINE_UUID",
+     "VAN-SESSION-ONLINE_AUTH",
+     "VAN-SESSION-PLAYER_LIST"
+    ],
+    [
+     "VAN-SESSION-REGISTRY_SYNC",
+     "VAN-SESSION-SECURE_CHAT",
+     "VAN-SESSION-STATUS_PING"
+    ]
+   ]
+  },
+  {
+   "id": "N4-B34",
+   "wave": "B",
+   "title": "화면 표시: 제목·보스바·점수판·탭 목록·다이얼로그",
+   "depends_on": [
+    "N4-A08"
+   ],
+   "related_tickets": [],
+   "load_gate": null,
+   "count": 30,
+   "batches": [
+    [
+     "VAN-SERVER_META-BOSSBAR_CORE",
+     "VAN-SERVER_META-SCOREBOARD",
+     "VAN-SERVER_META-TEAMS",
+     "VAN-SERVER_META-DIALOGS_CORE",
+     "VAN-SERVER_META-LOCATOR_BAR",
+     "PKT-PLAY-S2C-BOSS_EVENT",
+     "PKT-PLAY-S2C-SET_OBJECTIVE",
+     "PKT-PLAY-S2C-SET_SCORE",
+     "PKT-PLAY-S2C-RESET_SCORE",
+     "PKT-PLAY-S2C-SET_DISPLAY_OBJECTIVE",
+     "PKT-PLAY-S2C-SET_PLAYER_TEAM",
+     "PKT-PLAY-S2C-TAB_LIST",
+     "PKT-PLAY-S2C-SET_ACTION_BAR_TEXT",
+     "PKT-PLAY-S2C-WAYPOINT",
+     "PKT-PLAY-C2S-CUSTOM_CLICK_ACTION"
+    ],
+    [
+     "VAN-COMMAND-BOSSBAR",
+     "VAN-COMMAND-SCOREBOARD",
+     "VAN-COMMAND-TEAM",
+     "VAN-COMMAND-TITLE",
+     "VAN-COMMAND-DIALOG",
+     "VAN-COMMAND-TELLRAW",
+     "VAN-COMMAND-TEAMMSG",
+     "VAN-COMMAND-WAYPOINT",
+     "VAN-COMMAND-TRIGGER",
+     "PKT-PLAY-S2C-CLEAR_TITLES",
+     "PKT-PLAY-S2C-SET_SUBTITLE_TEXT",
+     "PKT-PLAY-S2C-SET_TITLES_ANIMATION",
+     "PKT-PLAY-S2C-SET_TITLE_TEXT",
+     "PKT-PLAY-S2C-CLEAR_DIALOG",
+     "PKT-PLAY-S2C-SHOW_DIALOG"
+    ]
+   ]
+  },
+  {
+   "id": "N4-B35",
+   "wave": "B",
+   "title": "도전 과제·통계",
+   "depends_on": [
+    "N4-A07"
+   ],
+   "related_tickets": [],
+   "load_gate": null,
+   "count": 8,
+   "batches": [
+    [
+     "VAN-SERVER_META-ADVANCEMENTS",
+     "VAN-SERVER_META-STATISTICS",
+     "VAN-PERSISTENCE-STATS_ADVANCEMENT_FILES",
+     "PKT-PLAY-S2C-UPDATE_ADVANCEMENTS",
+     "PKT-PLAY-S2C-SELECT_ADVANCEMENTS_TAB",
+     "PKT-PLAY-S2C-AWARD_STATS",
+     "PKT-PLAY-C2S-SEEN_ADVANCEMENTS",
+     "VAN-COMMAND-ADVANCEMENT"
+    ]
+   ]
+  },
+  {
+   "id": "N4-B36",
+   "wave": "B",
+   "title": "소리·입자·지도",
+   "depends_on": [
+    "N4-A05"
+   ],
+   "related_tickets": [],
+   "load_gate": null,
+   "count": 12,
+   "batches": [
+    [
+     "VAN-WORLD-SOUNDS_PARTICLES",
+     "VAN-COMBAT-MAPS",
+     "PKT-PLAY-S2C-SOUND",
+     "PKT-PLAY-S2C-SOUND_ENTITY",
+     "PKT-PLAY-S2C-STOP_SOUND",
+     "PKT-PLAY-S2C-LEVEL_PARTICLES",
+     "PKT-PLAY-S2C-MAP_ITEM_DATA",
+     "PKT-PLAY-S2C-POST_EFFECTS",
+     "VAN-COMMAND-PLAYSOUND",
+     "VAN-COMMAND-STOPSOUND",
+     "VAN-COMMAND-PARTICLE",
+     "VAN-COMMAND-POSTEFFECT"
+    ]
+   ]
+  },
+  {
+   "id": "N4-C01",
+   "wave": "C",
+   "title": "일반 명령어 1: 플레이어·아이템·엔티티",
+   "depends_on": [
+    "N4-A08",
+    "N4-A06"
+   ],
+   "related_tickets": [],
+   "load_gate": null,
+   "count": 16,
+   "batches": [
+    [
+     "VAN-COMMAND-GIVE",
+     "VAN-COMMAND-CLEAR",
+     "VAN-COMMAND-ITEM",
+     "VAN-COMMAND-KILL",
+     "VAN-COMMAND-DAMAGE",
+     "VAN-COMMAND-SUMMON",
+     "VAN-COMMAND-TELEPORT",
+     "VAN-COMMAND-RIDE",
+     "VAN-COMMAND-ROTATE",
+     "VAN-COMMAND-ATTRIBUTE",
+     "VAN-COMMAND-EXPERIENCE",
+     "VAN-COMMAND-SWING",
+     "VAN-COMMAND-SPREADPLAYERS",
+     "VAN-COMMAND-LOOT",
+     "VAN-COMMAND-FETCHPROFILE"
+    ],
+    [
+     "VAN-COMMAND-TAG"
+    ]
+   ]
+  },
+  {
+   "id": "N4-C02",
+   "wave": "C",
+   "title": "일반 명령어 2: 블록·월드·데이터",
+   "depends_on": [
+    "N4-A08",
+    "N4-A02"
+   ],
+   "related_tickets": [],
+   "load_gate": null,
+   "count": 17,
+   "batches": [
+    [
+     "VAN-COMMAND-FILL",
+     "VAN-COMMAND-SETBLOCK",
+     "VAN-COMMAND-CLONE",
+     "VAN-COMMAND-FILLBIOME",
+     "VAN-COMMAND-FORCELOAD",
+     "VAN-COMMAND-DATA",
+     "VAN-COMMAND-COMPUTE",
+     "VAN-COMMAND-EXECUTE",
+     "VAN-COMMAND-FUNCTION",
+     "VAN-COMMAND-DATAPACK",
+     "VAN-COMMAND-SCHEDULE",
+     "VAN-COMMAND-RETURN",
+     "VAN-COMMAND-RANDOM",
+     "VAN-COMMAND-RELOAD",
+     "VAN-COMMAND-STOPWATCH"
+    ],
+    [
+     "VAN-SERVER_META-MCFUNCTION",
+     "VAN-SERVER_META-DATA_COMMANDS"
+    ]
+   ]
+  },
+  {
+   "id": "N4-C03",
+   "wave": "C",
+   "title": "운영 명령어와 서버 관리",
+   "depends_on": [
+    "N4-A08"
+   ],
+   "related_tickets": [],
+   "load_gate": null,
+   "count": 45,
+   "batches": [
+    [
+     "VAN-COMMAND-BANLIST",
+     "VAN-COMMAND-OP",
+     "VAN-COMMAND-DEOP",
+     "VAN-COMMAND-KICK",
+     "VAN-COMMAND-WHITELIST",
+     "VAN-COMMAND-STOP",
+     "VAN-COMMAND-PUBLISH",
+     "VAN-COMMAND-UNPUBLISH",
+     "VAN-COMMAND-SETIDLETIMEOUT",
+     "VAN-COMMAND-DEBUG",
+     "VAN-COMMAND-JFR",
+     "VAN-COMMAND-PERF",
+     "VAN-COMMAND-TICK",
+     "VAN-COMMAND-TEST",
+     "VAN-BLOCK_ENTITY-COMMAND_BLOCK"
+    ],
+    [
+     "VAN-COMMAND-BAN",
+     "VAN-COMMAND-BAN_IP",
+     "VAN-COMMAND-PARDON",
+     "VAN-COMMAND-PARDON_IP",
+     "VAN-COMMAND-SAVE_ALL",
+     "VAN-COMMAND-SAVE_OFF",
+     "VAN-COMMAND-SAVE_ON",
+     "PKT-PLAY-S2C-TICKING_STATE",
+     "PKT-PLAY-S2C-TICKING_STEP",
+     "PKT-PLAY-C2S-SET_COMMAND_BLOCK",
+     "PKT-PLAY-C2S-SET_COMMAND_MINECART",
+     "VAN-SERVER_META-ACCESS_CONTROL_WIRE",
+     "VAN-SERVER_META-BAN_STORE",
+     "VAN-SERVER_META-CONSOLE_INPUT",
+     "VAN-SERVER_META-CPU_MSPT"
+    ],
+    [
+     "VAN-SERVER_META-CRASH_REPORT",
+     "VAN-SERVER_META-GRACEFUL_STOP",
+     "VAN-SERVER_META-LATENCY_HISTOGRAM",
+     "VAN-SERVER_META-MANAGEMENT_RPC",
+     "VAN-SERVER_META-MSPT_100",
+     "VAN-SERVER_META-OBSERVED_TPS",
+     "VAN-SERVER_META-OPS_STORE",
+     "VAN-SERVER_META-PHASE_METRICS",
+     "VAN-SERVER_META-PLUGIN_CHANNELS",
+     "VAN-SERVER_META-RCON_QUERY",
+     "VAN-SERVER_META-SERVER_PROPERTIES",
+     "VAN-SERVER_META-TICK_COMMANDS",
+     "VAN-SERVER_META-TPS_COMMAND",
+     "VAN-SERVER_META-TPS_TUPLE_FIX",
+     "VAN-SERVER_META-WHITELIST_STORE"
+    ]
+   ]
+  },
+  {
+   "id": "N4-C04",
+   "wave": "C",
+   "title": "게임 규칙 59종 연결",
+   "depends_on": [
+    "N4-A08",
+    "wave B"
+   ],
+   "related_tickets": [],
+   "load_gate": null,
+   "count": 62,
+   "batches": [
+    [
+     "VAN-COMMAND-GAMERULE",
+     "PKT-PLAY-S2C-GAME_RULE_VALUES",
+     "PKT-PLAY-C2S-SET_GAME_RULE",
+     "VAN-GAME_RULE-ADVANCE_TIME",
+     "VAN-GAME_RULE-ADVANCE_WEATHER",
+     "VAN-GAME_RULE-ALLOW_ENTERING_NETHER_USING_PORTALS",
+     "VAN-GAME_RULE-BLOCK_DROPS",
+     "VAN-GAME_RULE-BLOCK_EXPLOSION_DROP_DECAY",
+     "VAN-GAME_RULE-COMMAND_BLOCKS_WORK",
+     "VAN-GAME_RULE-COMMAND_BLOCK_OUTPUT",
+     "VAN-GAME_RULE-DROWNING_DAMAGE",
+     "VAN-GAME_RULE-ELYTRA_MOVEMENT_CHECK",
+     "VAN-GAME_RULE-ENDER_PEARLS_VANISH_ON_DEATH",
+     "VAN-GAME_RULE-ENTITY_DROPS",
+     "VAN-GAME_RULE-FALL_DAMAGE"
+    ],
+    [
+     "VAN-GAME_RULE-FIRE_DAMAGE",
+     "VAN-GAME_RULE-FIRE_SPREAD_RADIUS_AROUND_PLAYER",
+     "VAN-GAME_RULE-FORGIVE_DEAD_PLAYERS",
+     "VAN-GAME_RULE-FREEZE_DAMAGE",
+     "VAN-GAME_RULE-GLOBAL_SOUND_EVENTS",
+     "VAN-GAME_RULE-IMMEDIATE_RESPAWN",
+     "VAN-GAME_RULE-KEEP_INVENTORY",
+     "VAN-GAME_RULE-LAVA_SOURCE_CONVERSION",
+     "VAN-GAME_RULE-LIMITED_CRAFTING",
+     "VAN-GAME_RULE-LOCATOR_BAR",
+     "VAN-GAME_RULE-LOG_ADMIN_COMMANDS",
+     "VAN-GAME_RULE-MAX_BLOCK_MODIFICATIONS",
+     "VAN-GAME_RULE-MAX_COMMAND_FORKS",
+     "VAN-GAME_RULE-MAX_COMMAND_SEQUENCE_LENGTH",
+     "VAN-GAME_RULE-MAX_ENTITY_CRAMMING"
+    ],
+    [
+     "VAN-GAME_RULE-MAX_MINECART_SPEED",
+     "VAN-GAME_RULE-MAX_SNOW_ACCUMULATION_HEIGHT",
+     "VAN-GAME_RULE-MOB_DROPS",
+     "VAN-GAME_RULE-MOB_EXPLOSION_DROP_DECAY",
+     "VAN-GAME_RULE-MOB_GRIEFING",
+     "VAN-GAME_RULE-NATURAL_HEALTH_REGENERATION",
+     "VAN-GAME_RULE-PLAYERS_NETHER_PORTAL_CREATIVE_DELAY",
+     "VAN-GAME_RULE-PLAYERS_NETHER_PORTAL_DEFAULT_DELAY",
+     "VAN-GAME_RULE-PLAYERS_SLEEPING_PERCENTAGE",
+     "VAN-GAME_RULE-PLAYER_MOVEMENT_CHECK",
+     "VAN-GAME_RULE-PROJECTILES_CAN_BREAK_BLOCKS",
+     "VAN-GAME_RULE-PVP",
+     "VAN-GAME_RULE-RAIDS",
+     "VAN-GAME_RULE-RANDOM_TICK_SPEED",
+     "VAN-GAME_RULE-REDUCED_DEBUG_INFO"
+    ],
+    [
+     "VAN-GAME_RULE-RESPAWN_RADIUS",
+     "VAN-GAME_RULE-SEND_COMMAND_FEEDBACK",
+     "VAN-GAME_RULE-SHOW_ADVANCEMENT_MESSAGES",
+     "VAN-GAME_RULE-SHOW_DEATH_MESSAGES",
+     "VAN-GAME_RULE-SPAWNER_BLOCKS_WORK",
+     "VAN-GAME_RULE-SPAWN_MOBS",
+     "VAN-GAME_RULE-SPAWN_MONSTERS",
+     "VAN-GAME_RULE-SPAWN_PATROLS",
+     "VAN-GAME_RULE-SPAWN_PHANTOMS",
+     "VAN-GAME_RULE-SPAWN_WANDERING_TRADERS",
+     "VAN-GAME_RULE-SPAWN_WARDENS",
+     "VAN-GAME_RULE-SPECTATORS_GENERATE_CHUNKS",
+     "VAN-GAME_RULE-SPREAD_VINES",
+     "VAN-GAME_RULE-TNT_EXPLODES",
+     "VAN-GAME_RULE-TNT_EXPLOSION_DROP_DECAY"
+    ],
+    [
+     "VAN-GAME_RULE-UNIVERSAL_ANGER",
+     "VAN-GAME_RULE-WATER_SOURCE_CONVERSION"
+    ]
+   ]
+  },
+  {
+   "id": "N4-C05",
+   "wave": "C",
+   "title": "수동적 동물",
+   "depends_on": [
+    "N4-B29"
+   ],
+   "related_tickets": [],
+   "load_gate": null,
+   "count": 33,
+   "batches": [
+    [
+     "VAN-MOB_TYPE-ARMADILLO",
+     "VAN-MOB_TYPE-BAT",
+     "VAN-MOB_TYPE-BEE",
+     "VAN-MOB_TYPE-CAMEL",
+     "VAN-MOB_TYPE-CAMEL_HUSK",
+     "VAN-MOB_TYPE-CAT",
+     "VAN-MOB_TYPE-CHICKEN",
+     "VAN-MOB_TYPE-COW",
+     "VAN-MOB_TYPE-DONKEY",
+     "VAN-MOB_TYPE-FOX",
+     "VAN-MOB_TYPE-FROG",
+     "VAN-MOB_TYPE-GOAT",
+     "VAN-MOB_TYPE-HAPPY_GHAST",
+     "VAN-MOB_TYPE-HORSE",
+     "VAN-MOB_TYPE-LLAMA"
+    ],
+    [
+     "VAN-MOB_TYPE-MOOSHROOM",
+     "VAN-MOB_TYPE-MULE",
+     "VAN-MOB_TYPE-OCELOT",
+     "VAN-MOB_TYPE-PANDA",
+     "VAN-MOB_TYPE-PARROT",
+     "VAN-MOB_TYPE-PIG",
+     "VAN-MOB_TYPE-POLAR_BEAR",
+     "VAN-MOB_TYPE-RABBIT",
+     "VAN-MOB_TYPE-SHEEP",
+     "VAN-MOB_TYPE-SKELETON_HORSE",
+     "VAN-MOB_TYPE-SNIFFER",
+     "VAN-MOB_TYPE-STRIDER",
+     "VAN-MOB_TYPE-TADPOLE",
+     "VAN-MOB_TYPE-TRADER_LLAMA",
+     "VAN-MOB_TYPE-TURTLE"
+    ],
+    [
+     "VAN-MOB_TYPE-WOLF",
+     "VAN-MOB_TYPE-ZOMBIE_HORSE",
+     "VAN-MOB_TYPE-ALLAY"
+    ]
+   ]
+  },
+  {
+   "id": "N4-C06",
+   "wave": "C",
+   "title": "수중 생물",
+   "depends_on": [
+    "N4-B27"
+   ],
+   "related_tickets": [],
+   "load_gate": null,
+   "count": 13,
+   "batches": [
+    [
+     "VAN-MOB_TYPE-AXOLOTL",
+     "VAN-MOB_TYPE-COD",
+     "VAN-MOB_TYPE-DOLPHIN",
+     "VAN-MOB_TYPE-GLOW_SQUID",
+     "VAN-MOB_TYPE-NAUTILUS",
+     "VAN-MOB_TYPE-ZOMBIE_NAUTILUS",
+     "VAN-MOB_TYPE-PUFFERFISH",
+     "VAN-MOB_TYPE-SALMON",
+     "VAN-MOB_TYPE-SQUID",
+     "VAN-MOB_TYPE-TROPICAL_FISH",
+     "VAN-MOB_TYPE-GUARDIAN",
+     "VAN-MOB_TYPE-ELDER_GUARDIAN",
+     "VAN-MOB-ELDER_GUARDIAN"
+    ]
+   ]
+  },
+  {
+   "id": "N4-C07",
+   "wave": "C",
+   "title": "언데드와 거미류",
+   "depends_on": [
+    "N4-B27"
+   ],
+   "related_tickets": [],
+   "load_gate": null,
+   "count": 17,
+   "batches": [
+    [
+     "VAN-MOB_TYPE-BOGGED",
+     "VAN-MOB_TYPE-CAVE_SPIDER",
+     "VAN-MOB_TYPE-DROWNED",
+     "VAN-MOB_TYPE-GIANT",
+     "VAN-MOB_TYPE-HUSK",
+     "VAN-MOB_TYPE-PARCHED",
+     "VAN-MOB_TYPE-PHANTOM",
+     "VAN-MOB_TYPE-SKELETON",
+     "VAN-MOB_TYPE-SPIDER",
+     "VAN-MOB_TYPE-STRAY",
+     "VAN-MOB_TYPE-WITHER_SKELETON",
+     "VAN-MOB_TYPE-ZOGLIN",
+     "VAN-MOB_TYPE-ZOMBIE",
+     "VAN-MOB_TYPE-ZOMBIE_VILLAGER",
+     "VAN-MOB_TYPE-ZOMBIFIED_PIGLIN"
+    ],
+    [
+     "VAN-MOB_TYPE-SILVERFISH",
+     "VAN-MOB_TYPE-ENDERMITE"
+    ]
+   ]
+  },
+  {
+   "id": "N4-C08",
+   "wave": "C",
+   "title": "그 밖의 적대 몹과 네더 몹",
+   "depends_on": [
+    "N4-B27",
+    "N4-B05"
+   ],
+   "related_tickets": [],
+   "load_gate": null,
+   "count": 15,
+   "batches": [
+    [
+     "VAN-MOB_TYPE-BLAZE",
+     "VAN-MOB_TYPE-BREEZE",
+     "VAN-MOB_TYPE-CREEPER",
+     "VAN-MOB_TYPE-ENDERMAN",
+     "VAN-MOB_TYPE-GHAST",
+     "VAN-MOB_TYPE-HOGLIN",
+     "VAN-MOB_TYPE-MAGMA_CUBE",
+     "VAN-MOB_TYPE-PIGLIN",
+     "VAN-MOB_TYPE-PIGLIN_BRUTE",
+     "VAN-MOB_TYPE-SHULKER",
+     "VAN-MOB_TYPE-SLIME",
+     "VAN-MOB_TYPE-SULFUR_CUBE",
+     "VAN-MOB_TYPE-VEX",
+     "VAN-MOB_TYPE-WITCH",
+     "VAN-MOB_TYPE-CREAKING"
+    ]
+   ]
+  },
+  {
+   "id": "N4-C09",
+   "wave": "C",
+   "title": "주민 계열·약탈자·골렘",
+   "depends_on": [
+    "N4-B32"
+   ],
+   "related_tickets": [],
+   "load_gate": null,
+   "count": 14,
+   "batches": [
+    [
+     "VAN-MOB_TYPE-EVOKER",
+     "VAN-MOB_TYPE-ILLUSIONER",
+     "VAN-MOB_TYPE-PILLAGER",
+     "VAN-MOB_TYPE-RAVAGER",
+     "VAN-MOB_TYPE-VINDICATOR",
+     "VAN-MOB_TYPE-VILLAGER",
+     "VAN-MOB_TYPE-WANDERING_TRADER",
+     "VAN-MOB_TYPE-IRON_GOLEM",
+     "VAN-MOB_TYPE-SNOW_GOLEM",
+     "VAN-MOB_TYPE-COPPER_GOLEM",
+     "VAN-MOB-GOLEMS",
+     "VAN-ENTITY_TYPE-EVOKER_FANGS",
+     "VAN-BLOCK_ENTITY-CREAKING_HEART",
+     "VAN-WORLD-CREAKING_HEART"
+    ]
+   ]
+  },
+  {
+   "id": "N4-C10",
+   "wave": "C",
+   "title": "보스: 드래곤·위더·워든",
+   "depends_on": [
+    "N4-B27",
+    "N4-B06"
+   ],
+   "related_tickets": [],
+   "load_gate": null,
+   "count": 6,
+   "batches": [
+    [
+     "VAN-MOB_TYPE-ENDER_DRAGON",
+     "VAN-MOB_TYPE-WITHER",
+     "VAN-MOB_TYPE-WARDEN",
+     "VAN-MOB-ENDER_DRAGON",
+     "VAN-MOB-WITHER",
+     "VAN-MOB-WARDEN"
+    ]
+   ]
+  },
+  {
+   "id": "N4-C11",
+   "wave": "C",
+   "title": "구조물 52종",
+   "depends_on": [
+    "N4-B26"
+   ],
+   "related_tickets": [],
+   "load_gate": null,
+   "count": 52,
+   "batches": [
+    [
+     "VAN-STRUCTURE-ABANDONED_CAMP_BAMBOO_JUNGLE",
+     "VAN-STRUCTURE-ABANDONED_CAMP_BIRCH_FOREST",
+     "VAN-STRUCTURE-ABANDONED_CAMP_CHERRY_GROVE",
+     "VAN-STRUCTURE-ABANDONED_CAMP_DAPPLED_FOREST",
+     "VAN-STRUCTURE-ABANDONED_CAMP_FLOWER_FOREST",
+     "VAN-STRUCTURE-ABANDONED_CAMP_FOREST",
+     "VAN-STRUCTURE-ABANDONED_CAMP_MEADOW",
+     "VAN-STRUCTURE-ABANDONED_CAMP_OLD_GROWTH_BIRCH_FOREST",
+     "VAN-STRUCTURE-ABANDONED_CAMP_OLD_GROWTH_PINE_TAIGA",
+     "VAN-STRUCTURE-ABANDONED_CAMP_OLD_GROWTH_SPRUCE_TAIGA",
+     "VAN-STRUCTURE-ABANDONED_CAMP_PALE_GARDEN",
+     "VAN-STRUCTURE-ABANDONED_CAMP_SAVANNA",
+     "VAN-STRUCTURE-ABANDONED_CAMP_SNOWY_TAIGA",
+     "VAN-STRUCTURE-ABANDONED_CAMP_SPARSE_JUNGLE",
+     "VAN-STRUCTURE-ABANDONED_CAMP_SWAMP"
+    ],
+    [
+     "VAN-STRUCTURE-ABANDONED_CAMP_TAIGA",
+     "VAN-STRUCTURE-ABANDONED_CAMP_WINDSWEPT_FOREST",
+     "VAN-STRUCTURE-ABANDONED_CAMP_WOODED_BADLANDS",
+     "VAN-STRUCTURE-ANCIENT_CITY",
+     "VAN-STRUCTURE-BASTION_REMNANT",
+     "VAN-STRUCTURE-BURIED_TREASURE",
+     "VAN-STRUCTURE-DESERT_PYRAMID",
+     "VAN-STRUCTURE-END_CITY",
+     "VAN-STRUCTURE-FORTRESS",
+     "VAN-STRUCTURE-IGLOO",
+     "VAN-STRUCTURE-JUNGLE_PYRAMID",
+     "VAN-STRUCTURE-MANSION",
+     "VAN-STRUCTURE-MINESHAFT",
+     "VAN-STRUCTURE-MINESHAFT_MESA",
+     "VAN-STRUCTURE-MONUMENT"
+    ],
+    [
+     "VAN-STRUCTURE-NETHER_FOSSIL",
+     "VAN-STRUCTURE-OCEAN_RUIN_COLD",
+     "VAN-STRUCTURE-OCEAN_RUIN_WARM",
+     "VAN-STRUCTURE-PILLAGER_OUTPOST",
+     "VAN-STRUCTURE-RUINED_PORTAL",
+     "VAN-STRUCTURE-RUINED_PORTAL_DESERT",
+     "VAN-STRUCTURE-RUINED_PORTAL_JUNGLE",
+     "VAN-STRUCTURE-RUINED_PORTAL_MOUNTAIN",
+     "VAN-STRUCTURE-RUINED_PORTAL_NETHER",
+     "VAN-STRUCTURE-RUINED_PORTAL_OCEAN",
+     "VAN-STRUCTURE-RUINED_PORTAL_SWAMP",
+     "VAN-STRUCTURE-SHIPWRECK",
+     "VAN-STRUCTURE-SHIPWRECK_BEACHED",
+     "VAN-STRUCTURE-STRONGHOLD",
+     "VAN-STRUCTURE-SWAMP_HUT"
+    ],
+    [
+     "VAN-STRUCTURE-TRAIL_RUINS",
+     "VAN-STRUCTURE-TRIAL_CHAMBERS",
+     "VAN-STRUCTURE-VILLAGE_DESERT",
+     "VAN-STRUCTURE-VILLAGE_PLAINS",
+     "VAN-STRUCTURE-VILLAGE_SAVANNA",
+     "VAN-STRUCTURE-VILLAGE_SNOWY",
+     "VAN-STRUCTURE-VILLAGE_TAIGA"
+    ]
+   ]
+  },
+  {
+   "id": "N4-D01",
+   "wave": "D",
+   "title": "디버그·시험용 패킷과 블록",
+   "depends_on": [
+    "wave C"
+   ],
+   "related_tickets": [],
+   "load_gate": null,
+   "count": 13,
+   "batches": [
+    [
+     "PKT-PLAY-S2C-GAME_TEST_HIGHLIGHT_POS",
+     "PKT-PLAY-S2C-TEST_INSTANCE_BLOCK_STATUS",
+     "PKT-PLAY-S2C-LOW_DISK_SPACE_WARNING",
+     "PKT-PLAY-C2S-DEBUG_SUBSCRIPTION_REQUEST",
+     "PKT-PLAY-C2S-SET_TEST_BLOCK",
+     "PKT-PLAY-C2S-TEST_INSTANCE_BLOCK_ACTION",
+     "PKT-PLAY-S2C-DEBUG_BLOCK_VALUE",
+     "PKT-PLAY-S2C-DEBUG_CHUNK_VALUE",
+     "PKT-PLAY-S2C-DEBUG_ENTITY_VALUE",
+     "PKT-PLAY-S2C-DEBUG_EVENT",
+     "PKT-PLAY-S2C-DEBUG_SAMPLE",
+     "VAN-BLOCK_ENTITY-TEST_BLOCK",
+     "VAN-BLOCK_ENTITY-TEST_INSTANCE_BLOCK"
+    ]
+   ]
+  },
+  {
+   "id": "N4-D02",
+   "wave": "D",
+   "title": "플러그인 통로와 남은 엔진 정리",
+   "depends_on": [
+    "wave C"
+   ],
+   "related_tickets": [
+    "MC-N4-AUDIT-LEGACY-STUBS"
+   ],
+   "load_gate": null,
+   "count": 6,
+   "batches": [
+    [
+     "VAN-PERSISTENCE-BUKKIT_PDC_IMPORT",
+     "PKT-PLAY-S2C-CUSTOM_PAYLOAD",
+     "PKT-PLAY-C2S-CUSTOM_PAYLOAD",
+     "VAN-ENGINE-COMPLETION_MARSHAL",
+     "VAN-ENGINE-FANOUT_ENCODER",
+     "VAN-ENGINE-PLUGIN_UNLOAD_CLEANUP"
+    ]
+   ]
+  }
+ ]
+}

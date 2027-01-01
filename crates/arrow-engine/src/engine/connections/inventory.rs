@@ -4,15 +4,20 @@ use std::collections::BTreeMap;
 
 use arrow_game::item::{InventoryRead, ItemStack, SlotIndex};
 use arrow_game::types::InventoryRev;
-use arrow_protocol::PacketFramer;
-use arrow_protocol::packets::inventory::{ContainerSetSlot, SetHeldSlot};
+use arrow_protocol::packets::inventory::{
+    ClickType, ContainerClickC2S, ContainerSetSlot, Interact, SetHeldSlot, UseItem,
+};
+use arrow_protocol::packets::play::{InteractionHand, PlayerActionStatus};
 use arrow_protocol::packets::play_s2c_items_trade_map::{SetCursorItemS2C, StackUse, StackWire};
+use arrow_protocol::{PacketFramer, PacketReader, RawPacket, ServerboundPacket};
 
-use crate::features::inventory::{game_to_wire_stack, player_menu_wire_slot};
-use crate::net::InboxMetrics;
+use crate::features::inventory::{
+    InventoryIngress, game_to_wire_stack, player_menu_slot, player_menu_wire_slot,
+};
+use crate::net::{ConnId, InboxMetrics};
 use crate::official::OfficialData;
 use crate::publish::{OutboundFrame, Recipient};
-use crate::state::player::PlayerRecord;
+use crate::state::player::{PlayerRecord, PlayerStore};
 
 use super::super::delivery::{DeliveryObservations, WireError, critical, inventory_content};
 use super::super::ingress::ConnectionLifecycle;
@@ -26,6 +31,10 @@ pub(in crate::engine) struct InventoryBaseline {
     held: SlotIndex,
     cursor: Option<ItemStack>,
     slots: BTreeMap<SlotIndex, ItemStack>,
+    // Client-local predictions can differ from the last queued server image.
+    // Native supported slots 0..35 and 40 fit in this fixed-size mask.
+    predicted_slots: u64,
+    predicted_cursor: bool,
 }
 
 struct InventoryChanges {
@@ -49,6 +58,8 @@ impl InventoryBaseline {
             state_id: record.menu_state_id(),
             held: inventory.held_slot(),
             cursor: record.cursor_item().cloned(),
+            predicted_slots: 0,
+            predicted_cursor: false,
             slots: (0..=40)
                 .filter_map(|index| {
                     let slot = SlotIndex(index);
@@ -64,14 +75,19 @@ impl InventoryBaseline {
         // The authoritative owner exposes one content revision, not a
         // changed-slot journal. Skip even the bounded scan when unchanged;
         // on a changed revision compare native stacks and clone only deltas.
-        if self.revision != inventory.revision() {
+        let revision_changed = self.revision != inventory.revision();
+        if revision_changed || self.predicted_slots != 0 {
             for index in 0..=40 {
+                let predicted = self.predicted_slots & (1_u64 << index) != 0;
+                if !revision_changed && !predicted {
+                    continue;
+                }
                 let slot = SlotIndex(index);
                 let current = inventory.slot(slot);
                 if player_menu_wire_slot(slot).is_none() && current.is_some() {
                     return Err(WireError::Unavailable("unsupported persisted menu slot"));
                 }
-                if current != self.slots.get(&slot) {
+                if predicted || current != self.slots.get(&slot) {
                     slots.push((slot, current.cloned()));
                 }
             }
@@ -83,7 +99,7 @@ impl InventoryBaseline {
         }
         Ok(InventoryRefresh::Changed(InventoryChanges {
             slots,
-            cursor: (self.cursor.as_ref() != record.cursor_item())
+            cursor: (self.predicted_cursor || self.cursor.as_ref() != record.cursor_item())
                 .then(|| record.cursor_item().cloned()),
             held: self.held != inventory.held_slot(),
         }))
@@ -93,6 +109,9 @@ impl InventoryBaseline {
         self.revision = record.inventory().revision();
         self.state_id = record.menu_state_id();
         self.held = record.inventory().held_slot();
+        // Called only after the complete ordered publication was queued.
+        self.predicted_slots = 0;
+        self.predicted_cursor = false;
         if let Some(cursor) = changes.cursor {
             self.cursor = cursor;
         }
@@ -192,6 +211,176 @@ fn fully_queued(observed: &DeliveryObservations, count: usize) -> bool {
 }
 
 impl ConnectionLifecycle {
+    /// Mark possible client-local changes, not client-supplied values.
+    fn mark_inventory_slots(
+        &mut self,
+        recipient: Recipient,
+        slots: impl IntoIterator<Item = SlotIndex>,
+        cursor: bool,
+    ) {
+        let Some(conn) = self
+            .menu_owner_conn(recipient.player, recipient.conn_gen)
+            .filter(|&conn| self.play_recipient(conn) == Some(recipient))
+        else {
+            return;
+        };
+        let Some(baseline) = self.inventory_baselines.get_mut(&conn) else {
+            // Unknown already implies a full refresh.
+            return;
+        };
+        if baseline.recipient != recipient {
+            self.inventory_baselines.remove(&conn);
+            return;
+        }
+        for slot in slots {
+            if player_menu_wire_slot(slot).is_some() {
+                baseline.predicted_slots |= 1_u64 << slot.0;
+            }
+        }
+        baseline.predicted_cursor |= cursor;
+    }
+
+    pub(in crate::engine) fn mark_inventory_click_prediction(
+        &mut self,
+        recipient: Recipient,
+        packet: &ContainerClickC2S,
+    ) {
+        // Nonzero menus use the existing full coverage path. Multi-slot
+        // operations that can traverse the inventory cannot rely on a client
+        // supplied list to bound every possible predicted slot.
+        if packet.container_id != 0
+            || self
+                .menus()
+                .active(recipient.player, recipient.conn_gen)
+                .is_some()
+            || matches!(
+                packet.click_type,
+                ClickType::QuickMove | ClickType::QuickCraft | ClickType::PickupAll
+            )
+        {
+            self.invalidate_inventory_baseline(recipient);
+            return;
+        }
+        let swapped = if packet.click_type == ClickType::Swap {
+            match packet.button {
+                0..=8 => Some(SlotIndex(packet.button as u8)),
+                40 => Some(SlotIndex(40)),
+                _ => {
+                    self.invalidate_inventory_baseline(recipient);
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+        let slots = player_menu_slot(packet.slot)
+            .into_iter()
+            .chain(
+                packet
+                    .changed_slots
+                    .iter()
+                    .filter_map(|change| player_menu_slot(change.slot)),
+            )
+            .chain(swapped);
+        self.mark_inventory_slots(recipient, slots, true);
+    }
+
+    pub(in crate::engine) fn mark_inventory_ingress_prediction(
+        &mut self,
+        recipient: Recipient,
+        action: &InventoryIngress,
+    ) {
+        match action {
+            InventoryIngress::CreativeSlot(packet) => {
+                if let Some(slot) = player_menu_slot(packet.slot_num) {
+                    self.mark_inventory_slots(recipient, [slot], false);
+                } else {
+                    self.invalidate_inventory_baseline(recipient);
+                }
+            }
+            InventoryIngress::ContainerClick(packet) => {
+                self.mark_inventory_click_prediction(recipient, packet);
+            }
+            InventoryIngress::SelectHotbar(_) => {}
+        }
+    }
+
+    pub(in crate::engine) fn mark_hand_inventory_prediction(
+        &mut self,
+        recipient: Recipient,
+        hand: InteractionHand,
+        players: &PlayerStore,
+    ) {
+        let Some(record) = players
+            .get(recipient.player)
+            .filter(|record| record.conn_gen() == recipient.conn_gen)
+        else {
+            self.invalidate_inventory_baseline(recipient);
+            return;
+        };
+        let slot = match hand {
+            InteractionHand::MainHand => record.inventory().held_slot(),
+            InteractionHand::OffHand => SlotIndex(40),
+        };
+        self.mark_inventory_slots(recipient, [slot], false);
+    }
+
+    pub(in crate::engine) fn mark_inventory_player_action_prediction(
+        &mut self,
+        recipient: Recipient,
+        status: PlayerActionStatus,
+        players: &PlayerStore,
+    ) {
+        match status {
+            PlayerActionStatus::SwapItemWithOffhand => {
+                self.mark_hand_inventory_prediction(recipient, InteractionHand::MainHand, players);
+                self.mark_hand_inventory_prediction(recipient, InteractionHand::OffHand, players);
+            }
+            PlayerActionStatus::DropAllItems
+            | PlayerActionStatus::DropItem
+            | PlayerActionStatus::Stab => {
+                self.mark_hand_inventory_prediction(recipient, InteractionHand::MainHand, players);
+            }
+            // This packet carries neither hand nor any possible secondary
+            // consumed slot (for example ammo). Do not guess its footprint.
+            PlayerActionStatus::ReleaseUseItem => self.invalidate_inventory_baseline(recipient),
+            _ => {}
+        }
+    }
+
+    /// UseItem and Interact are currently rejected by the actual router,
+    /// but the client may already have modified the local stack. Decode
+    /// their existing real hand fields without changing ingress disposition.
+    pub(in crate::engine) fn mark_unrouted_inventory_prediction(
+        &mut self,
+        conn: ConnId,
+        raw: &RawPacket,
+        players: &PlayerStore,
+    ) {
+        let hand = match raw.id {
+            UseItem::PACKET_ID => {
+                UseItem::decode(&mut PacketReader::new(&raw.payload)).map(|packet| packet.hand)
+            }
+            Interact::PACKET_ID => {
+                Interact::decode(&mut PacketReader::new(&raw.payload)).map(|packet| packet.hand)
+            }
+            _ => return,
+        };
+        let Some(recipient) = self.play_recipient(conn) else {
+            return;
+        };
+        match hand {
+            Ok(hand) => self.mark_hand_inventory_prediction(recipient, hand, players),
+            Err(_) => self.invalidate_inventory_baseline(recipient),
+        }
+    }
+
+    pub(in crate::engine) fn mark_inventory_close_prediction(&mut self, recipient: Recipient) {
+        // The client's close can clear or return its local cursor. Window
+        // zero has no bounded stack list; nonzero coverage is already full.
+        self.invalidate_inventory_baseline(recipient);
+    }
+
     pub(in crate::engine) fn invalidate_inventory_baseline(&mut self, recipient: Recipient) {
         if let Some(conn) = self.menu_owner_conn(recipient.player, recipient.conn_gen) {
             self.inventory_baselines.remove(&conn);

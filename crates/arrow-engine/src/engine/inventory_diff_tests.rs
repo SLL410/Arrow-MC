@@ -730,3 +730,178 @@ async fn player_inventory_receipts_diff_refusal_reconnect_and_menu() {
     let (stop, _) = h.shutdown().await;
     assert_eq!(stop.persistence.metrics.unresolved_failed_saves, 0);
 }
+
+// A real spawned entity, collected by the engine's ordinary DropTickAndMerge
+// phase after player actions; never a direct GivePlayerItem substitute.
+#[cfg(test)]
+fn spawn_prediction_stone(h: &mut Harness, player: PlayerId, count: u16) {
+    use arrow_game::types::Vec3d;
+    assert!(h.engine.state.entities.is_empty());
+    let position = h.engine.state.players.get(player).unwrap().position();
+    let stone = h.engine.official.item_by_name("minecraft:stone").unwrap();
+    let mut plan = PlannedTxBuilder::new(MutationCause::PlayerAction);
+    plan.push(StateOp::SpawnItemDrop {
+        position,
+        velocity: Vec3d::new(0.0, 0.0, 0.0),
+        item: ItemStack::new(stone, count),
+        pickup_delay_ticks: 0,
+        pickup_owner: None,
+    })
+    .unwrap();
+    let outcome = apply(&mut h.engine, Ok(plan.build()));
+    assert!(matches!(&outcome, FlowOutcome::Applied(_)), "{outcome:?}");
+    assert_eq!(h.engine.state.entities.len(), 1);
+    assert_eq!(
+        h.engine.state.entities.iter().next().unwrap().stack.count,
+        count
+    );
+}
+
+#[cfg(test)]
+#[tokio::test(flavor = "current_thread")]
+async fn predicted_click_same_tick_pickup_resends_authoritative_reverted_slot() {
+    use arrow_game::item::InventoryRead;
+    use arrow_protocol::packets::inventory::ChangedSlot;
+    use arrow_protocol::packets::play_s2c_items_trade_map::{SetCursorItemS2C, StackSummary};
+    use std::time::{Duration, Instant};
+
+    let mut h = boot_arw().await;
+    let (mut wire, _, player) = connect_inventory(&mut h).await;
+    let _ = inventory_until_marker(&mut h, &mut wire, player).await;
+    let stone = h.engine.official.item_by_name("minecraft:stone").unwrap();
+    let wire_stone = i32::try_from(stone.0).unwrap();
+    assert!(matches!(
+        set_slots(&mut h, player, &[(0, 64)]),
+        FlowOutcome::Applied(_)
+    ));
+    let before = inventory_until_marker(&mut h, &mut wire, player).await;
+    assert_delta(&h, player, before, &[(0, 36)]);
+    let record = h.engine.state.players.get(player).unwrap();
+    assert_eq!(
+        record.inventory().slot(SlotIndex(0)),
+        Some(&ItemStack::new(stone, 64))
+    );
+    assert!(record.inventory().slot(SlotIndex(1)).is_none() && record.cursor_item().is_none());
+    let predicted = HashedStack::Present {
+        item_id: wire_stone,
+        count: 32,
+        added_hashes: Vec::new(),
+        removed: Vec::new(),
+    };
+    let click = ContainerClickC2S {
+        container_id: 0,
+        state_id: record.menu_state_id(),
+        slot: 36,
+        button: 1,
+        click_type: ClickType::Pickup,
+        changed_slots: vec![ChangedSlot {
+            slot: 36,
+            stack: predicted.clone(),
+        }],
+        carried_item: predicted,
+    };
+    wire.send(&click, ContainerClickC2S::encode_body).await;
+    // Stage the actual socket packet via the real connection scheduler, without
+    // advancing a gameplay tick. The following tick must own both transitions.
+    let conn = h.engine.connections.active_by_player[&player];
+    let tick = h.engine.next_tick;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !h
+        .engine
+        .inputs
+        .iter()
+        .any(|(id, input)| *id == conn && input.packet.id == play::serverbound::CONTAINER_CLICK)
+    {
+        assert!(Instant::now() < deadline, "actual click was not staged");
+        h.engine.collect_inputs(tick).unwrap();
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    spawn_prediction_stone(&mut h, player, 33);
+    assert_eq!(h.engine.next_tick, tick);
+    h.engine.step_one_tick().unwrap();
+    assert_eq!(h.engine.next_tick, tick + 1);
+    let record = h.engine.state.players.get(player).unwrap();
+    assert_eq!(
+        record.inventory().slot(SlotIndex(0)),
+        Some(&ItemStack::new(stone, 64))
+    );
+    assert_eq!(
+        record.inventory().slot(SlotIndex(1)),
+        Some(&ItemStack::new(stone, 1))
+    );
+    assert_eq!(record.cursor_item(), Some(&ItemStack::new(stone, 32)));
+    assert!(
+        h.engine.state.entities.is_empty(),
+        "actual drop was collected in the same tick"
+    );
+    let state_id = record.menu_state_id();
+    // Read the clientbound group through its real cursor frame, not a forged
+    // "last image". A predicted client still shows 32 in slot36 until the
+    // actual slot36 update is received.
+    let (slots, cursor) = drive(&mut h.engine, async {
+        let mut slots = Vec::new();
+        loop {
+            let raw = wire.recv().await;
+            let mut reader = PacketReader::new(&raw.payload);
+            match raw.id {
+                play::clientbound::CONTAINER_SET_SLOT => {
+                    slots.push(ContainerSetSlot::decode_body(&mut reader).unwrap());
+                    assert!(reader.is_empty());
+                }
+                play::clientbound::SET_CURSOR_ITEM => {
+                    let cursor = SetCursorItemS2C::decode(&mut reader).unwrap();
+                    return (slots, cursor.contents.summary());
+                }
+                play::clientbound::CONTAINER_SET_CONTENT => {
+                    panic!("prediction repair must remain a slot delta")
+                }
+                play::clientbound::KEEP_ALIVE => {
+                    wire.send_raw(play::serverbound::KEEP_ALIVE, &raw.payload)
+                        .await
+                }
+                play::clientbound::DISCONNECT => panic!("prediction client disconnected"),
+                _ => {}
+            }
+        }
+    })
+    .await;
+    assert_eq!(
+        cursor,
+        StackSummary::Present {
+            item_id: wire_stone,
+            count: 32
+        }
+    );
+    assert_eq!(
+        slots.iter().map(|p| p.slot).collect::<Vec<_>>(),
+        vec![36, 37],
+        "the client predicted 32 in slot36; the authoritative reverted 64 must be queued"
+    );
+    for (packet, owner) in slots.iter().zip([0, 1]) {
+        assert_eq!((packet.container_id, packet.state_id), (0, state_id));
+        assert_eq!(packet.item, expected_slot(&h, player, owner));
+    }
+    let trailing = inventory_until_marker(&mut h, &mut wire, player).await;
+    assert!(trailing.order.is_empty());
+
+    // A later server-only pickup merges into native slot1: the corrected
+    // prediction marks must have drained with the previous complete group.
+    spawn_prediction_stone(&mut h, player, 2);
+    h.engine.step_one_tick().unwrap();
+    assert!(h.engine.state.entities.is_empty());
+    assert_eq!(
+        h.engine
+            .state
+            .players
+            .get(player)
+            .unwrap()
+            .inventory()
+            .slot(SlotIndex(1)),
+        Some(&ItemStack::new(stone, 3))
+    );
+    let later = inventory_until_marker(&mut h, &mut wire, player).await;
+    assert_delta(&h, player, later, &[(1, 37)]);
+    drop(wire);
+    let (stop, _) = h.shutdown().await;
+    assert_eq!(stop.persistence.metrics.unresolved_failed_saves, 0);
+}

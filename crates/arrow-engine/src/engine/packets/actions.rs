@@ -438,6 +438,8 @@ impl ArrowEngine {
         raw: RawPacket,
         tick: u64,
     ) -> Result<(), ActionFault> {
+        self.connections
+            .mark_unrouted_inventory_prediction(conn, &raw, &self.state.players);
         let packet =
             PlayIngressPacket::decode(raw).map_err(|error| packet_route_fault(conn, error))?;
         match packet {
@@ -495,6 +497,13 @@ impl ArrowEngine {
             }
             PlayIngressPacket::Mining(action) => {
                 let recipient = self.play_recipient(conn)?;
+                if let MiningAction::Transform(candidate) = &action {
+                    self.connections.mark_hand_inventory_prediction(
+                        recipient,
+                        candidate.hand,
+                        &self.state.players,
+                    );
+                }
                 let outcome = if self.pending_teleport(conn) {
                     Err(ActionFault::input("waiting for teleport acknowledgement"))
                 } else if self.state.world.block_state(action.target()).is_none() {
@@ -527,6 +536,8 @@ impl ArrowEngine {
             }
             PlayIngressPacket::ContainerClick(packet) => {
                 let recipient = self.play_recipient(conn)?;
+                self.connections
+                    .mark_inventory_click_prediction(recipient, &packet);
                 if self
                     .connections
                     .menus()
@@ -546,16 +557,29 @@ impl ArrowEngine {
                 }
             }
             PlayIngressPacket::ContainerClose(packet) => {
-                self.container_close(conn, self.play_recipient(conn)?, packet, tick)
+                let recipient = self.play_recipient(conn)?;
+                self.connections.mark_inventory_close_prediction(recipient);
+                self.container_close(conn, recipient, packet, tick)
             }
             PlayIngressPacket::UnsupportedPlayerAction(action) => {
-                self.reject_player_action(conn, self.play_recipient(conn)?, action)
+                let recipient = self.play_recipient(conn)?;
+                self.connections.mark_inventory_player_action_prediction(
+                    recipient,
+                    action.status,
+                    &self.state.players,
+                );
+                self.reject_player_action(conn, recipient, action)
             }
             PlayIngressPacket::Chat(message) => {
                 self.sdk_chat_input(conn, self.play_recipient(conn)?, *message, tick)
             }
             PlayIngressPacket::EventFree(packet) => {
-                self.event_free_input(conn, self.play_recipient(conn)?, packet, tick)
+                let recipient = self.play_recipient(conn)?;
+                if let EventFreePacket::Inventory(action) = &packet {
+                    self.connections
+                        .mark_inventory_ingress_prediction(recipient, action);
+                }
+                self.event_free_input(conn, recipient, packet, tick)
             }
             PlayIngressPacket::Unsupported { packet_id } => {
                 self.play_recipient(conn)?;

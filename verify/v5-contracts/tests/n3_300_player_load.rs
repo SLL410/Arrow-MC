@@ -18,7 +18,12 @@ use std::{
     time::{Duration, Instant},
 };
 
-use arrow_engine::{ENGINE_ID, config::EngineConfig, engine::ArrowEngine, tick::TICK_PHASE_ORDER};
+use arrow_engine::{
+    ENGINE_ID,
+    config::{EngineConfig, WorldStorageFormat},
+    engine::ArrowEngine,
+    tick::TICK_PHASE_ORDER,
+};
 use arrow_protocol::{
     PROTOCOL_VERSION, PacketReader, RawPacket, ServerboundPacket,
     generated::packet_ids::play,
@@ -196,6 +201,10 @@ fn generated_dir() -> PathBuf {
 }
 
 async fn child_engine(players: usize) -> bool {
+    child_engine_case(players, CASE, WorldStorageFormat::JsonBootstrap).await
+}
+
+async fn child_engine_case(players: usize, case: &str, storage: WorldStorageFormat) -> bool {
     let Some(marker) = std::env::var_os(CHILD) else {
         assert!(
             std::env::var_os(CHILD_WORLD).is_none(),
@@ -203,7 +212,7 @@ async fn child_engine(players: usize) -> bool {
         );
         return false;
     };
-    assert_eq!(marker.to_str(), Some(CASE));
+    assert_eq!(marker.to_str(), Some(case));
     let world = PathBuf::from(std::env::var_os(CHILD_WORLD).expect("paired load child world"));
     assert!(world.is_absolute() && world.is_dir());
     assert_eq!(ENGINE_ID, "arrow-engine");
@@ -216,12 +225,17 @@ async fn child_engine(players: usize) -> bool {
         offline_login: true,
         max_players: players,
         view_distance: 2,
+        storage_format: storage,
         // Preserve the actual default transport caps, tick rate, timing,
         // compression, and persistence limits. No trusted plugins/operators.
         ..EngineConfig::default()
     };
     let sha = executable_sha(&std::env::current_exe().expect("actual child executable"));
     println!("ARROW_LOAD_ENGINE_ID {ENGINE_ID} {sha}");
+    if case == DIST_CASE {
+        assert_eq!(config.storage_format, WorldStorageFormat::ArwV2Wal);
+        println!("ARROW_DISTRIBUTED_STORAGE arw_v2_wal");
+    }
     // Register the same Unix shutdown signals before the dedicated owner
     // can publish readiness, and forward only an actual received signal.
     let mut interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
@@ -351,6 +365,15 @@ fn parse_fields(receipt: &str, names: &[&str]) -> Counters {
 
 impl LiveEngine {
     async fn start(scratch: &Scratch, players: usize, sha: &str) -> (Self, SocketAddr) {
+        Self::start_case(scratch, players, sha, CASE).await
+    }
+
+    async fn start_case(
+        scratch: &Scratch,
+        players: usize,
+        sha: &str,
+        case: &str,
+    ) -> (Self, SocketAddr) {
         let stdout = scratch.0.join("engine.out");
         let stderr = scratch.0.join("engine.err");
         let create = |path: &Path| {
@@ -360,9 +383,13 @@ impl LiveEngine {
                 .open(path)
                 .unwrap()
         };
-        let child = Command::new(std::env::current_exe().expect("exact same-binary child"))
-            .args(["--exact", CASE, "--nocapture", "--test-threads=1"])
-            .env(CHILD, CASE)
+        let mut command = Command::new(std::env::current_exe().expect("exact same-binary child"));
+        command.args(["--exact", case, "--nocapture", "--test-threads=1"]);
+        if case == DIST_CASE {
+            command.arg("--ignored");
+        }
+        let child = command
+            .env(CHILD, case)
             .env(CHILD_WORLD, scratch.world())
             .env("ARROW_LOAD_PLAYERS", players.to_string())
             .env("ARROW_N3_LOAD_PLAYERS", players.to_string())
@@ -390,6 +417,12 @@ impl LiveEngine {
                 let identity = receipts(&output, "ARROW_LOAD_ENGINE_ID ");
                 assert_eq!(identity.len(), 1);
                 assert_eq!(identity[0], format!("arrow-engine {sha}"));
+                if case == DIST_CASE {
+                    assert_eq!(
+                        receipts(&output, "ARROW_DISTRIBUTED_STORAGE "),
+                        ["arw_v2_wal"]
+                    );
+                }
                 assert_eq!(ready.len(), 1);
                 let addr: SocketAddr = value.parse().expect("real kernel-assigned ready address");
                 assert!(addr.ip().is_loopback() && addr.port() != 0);
@@ -1053,5 +1086,324 @@ async fn n3_real_tcp_multi_player_load_and_p99() {
             total_elapsed < Duration::from_secs(20),
             "default 16-player smoke exceeded 20 s: {total_elapsed:?}"
         );
+    }
+}
+
+const DIST_CASE: &str = "n3_distributed_300_player_arw_diagnostic";
+const DIST_GROUPS: usize = 9;
+const ROUTE_WINDOW: Duration = Duration::from_secs(25);
+const ROUTE_STEP_PERIOD: Duration = Duration::from_millis(100);
+
+fn dist_center(group: usize) -> DVec3 {
+    let axes = [-8.5, 8.5, 24.5];
+    DVec3::new(axes[group % 3], SPAWN.y, axes[group / 3])
+}
+
+#[derive(Default)]
+struct DistObserved {
+    wire: Observed,
+    seen: BTreeMap<i32, BTreeSet<usize>>,
+    moves: u64,
+}
+impl DistObserved {
+    async fn poll(&mut self, client: &mut TestClient, wait: Duration, soak: bool) {
+        let Some(packet) = client
+            .recv_packet_timeout(wait)
+            .await
+            .expect("actual diagnostic TCP frame")
+        else {
+            return;
+        };
+        match packet.id {
+            play::clientbound::LEVEL_CHUNK_WITH_LIGHT => {
+                let mut reader = PacketReader::new(&packet.payload);
+                read_combined_chunk_coords(&mut reader)
+                    .expect("actual streamed terrain coordinates");
+                assert!(reader.remaining() > 0);
+                *self.wire.batch.as_mut().expect("actual batch start") += 1;
+                self.wire.chunks_received += 1;
+            }
+            play::clientbound::TELEPORT_ENTITY => {
+                let mut reader = PacketReader::new(&packet.payload);
+                let id = reader.read_varint().unwrap();
+                let pos = reader.read_dvec3().unwrap();
+                let motion = reader.read_dvec3().unwrap();
+                let yaw = reader.read_f32().unwrap();
+                let pitch = reader.read_f32().unwrap();
+                let flags = PlayerPositionFlags::from_bits(reader.read_i32().unwrap()).unwrap();
+                reader.read_bool().unwrap();
+                assert!(
+                    reader.is_empty()
+                        && id > 0
+                        && pos.is_finite()
+                        && motion.is_finite()
+                        && yaw.is_finite()
+                        && pitch.is_finite()
+                );
+                if soak
+                    && flags
+                        == (PlayerPositionFlags::DELTA_X
+                            | PlayerPositionFlags::DELTA_Y
+                            | PlayerPositionFlags::DELTA_Z)
+                    && let Some(group) = (0..DIST_GROUPS).find(|&g| {
+                        let center = dist_center(g);
+                        pos == center + DVec3::new(0.25, 0.0, 0.0)
+                            || pos == center - DVec3::new(0.25, 0.0, 0.0)
+                    })
+                {
+                    assert_ne!(self.wire.own_entity, Some(id));
+                    self.moves += 1;
+                    self.seen.entry(id).or_default().insert(group);
+                }
+            }
+            // Existing checks: real batch/keepalive/ACK, fail on correction or disconnect.
+            _ => self.wire.packet(&packet, false, soak),
+        }
+    }
+}
+
+async fn dist_write(client: &mut TestClient, position: DVec3) {
+    let packet = MovePlayerPos {
+        position,
+        flags: MovePlayerFlags::ON_GROUND,
+    };
+    let mut body = BytesMut::new();
+    packet.encode(&mut body).unwrap();
+    client
+        .send_packet(MovePlayerPos::PACKET_ID, &body)
+        .await
+        .expect("actual movement TCP write");
+}
+
+struct DistResult {
+    login: Duration,
+    ready: Duration,
+    route_writes: u64,
+    moves_sent: u64,
+    observed: DistObserved,
+}
+
+async fn dist_bot(
+    addr: SocketAddr,
+    index: usize,
+    ready_tx: mpsc::Sender<(usize, i32)>,
+    start_rx: watch::Receiver<Option<Instant>>,
+) -> DistResult {
+    let name = format!("Dist{index:03}");
+    let began = Instant::now();
+    let mut client = TestClient::connect_and_login(addr, &name)
+        .await
+        .expect("actual diagnostic login");
+    let login = began.elapsed();
+    let mut observed = DistObserved::default();
+    while !observed.wire.joined() {
+        let left = (began + JOIN_TIMEOUT).saturating_duration_since(Instant::now());
+        assert!(!left.is_zero(), "initial terrain deadline {name}");
+        observed
+            .wire
+            .poll(&mut client, POLL.min(left), true, false)
+            .await;
+    }
+    client
+        .send_player_loaded()
+        .await
+        .expect("actual PlayerLoaded");
+    let ready = began.elapsed();
+    ready_tx
+        .send((index, observed.wire.own_entity.unwrap()))
+        .await
+        .unwrap();
+    drop(ready_tx);
+    let route_start = loop {
+        if let Some(at) = *start_rx.borrow() {
+            break at;
+        }
+        assert!(start_rx.has_changed().is_ok());
+        observed.poll(&mut client, POLL, false).await;
+    };
+    let start = route_start + ROUTE_WINDOW;
+    let center = dist_center(index % DIST_GROUPS);
+    let mut pos = SPAWN;
+    let mut next =
+        route_start + Duration::from_millis(u64::try_from(index * 100 / MAX_PLAYERS).unwrap());
+    let mut route_writes = 0u64;
+    while Instant::now() < start {
+        let now = Instant::now();
+        if now >= next && pos != center {
+            if pos.x != center.x {
+                pos.x += (center.x - pos.x).clamp(-0.25, 0.25);
+            } else {
+                pos.z += (center.z - pos.z).clamp(-0.25, 0.25);
+            }
+            dist_write(&mut client, pos).await;
+            route_writes += 1;
+            next = Instant::now() + ROUTE_STEP_PERIOD;
+        }
+        let wake = if pos == center {
+            start
+        } else {
+            next.min(start)
+        };
+        let wait = wake.saturating_duration_since(Instant::now()).min(POLL);
+        if !wait.is_zero() {
+            observed.poll(&mut client, wait, false).await;
+        }
+    }
+    assert_eq!(
+        pos, center,
+        "route writes incomplete {name}; never count as placed"
+    );
+    let end = start + KEEPALIVE_SOAK;
+    let finish = end + QUIET_DRAIN;
+    let mut next =
+        start + Duration::from_millis(u64::try_from(index * 1000 / MAX_PLAYERS).unwrap());
+    let mut moves_sent = 0u64;
+    while Instant::now() < finish {
+        let now = Instant::now();
+        if now >= next && now < end {
+            let dx = if moves_sent.is_multiple_of(2) {
+                0.25
+            } else {
+                -0.25
+            };
+            dist_write(&mut client, center + DVec3::new(dx, 0.0, 0.0)).await;
+            moves_sent += 1;
+            next = Instant::now() + MOVE_PERIOD;
+        }
+        let now = Instant::now();
+        let wake = if now < end { next.min(end) } else { finish };
+        let wait = wake.saturating_duration_since(now).min(POLL);
+        if !wait.is_zero() {
+            observed.poll(&mut client, wait, now >= start).await;
+        }
+    }
+    assert!(moves_sent > 0 && observed.wire.soak_keepalives > 0);
+    DistResult {
+        login,
+        ready,
+        route_writes,
+        moves_sent,
+        observed,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "explicit ARW diagnostic, not strict baseline evidence"]
+async fn n3_distributed_300_player_arw_diagnostic() {
+    assert!(
+        !enforce_performance_gates(),
+        "diagnostic cannot replace strict baseline"
+    );
+    for name in ["ARROW_LOAD_PLAYERS", "ARROW_N3_LOAD_PLAYERS"] {
+        assert_eq!(setting(name, MAX_PLAYERS, MAX_PLAYERS), MAX_PLAYERS);
+    }
+    assert_eq!(setting("ARROW_LOAD_DURATION_SECS", 30, 120), 30);
+    if child_engine_case(MAX_PLAYERS, DIST_CASE, WorldStorageFormat::ArwV2Wal).await {
+        return;
+    }
+    let began = Instant::now();
+    let sha = executable_sha(&std::env::current_exe().unwrap());
+    let scratch = Scratch::new();
+    let (live, addr) = LiveEngine::start_case(&scratch, MAX_PLAYERS, &sha, DIST_CASE).await;
+    let (ready_tx, mut ready_rx) = mpsc::channel(MAX_PLAYERS);
+    let (start_tx, start_rx) = watch::channel(None);
+    let mut tasks = JoinSet::new();
+    for index in 0..MAX_PLAYERS {
+        tasks.spawn(dist_bot(addr, index, ready_tx.clone(), start_rx.clone()));
+    }
+    drop(ready_tx);
+    drop(start_rx);
+    let joined = tokio::time::timeout(JOIN_TIMEOUT, async {
+        let mut members = BTreeMap::new();
+        let mut unique = BTreeSet::new();
+        while members.len() < MAX_PLAYERS {
+            tokio::select! {
+                witness = ready_rx.recv() => {
+                    let (index, id) = witness.expect("actual join witness");
+                    assert!(index < MAX_PLAYERS && unique.insert(id) && members.insert(index, id).is_none());
+                }
+                result = tasks.join_next() => panic!("bot exited before route: {:?}", result.map(|r| r.err())),
+            }
+        }
+        members
+    }).await.expect("all 300 real joins");
+    let route_start = Instant::now() + Duration::from_millis(100);
+    start_tx.send(Some(route_start)).unwrap();
+    let mut results = Vec::with_capacity(MAX_PLAYERS);
+    tokio::time::timeout(
+        ROUTE_WINDOW + KEEPALIVE_SOAK + QUIET_DRAIN + Duration::from_secs(15),
+        async {
+            while let Some(result) = tasks.join_next().await {
+                results.push(result.expect("actual diagnostic bot survived"));
+            }
+        },
+    )
+    .await
+    .expect("bounded diagnostic route and soak");
+    assert_eq!(results.len(), MAX_PLAYERS);
+    let soak_elapsed = (route_start + ROUTE_WINDOW).elapsed();
+    let mut login = results.iter().map(|r| r.login).collect::<Vec<_>>();
+    let mut ready = results.iter().map(|r| r.ready).collect::<Vec<_>>();
+    login.sort_unstable();
+    ready.sort_unstable();
+    let mut observed: BTreeMap<i32, BTreeSet<usize>> = BTreeMap::new();
+    for result in &results {
+        for (&id, groups) in &result.observed.seen {
+            observed
+                .entry(id)
+                .or_default()
+                .extend(groups.iter().copied());
+        }
+    }
+    let mut group_counts = [0usize; DIST_GROUPS];
+    let mut placement_ok = 0usize;
+    for (&index, &id) in &joined {
+        if observed
+            .get(&id)
+            .is_some_and(|groups| groups.len() == 1 && groups.contains(&(index % DIST_GROUPS)))
+        {
+            group_counts[index % DIST_GROUPS] += 1;
+            placement_ok += 1;
+        }
+    }
+    let unexpected = observed
+        .keys()
+        .filter(|id| !joined.values().any(|known| known == *id))
+        .count();
+    let (stop, ticks, dedicated, stop_elapsed) = live.stop().await;
+    eprintln!(
+        "ARROW_N3_DISTRIBUTED {}",
+        json!({
+            "engine_id": ENGINE_ID, "protocol": PROTOCOL_VERSION, "executable_sha256": sha,
+            "selected_storage_format": "arw_v2_wal", "diagnostic_only": true,
+            "joined": joined.len(), "placement_observed": placement_ok, "group_counts": group_counts,
+            "unexpected_observed_entities": unexpected,
+            "route_writes": results.iter().map(|r| r.route_writes).sum::<u64>(),
+            "moves_sent": results.iter().map(|r| r.moves_sent).sum::<u64>(),
+            "observer_movement_packets": results.iter().map(|r| r.observed.moves).sum::<u64>(),
+            "chunks_received": results.iter().map(|r| r.observed.wire.chunks_received).sum::<u64>(),
+            "keepalives_answered": results.iter().map(|r| r.observed.wire.keepalives).sum::<u64>(),
+            "login_p50_ms": quantile_ms(&login, 50), "login_p95_ms": quantile_ms(&login, 95), "login_p99_ms": quantile_ms(&login, 99),
+            "ready_p50_ms": quantile_ms(&ready, 50), "ready_p95_ms": quantile_ms(&ready, 95), "ready_p99_ms": quantile_ms(&ready, 99),
+            "route_requested_ms": ROUTE_WINDOW.as_millis(), "soak_elapsed_ms": soak_elapsed.as_millis(),
+            "stop_elapsed_ms": stop_elapsed.as_millis(), "total_elapsed_ms": began.elapsed().as_millis(),
+            "tick_metric_scope": "whole run including joins and relocation; retained history",
+            "tick_metrics": &ticks, "arrow_stop": &stop, "dedicated": &dedicated,
+            "engine_owned_perf_gate_requested": false,
+        })
+    );
+    assert_eq!(
+        placement_ok, MAX_PLAYERS,
+        "all actual mover IDs seen at their own target-group soak poses"
+    );
+    assert_eq!(unexpected, 0);
+    assert!(group_counts.iter().all(|&count| count > 0));
+    assert!(ticks.is_some(), "actual tick receipt required");
+    for name in STOP_FIELDS {
+        if name == "written" {
+            assert!(stop[name] > 0, "actual durable saves required");
+        } else {
+            assert_eq!(stop[name], 0, "actual stop fault: {name}");
+        }
     }
 }

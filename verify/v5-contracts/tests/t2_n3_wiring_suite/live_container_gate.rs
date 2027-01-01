@@ -1239,3 +1239,115 @@ async fn t2_live_furnace_hopper_scheduled_commit_and_recovery() {
     stop_report(reboot.shutdown().await.unwrap(), false);
     arw_only(&root.0);
 }
+
+#[tokio::test]
+async fn t2_live_lit_furnace_login_while_timer_runs() {
+    let o = shared_official_data();
+    let fuel = o.item_by_name("minecraft:coal_block").unwrap();
+    let fuel_rule = o.cooking_fuel(fuel).unwrap();
+    assert_eq!(fuel_rule.speed_multiplier_normal, 1.0);
+    let burn = i32::try_from(fuel_rule.burn_ticks_normal).unwrap();
+    assert!(burn > 1);
+
+    // A previously ignited furnace whose input/fuel was removed is valid.
+    // Empty slots and no clicks forbid re-ignition during this witness.
+    let mut tags = TypedNbtCompound::new();
+    tags.insert("lit_time_remaining", TypedNbtValue::Int(burn));
+    tags.insert("lit_total_time", TypedNbtValue::Int(burn));
+    tags.insert("cooking_time_spent", TypedNbtValue::Int(0));
+    tags.insert("cooking_total_time", TypedNbtValue::Int(0));
+    let entries = vec![entry(
+        FURNACE,
+        "minecraft:furnace[lit=true]",
+        61,
+        3,
+        BTreeMap::new(),
+        tags,
+    )];
+    let lit = entries[0].1;
+    assert_eq!(
+        o.block_state_properties(lit)
+            .unwrap()
+            .get("lit")
+            .map(String::as_str),
+        Some("true")
+    );
+
+    // Choose an actual adjacent loaded courtyard chunk from the same
+    // canonical baseline used by seed(), not an invented cache entry.
+    let baseline = courtyard_baseline(o);
+    let neighbor = baseline
+        .values()
+        .flat_map(|region| region.chunks.iter())
+        .map(|chunk| ChunkPos::new(chunk.cx, chunk.cz))
+        .filter(|pos| *pos != C && pos.x.abs_diff(C.x) <= 1 && pos.z.abs_diff(C.z) <= 1)
+        .min()
+        .expect("actual loaded 3x3 courtyard neighbor");
+    drop(baseline);
+
+    let root = Scratch::new();
+    seed(&root.0, &entries, &[]);
+    arw_only(&root.0);
+    let (live, addr) = Live::start(&root.0).await;
+
+    // Peer::join waits for real TCP PLAYER_POSITION and uses chunk_rows
+    // to validate lit block state, official BE type, empty public NBT and
+    // full initial lighting before sending PlayerLoaded.
+    let mut a = tokio::time::timeout(WAIT, Peer::join(addr, "FurnaceLoginA", &entries))
+        .await
+        .expect("first actual login stalled while furnace was burning");
+    let neighbor_payload = |raw: &RawPacket| {
+        if raw.id != play::clientbound::LEVEL_CHUNK_WITH_LIGHT {
+            return None;
+        }
+        let mut r = PacketReader::new(&raw.payload);
+        if read_combined_chunk_coords(&mut r).unwrap() == (neighbor.x, neighbor.z) {
+            Some(raw.payload.clone())
+        } else {
+            None
+        }
+    };
+    let initial_neighbor = a.wait(0, &neighbor_payload).await;
+    let open = a.open(FURNACE, 1, "minecraft:furnace", 3).await;
+    assert!(open.items[..3].iter().all(|s| s == &WireStack::Empty));
+    assert_eq!(open.carried_item, WireStack::Empty);
+    a.close(open.container_id).await;
+
+    // Second real connection sees the same lit furnace and unchanged
+    // neighboring wire image in the same real burning interval.
+    let mut b = tokio::time::timeout(WAIT, Peer::join(addr, "FurnaceLoginB", &entries))
+        .await
+        .expect("second actual login stalled while furnace was burning");
+    let next_neighbor = b.wait(0, &neighbor_payload).await;
+    assert_eq!(
+        next_neighbor, initial_neighbor,
+        "unchanged adjacent chunk payload differs between real logins"
+    );
+    let open = b.open(FURNACE, 1, "minecraft:furnace", 3).await;
+    assert!(open.items[..3].iter().all(|s| s == &WireStack::Empty));
+    assert_eq!(open.carried_item, WireStack::Empty);
+    b.close(open.container_id).await;
+    drop(a);
+    drop(b);
+
+    // Real graceful child stop drains persistence. A subsequent real ARW
+    // boot must witness a positive, decreased timer with no remaining fuel.
+    // Since no client supplied fuel, the positive postimage proves it did
+    // not extinguish/reignite between seed, both logins and shutdown.
+    live.stop().await;
+    arw_only(&root.0);
+    let reboot = ArrowEngine::boot(config(&root.0)).await.unwrap();
+    assert!(reboot.persistence_arw_only());
+    assert_eq!(reboot.world_block_state(FURNACE), Some(lit));
+    let furnace = be(&reboot, FURNACE, 61);
+    let remaining = nbt_int(furnace, "lit_time_remaining");
+    assert!(
+        (1..burn).contains(&remaining),
+        "actual durable burn timer must progress but remain positive: {remaining}/{burn}"
+    );
+    assert_eq!(nbt_int(furnace, "lit_total_time"), burn);
+    assert_eq!(nbt_int(furnace, "cooking_time_spent"), 0);
+    assert!(slots(furnace).is_empty());
+    stop_report(reboot.shutdown().await.unwrap(), false);
+    arw_only(&root.0);
+}

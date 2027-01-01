@@ -167,6 +167,15 @@ struct Wire {
 
 impl Wire {
     async fn connect(addr: std::net::SocketAddr, username: &str, hold_teleport: bool) -> Self {
+        Self::connect_capturing_chunks(addr, username, hold_teleport, None).await
+    }
+
+    async fn connect_capturing_chunks(
+        addr: std::net::SocketAddr,
+        username: &str,
+        hold_teleport: bool,
+        mut initial: Option<&mut Vec<RawPacket>>,
+    ) -> Self {
         let stream = TcpStream::connect(addr).await.unwrap();
         let mut wire = Self {
             stream,
@@ -273,6 +282,11 @@ impl Wire {
                         wire.send(&ack, AcceptTeleportation::encode).await;
                     }
                     teleport_seen = true;
+                }
+                play::clientbound::LEVEL_CHUNK_WITH_LIGHT => {
+                    if let Some(initial) = initial.as_mut() {
+                        initial.push(packet);
+                    }
                 }
                 play::clientbound::CHUNK_BATCH_FINISHED => {
                     let mut reader = PacketReader::new(&packet.payload);
@@ -524,6 +538,146 @@ async fn p0_2_per_chunk_cache_preserves_unrelated_chunks_on_single_block_edit() 
             .frame_if_current(&h.engine.state.world, far, compression),
         Some(&unaffected)
     );
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn neighbor_light_change_resends_already_visible_chunk() {
+    let mut h = Harness::boot().await;
+    let target = ChunkPos { x: 1, z: 0 };
+    let source = BlockPos::new(15, 100, 8);
+    let receiver = BlockPos::new(16, 100, 8);
+    assert_ne!(source.chunk_pos(), target);
+    assert_eq!(receiver.chunk_pos(), target);
+    assert_eq!(
+        h.engine.state.world.block_state(source),
+        Some(BlockStateId::AIR)
+    );
+    assert_eq!(
+        h.engine.state.world.block_state(receiver),
+        Some(BlockStateId::AIR)
+    );
+    let coords = |packet: &RawPacket| {
+        let mut reader = PacketReader::new(&packet.payload);
+        ChunkPos {
+            x: reader.read_i32().unwrap(),
+            z: reader.read_i32().unwrap(),
+        }
+    };
+
+    let mut initial = Vec::new();
+    let addr = h.engine.bound_addr().unwrap();
+    let mut client = drive(
+        &mut h.engine,
+        Wire::connect_capturing_chunks(addr, "NeighborLight", false, Some(&mut initial)),
+    )
+    .await;
+    wait_ticks(&mut h.engine, |engine| {
+        engine
+            .state
+            .players
+            .iter()
+            .find(|(_, p)| p.uuid() == offline_player_uuid("NeighborLight"))
+            .and_then(|(id, _)| engine.connections.active_by_player.get(&id))
+            .is_some_and(|&conn| {
+                engine.connections.ready_recipient(conn).is_some()
+                    && engine
+                        .connections
+                        .endpoints
+                        .get(&conn)
+                        .is_some_and(|io| io.pending_teleport_id().is_none())
+            })
+    })
+    .await;
+    let player = player_id(&h.engine, "NeighborLight");
+    let generation = h.engine.state.players.get(player).unwrap().conn_gen();
+    assert!(
+        h.engine
+            .connections
+            .chunk_views
+            .get(&(player, generation))
+            .unwrap()
+            .visible
+            .contains(&target)
+    );
+    let before = initial
+        .iter()
+        .find(|p| coords(p) == target)
+        .expect("actual initial neighbor terrain received by this client");
+    assert_eq!(initial.iter().filter(|p| coords(p) == target).count(), 1);
+    let compression = h.engine.config.network.compression_threshold;
+    let old_frame = h
+        .engine
+        .initial_chunks
+        .frame_if_current(&h.engine.state.world, target, compression)
+        .unwrap();
+    let mut bytes = BytesMut::from(old_frame.as_bytes());
+    let old_wire = PacketFramer::new()
+        .try_decode_frame(&mut bytes)
+        .unwrap()
+        .unwrap();
+    assert!(bytes.is_empty());
+    assert_eq!(before.id, old_wire.id);
+    assert_eq!(before.payload, old_wire.payload);
+
+    let old_stamp = h.engine.state.world.light_stamp(target).unwrap();
+    let old_block_light = h.engine.state.world.light(target).unwrap().1.to_vec();
+    let glowstone = h
+        .engine
+        .official
+        .block_state_by_name("minecraft:glowstone")
+        .unwrap();
+    let mut plan = PlannedTxBuilder::new(MutationCause::PlayerAction);
+    plan.push(StateOp::SetBlock {
+        pos: source,
+        state: glowstone,
+    })
+    .unwrap();
+    assert!(matches!(
+        apply(&mut h.engine, Ok(plan.build())),
+        FlowOutcome::Applied(_)
+    ));
+    assert_eq!(h.engine.state.world.block_state(source), Some(glowstone));
+    assert!(
+        h.engine
+            .initial_chunks
+            .frame_if_current(&h.engine.state.world, target, compression)
+            .is_none()
+    );
+
+    // Read the actual next full chunk batch, acknowledge its real count,
+    // and require the already-visible neighbor (not just the edited center).
+    let actual = drive(&mut h.engine, receive_neighbor(&mut client, target)).await;
+    let new_stamp = h.engine.state.world.light_stamp(target).unwrap();
+    assert_ne!(new_stamp, old_stamp);
+    assert_eq!(
+        new_stamp.0[4], old_stamp.0[4],
+        "neighbor center revision unchanged"
+    );
+    assert_eq!(
+        h.engine.state.world.block_state(receiver),
+        Some(BlockStateId::AIR)
+    );
+    assert_ne!(
+        h.engine.state.world.light(target).unwrap().1,
+        old_block_light.as_slice(),
+        "real accepted neighboring block-light image changed"
+    );
+    let frame = h
+        .engine
+        .initial_chunks
+        .frame_if_current(&h.engine.state.world, target, compression)
+        .unwrap();
+    let mut bytes = BytesMut::from(frame.as_bytes());
+    let expected = PacketFramer::new()
+        .try_decode_frame(&mut bytes)
+        .unwrap()
+        .unwrap();
+    assert!(bytes.is_empty());
+    assert_ne!(actual.payload, before.payload);
+    assert_eq!(actual.id, expected.id);
+    assert_eq!(actual.payload, expected.payload);
+    drop(client);
     h.shutdown().await;
 }
 
@@ -849,6 +1003,124 @@ async fn dense_membership_removes_disconnected_generation_and_announces_rejoin()
     h.shutdown().await;
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn world_substep_and_movement_export_retain_same_tick_observations() {
+    use crate::tick::TickPhase;
+
+    let mut h = Harness::boot().await;
+    let mut a = h.connect("TelemetryOne").await;
+    let mut b = h.connect("TelemetryTwo").await;
+    let ids = [
+        player_id(&h.engine, "TelemetryOne"),
+        player_id(&h.engine, "TelemetryTwo"),
+    ];
+    let entities = ids.map(|player| {
+        i32::try_from(h.engine.state.players.get(player).unwrap().entity_id().0).unwrap()
+    });
+    visible_add(&mut h.engine, &mut a, entities[1]).await;
+    visible_add(&mut h.engine, &mut b, entities[0]).await;
+    let c = h.connect("TelemetryViewA").await;
+    let d = h.connect("TelemetryViewB").await;
+    wait_ticks(&mut h.engine, |engine| {
+        engine.post_commit.pending_packet_hints() == 0
+    })
+    .await;
+
+    // Actual owner transactions produce the two distinct movement receipts;
+    // no fabricated connection, metric, time, or receipt.
+    let targets = ids.map(|player| {
+        let owner = h.engine.state.players.get(player).unwrap();
+        let mut position = owner.position();
+        position.x += 0.125;
+        (
+            player,
+            owner.conn_gen(),
+            position,
+            owner.rotation(),
+            owner.on_ground(),
+        )
+    });
+    for (player, generation, position, rotation, on_ground) in targets {
+        let mut plan = PlannedTxBuilder::new(MutationCause::PlayerAction);
+        plan.require(arrow_game::change::Precondition::ConnGenIs {
+            player,
+            expected: generation,
+        });
+        plan.push(StateOp::SetPlayerPosition {
+            player,
+            position,
+            rotation,
+            on_ground: Some(on_ground),
+        })
+        .unwrap();
+        assert!(matches!(
+            apply(&mut h.engine, Ok(plan.build())),
+            FlowOutcome::Applied(_)
+        ));
+        assert_eq!(
+            h.engine.state.players.get(player).unwrap().position(),
+            position
+        );
+    }
+    assert_eq!(h.engine.post_commit.pending_packet_hints(), 2);
+
+    let tick = h.engine.step_one_tick().unwrap();
+    let observed = tick
+        .telemetry
+        .world_substeps
+        .expect("actual World substeps");
+    assert_eq!(observed.movement, h.engine.connections.movement_dispatch);
+    assert_eq!(observed.movement.position_hints, 2);
+    assert!(observed.movement.attempts > 0);
+    assert_eq!(h.engine.post_commit.pending_packet_hints(), 0);
+
+    let phase = TickPhase::WorldChunkStageAndLight;
+    let outer_wall = tick
+        .phase_timings
+        .get(&phase)
+        .copied()
+        .expect("actual World wall span");
+    let outer_cpu = tick
+        .phase_cpu_timings
+        .get(&phase)
+        .copied()
+        .expect("actual World CPU span");
+    let timings = [
+        ("tick_containers", observed.tick_containers),
+        ("advance_world_wire", observed.advance_world_wire),
+        ("reconcile_visibility", observed.reconcile_visibility),
+        ("dispatch_receipts", observed.dispatch_receipts),
+    ];
+    for (_, timing) in timings {
+        assert!(timing.wall_us <= outer_wall);
+        if let (Some(cpu), Some(outer)) = (timing.cpu_us, outer_cpu) {
+            assert!(cpu <= outer);
+        }
+    }
+
+    // Reset in the next real World phase must not alter the earlier report.
+    let idle = h.engine.step_one_tick().unwrap();
+    assert_eq!(idle.tick_index, tick.tick_index + 1);
+    let idle_observed = idle
+        .telemetry
+        .world_substeps
+        .expect("actual next World substeps");
+    assert_eq!(
+        idle_observed.movement,
+        h.engine.connections.movement_dispatch
+    );
+    assert_eq!(idle_observed.movement.position_hints, 0);
+
+    assert_world_export(&tick);
+
+    drop(a);
+    drop(b);
+    drop(c);
+    drop(d);
+    let (stop, _) = h.shutdown().await;
+    assert_eq!(stop.persistence.metrics.unresolved_failed_saves, 0);
+}
+
 async fn expect_encoded(wire: &mut Wire, frame: &arrow_protocol::EncodedPacket) {
     // Harness::boot explicitly disables compression, as does this framer.
     let mut bytes = BytesMut::from(frame.as_bytes());
@@ -1114,4 +1386,448 @@ fn expected_movements(
             (id, framer.encode_to_encoded(&packet).unwrap())
         })
         .collect()
+}
+
+async fn receive_neighbor(client: &mut Wire, target: ChunkPos) -> RawPacket {
+    let coords = |packet: &RawPacket| {
+        let mut reader = PacketReader::new(&packet.payload);
+        ChunkPos::new(reader.read_i32().unwrap(), reader.read_i32().unwrap())
+    };
+
+    let mut count = None;
+    let mut neighbor = None;
+    loop {
+        let packet = client.recv().await;
+        match packet.id {
+            play::clientbound::CHUNK_BATCH_START => {
+                assert!(packet.payload.is_empty() && count.replace(0i32).is_none());
+            }
+            play::clientbound::LEVEL_CHUNK_WITH_LIGHT => {
+                *count.as_mut().expect("real chunk batch start") += 1;
+                if coords(&packet) == target {
+                    assert!(neighbor.replace(packet).is_none());
+                }
+            }
+            play::clientbound::CHUNK_BATCH_FINISHED => {
+                let mut reader = PacketReader::new(&packet.payload);
+                let stated = reader.read_varint().unwrap();
+                assert!(stated > 0 && reader.is_empty() && count.take() == Some(stated));
+                client
+                    .send(
+                        &ChunkBatchReceived {
+                            chunks_per_tick: 8.0,
+                        },
+                        ChunkBatchReceived::encode,
+                    )
+                    .await;
+                if let Some(packet) = neighbor.take() {
+                    break packet;
+                }
+            }
+            play::clientbound::KEEP_ALIVE => {
+                client
+                    .send_raw(play::serverbound::KEEP_ALIVE, &packet.payload)
+                    .await;
+            }
+            play::clientbound::DISCONNECT => panic!("neighbor-light client disconnected"),
+            _ => {}
+        }
+    }
+}
+
+fn assert_world_export(tick: &crate::tick::TickReport) {
+    use crate::tick::TickMetrics;
+    use std::num::NonZeroUsize;
+    let observed = tick.telemetry.world_substeps.unwrap();
+    let phase = crate::tick::TickPhase::WorldChunkStageAndLight;
+    let timings = [
+        ("tick_containers", observed.tick_containers),
+        ("advance_world_wire", observed.advance_world_wire),
+        ("reconcile_visibility", observed.reconcile_visibility),
+        ("dispatch_receipts", observed.dispatch_receipts),
+    ];
+    // Use the real unchanged TickReport as the sole retained sample. This
+    // makes the max projection non-vacuous regardless of machine speed.
+    let mut retained = TickMetrics::new(NonZeroUsize::new(1).unwrap());
+    retained.record(tick.clone());
+    let summary = retained.export_report();
+    assert_eq!(summary.window_samples, 1);
+    let row = summary
+        .max_duration_tick
+        .as_ref()
+        .expect("actual retained tick");
+    assert_eq!(row.tick_index, tick.tick_index);
+    assert_eq!(row.duration_us, tick.duration_us);
+    assert_eq!(
+        row.phase_wall_us.get(&phase),
+        tick.phase_timings.get(&phase)
+    );
+    assert_eq!(
+        row.phase_cpu_us.get(&phase),
+        tick.phase_cpu_timings.get(&phase)
+    );
+    assert_eq!(row.world_substeps, Some(observed));
+    assert_eq!(row.completed, tick.telemetry.completed);
+    assert_eq!(row.backlog, tick.telemetry.backlog);
+    assert_eq!(row.traffic, tick.telemetry.traffic);
+    // No fabricated overrun: the same projection must appear in the
+    // overrun list exactly when the actual retained tick exceeded budget.
+    assert_eq!(
+        summary.retained_overrun_count,
+        usize::from(tick.over_budget())
+    );
+    assert_eq!(
+        summary.retained_overrun_ticks.len(),
+        usize::from(tick.over_budget())
+    );
+    assert_eq!(summary.omitted_overrun_count, 0);
+    if tick.over_budget() {
+        assert_eq!(&summary.retained_overrun_ticks[0], row);
+    }
+
+    let json = serde_json::to_value(&summary).unwrap();
+    let exported = &json["max_duration_tick"]["world_substeps"];
+    for (name, timing) in timings {
+        let actual = exported.get(name).expect("named World substep");
+        assert_eq!(actual["wall_us"].as_u64(), Some(timing.wall_us));
+        let cpu = actual.get("cpu_us").expect("CPU field (possibly null)");
+        match timing.cpu_us {
+            Some(us) => assert_eq!(cpu.as_u64(), Some(us)),
+            None => assert!(cpu.is_null()),
+        }
+    }
+    let movement = observed.movement;
+    for (name, count) in [
+        ("attempts", movement.attempts),
+        ("position_hints", movement.position_hints),
+        ("fallback_runs", movement.fallback_runs),
+        ("sparse_runs", movement.sparse_runs),
+        ("batch_viewers", movement.batch_viewers),
+        ("pending_viewers", movement.pending_viewers),
+        (
+            "capacity_limited_viewers",
+            movement.capacity_limited_viewers,
+        ),
+    ] {
+        assert_eq!(
+            exported["movement"][name].as_u64(),
+            Some(u64::try_from(count).unwrap())
+        );
+    }
+    if tick.over_budget() {
+        assert_eq!(
+            json["retained_overrun_ticks"][0]["world_substeps"],
+            *exported
+        );
+    }
+}
+
+#[cfg(unix)]
+fn mixed_arw_config(root: &TestRoot) -> EngineConfig {
+    let mut config = EngineConfig {
+        bind_addr: "127.0.0.1:0".parse().unwrap(),
+        offline_login: true,
+        world_path: root.0.clone(),
+        plugins_dir: root.0.join("plugins"),
+        generated_dir: std::env::var_os("ARROW_OFFICIAL_GENERATED")
+            .map(PathBuf::from)
+            .expect("pinned official generated directory"),
+        max_players: 4,
+        view_distance: 2,
+        storage_format: crate::config::WorldStorageFormat::ArwV2Wal,
+        ..EngineConfig::default()
+    };
+    config.runtime.stop_timeout_ms = 30_000;
+    config
+}
+
+#[cfg(unix)]
+fn assert_mixed_arw_stop(r: EngineStopReport, wrote: bool) {
+    assert_eq!(
+        (
+            r.critical_overflows,
+            r.snapshot_overflows,
+            r.sdk_command_overflows,
+            r.sdk_callback_faults,
+            r.closed_unsent_frames
+        ),
+        (0, 0, 0, 0, 0)
+    );
+    let m = r.persistence.metrics;
+    assert_eq!(
+        (
+            m.pending_commands,
+            m.pending_saves,
+            m.unresolved_failed_saves,
+            m.failed
+        ),
+        (0, 0, 0, 0)
+    );
+    if wrote {
+        assert!(m.written > 0);
+    }
+}
+
+#[cfg(unix)]
+fn assert_mixed_arw_layout(root: &std::path::Path) {
+    fn visit(dir: &std::path::Path, archives: &mut usize) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            if entry.file_type().unwrap().is_dir() {
+                visit(&path, archives);
+            } else {
+                assert!(
+                    !(dir.file_name().is_some_and(|s| s == "chunks")
+                        && path.extension().is_some_and(|s| s == "json"))
+                );
+                if path.extension().is_some_and(|s| s == "arw") {
+                    *archives += 1;
+                }
+            }
+        }
+    }
+    assert!(
+        std::fs::read(root.join("arw_v2.mode"))
+            .unwrap()
+            .starts_with(b"ARWWLD02:durable-v1")
+    );
+    assert!(root.join("arw_v2.ready").is_file());
+    let mut archives = 0;
+    visit(root, &mut archives);
+    assert!(archives > 0);
+}
+
+#[cfg(unix)]
+fn assert_mixed_arw_timed_index(
+    engine: &ArrowEngine,
+    selected: &BTreeSet<BlockPos>,
+    expected: &BTreeSet<BlockPos>,
+) {
+    let actual: BTreeSet<_> = engine
+        .state
+        .world
+        .timed_block_entities()
+        .iter()
+        .copied()
+        .filter(|p| selected.contains(p))
+        .collect();
+    assert_eq!(&actual, expected);
+}
+
+#[cfg(unix)]
+struct MixedArwExpected {
+    pos: BlockPos,
+    state: BlockStateId,
+    kind: String,
+    generation: arrow_game::types::BlockEntityGen,
+    capacity: usize,
+    slot: usize,
+    stack: ItemStack,
+}
+
+#[cfg(unix)]
+fn commit_mixed_arw_container(
+    engine: &mut ArrowEngine,
+    pos: BlockPos,
+    i: usize,
+) -> MixedArwExpected {
+    use arrow_game::change::Precondition;
+    use arrow_world::nbt::{TypedNbtCompound, TypedNbtValue};
+    let (name, capacity, slot, item_name) = match i % 3 {
+        0 => (
+            "minecraft:chest[facing=north,type=single]",
+            27,
+            26,
+            "minecraft:stone",
+        ),
+        1 => ("minecraft:furnace[lit=false]", 3, 0, "minecraft:iron_ore"),
+        _ => (
+            "minecraft:hopper[facing=east,enabled=true]",
+            5,
+            0,
+            "minecraft:stone",
+        ),
+    };
+    let state = engine.official.block_state_by_name(name).unwrap();
+    let kind = engine
+        .official
+        .block_entity_type_name(engine.official.block_entity_type_for_state(state).unwrap())
+        .unwrap()
+        .to_owned();
+    let item = engine.official.item_by_name(item_name).unwrap();
+    let stack = ItemStack::new(item, u16::try_from(i / 3 % 8 + 1).unwrap());
+    let mut nbt = TypedNbtCompound::new();
+    if i % 3 == 2 {
+        nbt.insert("TransferCooldown", TypedNbtValue::Int(8));
+    }
+
+    let mut place = PlannedTxBuilder::new(MutationCause::PlayerAction);
+    place.require(Precondition::BlockStateIs {
+        pos,
+        expected: BlockStateId::AIR,
+    });
+    place
+        .push(StateOp::PlaceBlockEntity {
+            pos,
+            state,
+            kind: kind.clone(),
+            container_capacity: Some(capacity),
+            nbt,
+        })
+        .unwrap();
+    assert!(
+        matches!(apply(engine, Ok(place.build())), FlowOutcome::Applied(_)),
+        "actual placement failed at {pos:?}"
+    );
+    let (generation, rev) = {
+        let b = engine.world_block_entity(pos).unwrap();
+        assert_eq!(b.kind, kind);
+        assert_eq!(b.container().unwrap().capacity(), capacity);
+        assert!(b.container().unwrap().iter().next().is_none());
+        assert!(b.r#gen.0 > 0);
+        (b.r#gen, b.container_rev())
+    };
+
+    let mut fill = PlannedTxBuilder::new(MutationCause::PlayerAction);
+    fill.require(Precondition::BlockEntityGenIs {
+        pos,
+        expected: generation,
+    });
+    fill.require(Precondition::ContainerRevIs { pos, expected: rev });
+    fill.push(StateOp::SetContainerSlot {
+        pos,
+        slot,
+        item: Some(stack.clone()),
+    })
+    .unwrap();
+    assert!(
+        matches!(apply(engine, Ok(fill.build())), FlowOutcome::Applied(_)),
+        "actual slot commit failed at {pos:?}"
+    );
+    let b = engine.world_block_entity(pos).unwrap();
+    assert_eq!(b.r#gen, generation);
+    assert!(b.container_rev() > rev);
+    MixedArwExpected {
+        pos,
+        state,
+        kind,
+        generation,
+        capacity,
+        slot,
+        stack,
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn n3_arw_mixed_1002_containers_committed_checkpoint_reload() {
+    use arrow_world::nbt::TypedNbtValue;
+
+    const PER_KIND: usize = 334;
+    const COUNT: usize = 3 * PER_KIND;
+    let root = TestRoot::new();
+    let mut engine = ArrowEngine::boot(mixed_arw_config(&root)).await.unwrap();
+    assert!(engine.persistence_arw_only());
+    // Discover actual loaded air, not a fabricated world or player. Interior
+    // positions two apart leave real air between container endpoints.
+    let mut positions = Vec::with_capacity(COUNT);
+    'find: for chunk in engine.state.world.loaded_chunk_positions() {
+        for y in (66..=94).step_by(2) {
+            for x in (2..=12).step_by(2) {
+                for z in (2..=12).step_by(2) {
+                    let p = BlockPos::new(chunk.x * 16 + x, y, chunk.z * 16 + z);
+                    if engine.world_block_state(p) == Some(BlockStateId::AIR)
+                        && engine.world_block_entity(p).is_none()
+                        && engine.world_block_state(BlockPos::new(p.x + 1, p.y, p.z))
+                            == Some(BlockStateId::AIR)
+                        && engine.world_block_state(BlockPos::new(p.x, p.y + 1, p.z))
+                            == Some(BlockStateId::AIR)
+                    {
+                        positions.push(p);
+                        if positions.len() == COUNT {
+                            break 'find;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(positions.len(), COUNT);
+    let selected: BTreeSet<_> = positions.iter().copied().collect();
+    assert_eq!(selected.len(), COUNT);
+    let mut timed = BTreeSet::new();
+    let mut expected = Vec::with_capacity(COUNT);
+    for (i, pos) in positions.into_iter().enumerate() {
+        expected.push(commit_mixed_arw_container(&mut engine, pos, i));
+        if i % 3 != 0 {
+            assert!(timed.insert(pos));
+        }
+        if (i + 1) % 16 == 0 {
+            engine.step_one_tick().unwrap();
+            wait_ticks(&mut engine, |e| {
+                e.post_commit.pending_neighbors() == 0 && e.post_commit.pending_packet_hints() == 0
+            })
+            .await;
+        }
+    }
+    assert_eq!(expected.len(), COUNT);
+    assert_eq!(timed.len(), 2 * PER_KIND);
+    assert_mixed_arw_timed_index(&engine, &selected, &timed);
+
+    // Each hopper has a real initial cooldown. No adjacent BE or fuel:
+    // items remain conserved, while genuine scheduler changes are durable.
+    for _ in 0..8 {
+        engine.step_one_tick().unwrap();
+    }
+    let mut before = Vec::with_capacity(COUNT);
+    for (i, expected) in expected.into_iter().enumerate() {
+        let MixedArwExpected {
+            pos,
+            state,
+            kind,
+            generation,
+            capacity,
+            slot,
+            stack,
+        } = expected;
+        assert_eq!(engine.world_block_state(pos), Some(state));
+        let b = engine.world_block_entity(pos).unwrap();
+        assert_eq!(b.kind, kind);
+        assert_eq!(b.r#gen, generation);
+        let container = b.container().unwrap();
+        assert_eq!(container.capacity(), capacity);
+        assert_eq!(
+            container
+                .iter()
+                .map(|(i, s)| (i, s.clone()))
+                .collect::<Vec<_>>(),
+            vec![(slot, stack)]
+        );
+        if i % 3 == 2 {
+            assert_eq!(b.nbt.get("TransferCooldown"), Some(&TypedNbtValue::Int(0)));
+        }
+        before.push((pos, state, b.clone()));
+    }
+    let high = engine.world_be_gen_high_water();
+    assert!(before.iter().all(|(_, _, b)| b.r#gen.0 <= high));
+    // Actual shutdown dispatches receipts, drives persistence, queues ARW
+    // shutdown compaction, drains accepted work, and fails on isolation.
+    assert_mixed_arw_stop(engine.shutdown().await.unwrap(), true);
+    assert_mixed_arw_layout(&root.0);
+
+    let reboot = ArrowEngine::boot(mixed_arw_config(&root)).await.unwrap();
+    assert!(reboot.persistence_arw_only());
+    assert_eq!(reboot.world_be_gen_high_water(), high);
+    assert_mixed_arw_timed_index(&reboot, &selected, &timed);
+    for (pos, state, old) in before {
+        assert_eq!(reboot.world_block_state(pos), Some(state));
+        assert_eq!(
+            reboot.world_block_entity(pos),
+            Some(&old),
+            "restored {pos:?}"
+        );
+    }
+    assert_mixed_arw_stop(reboot.shutdown().await.unwrap(), false);
+    assert_mixed_arw_layout(&root.0);
 }

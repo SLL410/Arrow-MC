@@ -230,6 +230,16 @@ impl VisibilityDelta {
                 .collect(),
         }
     }
+
+    fn accept(self, current: &mut Arc<VisiblePlayers>) {
+        let peers = Arc::make_mut(current);
+        for (id, _) in self.removed {
+            peers.remove(&id);
+        }
+        for (id, identity) in self.added {
+            peers.insert(id, identity);
+        }
+    }
 }
 
 /// A single-recipient publication may synchronously remove exactly its own
@@ -991,6 +1001,31 @@ impl PlayerVisibility {
         {
             return None;
         }
+        for (index, (recipient, _)) in self.viewers.iter().enumerate() {
+            let record = state.players.get(recipient.player)?;
+            let identity = (record.conn_gen(), record.entity_id(), record.uuid());
+            if record.conn_gen() != recipient.conn_gen || identity != self.last_identities[index] {
+                return None;
+            }
+        }
+        Some((
+            connections.ready_topology_rev(),
+            self.sparse_motion_deltas()?,
+        ))
+    }
+
+    // Pure part of the actual production plan. Uses prior accepted wire
+    // observations, never an independently mutable pose/identity authority.
+    fn sparse_motion_deltas(&self) -> Option<BTreeMap<PlayerId, VisibilityDelta>> {
+        let count = self.viewers.len();
+        if count == 0
+            || !self.pending_retry.is_empty()
+            || count != self.last_positions.len()
+            || count != self.last_identities.len()
+            || count != self.seen.len()
+        {
+            return None;
+        }
         let radius = crate::publish::VISIBILITY_RADIUS;
         let radius_sq = radius * radius;
         if !radius_sq.is_finite() || radius < 0.0 {
@@ -1002,11 +1037,6 @@ impl PlayerVisibility {
             self.viewers.iter().zip(&self.last_positions).enumerate()
         {
             if recipient != previous {
-                return None;
-            }
-            let record = state.players.get(recipient.player)?;
-            let identity = (record.conn_gen(), record.entity_id(), record.uuid());
-            if record.conn_gen() != recipient.conn_gen || identity != self.last_identities[index] {
                 return None;
             }
             observed.push(
@@ -1083,7 +1113,7 @@ impl PlayerVisibility {
             delta.removed.sort_unstable_by_key(|(id, _)| *id);
             delta.added.sort_unstable_by_key(|(id, _)| *id);
         }
-        Some((connections.ready_topology_rev(), deltas))
+        Some(deltas)
     }
 
     fn sparse_membership(
@@ -1363,6 +1393,7 @@ impl PlayerVisibility {
                         connections,
                     );
                     self.pending_retry.insert(key);
+                    sparse_plan = None;
                     continue;
                 }
                 Err(error) => return Err(error), // missing authoritative owner / wire ID
@@ -1388,24 +1419,22 @@ impl PlayerVisibility {
                         connections,
                     );
                     self.pending_retry.insert(key);
+                    sparse_plan = None;
                     continue;
                 }
             }
             if let Some(delta) = planned_delta {
                 // The shared delivery path has now accepted or retained the entire delta.
-                let peers = Arc::make_mut(current);
-                for (id, _) in delta.removed {
-                    peers.remove(&id);
-                }
-                for (id, identity) in delta.added {
-                    peers.insert(id, identity);
-                }
+                delta.accept(current);
             } else {
                 *current = all_live
                     .as_ref()
                     .map_or_else(|| Arc::new(wanted), Arc::clone);
             }
             self.pending_retry.remove(&key);
+            if connections.read_directory().recipient(recipient.player) != Some(recipient) {
+                sparse_plan = None;
+            }
         }
         self.finish_pass(state, connections);
         Ok(())
@@ -1653,5 +1682,135 @@ mod visibility_radius_regression {
             (recipient(1), base),
             (recipient(2), Vec3d::new(x, 64.5 + radius + 0.25, 0.5))
         ]));
+    }
+
+    #[test]
+    fn sparse_motion_changes_only_uncertain_peer_edges() {
+        use crate::state::world::{SpatialCellGrid, SpatialEntry, SpatialId};
+
+        let radius = crate::publish::VISIBILITY_RADIUS;
+        let step = radius.min(1.0) / 4.0;
+        let x = (8.0 - radius.rem_euclid(16.0)).rem_euclid(16.0);
+        let pose = |x| Vec3d::new(x, 64.5, 0.5);
+        let recipient = |id| Recipient {
+            player: PlayerId(id),
+            conn_gen: ConnGen(1),
+            compression_threshold: None,
+            protocol_state: ProtocolState::Play,
+        };
+        let a = PlayerId(1);
+        let b = PlayerId(2);
+        let c = PlayerId(3);
+        let q = PlayerId(4);
+        let boundary = pose(x + radius);
+        let inside = pose(x + radius - step);
+        let outside = pose(x + radius + step);
+        assert_eq!(visibility_cell(inside), visibility_cell(outside));
+        assert!(visibility_cell(inside).is_some());
+        assert_eq!(pose(x).distance_sq(boundary), radius * radius);
+
+        // A and Q cross; B-Q stays inside, C-Q stays outside. All three
+        // cluster members stay mutually visible. Actual spatial owner is
+        // the independent membership oracle, not a hand-filled seen map.
+        let baseline = vec![
+            (recipient(1), pose(x)),
+            (recipient(2), pose(x + 2.0 * step)),
+            (recipient(3), pose(x - 2.0 * step)),
+            (recipient(4), inside),
+        ];
+        let identities: BTreeMap<PlayerId, SeenPlayer> = (1_u64..=4)
+            .map(|id| {
+                (
+                    PlayerId(id),
+                    (
+                        ConnGen(1),
+                        arrow_game::types::EntityId(id),
+                        Uuid::from_u128(u128::from(id)),
+                    ),
+                )
+            })
+            .collect();
+        let mut grid = SpatialCellGrid::new();
+        for &(r, position) in &baseline {
+            grid.insert(SpatialEntry {
+                id: SpatialId::Player(r.player),
+                position,
+            })
+            .unwrap();
+        }
+        let snapshot = |grid: &SpatialCellGrid, viewers: &[(Recipient, Vec3d)]| {
+            viewers
+                .iter()
+                .map(|&(r, position)| {
+                    let wanted: VisiblePlayers = grid
+                        .query_radius(position, radius)
+                        .unwrap()
+                        .entries
+                        .into_iter()
+                        .filter_map(|entry| {
+                            let SpatialId::Player(id) = entry.id else {
+                                return None;
+                            };
+                            (id != r.player).then(|| (id, identities[&id]))
+                        })
+                        .collect();
+                    ((r.player, r.conn_gen), Arc::new(wanted))
+                })
+                .collect::<BTreeMap<_, _>>()
+        };
+        let mut visibility = PlayerVisibility {
+            seen: snapshot(&grid, &baseline),
+            last_positions: baseline.clone(),
+            last_identities: baseline
+                .iter()
+                .map(|(r, _)| identities[&r.player])
+                .collect(),
+            viewers: baseline,
+            ..PlayerVisibility::default()
+        };
+        assert!(visibility.seen[&(a, ConnGen(1))].contains_key(&q));
+        assert!(visibility.seen[&(b, ConnGen(1))].contains_key(&q));
+        assert!(!visibility.seen[&(c, ConnGen(1))].contains_key(&q));
+
+        // Entering the exact inclusive boundary is not a remove; crossing
+        // outside removes precisely the reciprocal edge, returning adds it.
+        for (next, transition) in [(boundary, 0), (outside, -1), (inside, 1)] {
+            let previous = visibility.viewers[3].1;
+            grid.relocate(
+                SpatialEntry {
+                    id: SpatialId::Player(q),
+                    position: previous,
+                },
+                next,
+            )
+            .unwrap();
+            visibility.viewers[3].1 = next;
+            let deltas = visibility
+                .sparse_motion_deltas()
+                .expect("incremental proof must not fall back");
+            if transition == 0 {
+                assert!(deltas.is_empty());
+            } else {
+                assert_eq!(deltas.keys().copied().collect::<Vec<_>>(), vec![a, q]);
+                for (viewer, peer) in [(a, q), (q, a)] {
+                    let delta = &deltas[&viewer];
+                    let edge = vec![(peer, identities[&peer])];
+                    if transition < 0 {
+                        assert_eq!(delta.removed, edge);
+                        assert!(delta.added.is_empty());
+                    } else {
+                        assert_eq!(delta.added, edge);
+                        assert!(delta.removed.is_empty());
+                    }
+                }
+            }
+            // Apply the same production acceptance operation to the test
+            // observation, then compare every viewer to the actual index.
+            for (viewer, delta) in deltas {
+                delta.accept(visibility.seen.get_mut(&(viewer, ConnGen(1))).unwrap());
+            }
+            assert_eq!(visibility.seen, snapshot(&grid, &visibility.viewers));
+            visibility.last_positions.clone_from(&visibility.viewers);
+        }
     }
 }

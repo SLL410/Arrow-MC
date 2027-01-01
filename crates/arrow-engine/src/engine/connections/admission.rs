@@ -140,9 +140,19 @@ pub(in crate::engine) fn admit_loaded_offline(
     }
     let saved = loaded_player(event, uuid)?;
     if let Some(record) = saved {
+        if !record.valid_cursor_schema() {
+            return Err(AdmissionError::Store(StoreError::InvalidPersistRecord));
+        }
         for item in record.slots.values().chain(record.cursor_item.as_deref()) {
             if official.item_name(item.item).is_none() {
                 return Err(AdmissionError::UnknownPersistedItem(item.item));
+            }
+        }
+        if let Some(cursor) = record.cursor_item.as_deref() {
+            let max_stack = crate::features::inventory::effective_max_stack(cursor, official)
+                .map_err(|_| AdmissionError::Store(StoreError::InvalidPersistRecord))?;
+            if max_stack == 0 || cursor.count > max_stack {
+                return Err(AdmissionError::Store(StoreError::InvalidPersistRecord));
             }
         }
         for effect in &record.effects {

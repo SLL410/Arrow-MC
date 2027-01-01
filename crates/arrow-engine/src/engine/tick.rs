@@ -280,13 +280,43 @@ impl ArrowEngine {
     }
 }
 
+/// Preserve the actual typed checkpoint policy at the tick/shutdown boundary.
+fn resolve_checkpoint_error(
+    error: super::persistence::PersistQueueError,
+    shutdown: bool,
+) -> Result<(), EngineFault> {
+    use super::persistence::{CheckpointDelay, CheckpointFailure, PersistQueueError};
+    match error.classify() {
+        CheckpointFailure::Deferred(reason @ CheckpointDelay::EpochTooLarge { count, limit }) => {
+            // Never split an atomic transfer or report a clean shutdown.
+            if shutdown {
+                return Err(EngineFault::Persistence(Box::new(
+                    PersistQueueError::Deferred(reason),
+                )));
+            }
+            tracing::error!(
+                count,
+                limit,
+                "checkpoint exceeds journal capacity; dirty owners retained"
+            );
+            Ok(())
+        }
+        CheckpointFailure::Deferred(
+            reason @ (CheckpointDelay::OutstandingOwners | CheckpointDelay::QueueFull),
+        ) => {
+            tracing::debug!(?reason, "checkpoint pending");
+            Ok(())
+        }
+        CheckpointFailure::Fatal(source) => Err(EngineFault::Persistence(Box::new(source))),
+    }
+}
+
 impl ArrowEngine {
     pub(super) fn persist_dispatch(
         &mut self,
         tick: u64,
         shutdown: bool,
     ) -> Result<(), EngineFault> {
-        use super::persistence::{CheckpointDelay, CheckpointFailure, PersistQueueError};
         let Err(error) = self.persistence.flush_periodic(
             &mut self.state,
             &self.connections.ids,
@@ -296,27 +326,7 @@ impl ArrowEngine {
         ) else {
             return Ok(());
         };
-        match error.classify() {
-            CheckpointFailure::Deferred(reason) => {
-                if let CheckpointDelay::EpochTooLarge { count, limit } = reason {
-                    // Never split an atomic transfer or report a clean shutdown.
-                    if shutdown {
-                        return Err(EngineFault::Persistence(Box::new(
-                            PersistQueueError::Deferred(reason),
-                        )));
-                    }
-                    tracing::error!(
-                        count,
-                        limit,
-                        "checkpoint exceeds journal capacity; dirty owners retained"
-                    );
-                } else {
-                    tracing::debug!(?reason, "checkpoint pending");
-                }
-                Ok(())
-            }
-            CheckpointFailure::Fatal(source) => Err(EngineFault::Persistence(Box::new(source))),
-        }
+        resolve_checkpoint_error(error, shutdown)
     }
 
     fn publication_flush(&mut self) -> Result<(), EngineFault> {
@@ -584,6 +594,96 @@ impl TickHooks for RuntimePhases<'_> {
             },
             threads,
             world_substeps: self.world_substeps,
+        }
+    }
+}
+
+#[cfg(test)]
+mod checkpoint_fault_tests {
+    use super::{EngineFault, resolve_checkpoint_error};
+    use crate::engine::persistence::{CheckpointDelay, CheckpointFailure, PersistQueueError};
+    use crate::persist::PersistError;
+    use crate::state::shared::StoreError;
+    use arrow_game::types::ChunkPos;
+
+    fn persistence_source(result: Result<(), EngineFault>) -> PersistQueueError {
+        match result {
+            Err(EngineFault::Persistence(source)) => *source
+                .downcast::<PersistQueueError>()
+                .expect("retain actual typed queue source"),
+            other => panic!("expected typed persistence failure, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn every_checkpoint_delay_stays_deferred_in_live_tick() {
+        let delays = [
+            CheckpointDelay::OutstandingOwners,
+            CheckpointDelay::QueueFull,
+            CheckpointDelay::EpochTooLarge {
+                count: 257,
+                limit: 256,
+            },
+        ];
+        for reason in delays {
+            assert!(matches!(
+                PersistQueueError::Deferred(reason).classify(),
+                CheckpointFailure::Deferred(actual) if actual == reason
+            ));
+            assert!(resolve_checkpoint_error(PersistQueueError::Deferred(reason), false).is_ok());
+        }
+    }
+
+    #[test]
+    fn shutdown_waits_for_transient_delay_but_rejects_permanent_oversize_with_exact_source() {
+        for reason in [
+            CheckpointDelay::OutstandingOwners,
+            CheckpointDelay::QueueFull,
+        ] {
+            assert!(resolve_checkpoint_error(PersistQueueError::Deferred(reason), true).is_ok());
+        }
+        let reason = CheckpointDelay::EpochTooLarge {
+            count: 257,
+            limit: 256,
+        };
+        assert!(matches!(
+            persistence_source(resolve_checkpoint_error(PersistQueueError::Deferred(reason), true)),
+            PersistQueueError::Deferred(actual) if actual == reason
+        ));
+    }
+
+    #[test]
+    fn actual_queue_faults_retain_fatal_type_in_both_modes() {
+        for shutdown in [false, true] {
+            let pos = ChunkPos { x: 3, z: -2 };
+            let faults = [
+                PersistQueueError::Persist(PersistError::InvalidRecord("invalid record".into())),
+                PersistQueueError::Store(StoreError::MissingPlayer),
+                PersistQueueError::Closed,
+                PersistQueueError::GenerationExhausted,
+                PersistQueueError::FinalSaveFenceMismatch,
+                PersistQueueError::MissingChunkOverlay(pos),
+            ];
+            for fault in faults {
+                let expected = std::mem::discriminant(&fault);
+                let CheckpointFailure::Fatal(source) = fault.classify() else {
+                    panic!("real queue error must classify fatal");
+                };
+                assert_eq!(std::mem::discriminant(&source), expected);
+                let retained = persistence_source(resolve_checkpoint_error(source, shutdown));
+                assert_eq!(std::mem::discriminant(&retained), expected);
+                match retained {
+                    PersistQueueError::Persist(PersistError::InvalidRecord(reason)) => {
+                        assert_eq!(reason, "invalid record");
+                    }
+                    PersistQueueError::Store(StoreError::MissingPlayer)
+                    | PersistQueueError::Closed
+                    | PersistQueueError::GenerationExhausted
+                    | PersistQueueError::FinalSaveFenceMismatch => {}
+                    PersistQueueError::MissingChunkOverlay(actual) => assert_eq!(actual, pos),
+                    other => panic!("unexpected retained source: {other:?}"),
+                }
+            }
         }
     }
 }

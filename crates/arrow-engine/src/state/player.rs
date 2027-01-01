@@ -128,6 +128,9 @@ impl PlayerRecord {
     pub fn save_gen(&self) -> SaveGen {
         self.save_gen
     }
+    pub(crate) fn restore_pending(&self) -> bool {
+        self.restore_pending
+    }
     pub fn inventory(&self) -> &InventoryBox {
         &self.inventory
     }
@@ -328,6 +331,7 @@ impl PlayerStore {
             || record.menu_state_id != 0
             || record.inventory.revision() != InventoryRev(0)
             || !record.effects.is_empty()
+            || record.cursor_item.is_some()
         {
             return Err(StoreError::RestoreClosed);
         }
@@ -363,7 +367,7 @@ impl PlayerStore {
         if admitted.conn_gen != conn_gen {
             return Err(StoreError::StaleConnection);
         }
-        if !admitted.restore_pending {
+        if !admitted.restore_pending || admitted.cursor_item.is_some() {
             return Err(StoreError::RestoreClosed);
         }
         if admitted.pos != record.pos {
@@ -396,6 +400,7 @@ impl PlayerStore {
             return Err(StoreError::InvalidPersistRecord);
         }
 
+        let cursor_item = record.cursor_item.as_deref().cloned();
         let admitted = self
             .players
             .get_mut(&id)
@@ -405,7 +410,7 @@ impl PlayerStore {
         admitted.allow_flight = record.allow_flight;
         admitted.flying = record.flying;
         admitted.inventory = inventory;
-        admitted.cursor_item = record.cursor_item.as_deref().cloned();
+        admitted.cursor_item = cursor_item;
         admitted.effects = effects;
         admitted.save_gen = record.save_gen;
         admitted.restore_pending = false;

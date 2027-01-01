@@ -32,6 +32,9 @@ const ENTRY: u8 = b'E';
 const COMMIT: &[u8; 8] = b"COMMIT01";
 const COMMIT_LEN: usize = 20;
 pub(crate) const MAX_OPS: usize = 4096;
+// Recovery may read historical multi-frame journals, but the live writer
+// seals only one intent. Preserve the old independent frame-count ceiling.
+const MAX_FRAMES: usize = 256;
 const MAX_ENTRY_BYTES: usize = 16 * 1024 * 1024;
 const MAX_JOURNAL_BYTES: usize = 128 * 1024 * 1024;
 
@@ -139,14 +142,25 @@ fn parse_frame(bytes: &[u8]) -> Option<Result<ParsedFrame<'_>, PersistError>> {
     }
     let mut entries = Vec::with_capacity(count);
     let mut valid = true;
+    // Each declared entry needs its 13-byte envelope and >=1 payload byte.
+    // Replace that minimum with each fully observed length before reading
+    // its CRC/payload. A valid truncated prefix cannot exceed this bound.
+    let mut minimum_frame_len = 20 + COMMIT_LEN + 14 * count;
     for index in 0..count {
         let [tag] = take(&mut tail)?;
         let actual_index = u32::from_le_bytes(take(&mut tail)?) as usize;
         let len = u32::from_le_bytes(take(&mut tail)?) as usize;
-        let crc = u32::from_le_bytes(take(&mut tail)?);
         if len == 0 || len > MAX_ENTRY_BYTES {
             return Some(Err(invalid("coupled WAL size limit")));
         }
+        let Some(size) = minimum_frame_len
+            .checked_add(len - 1)
+            .filter(|&end| end <= MAX_JOURNAL_BYTES)
+        else {
+            return Some(Err(invalid("coupled WAL size limit")));
+        };
+        minimum_frame_len = size;
+        let crc = u32::from_le_bytes(take(&mut tail)?);
         let (payload, rest) = tail.split_at_checked(len)?;
         tail = rest;
         valid &= tag == ENTRY && actual_index == index && crc == crc32(payload);
@@ -185,7 +199,7 @@ fn scan_frames(mut bytes: &[u8]) -> Result<Vec<CommittedFrame<'_>>, PersistError
         if !valid {
             return Err(invalid("coupled WAL committed CRC/identity mismatch"));
         }
-        if frames.len() >= MAX_OPS {
+        if frames.len() >= MAX_FRAMES {
             return Err(invalid("coupled WAL frame count limit"));
         }
         frames.push(frame);
@@ -1184,5 +1198,21 @@ mod coupled_frame_limit_tests {
         assert!(frame_len(sizes.into_iter()).is_err());
         assert!(frame_len([MAX_ENTRY_BYTES + 1].into_iter()).is_err());
         assert!(frame_len([0].into_iter()).is_err());
+
+        // A complete valid length with missing CRC is a normal torn prefix.
+        // A complete impossible length is corruption even before the CRC.
+        let mut prefix = encode_frame(23, &[vec![1]]).unwrap();
+        prefix.truncate(29); // 20 Begin + tag + index:u32 + length:u32
+        assert!(scan_frames(&prefix).unwrap().is_empty());
+        prefix[25..29].copy_from_slice(&((MAX_ENTRY_BYTES + 1) as u32).to_le_bytes());
+        assert!(scan_frames(&prefix).is_err());
+
+        // Legacy multi-frame recovery retained its independent ceiling;
+        // MAX_OPS grants more entries within a frame, not more frames.
+        let frame = encode_frame(0, &[vec![1]]).unwrap();
+        let mut journal = frame.repeat(MAX_FRAMES);
+        assert_eq!(scan_frames(&journal).unwrap().len(), MAX_FRAMES);
+        journal.extend_from_slice(&frame);
+        assert!(scan_frames(&journal).is_err());
     }
 }

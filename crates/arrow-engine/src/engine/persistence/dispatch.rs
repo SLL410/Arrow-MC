@@ -636,6 +636,9 @@ fn player_snapshot_fields(
     if current.conn_gen() != generation {
         return Err(PersistQueueError::Store(StoreError::StaleConnection));
     }
+    if current.restore_pending() {
+        return Err(PersistQueueError::Store(StoreError::RestoreClosed));
+    }
     let inventory = current.inventory();
     let slots = (0..=40)
         .filter_map(|index| {
@@ -671,6 +674,9 @@ fn player_snapshot_fields(
         slots,
         effects,
     };
+    if !snapshot.valid_cursor_schema() {
+        return Err(PersistQueueError::Store(StoreError::InvalidPersistRecord));
+    }
     Ok(snapshot)
 }
 
@@ -713,6 +719,27 @@ pub(super) fn drop_snapshot(
         save_gen: generation,
         drops,
     })
+}
+
+/// Actual admission preflight, before queue token, snapshots or generations.
+fn checked_checkpoint_epoch_size(
+    players: usize,
+    chunks: usize,
+    drops_dirty: bool,
+) -> Result<usize, PersistQueueError> {
+    let count = players
+        .checked_add(chunks)
+        .and_then(|count| count.checked_add(usize::from(drops_dirty)))
+        .ok_or(PersistQueueError::GenerationExhausted)?;
+    if count > MAX_OPS {
+        return Err(PersistQueueError::Deferred(
+            CheckpointDelay::EpochTooLarge {
+                count,
+                limit: MAX_OPS,
+            },
+        ));
+    }
+    Ok(count)
 }
 
 fn arw_error(reason: &str) -> PersistQueueError {
@@ -774,22 +801,13 @@ impl PersistenceQueue {
         state: &mut EngineState,
         ids: &AdmissionIds,
     ) -> Result<(), PersistQueueError> {
-        let count = self
-            .dirty_players
-            .len()
-            .checked_add(self.dirty_chunks.len())
-            .and_then(|count| count.checked_add(usize::from(self.drops_dirty)))
-            .ok_or(PersistQueueError::GenerationExhausted)?;
+        let count = checked_checkpoint_epoch_size(
+            self.dirty_players.len(),
+            self.dirty_chunks.len(),
+            self.drops_dirty,
+        )?;
         if count == 0 {
             return Ok(());
-        }
-        if count > MAX_OPS {
-            return Err(PersistQueueError::Deferred(
-                CheckpointDelay::EpochTooLarge {
-                    count,
-                    limit: MAX_OPS,
-                },
-            ));
         }
         if self.pending.len() >= self.capacity {
             return Err(PersistQueueError::Deferred(CheckpointDelay::QueueFull));
@@ -1281,5 +1299,34 @@ impl PersistenceQueue {
         self.enqueue(PersistCommand::CompactRegionWal { world, region })
             .map_err(|_| arw_error("shutdown compaction barrier could not be retained"))?;
         Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod checkpoint_epoch_tests {
+    use super::{CheckpointDelay, MAX_OPS, PersistQueueError, checked_checkpoint_epoch_size};
+
+    #[test]
+    fn whole_epoch_capacity_preflight_includes_drop_owner_and_never_splits() {
+        assert_eq!(checked_checkpoint_epoch_size(0, 0, false).unwrap(), 0);
+        assert_eq!(
+            checked_checkpoint_epoch_size(MAX_OPS - 2, 1, true).unwrap(),
+            MAX_OPS
+        );
+        for (players, chunks, drops_dirty) in [(MAX_OPS, 1, false), (MAX_OPS, 0, true)] {
+            assert!(matches!(
+                checked_checkpoint_epoch_size(players, chunks, drops_dirty),
+                Err(PersistQueueError::Deferred(CheckpointDelay::EpochTooLarge { count, limit }))
+                    if count == MAX_OPS + 1 && limit == MAX_OPS
+            ));
+        }
+        assert!(matches!(
+            checked_checkpoint_epoch_size(usize::MAX, 1, false),
+            Err(PersistQueueError::GenerationExhausted)
+        ));
+        assert!(matches!(
+            checked_checkpoint_epoch_size(usize::MAX, 0, true),
+            Err(PersistQueueError::GenerationExhausted)
+        ));
     }
 }

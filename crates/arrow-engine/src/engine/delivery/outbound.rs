@@ -294,17 +294,30 @@ impl ConnectionLifecycle {
             {
                 return None;
             }
-            for (index, &(player, record)) in movers.iter().enumerate() {
+            // Consecutive identical query centers share one real immutable
+            // spatial result. Keep original mover order and exact own skip;
+            // distinct centers still require their own forward query.
+            let mut start = 0;
+            while start < movers.len() {
+                let center = movers[start].1.position();
+                let mut end = start + 1;
+                while end < movers.len() && movers[end].1.position() == center {
+                    end += 1;
+                }
                 let query = state
                     .world
                     .spatial()
-                    .query_radius(record.position(), VISIBILITY_RADIUS)
+                    .query_radius(center, VISIBILITY_RADIUS)
                     .ok()?;
                 for entry in query.entries {
                     let SpatialId::Player(id) = entry.id else {
                         continue;
                     };
-                    if id == player {
+                    let own = movers[start..end]
+                        .binary_search_by_key(&id, |(player, _)| *player)
+                        .ok()
+                        .map(|offset| start + offset);
+                    if own.is_some() && end == start + 1 {
                         continue;
                     }
                     let Ok(viewer) = observers.binary_search_by_key(&id, |o| o.recipient.player)
@@ -318,17 +331,27 @@ impl ConnectionLifecycle {
                     let MovementRanges::Sparse(ranges) = &mut observer.ranges else {
                         return None;
                     };
-                    if let Some(last) = ranges.last_mut() {
-                        if last.end > index {
-                            return None;
-                        }
-                        if last.end == index {
-                            last.end += 1;
+                    let eligible = match own {
+                        Some(own) => [start..own, own + 1..end],
+                        None => [start..end, end..end],
+                    };
+                    for range in eligible {
+                        if range.is_empty() {
                             continue;
                         }
+                        if let Some(last) = ranges.last_mut() {
+                            if last.end > range.start {
+                                return None;
+                            }
+                            if last.end == range.start {
+                                last.end = range.end;
+                                continue;
+                            }
+                        }
+                        ranges.push(range);
                     }
-                    ranges.push(index..index + 1);
                 }
+                start = end;
             }
         }
 
@@ -559,8 +582,8 @@ impl ConnectionLifecycle {
     ) {
         // Original mover-major order for slow recipients and fast failures.
         // A slow peer with an earlier pending suffix cannot overtake it:
-        // publish_critical_frames performs the original per-frame admission,
-        // then exact bounded retention. Insufficient total batch credit
+        // use the same per-frame admission policy and exact bounded retention.
+        // Insufficient total batch credit
         // without pending is not a reason to bypass individual admissions.
         for (index, frame) in frames.frames().iter().enumerate() {
             for lane in deferred.iter_mut() {
@@ -575,6 +598,7 @@ impl ConnectionLifecycle {
                 if !ranges
                     .get(lane.next_range)
                     .is_some_and(|range| range.contains(&index))
+                    || self.active_by_player.get(&recipient.player) != Some(&lane.observer.conn)
                     || self.read_directory().recipient(recipient.player) != Some(recipient)
                 {
                     continue;
@@ -610,10 +634,45 @@ impl ConnectionLifecycle {
                     };
                     observed.merge(self.retain_publication(report, cap));
                 } else {
-                    observed.merge(self.publish_critical_frames(
-                        recipient,
-                        vec![OutboundFrame::Critical(frame.packet().clone())],
-                        metrics,
+                    // The exact Ready directory and connection were fenced
+                    // above; preserve ConnectionWrite's pending-first rule.
+                    // Successful singles need no Vec/Report/packet re-peek.
+                    let conn = lane.observer.conn;
+                    let reason = if self
+                        .pending_frames
+                        .get(&conn)
+                        .is_some_and(|q| !q.is_empty())
+                    {
+                        DeliveryStop::Backpressure
+                    } else {
+                        match self.endpoints.get_mut(&conn) {
+                            None => DeliveryStop::Closed,
+                            Some(io)
+                                if io.compression_threshold()
+                                    != recipient.compression_threshold =>
+                            {
+                                DeliveryStop::InvalidProgress
+                            }
+                            Some(io) => match io.try_send_critical_tagged(frame.clone(), metrics) {
+                                Ok(()) => {
+                                    observed.queued_frames += 1;
+                                    continue;
+                                }
+                                Err(OutboundError::CriticalFull(_)) => DeliveryStop::Backpressure,
+                                Err(OutboundError::Closed) => DeliveryStop::Closed,
+                                Err(OutboundError::VisualDropped) => DeliveryStop::InvalidProgress,
+                            },
+                        }
+                    };
+                    observed.merge(self.retain_publication(
+                        PublishReport {
+                            pending: vec![PendingDelivery {
+                                recipient,
+                                reason,
+                                frames: vec![OutboundFrame::Critical(frame.packet().clone())],
+                            }],
+                            ..PublishReport::default()
+                        },
                         cap,
                     ));
                 }
@@ -743,8 +802,19 @@ impl ConnectionLifecycle {
                 observed.closed_connections += 1;
                 continue;
             };
-            let progress =
-                enqueue_frames_transferring(io, metrics, pending.make_contiguous(), true);
+            // A wrapped FIFO need not move every retained packet to retry
+            // its head. Never offer the second segment after a first stop.
+            let progress = {
+                let (head, tail) = pending.as_slices();
+                let mut progress = enqueue_frames_transferring(io, metrics, head, true);
+                if progress.stop.is_none() && !tail.is_empty() {
+                    let next = enqueue_frames_transferring(io, metrics, tail, true);
+                    progress.consumed += next.consumed;
+                    progress.visual_dropped += next.visual_dropped;
+                    progress.stop = next.stop;
+                }
+                progress
+            };
             observed.queued_frames += progress.consumed - progress.visual_dropped;
             observed.visual_drops += progress.visual_dropped;
             pending.drain(..progress.consumed);

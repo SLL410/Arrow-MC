@@ -109,3 +109,36 @@ impl ActionFault {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{ActionFault, EngineFault};
+
+    #[test]
+    fn action_fault_has_no_implicit_conversion_into_engine_fault() {
+        // Inference has one candidate unless the forbidden conversion exists.
+        // A future Into<EngineFault> (including a blanket From) makes this
+        // line ambiguous at compile time. No external test dependency.
+        trait AmbiguousIfFatal<A> {
+            fn assert_absent() {}
+        }
+        impl<T> AmbiguousIfFatal<()> for T {}
+        impl<T: Into<EngineFault>> AmbiguousIfFatal<u8> for T {}
+        <ActionFault as AmbiguousIfFatal<_>>::assert_absent();
+
+        assert!(matches!(
+            ActionFault::input("rejected"),
+            ActionFault::InputReject { reason } if reason == "rejected"
+        ));
+        assert!(matches!(
+            ActionFault::plugin("test_plugin", "callback rejected"),
+            ActionFault::PluginFault { plugin, reason }
+                if plugin == "test_plugin" && reason == "callback rejected"
+        ));
+        assert!(matches!(
+            ActionFault::from(EngineFault::Persistence("actual engine fault".into())),
+            ActionFault::Fatal(EngineFault::Persistence(source))
+                if source.to_string() == "actual engine fault"
+        ));
+    }
+}

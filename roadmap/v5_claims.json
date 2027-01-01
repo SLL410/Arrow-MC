@@ -787,6 +787,40 @@
         "arw_v2_live_boot_gate::t2_arw_v2_live_boot_roundtrip_revert_be_no_chunk_json",
         "arw_v2_live_boot_gate::t2_arw_v2_live_boot_crash_recovery_and_fail_closed"
       ]
+    },
+    {
+      "obligation_id": "VAN-ENGINE-AUTOSAVE",
+      "tier": "T2",
+      "source": "crates/arrow-engine/src/engine/tests.rs",
+      "tests": [
+        "engine::tests::p1_5_periodic_autosave_coalesces_dirty_keys_until_interval_or_disconnect",
+        "engine::tests::n3_arw_mixed_1002_containers_committed_checkpoint_reload"
+      ]
+    },
+    {
+      "obligation_id": "VAN-ENGINE-LIGHT_SCHEDULER",
+      "tier": "T2",
+      "source": "crates/arrow-engine/src/engine/tests.rs",
+      "tests": [
+        "engine::tests::p0_2_per_chunk_cache_preserves_unrelated_chunks_on_single_block_edit",
+        "engine::tests::neighbor_light_change_resends_already_visible_chunk"
+      ]
+    },
+    {
+      "obligation_id": "VAN-ENGINE-PACKET_GUARD",
+      "tier": "T2",
+      "source": "verify/v5-contracts/tests/t2_n3_wiring_suite/socket_guard_gate.rs",
+      "tests": [
+        "socket_guard_gate::t2_socket_guard_rejects_malformed_oversized_wrong_phase_and_flood_without_harming_peer"
+      ]
+    },
+    {
+      "obligation_id": "VAN-ENGINE-CHUNK_STREAMING",
+      "tier": "T2",
+      "source": "verify/v5-contracts/tests/t2_n3_wiring_suite/socket_guard_gate.rs",
+      "tests": [
+        "socket_guard_gate::t2_chunk_batch_feedback_controls_actual_outer_chunk_counts"
+      ]
     }
   ]
 }

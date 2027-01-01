@@ -24,3 +24,11 @@ mod container_menu_and_official_contracts;
 mod arw_region_store_and_drops_contracts;
 #[path = "t2_n3_wiring_suite/n3a_ram_spike_and_fast_join_contracts.rs"]
 mod n3a_ram_spike_and_fast_join_contracts;
+#[path = "t2_n3_wiring_suite/arw_v2_live_boot_gate.rs"]
+mod arw_v2_live_boot_gate;
+#[path = "t2_n3_wiring_suite/live_container_gate.rs"]
+mod live_container_gate;
+#[path = "t2_n3_wiring_suite/live_drop_motion_gate.rs"]
+mod live_drop_motion_gate;
+#[path = "t2_n3_wiring_suite/real_telemetry_and_idle_gate.rs"]
+mod real_telemetry_and_idle_gate;

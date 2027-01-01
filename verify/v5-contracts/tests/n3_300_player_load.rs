@@ -5,6 +5,8 @@
 //! A 5 s smoke does not prove the transport's 15 s keepalive cadence.
 //! Login and terrain-ready quantiles are actual TCP timings. Engine tick
 //! quantiles are reported only from an actual optional ARROW_TICK_METRICS receipt.
+//! Dedicated owner telemetry is reported separately; strict performance gates
+//! are opt-in release checks, not the default debug smoke.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -16,7 +18,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use arrow_engine::{ENGINE_ID, config::EngineConfig, engine::ArrowEngine};
+use arrow_engine::{ENGINE_ID, config::EngineConfig, engine::ArrowEngine, tick::TICK_PHASE_ORDER};
 use arrow_protocol::{
     PROTOCOL_VERSION, PacketReader, RawPacket, ServerboundPacket,
     generated::packet_ids::play,
@@ -27,7 +29,7 @@ use arrow_protocol::{
 };
 use bytes::BytesMut;
 use glam::DVec3;
-use serde_json::json;
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::{sync::{mpsc, watch}, task::JoinSet};
 use uuid::Uuid;
@@ -62,6 +64,37 @@ fn setting(name: &str, default: usize, max: usize) -> usize {
     };
     assert!((1..=max).contains(&value), "{name} must be in 1..={max}");
     value
+}
+
+// Keep the established load setting, accept the N3-prefixed alias, and
+// fail closed on two conflicting explicit values.
+fn load_players() -> usize {
+    let legacy = setting("ARROW_LOAD_PLAYERS", 16, MAX_PLAYERS);
+    if std::env::var_os("ARROW_N3_LOAD_PLAYERS").is_none() { return legacy; }
+    let alias = setting("ARROW_N3_LOAD_PLAYERS", 16, MAX_PLAYERS);
+    if std::env::var_os("ARROW_LOAD_PLAYERS").is_some() {
+        assert_eq!(legacy, alias, "conflicting ARROW_LOAD_PLAYERS and ARROW_N3_LOAD_PLAYERS");
+    }
+    alias
+}
+
+fn enforce_performance_gates() -> bool {
+    match std::env::var("ARROW_N3_ENFORCE_PERF_GATES") {
+        Err(std::env::VarError::NotPresent) => false,
+        Ok(value) if value == "0" => false,
+        Ok(value) if value == "1" => {
+            #[cfg(debug_assertions)]
+            {
+                panic!("strict N3 performance gates require --release");
+            }
+            #[cfg(not(debug_assertions))]
+            {
+                true
+            }
+        }
+        Ok(value) => panic!("invalid ARROW_N3_ENFORCE_PERF_GATES: {value} (expected 0 or 1)"),
+        Err(error) => panic!("invalid ARROW_N3_ENFORCE_PERF_GATES: {error}"),
+    }
 }
 
 fn executable_sha(path: &Path) -> String {
@@ -133,7 +166,7 @@ async fn child_engine(players: usize) -> bool {
     assert!(world.is_absolute() && world.is_dir());
     assert_eq!(ENGINE_ID, "arrow-engine");
     assert_eq!(PROTOCOL_VERSION, 777);
-    let engine = ArrowEngine::boot(EngineConfig {
+    let config = EngineConfig {
         bind_addr: "127.0.0.1:0".parse().unwrap(),
         world_path: world.clone(),
         plugins_dir: world.join("plugins"),
@@ -144,10 +177,33 @@ async fn child_engine(players: usize) -> bool {
         // Preserve the actual default transport caps, tick rate, timing,
         // compression, and persistence limits. No trusted plugins/operators.
         ..EngineConfig::default()
-    }).await.expect("real engine boot");
+    };
     let sha = executable_sha(&std::env::current_exe().expect("actual child executable"));
     println!("ARROW_LOAD_ENGINE_ID {ENGINE_ID} {sha}");
-    engine.run_until_signal().await.expect("real listener/tick owner and graceful shutdown");
+    // Register the same Unix shutdown signals before the dedicated owner
+    // can publish readiness, and forward only an actual received signal.
+    let mut interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
+        .expect("register actual child SIGINT");
+    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        .expect("register actual child SIGTERM");
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+    let dedicated = ArrowEngine::run_dedicated_with_report(config, shutdown_rx);
+    tokio::pin!(dedicated);
+    let signal = tokio::select! {
+        result = &mut dedicated => panic!("dedicated owner exited before requested shutdown: {result:?}"),
+        received = interrupt.recv() => received,
+        received = terminate.recv() => received,
+    };
+    assert!(signal.is_some(), "actual child signal stream closed");
+    shutdown_tx.send(()).expect("dedicated shutdown receiver alive");
+    let report = dedicated.await.expect("real listener/tick owner and graceful shutdown");
+    // R523: the owner already emits ARROW_READY/TICK_METRICS/STOP exactly
+    // once. Only this additive receipt crosses the child boundary.
+    println!("ARROW_DEDICATED_SUMMARY {}", json!({
+        "tick_thread_name": report.tick_thread_name,
+        "threads": report.last_tick.as_ref().and_then(|tick| tick.telemetry.threads),
+        "summary": report.summary,
+    }));
     true
 }
 
@@ -224,6 +280,7 @@ impl LiveEngine {
             .args(["--exact", CASE, "--nocapture", "--test-threads=1"])
             .env(CHILD, CASE).env(CHILD_WORLD, scratch.world())
             .env("ARROW_LOAD_PLAYERS", players.to_string())
+            .env("ARROW_N3_LOAD_PLAYERS", players.to_string())
             .stdin(Stdio::null()).stdout(create(&stdout)).stderr(create(&stderr))
             .spawn().expect("spawn actual isolated engine child");
         let mut live = Self { child, stdout, stderr, shutdown_requested: false };
@@ -251,7 +308,7 @@ impl LiveEngine {
             fs::read_to_string(&self.stderr).unwrap_or_default())
     }
 
-    async fn stop(mut self) -> (Counters, Option<Counters>, Duration) {
+    async fn stop(mut self) -> (Counters, Option<Counters>, Value, Duration) {
         assert!(self.child.try_wait().unwrap().is_none(), "child exited before stop: {}", self.diagnostics());
         let began = Instant::now();
         let pid = self.child.id().to_string();
@@ -282,7 +339,12 @@ impl LiveEngine {
                 && metrics["tick_p99_us"] <= metrics["tick_max_us"]);
             metrics
         });
-        (counters, ticks, elapsed)
+        let summaries = receipts(&output, "ARROW_DEDICATED_SUMMARY ");
+        assert_eq!(summaries.len(), 1, "exactly one actual dedicated summary: {output}");
+        let dedicated: Value = serde_json::from_str(summaries[0]).expect("actual dedicated report JSON");
+        assert_eq!(dedicated["tick_thread_name"].as_str(), Some("arrow-tick"));
+        assert!(dedicated["summary"].is_object(), "actual dedicated summary missing");
+        (counters, ticks, dedicated, elapsed)
     }
 }
 
@@ -458,9 +520,104 @@ fn quantile_ms(values: &[Duration], percentile: usize) -> f64 {
     values[rank - 1].as_secs_f64() * 1000.0
 }
 
+fn require_observed_counters(section: &Value, names: &[&str]) {
+    for name in names {
+        assert!(section.get(*name).and_then(Value::as_u64).is_some(),
+            "missing actual engine-owned counter {name}: {section}");
+    }
+}
+
+// R523: strict engine-owned telemetry, not a fabricated complete_for_load_evaluation.
+// Both the measured retained summary and the legacy owner's receipt must
+// describe the same full run. The external bot-goal/neighbor completions
+// (and thus thread_throughput) are still a separate full D035 gate.
+fn assert_release_performance(players: usize, login_p99_ms: f64, ticks: &Counters, dedicated: &Value) {
+    assert_eq!(ticks["overruns"], 0, "actual full-run overruns");
+    assert!(ticks["tick_max_us"] < 50_000, "actual tick max must be <50ms: {ticks:?}");
+    if players >= 100 {
+        assert!(ticks["tick_p99_us"] < 5_000, "actual tick p99 must be <5ms: {ticks:?}");
+    }
+    if players >= 300 {
+        assert!(login_p99_ms < 250.0, "actual login p99 must be <250ms: {login_p99_ms}");
+    }
+
+    let summary = &dedicated["summary"];
+    let samples = summary["window_samples"].as_u64().expect("actual retained sample count");
+    assert!(samples > 0);
+    assert_eq!(summary["history_covers_full_run"].as_bool(), Some(true), "cannot seal on truncated history");
+    assert_eq!(summary["total_recorded"].as_u64(), Some(ticks["tick_count"]));
+    assert_eq!(samples, ticks["tick_count"]);
+    assert_eq!(summary["missed_tick_indices"].as_u64(), Some(0));
+    assert_eq!(summary["non_monotonic_tick_indices"].as_u64(), Some(0));
+    assert_eq!(summary["skipped_ticks"].as_u64(), Some(ticks["overruns"]));
+    let duration = &summary["tick_duration"];
+    assert_eq!(duration["observed_samples"].as_u64(), Some(samples));
+    assert_eq!(duration["p99_us"].as_u64(), Some(ticks["tick_p99_us"]));
+    assert_eq!(duration["max_us"].as_u64(), Some(ticks["tick_max_us"]));
+
+    let phases = summary["phase_timings"].as_object().expect("actual phase summary");
+    assert_eq!(phases.len(), TICK_PHASE_ORDER.len());
+    for phase in TICK_PHASE_ORDER {
+        let key = serde_json::to_value(phase).expect("actual phase key serialization");
+        let name = key.as_str().expect("phase key is a string");
+        let phase_summary = phases.get(name).expect("actual phase present");
+        for clock in ["wall", "cpu"] {
+            let stats = &phase_summary[clock];
+            assert_eq!(stats["observed_samples"].as_u64(), Some(samples), "{name} {clock}");
+            assert!(stats["avg_us"].as_f64().is_some_and(f64::is_finite)
+                && stats["p99_us"].as_u64().zip(stats["max_us"].as_u64())
+                    .is_some_and(|(p99, max)| p99 <= max),
+                "missing actual {name} {clock} measurements: {stats}");
+        }
+    }
+
+    let wait = &summary["work_wait"];
+    let wait_samples = wait["samples_since_start"].as_u64().expect("actual work-wait sample count");
+    if wait_samples == 0 {
+        assert!(wait.get("p99_us").is_some_and(Value::is_null)
+            && wait.get("max_us").is_some_and(Value::is_null));
+    } else {
+        assert!(wait["p99_us"].as_u64().zip(wait["max_us"].as_u64())
+            .is_some_and(|(p99, max)| p99 <= max));
+    }
+
+    const MEMORY: [&str; 4] = ["resident_bytes", "snapshot_bytes", "stale_arc_bytes", "unsaved_bytes"];
+    for sample in ["first", "latest", "peak"] {
+        require_observed_counters(&summary["memory"][sample], &MEMORY);
+    }
+    for growth in ["resident_growth_bytes", "snapshot_growth_bytes", "stale_arc_growth_bytes", "unsaved_growth_bytes"] {
+        assert!(summary["memory"][growth].as_i64().is_some(), "missing actual {growth}");
+    }
+    const BACKLOG: [&str; 9] = [
+        "pending_inputs", "neighbor_updates", "reservations", "pending_entity_spawns",
+        "pending_saves", "pending_light_jobs", "pending_chunk_encodes", "pending_snapshot_jobs",
+        "unsaved_changes",
+    ];
+    require_observed_counters(&summary["backlog_latest"], &BACKLOG);
+    require_observed_counters(&summary["backlog_peak"], &BACKLOG);
+    require_observed_counters(&summary["traffic"], &[
+        "dropped_inputs", "deferred_inputs", "rejected_inputs", "dropped_visual_frames",
+        "critical_overflows", "abnormal_disconnects", "snapshot_overflows",
+    ]);
+    require_observed_counters(&summary["completed"], &[
+        "processed_inputs", "completed_reservations", "spawned_entities", "completed_saves",
+        "completed_lighting", "completed_chunk_encodes",
+    ]);
+    let threads = &dedicated["threads"];
+    assert!(threads["active_threads"].as_u64().is_some_and(|lanes| lanes > 0),
+        "actual configured dedicated lanes missing");
+    assert!(threads["interval_elapsed_us"].as_u64().is_some_and(|elapsed| elapsed > 0),
+        "actual non-overlapping thread interval missing");
+
+    // Preserve and surface the actual completeness marker even when false.
+    // The two external counters and throughput cannot be invented as zeros.
+    assert!(summary["complete_for_load_evaluation"].as_bool().is_some());
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn n3_real_tcp_multi_player_load_and_p99() {
-    let players = setting("ARROW_LOAD_PLAYERS", 16, MAX_PLAYERS);
+    let players = load_players();
+    let enforce_perf = enforce_performance_gates();
     let seconds = setting("ARROW_LOAD_DURATION_SECS", 5, 120);
     let duration = Duration::from_secs(u64::try_from(seconds).unwrap());
     if child_engine(players).await { return; }
@@ -524,8 +681,9 @@ async fn n3_real_tcp_multi_player_load_and_p99() {
 
     // The tasks kept their sockets alive through the common soak and quiet
     // receive window, then owned sockets dropped. Real shutdown persists.
-    let (stop, ticks, stop_elapsed) = live.stop().await;
+    let (stop, ticks, dedicated, stop_elapsed) = live.stop().await;
     let total_elapsed = began.elapsed();
+    let login_p99_ms = quantile_ms(&login, 99);
     eprintln!("ARROW_N3_LOAD {}", json!({
         "engine_id": ENGINE_ID, "protocol": PROTOCOL_VERSION, "executable_sha256": sha,
         "bot_count": players, "connected_ok": joined.len(), "chunks_received_total": chunks,
@@ -534,7 +692,7 @@ async fn n3_real_tcp_multi_player_load_and_p99() {
         "moves_sent": moves_sent, "observer_movement_packets": observer_moves,
         "observed_mover_count": observed_movers.len(), "move_period_ms": MOVE_PERIOD.as_millis(),
         "login_p50_ms": quantile_ms(&login, 50), "login_p95_ms": quantile_ms(&login, 95),
-        "login_p99_ms": quantile_ms(&login, 99), "ready_p50_ms": quantile_ms(&ready, 50),
+        "login_p99_ms": login_p99_ms, "ready_p50_ms": quantile_ms(&ready, 50),
         "ready_p95_ms": quantile_ms(&ready, 95), "ready_p99_ms": quantile_ms(&ready, 99),
         "soak_requested_secs": seconds, "load_elapsed_ms": load_elapsed.as_millis(),
         "stop_elapsed_ms": stop_elapsed.as_millis(), "total_elapsed_ms": total_elapsed.as_millis(),
@@ -544,11 +702,22 @@ async fn n3_real_tcp_multi_player_load_and_p99() {
         "tick_history_capacity": EngineConfig::default().runtime.tick_history_capacity.get(),
         "tick_quantile_scope": ticks.as_ref().map(|_| "retained history, excluding pacing and shutdown"),
         "arrow_stop": &stop,
+        "dedicated": &dedicated, "engine_owned_perf_gate_requested": enforce_perf,
+        "d035_full_evaluation": dedicated["summary"]["complete_for_load_evaluation"],
+        "d035_full_evaluation_note": if dedicated["summary"]["complete_for_load_evaluation"].as_bool() == Some(true) {
+            "owner reports complete observations; not a release seal"
+        } else {
+            "HOLD: external bot-goal and N4 neighbor owners / full thread throughput not yet established"
+        },
     }));
     // Print the genuine receipt even if a fault counter causes failure.
     for name in STOP_FIELDS {
         if name == "written" { assert!(stop[name] > 0, "no real durable saves"); }
         else { assert_eq!(stop[name], 0, "actual stop fault: {name}"); }
+    }
+    if enforce_perf {
+        assert_release_performance(players, login_p99_ms,
+            ticks.as_ref().expect("strict performance requires actual tick metrics"), &dedicated);
     }
     if players == 16 && seconds == 5 {
         assert!(total_elapsed < Duration::from_secs(20), "default 16-player smoke exceeded 20 s: {total_elapsed:?}");

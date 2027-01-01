@@ -438,3 +438,38 @@ fn record_wait_us(recent: &mut VecDeque<u64>, histogram: &mut WaitHistogram, wai
     recent.push_back(wait);
     histogram.insert(wait);
 }
+
+#[cfg(test)]
+mod wait_histogram_tests {
+    use super::*;
+
+    #[test]
+    fn window_eviction_preserves_nearest_rank_across_bitmap_and_overflow() {
+        let n = WAIT_US_WINDOW_CAPACITY;
+        let edge = [0, 1, 63, 64, 4095, 4096, u64::MAX];
+        let stream: Vec<u64> = (0..2 * n)
+            .map(|i| if i < n { edge[i % edge.len()] } else { 0 })
+            .collect();
+        let (mut q, mut h) = (VecDeque::new(), WaitHistogram::new());
+        assert_eq!(h.p99(0), 0);
+        for (i, &v) in stream.iter().enumerate() {
+            record_wait_us(&mut q, &mut h, v);
+            if i >= 100 && i % 100 != 99 && i != 2 * n - 1 { continue; }
+            let want = &stream[(i + 1).saturating_sub(n)..=i];
+            assert!(q.iter().copied().eq(want.iter().copied()));
+            let mut sorted = want.to_vec();
+            sorted.sort_unstable();
+            assert_eq!(
+                h.p99(q.len()),
+                sorted[(99 * want.len()).div_ceil(100) - 1],
+                "sample {i}"
+            );
+        }
+        assert!(h.overflow.is_empty());
+        assert_eq!(h.overflow_count, 0);
+        assert_eq!(h.small[0] as usize, n);
+        assert!(h.small[1..].iter().all(|&x| x == 0));
+        assert_eq!(h.small_bitmap[0], 1);
+        assert!(h.small_bitmap[1..].iter().all(|&x| x == 0));
+    }
+}

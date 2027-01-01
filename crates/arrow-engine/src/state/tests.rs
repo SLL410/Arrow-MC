@@ -268,3 +268,38 @@ fn entity_restore_drops_advances_allocator_past_persisted_ids() {
     assert_eq!(entities.alloc_entity_id().expect("next shared wire ID"), EntityId(89));
     assert!(entities.restore_drops_from_record(&saved).is_err());
 }
+
+#[test]
+fn singleton_signed_zero_move_is_unchanged_but_closes_startup_restore() {
+    let mut world = WorldState::new(1);
+    world.insert_chunk(ChunkPos::new(0, 0), Chunk::filled(BlockStateId::AIR)).expect("actual chunk");
+    let mut players = PlayerStore::new();
+    let mut entities = EntityStore::new(EntityId(1));
+    let mut shared = SharedStore::new();
+    let mut dispatcher = PostCommitDispatcher::new(16);
+    let id = PlayerId(1);
+    let pos = Vec3d::new(0.0, 64.0, 0.0);
+    let rot = Rotation { yaw: 0.0, pitch: 0.0 };
+    let wire_id = entities.alloc_entity_id().expect("actual shared wire ID");
+    let record = PlayerRecord::new(Uuid::from_u128(1), "SignedZero".into(), wire_id, pos, rot, ConnGen(1)).expect("valid record");
+    players.admit(id, record, world.spatial_mut()).expect("admitted player");
+    let before = players.get(id).expect("player");
+    assert_eq!(before.position().x.to_bits(), 0.0_f64.to_bits());
+    let ground = before.on_ground();
+    world.seed_flat_chunk(ChunkPos::new(1, 0), &[(1, BlockStateId::AIR)]).expect("startup restore initially open");
+
+    let mut plan = PlannedTxBuilder::new(MutationCause::Command);
+    plan.push(StateOp::SetPlayerPosition {
+        player: id, position: Vec3d::new(-0.0, 64.0, 0.0), rotation: rot, on_ground: Some(ground),
+    }).expect("singleton move plan");
+    assert!(matches!(run_plan(&mut world, &mut players, &mut entities, &mut shared, &mut dispatcher, Ok(plan.build())), FlowOutcome::Unchanged(_)));
+    let after = players.get(id).expect("same player");
+    assert_eq!(after.position(), pos);
+    assert_eq!(after.position().x.to_bits(), (-0.0_f64).to_bits());
+    assert_eq!(after.rotation(), rot);
+    assert_eq!(after.on_ground(), ground);
+    assert!(matches!(
+        world.seed_flat_chunk(ChunkPos::new(2, 0), &[(1, BlockStateId::AIR)]),
+        Err(crate::state::world::WorldError::StartupRestoreClosed)
+    ));
+}

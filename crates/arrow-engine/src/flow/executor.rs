@@ -114,15 +114,8 @@ impl<'a> CommitExecutor<'a> {
         tx: &PreparedTx,
         mint: &CommitMint,
         player: arrow_game::types::PlayerId,
-        position: Vec3d,
-        rotation: arrow_game::types::Rotation,
-        on_ground: Option<bool>,
+        move_edit: crate::state::player::PreparedPlayerMove,
     ) -> BackendOutcome {
-        let move_edit = match self.players.prepare_single_move(player, position, rotation, on_ground) {
-            Ok(Some(edit)) => edit,
-            Ok(None) => return BackendOutcome::Unchanged,
-            Err(error) => return BackendOutcome::Rejected(backend_reject(error)),
-        };
         let relocate = if move_edit.from() != move_edit.to() {
             let from = crate::state::world::SpatialEntry {
                 id: crate::state::world::SpatialId::Player(player),
@@ -328,7 +321,12 @@ impl TransactionBackend for CommitExecutor<'_> {
             return BackendOutcome::Rejected(isolated_reject());
         }
         if let [StateOp::SetPlayerPosition { player, position, rotation, on_ground }] = tx.operations() {
-            return self.apply_single_move(tx, mint, *player, *position, *rotation, *on_ground);
+            match self.players.prepare_single_move(*player, *position, *rotation, *on_ground) {
+                Ok(Some(edit)) => return self.apply_single_move(tx, mint, *player, edit),
+                // Even an equal pose must install signed zero and close startup restore.
+                Ok(None) => {}
+                Err(error) => return BackendOutcome::Rejected(backend_reject(error)),
+            }
         }
         let mut block_preimages = BTreeMap::new();
         let mut placements = BTreeSet::new();

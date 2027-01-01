@@ -577,7 +577,52 @@ fn cached_add<'a>(
     })
 }
 
+struct VisibilityChange<'a> {
+    current: &'a VisiblePlayers,
+    wanted: &'a VisiblePlayers,
+    delta: Option<&'a VisibilityDelta>,
+}
+
 impl VisibilityFrameCache {
+    fn encode_change(
+        &mut self,
+        state: &EngineState,
+        recipient: Recipient,
+        entity_type: i32,
+        scope: VisibilityEncodeScope<'_>,
+        change: VisibilityChange<'_>,
+        frames: &mut Vec<TaggedPacket>,
+    ) -> Result<Option<SharedAdditions>, WireError> {
+        // A failed shared candidate submitted nothing. The exact delta can still fit.
+        if change.current.is_empty()
+            && scope.all_live_ids.len() > 2
+            && scope.block_limits.is_some()
+            && let Ok(shared) = self.encode_full_dense(state, recipient, entity_type, scope, frames)
+        {
+            return Ok(Some(shared));
+        }
+        let local;
+        let delta = match change.delta {
+            Some(delta) => delta,
+            None => {
+                local =
+                    VisibilityDelta::between(change.current, change.wanted, Some(recipient.player));
+                &local
+            }
+        };
+        if delta
+            .removed
+            .iter()
+            .chain(&delta.added)
+            .all(|(id, _)| *id == recipient.player)
+        {
+            frames.clear();
+        } else {
+            self.encode_delta(state, recipient, delta, entity_type, scope, frames)?;
+        }
+        Ok(None)
+    }
+
     // New empty dense viewer only; one ordered source per profile.
     fn encode_full_dense(
         &mut self,
@@ -1198,6 +1243,42 @@ impl PlayerVisibility {
         ));
     }
 
+    fn shared_limits(
+        config: &EngineConfig,
+        connections: &ConnectionLifecycle,
+        recipient: Recipient,
+        settled: bool,
+        retrying: bool,
+    ) -> Option<(usize, usize)> {
+        (!settled
+            && !retrying
+            && connections
+                .active_by_player
+                .get(&recipient.player)
+                .is_some_and(|conn| {
+                    connections
+                        .pending_frames
+                        .get(conn)
+                        .is_none_or(|pending| pending.is_empty())
+                }))
+        .then_some((
+            config.network.critical_cap,
+            config.network.max_outbound_bytes,
+        ))
+    }
+
+    fn dense_proof_current(&self, state: &EngineState, connections: &ConnectionLifecycle) -> bool {
+        self.pending_retry.is_empty()
+            && connections.ready_topology_valid()
+            && state.players.owner_revisions_valid()
+            && self.dense_cell_proof
+                == Some((
+                    connections.ready_topology_rev(),
+                    state.players.cell_rev(),
+                    state.players.len(),
+                ))
+    }
+
     pub(in crate::engine) fn reconcile(
         &mut self,
         config: &EngineConfig,
@@ -1210,16 +1291,7 @@ impl PlayerVisibility {
             .entity_by_name("minecraft:player")
             .map(|id| i32::from(id.0))
             .ok_or(WireError::Unavailable("official player entity type"))?;
-        if self.pending_retry.is_empty()
-            && connections.ready_topology_valid()
-            && state.players.owner_revisions_valid()
-            && self.dense_cell_proof
-                == Some((
-                    connections.ready_topology_rev(),
-                    state.players.cell_rev(),
-                    state.players.len(),
-                ))
-        {
+        if self.dense_proof_current(state, connections) {
             return Ok(());
         }
         self.dense_cell_proof = None;
@@ -1275,67 +1347,15 @@ impl PlayerVisibility {
             }) {
                 sparse_plan = None;
             }
-            if let Some((_, planned)) = sparse_plan.as_mut() {
+            let planned_delta = if let Some((_, planned)) = sparse_plan.as_mut() {
                 let Some(delta) = planned.remove(&recipient.player) else {
                     continue;
                 };
-                if let Some(current) = self.seen.get_mut(&key) {
-                    let scope = VisibilityEncodeScope {
-                        all_live: None,
-                        all_live_ids: &[],
-                        settled: true,
-                        block_limits: None,
-                    };
-                    match cache.encode_delta(
-                        state,
-                        recipient,
-                        &delta,
-                        entity_type,
-                        scope,
-                        &mut frames,
-                    ) {
-                        Ok(()) => {}
-                        Err(error @ (WireError::Protocol(_) | WireError::Publish(_))) => {
-                            let _ = connections.isolate_publication::<(), _>(recipient, Err(error));
-                            self.pending_retry.insert(key);
-                            sparse_plan = None;
-                            continue;
-                        }
-                        Err(error) => return Err(error),
-                    }
-                    let observed = connections.publish_critical_tagged_frames(
-                        recipient,
-                        &mut frames,
-                        None,
-                        metrics,
-                        config.network.critical_cap,
-                    );
-                    if observed.indeterminate_frames != 0
-                        || observed.closed_connections != 0
-                        || observed.stale_frames != 0
-                    {
-                        self.pending_retry.insert(key);
-                        sparse_plan = None;
-                        continue;
-                    }
-                    // Same accepted-or-retained boundary as ordinary sparse
-                    // publication; no membership advance on a failed send.
-                    let peers = Arc::make_mut(current);
-                    for (id, _) in delta.removed {
-                        peers.remove(&id);
-                    }
-                    for (id, identity) in delta.added {
-                        peers.insert(id, identity);
-                    }
-                    self.pending_retry.remove(&key);
-                    if connections.read_directory().recipient(recipient.player) != Some(recipient) {
-                        sparse_plan = None;
-                    }
-                    continue;
-                }
-                sparse_plan = None;
-            }
-            let wanted = if all_live.is_none() {
+                Some(delta)
+            } else {
+                None
+            };
+            let wanted = if planned_delta.is_none() && all_live.is_none() {
                 let Some(wanted) =
                     Self::sparse_membership(state, connections, recipient, position)?
                 else {
@@ -1349,67 +1369,27 @@ impl PlayerVisibility {
             let retrying = self.pending_retry.contains(&key);
             let settled = !retrying && self.seen.contains_key(&key);
             let current = self.seen.entry(key).or_insert_with(|| Arc::clone(&empty));
-            if all_live.is_none() && current.as_ref() == &wanted {
+            if planned_delta.is_none() && all_live.is_none() && current.as_ref() == &wanted {
                 self.pending_retry.remove(&key);
                 continue;
             }
-            let block_limits = (!settled
-                && !retrying
-                && connections
-                    .active_by_player
-                    .get(&recipient.player)
-                    .is_some_and(|conn| {
-                        connections
-                            .pending_frames
-                            .get(conn)
-                            .is_none_or(|pending| pending.is_empty())
-                    }))
-            .then_some((
-                config.network.critical_cap,
-                config.network.max_outbound_bytes,
-            ));
+            let block_limits =
+                Self::shared_limits(config, connections, recipient, settled, retrying);
             let scope = VisibilityEncodeScope {
                 all_live: all_live.as_deref(),
                 all_live_ids: &all_live_ids,
                 settled,
                 block_limits,
             };
-            // Failed shared candidate submitted nothing; use exact own-excluding fallback.
-            let shared = if current.is_empty() && all_live_ids.len() > 2 && block_limits.is_some() {
-                cache
-                    .encode_full_dense(state, recipient, entity_type, scope, &mut frames)
-                    .ok()
-            } else {
-                None
+            let change = VisibilityChange {
+                current,
+                wanted: all_live.as_deref().unwrap_or(&wanted),
+                delta: planned_delta
+                    .as_ref()
+                    .or_else(|| shared_delta.as_ref().filter(|_| settled)),
             };
-            let built = if shared.is_some() {
-                Ok(shared)
-            } else {
-                let local_delta;
-                let delta = if let Some(shared) = shared_delta.as_ref().filter(|_| settled) {
-                    shared
-                } else {
-                    local_delta = VisibilityDelta::between(
-                        current,
-                        all_live.as_deref().unwrap_or(&wanted),
-                        Some(recipient.player),
-                    );
-                    &local_delta
-                };
-                if delta
-                    .removed
-                    .iter()
-                    .chain(&delta.added)
-                    .all(|(id, _)| *id == recipient.player)
-                {
-                    frames.clear();
-                    Ok(None)
-                } else {
-                    cache
-                        .encode_delta(state, recipient, delta, entity_type, scope, &mut frames)
-                        .map(|()| None)
-                }
-            };
+            let built =
+                cache.encode_change(state, recipient, entity_type, scope, change, &mut frames);
             let shared = match built {
                 Ok(shared) => shared,
                 Err(error @ (WireError::Protocol(_) | WireError::Publish(_))) => {
@@ -1451,9 +1431,20 @@ impl PlayerVisibility {
                     continue;
                 }
             }
-            *current = all_live
-                .as_ref()
-                .map_or_else(|| Arc::new(wanted), Arc::clone);
+            if let Some(delta) = planned_delta {
+                // The shared delivery path has now accepted or retained the entire delta.
+                let peers = Arc::make_mut(current);
+                for (id, _) in delta.removed {
+                    peers.remove(&id);
+                }
+                for (id, identity) in delta.added {
+                    peers.insert(id, identity);
+                }
+            } else {
+                *current = all_live
+                    .as_ref()
+                    .map_or_else(|| Arc::new(wanted), Arc::clone);
+            }
             self.pending_retry.remove(&key);
         }
         self.finish_pass(state, connections);

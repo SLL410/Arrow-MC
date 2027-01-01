@@ -1,3 +1,4 @@
+too-many-lines-threshold = 150
 # Arrow v5 strict lint rules for `arrow-game` (R2, R4, R7).
 # Zero locks, zero interior mutability, zero non-deterministic hash maps/sets,
 # zero thread-local RNG, zero filesystem/network/thread/wall-clock access.

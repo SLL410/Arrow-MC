@@ -418,6 +418,26 @@ impl BlockLifecycle {
     }
 }
 
+struct BlockFences<'a>(&'a [Precondition]);
+
+impl BlockFences<'_> {
+    fn generation(&self, pos: BlockPos) -> bool {
+        self.0
+            .iter()
+            .any(|p| matches!(p,Precondition::BlockEntityGenIs{pos:checked,..} if *checked==pos))
+    }
+    fn container(&self, pos: BlockPos) -> bool {
+        self.0
+            .iter()
+            .any(|p| matches!(p,Precondition::ContainerRevIs{pos:checked,..} if *checked==pos))
+    }
+    fn state(&self, pos: BlockPos) -> bool {
+        self.0
+            .iter()
+            .any(|p| matches!(p,Precondition::BlockStateIs{pos:checked,..} if *checked==pos))
+    }
+}
+
 fn stage_block_operation(
     world: &mut ChunkTickStager<'_>,
     op: &StateOp,
@@ -432,24 +452,7 @@ fn stage_block_operation(
         removals,
         ..
     } = lifecycle;
-    let block_gen_is = |pos| {
-        preconditions.iter().any(|p| {
-            matches!(p,
-        Precondition::BlockEntityGenIs { pos: checked, .. } if *checked == pos)
-        })
-    };
-    let container_rev_is = |pos| {
-        preconditions.iter().any(|p| {
-            matches!(p,
-        Precondition::ContainerRevIs { pos: checked, .. } if *checked == pos)
-        })
-    };
-    let state_is = |pos| {
-        preconditions.iter().any(|p| {
-            matches!(p,
-        Precondition::BlockStateIs { pos: checked, .. } if *checked == pos)
-        })
-    };
+    let fences = BlockFences(preconditions);
     match op {
         StateOp::SetBlock { pos, state } => {
             let official = official.ok_or_else(|| {
@@ -480,7 +483,7 @@ fn stage_block_operation(
             WorldSpatialStage::set_block(world, *pos, *state).map_err(backend_reject)?;
         }
         StateOp::SetContainerSlot { pos, slot, item } => {
-            require_owner_fence(block_gen_is(*pos) && container_rev_is(*pos))?;
+            require_owner_fence(fences.generation(*pos) && fences.container(*pos))?;
             if placements.contains(pos)
                 || (removals.contains(pos) && world.block_entity(*pos).is_none())
             {
@@ -504,7 +507,7 @@ fn stage_block_operation(
             // commit; durable BE snapshots belong to persistence.
         }
         StateOp::SetBlockEntityField { pos, key, value } => {
-            require_owner_fence(block_gen_is(*pos))?;
+            require_owner_fence(fences.generation(*pos))?;
             if placements.contains(pos)
                 || (removals.contains(pos) && world.block_entity(*pos).is_none())
             {
@@ -516,6 +519,29 @@ fn stage_block_operation(
                 .set_block_entity_field(*pos, key.clone(), value.clone())
                 .map_err(backend_reject)?;
         }
+        StateOp::PlaceBlockEntity { .. }
+        | StateOp::UpdateBlockEntityState { .. }
+        | StateOp::RemoveBlockEntity { .. } => {
+            return stage_entity_lifecycle(world, op, official, world_revision, preconditions);
+        }
+        _ => {
+            return Err(backend_reject(
+                "non-block operation passed to block staging",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn stage_entity_lifecycle(
+    world: &mut ChunkTickStager<'_>,
+    op: &StateOp,
+    official: Option<&OfficialData>,
+    world_revision: u64,
+    preconditions: &[Precondition],
+) -> Result<(), Reject> {
+    let fences = BlockFences(preconditions);
+    match op {
         StateOp::PlaceBlockEntity {
             pos,
             state,
@@ -523,7 +549,7 @@ fn stage_block_operation(
             container_capacity,
             nbt,
         } => {
-            require_owner_fence(state_is(*pos))?;
+            require_owner_fence(fences.state(*pos))?;
             let official =
                 official.ok_or_else(|| backend_reject("official block entity lookup required"))?;
             let actual_kind = official
@@ -537,7 +563,7 @@ fn stage_block_operation(
                 ));
             }
             let prior_gen = if let Some(previous) = world.block_entity(*pos) {
-                require_owner_fence(block_gen_is(*pos))?;
+                require_owner_fence(fences.generation(*pos))?;
                 if previous
                     .container()
                     .is_some_and(|slots| slots.iter().next().is_some())
@@ -570,7 +596,7 @@ fn stage_block_operation(
                 .map_err(backend_reject)?;
         }
         StateOp::UpdateBlockEntityState { pos, state } => {
-            require_owner_fence(state_is(*pos) && block_gen_is(*pos))?;
+            require_owner_fence(fences.state(*pos) && fences.generation(*pos))?;
             let official =
                 official.ok_or_else(|| backend_reject("official block entity lookup required"))?;
             let current_state = world
@@ -601,7 +627,7 @@ fn stage_block_operation(
                 .map_err(backend_reject)?;
         }
         StateOp::RemoveBlockEntity { pos, new_state } => {
-            require_owner_fence(state_is(*pos) && block_gen_is(*pos))?;
+            require_owner_fence(fences.state(*pos) && fences.generation(*pos))?;
             let official =
                 official.ok_or_else(|| backend_reject("official block entity lookup required"))?;
             if official.block_id(*new_state).is_none()
@@ -635,7 +661,7 @@ fn stage_block_operation(
                     "removal source has invalid kind or unsupported container storage",
                 ));
             }
-            require_owner_fence(container_rev_is(*pos))?;
+            require_owner_fence(fences.container(*pos))?;
             if slots.iter().next().is_some() {
                 return Err(backend_reject("cannot remove a nonempty staged container"));
             }
@@ -807,35 +833,8 @@ fn stage_and_install_general(
                     record_drop_change(&mut actual, *entity, chunk);
                 }
             }
-            StateOp::SetDropMotion {
-                entity,
-                position,
-                velocity,
-                on_ground,
-            } => {
-                require_owner_fence(preconditions.iter().any(|p| {
-                    matches!(p,
-                    Precondition::EntityAlive { entity: checked } if *checked == *entity)
-                }))?;
-                let record = entities
-                    .get(*entity)
-                    .ok_or_else(|| backend_reject("missing drop"))?;
-                let old_chunk = owner_chunk(record.pos)?;
-                let new_chunk = owner_chunk(*position)?;
-                if !world.is_loaded(new_chunk) {
-                    return Err(Reject::new(
-                        RejectCode::InvalidInput,
-                        "drop motion target chunk is not loaded",
-                        None,
-                    ));
-                }
-                if entities
-                    .set_drop_motion(*entity, *position, *velocity, *on_ground)
-                    .map_err(backend_reject)?
-                {
-                    record_drop_change(&mut actual, *entity, old_chunk);
-                    actual.footprint.record_chunk(new_chunk);
-                }
+            StateOp::SetDropMotion { .. } => {
+                stage_drop_motion(op, &world, &mut entities, preconditions, &mut actual)?
             }
             StateOp::TickDropTimers {
                 entity,
@@ -886,6 +885,69 @@ fn stage_and_install_general(
     {
         WorldSpatialStage::stage_spatial_change(&mut world, edit).map_err(backend_reject)?;
     }
+    install_general(
+        world,
+        players,
+        entities,
+        dispatcher,
+        actual,
+        dirty_scope,
+        mint,
+    )
+}
+
+fn stage_drop_motion(
+    op: &StateOp,
+    world: &ChunkTickStager<'_>,
+    entities: &mut crate::state::entity::EntityStage<'_>,
+    preconditions: &[Precondition],
+    actual: &mut ActualCommitWork,
+) -> Result<(), Reject> {
+    let StateOp::SetDropMotion {
+        entity,
+        position,
+        velocity,
+        on_ground,
+    } = op
+    else {
+        return Err(backend_reject("expected drop motion"));
+    };
+
+    require_owner_fence(preconditions.iter().any(|p| {
+        matches!(p,
+                    Precondition::EntityAlive { entity: checked } if *checked == *entity)
+    }))?;
+    let record = entities
+        .get(*entity)
+        .ok_or_else(|| backend_reject("missing drop"))?;
+    let old_chunk = owner_chunk(record.pos)?;
+    let new_chunk = owner_chunk(*position)?;
+    if !world.is_loaded(new_chunk) {
+        return Err(Reject::new(
+            RejectCode::InvalidInput,
+            "drop motion target chunk is not loaded",
+            None,
+        ));
+    }
+    if entities
+        .set_drop_motion(*entity, *position, *velocity, *on_ground)
+        .map_err(backend_reject)?
+    {
+        record_drop_change(actual, *entity, old_chunk);
+        actual.footprint.record_chunk(new_chunk);
+    }
+    Ok(())
+}
+
+fn install_general(
+    world: ChunkTickStager<'_>,
+    players: crate::state::player::PlayerStage<'_>,
+    entities: crate::state::entity::EntityStage<'_>,
+    dispatcher: &PostCommitDispatcher,
+    actual: ActualCommitWork,
+    mut dirty_scope: OwnerDirtyScope,
+    mint: &CommitMint,
+) -> Result<InstalledGeneral, Reject> {
     let prepared_world = WorldSpatialStage::prepare(world).map_err(backend_reject)?;
     if dispatcher.is_footprint_isolated(&actual.footprint) {
         return Err(isolated_reject());

@@ -869,13 +869,7 @@ async fn expect_encoded(wire: &mut Wire, frame: &arrow_protocol::EncodedPacket) 
 // listener's socket task cannot free those credits during this span.
 async fn dense_pressure_case(older_suffix: bool) {
     use crate::publish::OutboundFrame;
-    use arrow_protocol::{
-        NbtTag,
-        packets::{
-            display::TeleportEntity,
-            play::{PlayerPositionFlags, SystemChat},
-        },
-    };
+    use arrow_protocol::{NbtTag, packets::play::SystemChat};
 
     let mut h = Harness::boot().await;
     let mut a = h.connect("MoverOne").await;
@@ -885,33 +879,14 @@ async fn dense_pressure_case(older_suffix: bool) {
     let ids = ["MoverOne", "MoverTwo", "Healthy", "Slow"].map(|name| player_id(&h.engine, name));
     let connections = ids.map(|player| h.engine.connections.active_by_player[&player]);
     let slow_conn = connections[3];
-    let recipient = h.engine.connections.ready_recipient(slow_conn).unwrap();
+
     let mut movers = ids[..2]
         .iter()
         .map(|&id| (id, Some(h.engine.state.players.get(id).unwrap().conn_gen())))
         .collect::<Vec<_>>();
     movers.sort_by_key(|&(id, _)| id);
     let framer = PacketFramer::new();
-    let expected = movers
-        .iter()
-        .map(|&(id, _)| {
-            let record = h.engine.state.players.get(id).unwrap();
-            let p = record.position();
-            let r = record.rotation();
-            let packet = TeleportEntity {
-                entity_id: i32::try_from(record.entity_id().0).unwrap(),
-                position: glam::DVec3::new(p.x, p.y, p.z),
-                delta_movement: glam::DVec3::ZERO,
-                yaw: r.yaw,
-                pitch: r.pitch,
-                flags: PlayerPositionFlags::DELTA_X
-                    | PlayerPositionFlags::DELTA_Y
-                    | PlayerPositionFlags::DELTA_Z,
-                on_ground: record.on_ground(),
-            };
-            (id, framer.encode_to_encoded(&packet).unwrap())
-        })
-        .collect::<Vec<_>>();
+    let expected = expected_movements(&h.engine, &movers, &framer);
     let filler = framer
         .encode_to_encoded(&SystemChat {
             content: NbtTag::String("already queued".into()),
@@ -924,64 +899,15 @@ async fn dense_pressure_case(older_suffix: bool) {
             overlay: false,
         })
         .unwrap();
-    let cap = h.engine.config.network.critical_cap;
-    let fill_bytes = cap.checked_mul(filler.len()).unwrap();
-    let movement_bytes = expected.iter().map(|(_, frame)| frame.len()).sum::<usize>();
-    assert!(cap >= 3);
-    assert!(
-        fill_bytes
-            .checked_add(older.len())
-            .unwrap()
-            .checked_add(movement_bytes)
-            .unwrap()
-            <= h.engine.config.network.max_outbound_bytes,
-        "fixture isolates frame credits from byte exhaustion"
-    );
-    wait_ticks(&mut h.engine, |engine| {
-        connections.iter().all(|conn| {
-            engine.connections.ready_recipient(*conn).is_some()
-                && engine
-                    .connections
-                    .pending_frames
-                    .get(conn)
-                    .is_none_or(|q| q.is_empty())
-                && engine.connections.endpoints[conn].can_send_critical_batch(cap, fill_bytes)
-        })
-    })
+    let cap = fill_recipient(
+        &mut h.engine,
+        &connections,
+        &filler,
+        &older,
+        &expected,
+        older_suffix,
+    )
     .await;
-
-    for _ in 0..cap {
-        h.engine
-            .connections
-            .endpoints
-            .get_mut(&slow_conn)
-            .unwrap()
-            .try_send_critical(filler.clone(), h.engine.inbox.metrics_mut())
-            .unwrap();
-    }
-    assert!(!h.engine.connections.endpoints[&slow_conn].can_send_critical_batch(1, filler.len()));
-    assert!(connections[..3].iter().all(|conn| {
-        h.engine.connections.endpoints[conn].can_send_critical_batch(2, movement_bytes)
-    }));
-    if older_suffix {
-        let prior = h.engine.connections.publish_critical_frames(
-            recipient,
-            vec![OutboundFrame::Critical(older.clone())],
-            h.engine.inbox.metrics_mut(),
-            cap,
-        );
-        assert_eq!(prior.queued_frames, 0);
-        assert_eq!(prior.retained_frames, 1);
-        assert_eq!(prior.closed_connections, 0);
-    } else {
-        assert!(
-            h.engine
-                .connections
-                .pending_frames
-                .get(&slow_conn)
-                .is_none_or(|q| q.is_empty())
-        );
-    }
     // Old globally-rejecting dense path returns None in either case. A
     // successful partial dense path must actually own all new dispositions.
     let result = h
@@ -1087,4 +1013,105 @@ async fn dense_movement_one_full_recipient_keeps_healthy_batch_and_fifo() {
 #[tokio::test(flavor = "current_thread")]
 async fn dense_movement_older_suffix_precedes_new_movement_for_slow_peer() {
     dense_pressure_case(true).await;
+}
+
+async fn fill_recipient(
+    engine: &mut ArrowEngine,
+    connections: &[crate::net::ConnId; 4],
+    filler: &arrow_protocol::EncodedPacket,
+    older: &arrow_protocol::EncodedPacket,
+    expected: &[(PlayerId, arrow_protocol::EncodedPacket)],
+    older_suffix: bool,
+) -> usize {
+    use crate::publish::OutboundFrame;
+    let recipient = engine.connections.ready_recipient(connections[3]).unwrap();
+    let cap = engine.config.network.critical_cap;
+    let fill_bytes = cap.checked_mul(filler.len()).unwrap();
+    let movement_bytes = expected.iter().map(|(_, frame)| frame.len()).sum::<usize>();
+    assert!(cap >= 3);
+    assert!(
+        fill_bytes
+            .checked_add(older.len())
+            .unwrap()
+            .checked_add(movement_bytes)
+            .unwrap()
+            <= engine.config.network.max_outbound_bytes,
+        "fixture isolates frame credits from byte exhaustion"
+    );
+    wait_ticks(engine, |engine| {
+        connections.iter().all(|conn| {
+            engine.connections.ready_recipient(*conn).is_some()
+                && engine
+                    .connections
+                    .pending_frames
+                    .get(conn)
+                    .is_none_or(|q| q.is_empty())
+                && engine.connections.endpoints[conn].can_send_critical_batch(cap, fill_bytes)
+        })
+    })
+    .await;
+
+    for _ in 0..cap {
+        engine
+            .connections
+            .endpoints
+            .get_mut(&connections[3])
+            .unwrap()
+            .try_send_critical(filler.clone(), engine.inbox.metrics_mut())
+            .unwrap();
+    }
+    assert!(
+        !engine.connections.endpoints[&connections[3]].can_send_critical_batch(1, filler.len())
+    );
+    assert!(connections[..3].iter().all(|conn| {
+        engine.connections.endpoints[conn].can_send_critical_batch(2, movement_bytes)
+    }));
+    if older_suffix {
+        let prior = engine.connections.publish_critical_frames(
+            recipient,
+            vec![OutboundFrame::Critical(older.clone())],
+            engine.inbox.metrics_mut(),
+            cap,
+        );
+        assert_eq!(prior.queued_frames, 0);
+        assert_eq!(prior.retained_frames, 1);
+        assert_eq!(prior.closed_connections, 0);
+    } else {
+        assert!(
+            engine
+                .connections
+                .pending_frames
+                .get(&connections[3])
+                .is_none_or(|q| q.is_empty())
+        );
+    }
+    cap
+}
+
+fn expected_movements(
+    engine: &ArrowEngine,
+    movers: &[(PlayerId, Option<arrow_game::types::ConnGen>)],
+    framer: &PacketFramer,
+) -> Vec<(PlayerId, arrow_protocol::EncodedPacket)> {
+    use arrow_protocol::packets::{display::TeleportEntity, play::PlayerPositionFlags};
+    movers
+        .iter()
+        .map(|&(id, _)| {
+            let record = engine.state.players.get(id).unwrap();
+            let p = record.position();
+            let r = record.rotation();
+            let packet = TeleportEntity {
+                entity_id: i32::try_from(record.entity_id().0).unwrap(),
+                position: glam::DVec3::new(p.x, p.y, p.z),
+                delta_movement: glam::DVec3::ZERO,
+                yaw: r.yaw,
+                pitch: r.pitch,
+                flags: PlayerPositionFlags::DELTA_X
+                    | PlayerPositionFlags::DELTA_Y
+                    | PlayerPositionFlags::DELTA_Z,
+                on_ground: record.on_ground(),
+            };
+            (id, framer.encode_to_encoded(&packet).unwrap())
+        })
+        .collect()
 }

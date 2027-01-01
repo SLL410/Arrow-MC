@@ -528,6 +528,10 @@ fn furnace_pickup(
     ))
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "existing exhaustive operation path, split at the next owner change"
+)]
 fn plan_furnace_action(
     world: &WorldState,
     official: &OfficialData,

@@ -308,6 +308,10 @@ impl ArwV2RegionStore {
         }
         Ok(input)
     }
+    #[expect(
+        clippy::too_many_lines,
+        reason = "existing exhaustive operation path, split at the next owner change"
+    )]
     fn decode_image<R: Read + Seek>(
         &self,
         region: RegionCoord,

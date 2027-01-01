@@ -4,6 +4,7 @@
 //! single tick-thread state ownership, CoW chunks, generic `flow/` pipeline,
 //! per-connection FIFO `net/` inbox, non-blocking `persist/`, and Vertical Slice `features/`.
 
+#![deny(clippy::too_many_lines)]
 #![deny(clippy::disallowed_types, clippy::disallowed_methods)]
 
 /// Canonical engine identifier reported by `--engine-id` and verified by T3 contracts (§2.1).

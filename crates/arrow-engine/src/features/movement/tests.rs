@@ -159,6 +159,10 @@ fn move_wire(x: f64) -> super::MovementPacket {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy scenario keeps the full assertion sequence together"
+)]
 fn movement_slice_commits_valid_move_and_resyncs_rejected_step() {
     let mover = PlayerId(1);
     let near = PlayerId(2);

@@ -310,3 +310,26 @@ fn identity_rejects_missing_executable() {
     let error = verify_server_identity(missing, "arrow-engine").expect_err("missing binary");
     assert!(error.contains("missing executable"), "{error}");
 }
+
+#[test]
+fn rejects_unreviewed_fatal_conversions_and_line_exemptions() {
+    let path = "crates/arrow-engine/src/unchecked.rs";
+    for call in [
+        "EngineFault::InvariantFault(err.to_string())",
+        "ActionFault::InvariantFault(\nformat!(\"{err}\"))",
+        "invariant(err)",
+    ] {
+        reject_source(
+            path,
+            &format!("fn convert() {{ {call} }}"),
+            "InvariantFault ratchet",
+        );
+    }
+    for level in ["allow", "expect"] {
+        reject_source(
+            path,
+            &format!("#[{level}(clippy::too_many_lines)]\nfn long() {{}}"),
+            "too_many_lines exemption ratchet",
+        );
+    }
+}

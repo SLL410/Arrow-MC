@@ -401,6 +401,10 @@ fn flow_post_commit_isolates_four_recovery_buckets() {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy scenario keeps the full assertion sequence together"
+)]
 fn indeterminate_isolation_blocks_only_overlapping_footprint() {
     let mut fx = Fixture::new();
     let other_player = PlayerId(2);

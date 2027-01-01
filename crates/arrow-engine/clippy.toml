@@ -1,3 +1,4 @@
+too-many-lines-threshold = 150
 # Arrow v5 strict lint rules for `arrow-engine` (R2, R7).
 # Locks and interior mutability are denied everywhere except explicitly justified
 # thread/FFI boundary modules (`src/net/`, `src/persist/`, `src/sdk/`).

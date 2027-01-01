@@ -1458,12 +1458,12 @@ async fn observe_live_chunk_updates() {
         .await
         .unwrap();
     let deadline = Instant::now() + WAIT;
-    let mut updated = BTreeSet::new();
-    let mut changed = false;
-    while !changed || updated != initial {
+    // This buried opaque-to-opaque edit leaves neighboring light and
+    // terrain byte-identical. Only the changed center needs a new image.
+    loop {
         assert!(
             Instant::now() < deadline,
-            "actual newly baked neighborhood missing: {updated:?}"
+            "changed center chunk was not delivered"
         );
         let Some(raw) = client
             .recv_packet_timeout(Duration::from_millis(250))
@@ -1474,8 +1474,9 @@ async fn observe_live_chunk_updates() {
         };
         if raw.id == play::clientbound::LEVEL_CHUNK_WITH_LIGHT {
             let coords = read_combined_chunk_coords(&mut PacketReader::new(&raw.payload)).unwrap();
-            updated.insert(coords);
-            changed |= bottom_chunk_state(&raw) == Some(expected);
+            assert_eq!(coords, (0, 0), "resent unchanged neighbor");
+            assert_eq!(bottom_chunk_state(&raw), Some(expected));
+            break;
         }
     }
     // The unchanged partial loaded square must not spontaneously republish

@@ -230,60 +230,11 @@ impl ConnectionLifecycle {
     /// Prove all observer/mover identities and encode before submission.
     /// Pressure is classified per recipient; malformed owner data or mixed
     /// framing profiles still use the exact original publisher.
-    fn prepare_dense_movement(
-        &self,
+    fn plan_movement_ranges(
         state: &EngineState,
-        positions: &[(PlayerId, Option<ConnGen>)],
-    ) -> Option<DenseMovementBatch> {
-        if !positions.windows(2).all(|pair| pair[0].0 < pair[1].0) {
-            return None;
-        }
-        let movers: Vec<_> = positions
-            .iter()
-            .filter_map(|&(player, generation)| {
-                let record = state.players.get(player)?;
-                (generation == Some(record.conn_gen())).then_some((player, record))
-            })
-            .collect();
-        if movers.len() < 2 {
-            return None;
-        }
-
-        let mut observers = Vec::new();
-        for (&player, &conn) in &self.active_by_player {
-            let entry = self.entries.get(&conn)?;
-            let LifecyclePhase::Ready(session) = &entry.phase else {
-                continue;
-            };
-            let record = state.players.get(player)?;
-            let io = self.endpoints.get(&conn)?;
-            if session.player != player
-                || session.generation != record.conn_gen()
-                || io.compression_threshold() != entry.compression
-            {
-                return None;
-            }
-            observers.push(DenseObserver {
-                conn,
-                recipient: Recipient {
-                    player,
-                    conn_gen: session.generation,
-                    compression_threshold: entry.compression,
-                    protocol_state: ProtocolState::Play,
-                },
-                position: record.position(),
-                ranges: MovementRanges::Sparse(Vec::new()),
-                batch_ready: false,
-            });
-        }
-        let compression = observers.first()?.recipient.compression_threshold;
-        if !observers
-            .iter()
-            .all(|observer| observer.recipient.compression_threshold == compression)
-        {
-            return None;
-        }
-
+        movers: &[(PlayerId, &crate::state::player::PlayerRecord)],
+        observers: &mut [DenseObserver],
+    ) -> Option<()> {
         // Keep the original O(M+V) proof for a complete cluster, including
         // valid movers which do not themselves have a Ready recipient.
         let center = movers.first()?.1.position();
@@ -316,7 +267,7 @@ impl ConnectionLifecycle {
             }
             let count = movers.len();
             let mut next_mover = 0;
-            for observer in &mut observers {
+            for observer in observers {
                 let player = observer.recipient.player;
                 while movers.get(next_mover).is_some_and(|(id, _)| *id < player) {
                     next_mover += 1;
@@ -381,6 +332,64 @@ impl ConnectionLifecycle {
             }
         }
 
+        Some(())
+    }
+
+    fn prepare_dense_movement(
+        &self,
+        state: &EngineState,
+        positions: &[(PlayerId, Option<ConnGen>)],
+    ) -> Option<DenseMovementBatch> {
+        if !positions.windows(2).all(|pair| pair[0].0 < pair[1].0) {
+            return None;
+        }
+        let movers: Vec<_> = positions
+            .iter()
+            .filter_map(|&(player, generation)| {
+                let record = state.players.get(player)?;
+                (generation == Some(record.conn_gen())).then_some((player, record))
+            })
+            .collect();
+        if movers.len() < 2 {
+            return None;
+        }
+
+        let mut observers = Vec::new();
+        for (&player, &conn) in &self.active_by_player {
+            let entry = self.entries.get(&conn)?;
+            let LifecyclePhase::Ready(session) = &entry.phase else {
+                continue;
+            };
+            let record = state.players.get(player)?;
+            let io = self.endpoints.get(&conn)?;
+            if session.player != player
+                || session.generation != record.conn_gen()
+                || io.compression_threshold() != entry.compression
+            {
+                return None;
+            }
+            observers.push(DenseObserver {
+                conn,
+                recipient: Recipient {
+                    player,
+                    conn_gen: session.generation,
+                    compression_threshold: entry.compression,
+                    protocol_state: ProtocolState::Play,
+                },
+                position: record.position(),
+                ranges: MovementRanges::Sparse(Vec::new()),
+                batch_ready: false,
+            });
+        }
+        let compression = observers.first()?.recipient.compression_threshold;
+        if !observers
+            .iter()
+            .all(|observer| observer.recipient.compression_threshold == compression)
+        {
+            return None;
+        }
+
+        Self::plan_movement_ranges(state, &movers, &mut observers)?;
         let mut framer = PacketFramer::new();
         framer.set_compression_threshold(compression);
         let mut frames = Vec::with_capacity(movers.len());
@@ -534,17 +543,27 @@ impl ConnectionLifecycle {
                 });
             }
         }
-        if deferred.is_empty() {
-            return Some(observed);
+        if !deferred.is_empty() {
+            self.flush_deferred_movement(&batch.frames, &mut deferred, &mut observed, metrics, cap);
         }
+        Some(observed)
+    }
 
+    fn flush_deferred_movement(
+        &mut self,
+        frames: &PreparedCriticalBatch,
+        deferred: &mut [DeferredMovement<'_>],
+        observed: &mut DeliveryObservations,
+        metrics: &mut InboxMetrics,
+        cap: usize,
+    ) {
         // Original mover-major order for slow recipients and fast failures.
         // A slow peer with an earlier pending suffix cannot overtake it:
         // publish_critical_frames performs the original per-frame admission,
         // then exact bounded retention. Insufficient total batch credit
         // without pending is not a reason to bypass individual admissions.
-        for (index, frame) in batch.frames.frames().iter().enumerate() {
-            for lane in &mut deferred {
+        for (index, frame) in frames.frames().iter().enumerate() {
+            for lane in deferred.iter_mut() {
                 let recipient = lane.observer.recipient;
                 let ranges = lane.observer.ranges.as_slice();
                 while ranges
@@ -574,7 +593,7 @@ impl ConnectionLifecycle {
                     let unaccepted = if let Some(end) = failure.ambiguous_end {
                         // Only the attempted contiguous slice is uncertain;
                         // never replay it or a previously accepted range.
-                        batch.frames.frames()[index..end]
+                        frames.frames()[index..end]
                             .iter()
                             .map(|frame| OutboundFrame::Critical(frame.packet().clone()))
                             .collect()
@@ -600,7 +619,6 @@ impl ConnectionLifecycle {
                 }
             }
         }
-        Some(observed)
     }
 }
 

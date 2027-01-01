@@ -230,6 +230,13 @@ def main() -> int:
             if rc != 0:
                 errors.append("check_v5_architecture failed")
 
+    # Enforce canonical formatting even if only a non-crate path changed.
+    if not errors and not args.skip_cargo:
+        rc, out, dt = run_cmd(["cargo", "fmt", "--all", "--", "--check"], root, env)
+        stages.append({"stage": "cargo_fmt", "rc": rc, "sec": dt, "tail": out[-1200:]})
+        if rc:
+            errors.append("cargo fmt --all -- --check failed")
+
     # 3. Minimal changed-crate strict Clippy + T1
     affected = map_affected_crates(touched_paths, args.include_downstream)
     if not errors and not args.skip_cargo and affected:

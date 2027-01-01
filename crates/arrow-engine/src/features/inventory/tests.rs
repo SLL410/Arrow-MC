@@ -35,6 +35,10 @@ use std::path::Path;
 use uuid::Uuid;
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy scenario keeps the full assertion sequence together"
+)]
 fn inventory_ingress_hotbar_cursor_and_stale_menu_state_resync() {
     struct NoEvents;
     impl PreEventHook for NoEvents {

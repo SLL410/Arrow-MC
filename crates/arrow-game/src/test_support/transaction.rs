@@ -78,6 +78,10 @@ impl MemoryTxRunner {
     /// The same preflight is entered by real TransactionBackend::apply. The
     /// footprint test exercises it with a deliberately underdeclared footprint,
     /// not a forged prepared transaction or fabricated receipt.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy scenario keeps the full assertion sequence together"
+    )]
     fn apply_operations(
         &mut self,
         cause: MutationCause,

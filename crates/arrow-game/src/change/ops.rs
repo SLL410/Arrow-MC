@@ -271,6 +271,10 @@ impl StateOp {
             }
         }
     }
+    #[expect(
+        clippy::too_many_lines,
+        reason = "existing exhaustive operation path, split at the next owner change"
+    )]
     pub(super) fn record(
         &self,
         footprint: &mut Footprint,

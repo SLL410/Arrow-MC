@@ -5,6 +5,7 @@
 //! and R14 (illegal states unrepresentable + typestate transactions).
 
 #![forbid(unsafe_code)]
+#![deny(clippy::too_many_lines)]
 #![deny(clippy::disallowed_types, clippy::disallowed_methods)]
 
 pub mod change;

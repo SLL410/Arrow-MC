@@ -288,6 +288,58 @@ def check_dag(root: pathlib.Path, errors: list[str]) -> None:
                 errors.append(f"R4 violation: arrow-game depends on forbidden external crate {dname}")
 
 
+
+# Per-file ceilings prevent new fatal conversions hiding behind unrelated
+# deletions. Include constructors, pattern references and the ledger helper
+# regardless of wrapping, whitespace, format! or to_string.
+FAULT_SITE = re.compile(r"\b(?:InvariantFault|invariant)\s*\(")
+LINE_EXEMPTION = re.compile(
+    r"\b(?:allow|expect)\s*\([^)]*?\bclippy\s*::\s*too_many_lines\b", re.S
+)
+REVIEWED_LIMITS = {
+    "crates/arrow-engine/src/engine/connections/admission.rs": (9, 0),
+    "crates/arrow-engine/src/engine/container_tick.rs": (15, 0),
+    "crates/arrow-engine/src/engine/delivery/container.rs": (1, 0),
+    "crates/arrow-engine/src/engine/delivery/initial.rs": (0, 1),
+    "crates/arrow-engine/src/engine/fault.rs": (3, 0),
+    "crates/arrow-engine/src/engine/ingress/lifecycle.rs": (11, 0),
+    "crates/arrow-engine/src/engine/ingress/play.rs": (2, 0),
+    "crates/arrow-engine/src/engine/packets/actions.rs": (8, 0),
+    "crates/arrow-engine/src/engine/packets/container.rs": (1, 1),
+    "crates/arrow-engine/src/engine/packets/movement.rs": (1, 0),
+    "crates/arrow-engine/src/engine/persistence/shutdown.rs": (6, 0),
+    "crates/arrow-engine/src/engine/sdk.rs": (2, 0),
+    "crates/arrow-engine/src/engine/tick/receipt_sink.rs": (13, 0),
+    "crates/arrow-engine/src/engine/tick.rs": (16, 0),
+    "crates/arrow-engine/src/engine.rs": (25, 0),
+    "crates/arrow-engine/src/features/container/furnace.rs": (0, 1),
+    "crates/arrow-engine/src/features/drops/tests.rs": (0, 1),
+    "crates/arrow-engine/src/features/flight/tests.rs": (0, 1),
+    "crates/arrow-engine/src/features/inventory/tests.rs": (0, 1),
+    "crates/arrow-engine/src/features/mining/tests.rs": (0, 2),
+    "crates/arrow-engine/src/features/movement/tests.rs": (0, 1),
+    "crates/arrow-engine/src/flow/tests.rs": (0, 1),
+    "crates/arrow-engine/src/net/tests.rs": (0, 1),
+    "crates/arrow-engine/src/persist/region_store.rs": (0, 1),
+    "crates/arrow-engine/src/state/player.rs": (0, 1),
+    "crates/arrow-game/src/change/ops.rs": (0, 1),
+    "crates/arrow-game/src/change/tests.rs": (0, 1),
+    "crates/arrow-game/src/mining/tool_transform.rs": (0, 1),
+    "crates/arrow-game/src/test_support/transaction.rs": (0, 1),
+}
+
+
+def check_readability(rel: str, clean: str, errors: list[str]) -> None:
+    faults, exemptions = REVIEWED_LIMITS.get(rel, (0, 0))
+    for name, pattern, ceiling in (
+        ("InvariantFault", FAULT_SITE, faults),
+        ("too_many_lines exemption", LINE_EXEMPTION, exemptions),
+    ):
+        count = len(pattern.findall(clean))
+        if count > ceiling:
+            errors.append(f"{rel}: {name} ratchet exceeded ({count} > {ceiling})")
+
+
 def check_v5_sources(root: pathlib.Path, errors: list[str], warnings: list[str]) -> int:
     dag = json.loads((root / "abi" / "crate_dag.v5.json").read_text(encoding="utf-8"))
     r2_allow_dirs = tuple(dag.get("r2_boundary_allow_dirs", []))
@@ -320,25 +372,28 @@ def check_v5_sources(root: pathlib.Path, errors: list[str], warnings: list[str])
             clean_all = strip_comments_and_strings(raw)
             clean_prod = split_prod_and_test(clean_all)
 
-            if len(lines) > 800:
-                warnings.append(f"§3.6 watchlist: {rel} has {len(lines)} lines (>800 split review threshold)")
+            check_readability(rel, clean_all, errors)
+            # Advisory thresholds reflect rustfmt's expanded signatures and
+            # match arms. Clippy separately enforces the function budget.
+            if len(lines) > 1200:
+                warnings.append(f"§3.6 watchlist: {rel} has {len(lines)} lines (>1200 split review threshold)")
             is_test_only_file = (
                 rs.name in ("tests.rs", "contract_tests.rs")
                 or "/tests/" in rel
                 or "/test_support/" in rel
             )
-            if rs.name == "mod.rs" and len(lines) > 200:
-                warnings.append(f"§3.6.5 watchlist: {rel} has {len(lines)} lines (mod.rs >200 threshold)")
+            if rs.name == "mod.rs" and len(lines) > 300:
+                warnings.append(f"§3.6.5 watchlist: {rel} has {len(lines)} lines (mod.rs >300 threshold)")
             if (
                 not is_test_only_file
-                and len(lines) > 500
+                and len(lines) > 750
                 and (
                     rel.startswith("crates/arrow-engine/src/flow/")
                     or rel.startswith("crates/arrow-engine/src/tick/")
                     or rel == "crates/arrow-game/src/change/transaction.rs"
                 )
             ):
-                warnings.append(f"§3.6.5 watchlist: {rel} has {len(lines)} lines (core runner >500 threshold)")
+                warnings.append(f"§3.6.5 watchlist: {rel} has {len(lines)} lines (core runner >750 threshold)")
 
             if FORBIDDEN_MACROS_RE.search(clean_prod):
                 errors.append(f"Anti-cheat violation: todo!/unimplemented! in {rel}")

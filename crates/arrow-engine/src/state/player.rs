@@ -730,6 +730,10 @@ impl PlayerStage<'_> {
 
     /// Apply to scratch only. The caller discards the entire stage on any
     /// rejection, prevalidates all index changes, and installs with CommitMint.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "existing exhaustive operation path, split at the next owner change"
+    )]
     pub fn apply(&mut self, op: &StateOp, cause: MutationCause) -> Result<bool, StoreError> {
         match op {
             StateOp::SelectPlayerHotbar { player, slot } => {

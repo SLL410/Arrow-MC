@@ -26,6 +26,10 @@ use std::path::Path;
 use uuid::Uuid;
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy scenario keeps the full assertion sequence together"
+)]
 fn drops_tick_advances_timers_merges_and_picks_up_with_owner_gate() {
     struct NoEvents;
     impl PreEventHook for NoEvents {

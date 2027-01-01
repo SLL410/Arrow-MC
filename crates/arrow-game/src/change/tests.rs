@@ -462,6 +462,10 @@ fn footprint_completeness() {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy scenario keeps the full assertion sequence together"
+)]
 fn change_tx_v3_hotbar_cursor_and_drop_timers_footprint_and_preconditions() {
     use crate::item::InventoryRead;
     use crate::test_support::{MemoryPlayer, MemoryTxRunner};

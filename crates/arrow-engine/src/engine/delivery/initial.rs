@@ -279,6 +279,10 @@ impl ConnectionLifecycle {
         delivery
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "existing exhaustive operation path, split at the next owner change"
+    )]
     fn send_one_initial_play(
         &mut self,
         conn: ConnId,

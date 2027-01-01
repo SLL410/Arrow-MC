@@ -166,7 +166,8 @@ fn state(s: Scenario, seed: u64, x: i32, y: i32, z: i32) -> u8 {
             } else if y < h - 4 {
                 if y > -55
                     && y < h - 8
-                    && hash3(seed, x.div_euclid(3), y.div_euclid(3), z.div_euclid(3)) % 43 == 0
+                    && hash3(seed, x.div_euclid(3), y.div_euclid(3), z.div_euclid(3))
+                        .is_multiple_of(43)
                 {
                     0
                 } else if y < 0 {

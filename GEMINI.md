@@ -28,3 +28,9 @@ Canonical specification: `docs/ARROW_ARCHITECTURE_V5.ko.md` (개정 8).
 - **Coordinated Zone**: `types/`, `item/`, `change/`, `state/`, `flow/`, `tick/`, `net/`, `persist/`, `official/`, `publish/`, `sdk/` — ONLY the assigned owner edits; zero duplicate foundation implementations.
 - **Protected Zone (Coordinator Only)**: `Cargo.toml`, `Cargo.lock`, `abi/`, `tools/`, `clippy.toml`, `GEMINI.md`, `docs/`.
 - **No File-Hash Locks during N0–N4**: Integrity is enforced by Rust compiler, `Cargo.lock`, crate `clippy.toml`, `tools/check_v5_architecture.py`, shared contract tests, `git diff`, and the post-N2 `claude/claude-opus-5-6` (`high`) Red-Team audit.
+
+## 4. Readability and verification
+- Keep fast-path eligibility in a named helper. Document what invalidates the proof and how the fallback preserves ordering.
+- When citing a ledger decision such as R520, explain the reason on the same or next line (for example, keeping both sides of an item transfer in one checkpoint).
+- Run `cargo fmt --all -- --check` and strict Clippy. Split long functions at a responsibility boundary. File size warnings invite review, never compressed formatting.
+- Defer recoverable pressure without dropping ownership. Keep connection faults local. Add a fatal invariant only with a documented reason and an architecture review.

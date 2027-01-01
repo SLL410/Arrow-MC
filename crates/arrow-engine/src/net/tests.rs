@@ -276,6 +276,10 @@ fn net_v3_teleport_id_monotonic_and_ack_matching() {
 }
 
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy scenario keeps the full assertion sequence together"
+)]
 async fn net_v3_conn_delivery_counter_tracks_flushed_outbound() {
     use arrow_game::types::{ConnGen, PlayerId};
     use arrow_protocol::packets::play::SystemChat;

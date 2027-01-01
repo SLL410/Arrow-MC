@@ -32,6 +32,10 @@ fn reject(input: ToolTransformInput, code: RejectCode, message: &str) -> Reject 
     Reject::new(code, message, Some(ResyncHint::Block(input.target)))
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "existing exhaustive operation path, split at the next owner change"
+)]
 pub fn plan_tool_transform(
     input: ToolTransformInput,
     blocks: &(impl BlockRead + ?Sized),

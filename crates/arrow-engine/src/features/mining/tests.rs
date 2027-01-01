@@ -60,6 +60,10 @@ use crate::{
 /// Actual OfficialData@v3 mining facts: dynamic registry binding, exact
 /// official XP admission and armor predicate. No fabricated EnchantId.
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy scenario keeps the full assertion sequence together"
+)]
 fn mining_adapter_official_v3_facts_and_xp_reject() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let official = OfficialData::load_from_env_or_root(root)
@@ -746,6 +750,10 @@ fn mining_sdk_pre_cancel_and_block_drops_override_suppression() {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy scenario keeps the full assertion sequence together"
+)]
 fn mining_ingress_start_tick_finish_and_tool_transform() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let official = OfficialData::load_from_env_or_root(root).unwrap();

@@ -195,6 +195,10 @@ impl ArrowEngine {
         self.close_menu_for_input(conn, recipient, tick)
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "existing exhaustive operation path, split at the next owner change"
+    )]
     pub(super) fn container_click(
         &mut self,
         conn: ConnId,

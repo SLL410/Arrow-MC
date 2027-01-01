@@ -125,6 +125,10 @@ fn toggle_wire() -> PlayerAbilitiesC2S {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy scenario keeps the full assertion sequence together"
+)]
 fn flight_slice_permits_creative_and_rejects_survival_with_abilities_resync() {
     let creative = PlayerId(1);
     let survival = PlayerId(2);

@@ -8,16 +8,20 @@ mod furnace;
 mod hopper;
 
 pub use bridge::{OfficialDataFurnaceRules, official_menu_type_id, stored_container_from_world};
-pub use chest::{ChestSelection, discover_chest};
+pub use chest::{ChestClick, ChestClickActor, ChestSelection, discover_chest, plan_chest_click_tx};
 pub use furnace::{
     FurnaceClick, FurnaceClickActor, FurnaceRecipeTable, NamedCompletion, NamedFuel, NamedRecipe, NamedStack,
     OfficialFurnaceRules, plan_furnace_click, plan_furnace_click_official, plan_furnace_update,
-    plan_furnace_tick_official,
+    plan_furnace_tick_official, plan_furnace_tick_tx, read_furnace_timers,
 };
-pub use hopper::{HopperFacing, HopperOrientation, read_hopper_orientation, plan_hopper_pull, plan_hopper_push};
+pub use hopper::{
+    HopperFacing, HopperOrientation, read_hopper_orientation, plan_hopper_pull, plan_hopper_push,
+    plan_hopper_tick_tx, plan_hopper_pull_tx, plan_hopper_push_tx, plan_hopper_click_tx,
+};
 
 use crate::{features::inventory::effective_max_stack, official::OfficialData, state::world::WorldState};
 use arrow_game::{
+    change::Reject,
     container::{ContainerPlanError, ContainerSlots, ContainerTarget, ContainerTransferPlan, ContainerView},
     item::{InventoryBox, ItemStack, SlotBox},
     types::{BlockEntityGen, BlockPos, BlockRead, BlockStateId, ItemRead},
@@ -42,6 +46,9 @@ pub enum ContainerFeatureError {
     UnknownItem(String),
     #[error("invalid or duplicate resolved furnace fact for {0}")]
     InvalidFact(String),
+    #[error("invalid typed block entity field {key} at {pos:?}")] InvalidField { pos: BlockPos, key: &'static str },
+    #[error("unsupported container effect at {0:?}")] UnsupportedEffect(BlockPos),
+    #[error("transaction rejected: {0:?}")] Transaction(Reject),
     #[error(transparent)]
     Plan(#[from] ContainerPlanError),
 }

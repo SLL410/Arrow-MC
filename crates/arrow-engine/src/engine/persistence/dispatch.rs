@@ -205,12 +205,13 @@ impl PersistenceQueue {
                 }
             }
             let info = pending.save_info();
+            let payload_bytes = pending.retained_payload_bytes();
             let (command, final_save, attempts) = pending.into_wire();
             match self.handle.try_submit(command) {
                 Ok(()) => {
                     accepted += 1;
                     if let Some((key, generation)) = info {
-                        self.in_flight.insert(key, (generation, attempts));
+                        self.in_flight.insert(key, (generation, attempts), payload_bytes);
                     }
                     // Only actual try_submit Ok for this exact owned
                     // PlayerSaveRecord may create accepted evidence.

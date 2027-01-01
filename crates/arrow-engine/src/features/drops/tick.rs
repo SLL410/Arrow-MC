@@ -321,6 +321,7 @@ pub enum DropTickInterruption {
     Spatial(SpatialError),
     InvalidCommittedPickup,
     InvalidCommittedTimer,
+    InvalidCommittedMotion,
 }
 
 #[must_use = "account for isolated drops, interruptions, rejected pickups and publication results"]
@@ -328,16 +329,18 @@ pub enum DropTickInterruption {
 pub struct DropTickReport {
     /// Applied routine age/pickup-delay changes; not structural mutations.
     pub timer_updates: usize,
+    /// Applied, verified motion postimages (not planned or unchanged motions).
+    pub motion_updates: usize,
     /// Applied despawns, merge transactions and pickup transactions.
     pub expired: usize,
     pub merges: usize,
     pub pickups: usize,
     pub items_picked_up: u64,
-    /// Distinct drop keys isolated by conversion or a local timer rejection.
+    /// Distinct drop keys isolated by conversion or a local timer/motion rejection.
     pub skipped_invalid_drops: u64,
     /// First conversion failure per key. The other drops remain eligible.
     pub invalid_drop_errors: BTreeMap<EntityKey, ItemWireError>,
-    /// First actual local timer rejection per key. Never includes an
+    /// First actual local timer/motion rejection per key. Never includes an
     /// uncertain or already-applied transaction.
     pub isolated_drop_rejections: BTreeMap<EntityKey, Reject>,
     pub rejected_pickups: Vec<Reject>,
@@ -349,14 +352,14 @@ pub struct DropTickReport {
 }
 
 impl DropTickReport {
-    /// Only structural changes in this phase mark the aggregate drop save
-    /// dirty. Other phases own actual spawn commits; periodic checkpoints
-    /// and shutdown preserve routine timers without per-tick full saves.
+    /// Structural changes here request a drop save; the generic entity
+    /// receipt owns dirty marking for committed motion and spawns. Periodic
+    /// checkpoints and shutdown preserve routine timers without per-tick saves.
     pub fn has_structural_mutations(&self) -> bool {
         self.expired > 0 || self.merges > 0 || self.pickups > 0
     }
 
-    fn is_isolated(&self, key: EntityKey) -> bool {
+    pub(super) fn is_isolated(&self, key: EntityKey) -> bool {
         self.invalid_drop_errors.contains_key(&key) || self.isolated_drop_rejections.contains_key(&key)
     }
 
@@ -370,10 +373,10 @@ impl DropTickReport {
         }
     }
 
-    fn isolate_rejected_drop(&mut self, key: EntityKey, reject: Reject) {
+    pub(super) fn isolate_rejected_drop(&mut self, key: EntityKey, reject: Reject) {
         let first = !self.is_isolated(key);
         if let std::collections::btree_map::Entry::Vacant(entry) = self.isolated_drop_rejections.entry(key) {
-            tracing::warn!(?key, ?reject, "isolated rejected drop timer");
+            tracing::warn!(?key, ?reject, "isolated rejected drop tick");
             entry.insert(reject);
             if first { self.skipped_invalid_drops += 1; }
         }
@@ -431,7 +434,7 @@ fn plan_timer_batch(
 /// A rejected transaction has no installed postimage. Only explicitly local
 /// typed rejections qualify for per-drop re-planning/isolation; untyped
 /// backend/reservation/invariant faults still take the original fatal path.
-fn local_timer_rejection(reject: &Reject) -> bool {
+pub(super) fn local_drop_rejection(reject: &Reject) -> bool {
     matches!(reject.code, RejectCode::InvalidInput | RejectCode::StalePrecondition | RejectCode::IsolatedFootprint)
 }
 
@@ -468,7 +471,7 @@ fn apply_drop_timers<H: PreEventHook + PostEventHook>(
         let Some(TimerBatch { plan, expected }) = plan_timer_batch(executor, keys, report)? else { continue };
         match FlowRunner::run(executor, Ok(plan), hooks) {
             FlowOutcome::Applied(applied) => account_timer_postimages(executor, applied, &expected, report)?,
-            FlowOutcome::Rejected(reject) if local_timer_rejection(&reject) => {
+            FlowOutcome::Rejected(reject) if local_drop_rejection(&reject) => {
                 if let [only] = expected.as_slice() {
                     report.isolate_rejected_drop(only.key, reject);
                     continue;
@@ -482,7 +485,7 @@ fn apply_drop_timers<H: PreEventHook + PostEventHook>(
                         plan_timer_batch(executor, std::slice::from_ref(&candidate.key), report)? else { continue };
                     match FlowRunner::run(executor, Ok(plan), hooks) {
                         FlowOutcome::Applied(applied) => account_timer_postimages(executor, applied, &expected, report)?,
-                        FlowOutcome::Rejected(reject) if local_timer_rejection(&reject) => {
+                        FlowOutcome::Rejected(reject) if local_drop_rejection(&reject) => {
                             report.isolate_rejected_drop(candidate.key, reject);
                         }
                         outcome => return Err(DropTickInterruption::Flow(Box::new(outcome))),
@@ -681,13 +684,10 @@ fn contact_live_players<H: PreEventHook + PostEventHook>(
     Ok(())
 }
 
-/// Synchronous single-owner DropTickAndMerge. One timer advance per key,
-/// deterministic same-tick merges, then contact pickups via the common flow.
-/// The read-only motion helper is not scheduled here: current StateOp and
-/// the drop owner cannot commit motion flags/postimages or publish motion.
-/// The owner must account for isolated conversion failures, process returned
-/// genuine interruptions/publications and run its generic critical dispatcher
-/// afterwards (no duplicate drop hints).
+/// Synchronous single-owner DropTickAndMerge. Advance timers, commit fresh
+/// gravity/collision postimages, then merge and contact using the live owner.
+/// The generic critical receipt dispatcher owns motion and other entity
+/// publication. No motion plan is retained across another commit or tick.
 pub fn run_drop_tick<H: PreEventHook + PostEventHook>(
     executor: &mut CommitExecutor<'_>,
     official: &OfficialData,
@@ -698,6 +698,7 @@ pub fn run_drop_tick<H: PreEventHook + PostEventHook>(
     let mut report = DropTickReport::default();
     let keys: Vec<_> = executor.entities().iter().map(|drop| drop.key).collect();
     report.interrupted = apply_drop_timers(executor, &keys, hooks, &mut report)
+        .and_then(|()| super::motion::apply_drop_motion(executor, &keys, official, hooks, &mut report))
         .and_then(|()| merge_live_drops(executor, &keys, official, hooks, &mut report))
         .and_then(|()| contact_live_players(executor, official, hooks, read, sink, &mut report))
         .err();

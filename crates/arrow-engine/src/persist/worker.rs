@@ -325,6 +325,11 @@ impl PersistHandle {
         self.metrics
     }
 
+    /// Actual owned OS worker handle; no blocking join on the tick thread.
+    pub fn is_worker_alive(&self) -> bool {
+        self.worker.as_ref().is_some_and(|worker| !worker.is_finished())
+    }
+
     /// Only for shutdown. Closing the command sender is a lossless drain signal:
     /// the worker finishes every accepted FIFO command before exiting. Drain
     /// results concurrently so a full completion channel cannot deadlock shutdown.

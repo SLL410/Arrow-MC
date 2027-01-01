@@ -17,7 +17,7 @@ use std::num::NonZeroU64;
 use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use arrow_sdk::abi::{EncodeError, WorldRef};
 use arrow_sdk::HostCommandBatch;
@@ -122,6 +122,10 @@ pub struct ArrowEngine {
     sdk_callback_faults: u64,
     unsupported_sdk_commands: u64,
     failed_tick: bool,
+    // Known only for the explicit separately spawned OS tick owner. A
+    // legacy/direct async caller may itself be a Tokio worker lane.
+    runtime_worker_lanes: Option<u32>,
+    last_telemetry_boundary: Instant,
 }
 
 impl ArrowEngine {
@@ -220,6 +224,8 @@ impl ArrowEngine {
             sdk_callback_faults: 0,
             unsupported_sdk_commands: 0,
             failed_tick: false,
+            runtime_worker_lanes: None,
+            last_telemetry_boundary: Instant::now(),
         })
     }
 
@@ -261,9 +267,12 @@ impl ArrowEngine {
         let before_snapshot = self.sdk.snapshot_metrics();
         let before_closed_inputs = self.connections.closed_input_packets;
         let before_abnormal_disconnects = self.connections.abnormal_disconnects;
+        let before_completed_reservations = self.post_commit.completed_reservation_slots();
+        let before_spawned_entities = self.state.entities.spawned_entities_total();
         let mut phases = tick::RuntimePhases {
             engine: self, tick, dropped: 0, processed: 0, neighbors: 0, encodes: 0, lighting: 0,
             before_inbox, before_persist, before_snapshot, before_closed_inputs, before_abnormal_disconnects,
+            before_completed_reservations, before_spawned_entities,
         };
         let report = scheduler.run_tick(tick, &mut phases);
         self.scheduler = Some(scheduler);
@@ -375,6 +384,10 @@ impl ArrowEngine {
     fn dedicated_tick_thread(rt: &tokio::runtime::Handle, config: EngineConfig, tick_stop_rx: crossbeam_channel::Receiver<Result<(), EngineRunError>>) -> Result<String, EngineRunError> {
         // Native SDK instances are !Send: even boot and final shutdown execute here.
         let mut engine = rt.block_on(Self::boot(config)).map_err(|e| EngineFault::InvariantFault(e.to_string()))?;
+        // This owner is a separately spawned OS thread, not a Tokio worker.
+        // Its synchronous ticks run outside rt.block_on; retain the actual
+        // supplied runtime's worker lanes instead of using try_current().
+        engine.runtime_worker_lanes = u32::try_from(rt.metrics().num_workers()).ok().filter(|&lanes| lanes != 0);
         let listener = engine.listener.take().ok_or_else(|| EngineFault::InvariantFault("listener already started".into()))?;
         let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
         // R2 boundary: completion (or disconnection on panic) wakes the tick owner promptly.

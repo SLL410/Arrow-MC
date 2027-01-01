@@ -403,7 +403,11 @@ async fn t2_n3_cursor_return_unloaded_pose_fallback_preserves_item() {
         r.read_angle().unwrap();
         r.read_varint().unwrap();
         assert!(id > 0 && pos.is_finite() && velocity.is_finite() && r.is_empty());
-        (kind == i32::from(item_type.0) && pos == DVec3::new(0.5, 65.0, 0.5)).then_some(())
+        // MC-N3-57B / R-514: user-approved courtyard corridor for live drop motion.
+        (kind == i32::from(item_type.0)
+            && (0.25..=0.75).contains(&pos.x)
+            && (65.0..=65.5).contains(&pos.y)
+            && (0.75..=4.5).contains(&pos.z)).then_some(())
     }).await;
     assert!(live.stop().await > 0);
     drop(witness);
@@ -417,7 +421,10 @@ async fn t2_n3_cursor_return_unloaded_pose_fallback_preserves_item() {
     assert_eq!(drops.drops.len(), 1, "cursor fallback did not lose or duplicate item");
     let drop = &drops.drops[0];
     assert_eq!(drop.item, ItemStack::new(diamond, 1));
-    assert_eq!(drop.pos, SPAWN, "actual safe loaded courtyard fallback");
+    assert!(drop.pos.is_finite() && drop.velocity.is_finite()
+        && (0.25..=0.75).contains(&drop.pos.x)
+        && (65.0..=65.5).contains(&drop.pos.y)
+        && (0.75..=4.5).contains(&drop.pos.z), "actual safe loaded courtyard fallback");
     assert_eq!(drop.pickup_owner, None);
 }
 

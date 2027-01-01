@@ -1,10 +1,12 @@
 //! Bounded FIFO ownership, generation fences, and authoritative snapshots.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::mem::size_of;
 use std::ops::Bound::{Excluded, Unbounded};
 
-use arrow_game::item::{InventoryRead, SlotIndex};
-use arrow_game::types::{BlockStateId, ChunkPos, ConnGen, LocalPos, PlayerId, SaveGen};
+use arrow_game::item::{ComponentPatchEntry, InventoryRead, ItemStack, SlotIndex, TextComponent};
+use arrow_game::types::{BlockStateId, ChunkPos, ConnGen, EnchantId, LocalPos, PlayerId, SaveGen};
+use serde_json::Value;
 use uuid::Uuid;
 
 use crate::flow::{CommitExecutor, PostEventHook, PreEventHook};
@@ -51,7 +53,109 @@ pub(super) enum PendingCommand {
     Save(PendingSave),
 }
 
+// usize::MAX is a sticky invalid measurement, not a valid payload size.
+// Saturation alone could conceal corrupt ownership accounting on a later
+// subtraction. Report the first arithmetic violation and preserve invalidity.
+fn gauge_add(lhs: usize, rhs: usize) -> usize {
+    if lhs == usize::MAX || rhs == usize::MAX {
+        return usize::MAX;
+    }
+    let result = lhs.saturating_add(rhs);
+    if result == usize::MAX {
+        tracing::error!(lhs, rhs, "persistence payload gauge overflow; measurement invalid");
+    }
+    result
+}
+
+fn gauge_sub(lhs: usize, rhs: usize) -> usize {
+    if lhs == usize::MAX || rhs == usize::MAX {
+        return usize::MAX;
+    }
+    if lhs < rhs {
+        tracing::error!(lhs, rhs, "persistence payload gauge underflow; measurement invalid");
+        return usize::MAX;
+    }
+    lhs.saturating_sub(rhs)
+}
+
+fn gauge_mul(count: usize, row: usize) -> usize {
+    if count == usize::MAX || row == usize::MAX {
+        return usize::MAX;
+    }
+    let result = count.saturating_mul(row);
+    if result == usize::MAX {
+        tracing::error!(count, row, "persistence payload gauge overflow; measurement invalid");
+    }
+    result
+}
+
+// Logical owned record payload, excluding allocator slack, collection
+// node metadata, retry/index bookkeeping and any live unsnapshotted world
+// state. Fixed scalars/inline enum values are already in size_of of the
+// owning row. serde_json uses the actual normal inline-number representation
+// in this workspace; nested object/array entries and UTF-8 strings are charged.
+fn json_extra_bytes(value: &Value) -> usize {
+    let mut bytes = 0;
+    let mut pending = vec![value];
+    while let Some(value) = pending.pop() {
+        match value {
+            Value::String(text) => bytes = gauge_add(bytes, text.len()),
+            Value::Array(values) => {
+                bytes = gauge_add(bytes, gauge_mul(values.len(), size_of::<Value>()));
+                pending.extend(values);
+            }
+            Value::Object(values) => {
+                for (key, child) in values {
+                    bytes = gauge_add(bytes, gauge_add(size_of::<String>() + size_of::<Value>(), key.len()));
+                    pending.push(child);
+                }
+            }
+            Value::Null | Value::Bool(_) | Value::Number(_) => {}
+        }
+    }
+    bytes
+}
+
+fn item_extra_bytes(stack: &ItemStack) -> usize {
+    let components = &stack.components;
+    let name = match &components.custom_name {
+        ComponentPatchEntry::Add(TextComponent::Plain(text)) => text.len(),
+        ComponentPatchEntry::Add(TextComponent::Json(value)) => json_extra_bytes(value),
+        ComponentPatchEntry::Inherit | ComponentPatchEntry::Remove => 0,
+    };
+    let enchantments = match &components.enchantments {
+        ComponentPatchEntry::Add(levels) => gauge_mul(levels.0.len(), size_of::<EnchantId>() + size_of::<u16>()),
+        ComponentPatchEntry::Inherit | ComponentPatchEntry::Remove => 0,
+    };
+    components.unknown_raw.iter().fold(gauge_add(name, enchantments), |bytes, (key, value)| {
+        let row = gauge_add(size_of::<String>() + size_of::<Value>(), key.len());
+        gauge_add(bytes, gauge_add(row, json_extra_bytes(value)))
+    })
+}
+
 impl SaveCommand {
+    fn retained_payload_bytes(&self) -> usize {
+        match self {
+            Self::Player { record, .. } => {
+                let base = gauge_add(size_of::<PlayerSaveRecord>(), gauge_mul(record.effects.len(), size_of::<SavedEffect>()));
+                record.slots.values().fold(base, |bytes, stack| {
+                    gauge_add(bytes, gauge_add(size_of::<u8>() + size_of::<ItemStack>(), item_extra_bytes(stack)))
+                })
+            }
+            Self::World { world, delta } => {
+                let base = gauge_add(size_of::<WorldStorageKey>(), world.as_str().len());
+                let record_bytes = match delta {
+                    WorldDeltaRecord::Chunk(record) => gauge_add(size_of::<ChunkDeltaRecord>(),
+                        gauge_mul(record.blocks.len(), size_of::<LocalPos>() + size_of::<BlockStateId>())),
+                    WorldDeltaRecord::Drops(record) => record.drops.iter().fold(size_of::<DropSaveRecord>(), |bytes, drop| {
+                        gauge_add(bytes, gauge_add(size_of::<PersistedDrop>(), item_extra_bytes(&drop.item)))
+                    }),
+                };
+                gauge_add(base, record_bytes)
+            }
+        }
+    }
+
     pub(super) fn info(&self) -> (PersistKey, SaveGen) {
         match self {
             Self::Player { record, .. } => (PersistKey::Player(record.uuid), record.save_gen),
@@ -74,6 +178,10 @@ impl PendingSave {
 }
 
 impl PendingCommand {
+    pub(super) fn retained_payload_bytes(&self) -> usize {
+        match self { Self::Save(save) => save.command.retained_payload_bytes(), Self::Load(_) => 0 }
+    }
+
     pub(super) fn key(&self) -> PersistKey {
         match self {
             Self::Load(LoadCommand(key)) => key.clone(),
@@ -101,11 +209,12 @@ const PLAYER_BUCKETS: usize = AUTOSAVE_INTERVAL_TICKS as usize;
 pub(super) struct DirtyPlayers {
     buckets: [BTreeMap<PlayerId, ConnGen>; PLAYER_BUCKETS],
     cursors: [Option<PlayerId>; PLAYER_BUCKETS],
+    count: usize,
 }
 
 impl Default for DirtyPlayers {
     fn default() -> Self {
-        Self { buckets: std::array::from_fn(|_| BTreeMap::new()), cursors: [None; PLAYER_BUCKETS] }
+        Self { buckets: std::array::from_fn(|_| BTreeMap::new()), cursors: [None; PLAYER_BUCKETS], count: 0 }
     }
 }
 
@@ -115,10 +224,16 @@ impl DirtyPlayers {
     }
 
     fn insert(&mut self, player: PlayerId, generation: ConnGen) {
-        self.buckets[Self::bucket(player)].insert(player, generation);
+        if self.buckets[Self::bucket(player)].insert(player, generation).is_none() {
+            self.count = gauge_add(self.count, 1);
+        }
     }
 
-    fn remove(&mut self, player: PlayerId) { self.buckets[Self::bucket(player)].remove(&player); }
+    fn remove(&mut self, player: PlayerId) {
+        if self.buckets[Self::bucket(player)].remove(&player).is_some() {
+            self.count = gauge_sub(self.count, 1);
+        }
+    }
 
     pub(super) fn due(&self, tick: u64) -> Vec<(PlayerId, ConnGen)> {
         let bucket = (tick % AUTOSAVE_INTERVAL_TICKS) as usize;
@@ -139,7 +254,7 @@ impl DirtyPlayers {
         self.buckets.iter().flat_map(BTreeMap::keys)
     }
 
-    fn len(&self) -> usize { self.buckets.iter().map(BTreeMap::len).sum() }
+    fn len(&self) -> usize { self.count }
 }
 
 /// One owned command per monotonic token. Physical FIFO rotation never
@@ -151,6 +266,7 @@ pub(super) struct IndexedPending {
     commands: BTreeMap<u64, PendingCommand>,
     by_key: BTreeMap<PersistKey, BTreeSet<u64>>,
     save_count: usize,
+    payload_bytes: usize,
 }
 
 impl IndexedPending {
@@ -173,7 +289,10 @@ impl IndexedPending {
     }
 
     fn replace_save(&mut self, token: u64, save: PendingSave) {
-        *self.commands.get_mut(&token).expect("indexed replaceable command") = PendingCommand::Save(save);
+        let prior = self.commands.get_mut(&token).expect("indexed replaceable command");
+        self.payload_bytes = gauge_sub(self.payload_bytes, prior.retained_payload_bytes());
+        self.payload_bytes = gauge_add(self.payload_bytes, save.command.retained_payload_bytes());
+        *prior = PendingCommand::Save(save);
     }
 
     fn append(&mut self, token: u64, command: PendingCommand) {
@@ -185,8 +304,10 @@ impl IndexedPending {
     pub(super) fn restore(&mut self, token: u64, command: PendingCommand, front: bool) {
         let key = command.key();
         self.save_count += usize::from(matches!(command, PendingCommand::Save(_)));
+        self.payload_bytes = gauge_add(self.payload_bytes, command.retained_payload_bytes());
         let inserted = self.by_key.entry(key).or_default().insert(token);
         let previous = self.commands.insert(token, command);
+        if !inserted || previous.is_some() { tracing::error!("persistence restored duplicate pending owner; measurement invalid"); self.payload_bytes = usize::MAX; }
         debug_assert!(inserted && previous.is_none());
         if front { self.fifo.push_front(token); } else { self.fifo.push_back(token); }
     }
@@ -197,9 +318,11 @@ impl IndexedPending {
         let key = command.key();
         let tokens = self.by_key.get_mut(&key).expect("pending key index");
         let removed = tokens.remove(&token);
+        if !removed { tracing::error!("persistence pending key index mismatch; measurement invalid"); self.payload_bytes = usize::MAX; }
         debug_assert!(removed);
         if tokens.is_empty() { self.by_key.remove(&key); }
         self.save_count -= usize::from(matches!(command, PendingCommand::Save(_)));
+        self.payload_bytes = gauge_sub(self.payload_bytes, command.retained_payload_bytes());
         Some((token, command))
     }
 
@@ -207,6 +330,70 @@ impl IndexedPending {
     /// earlier in the physical FIFO; it still cannot pass an older same key.
     pub(super) fn has_earlier(&self, key: &PersistKey, token: u64) -> bool {
         self.by_key.get(key).and_then(BTreeSet::first).is_some_and(|&first| first < token)
+    }
+}
+
+/// Failure owners retain actual snapshots, including permanent failures.
+/// Read-only map deref preserves existing lookups; every mutation updates
+/// the payload charge through these entrypoints.
+#[derive(Default)]
+pub(super) struct FailedSaves {
+    entries: BTreeMap<PersistKey, PendingSave>,
+    payload_bytes: usize,
+}
+
+impl std::ops::Deref for FailedSaves {
+    type Target = BTreeMap<PersistKey, PendingSave>;
+    fn deref(&self) -> &Self::Target { &self.entries }
+}
+
+impl FailedSaves {
+    pub(super) fn insert(&mut self, key: PersistKey, save: PendingSave) -> Option<PendingSave> {
+        let bytes = save.command.retained_payload_bytes();
+        let previous = self.entries.insert(key, save);
+        if let Some(old) = &previous {
+            self.payload_bytes = gauge_sub(self.payload_bytes, old.command.retained_payload_bytes());
+        }
+        self.payload_bytes = gauge_add(self.payload_bytes, bytes);
+        previous
+    }
+
+    pub(super) fn remove(&mut self, key: &PersistKey) -> Option<PendingSave> {
+        let save = self.entries.remove(key)?;
+        self.payload_bytes = gauge_sub(self.payload_bytes, save.command.retained_payload_bytes());
+        Some(save)
+    }
+}
+
+/// The actual accepted save remains logically unsettled until its observed
+/// completion. Only metadata and the transferred payload charge are retained
+/// here; there is no duplicate of the worker-owned snapshot.
+#[derive(Default)]
+pub(super) struct FlightSaves {
+    entries: BTreeMap<PersistKey, ((SaveGen, u8), usize)>,
+    payload_bytes: usize,
+}
+
+impl FlightSaves {
+    pub(super) fn contains_key(&self, key: &PersistKey) -> bool { self.entries.contains_key(key) }
+    pub(super) fn len(&self) -> usize { self.entries.len() }
+    pub(super) fn is_empty(&self) -> bool { self.entries.is_empty() }
+
+    pub(super) fn insert(&mut self, key: PersistKey, info: (SaveGen, u8), payload_bytes: usize) {
+        if self.entries.insert(key, (info, payload_bytes)).is_some() {
+            // The dispatcher excludes same-key in-flight saves; replacement
+            // could otherwise conceal an outstanding accepted owner.
+            tracing::error!("persistence replaced live in-flight owner; measurement invalid");
+            self.payload_bytes = usize::MAX;
+        } else {
+            self.payload_bytes = gauge_add(self.payload_bytes, payload_bytes);
+        }
+    }
+
+    pub(super) fn remove(&mut self, key: &PersistKey) -> Option<(SaveGen, u8)> {
+        let (info, bytes) = self.entries.remove(key)?;
+        self.payload_bytes = gauge_sub(self.payload_bytes, bytes);
+        Some(info)
     }
 }
 
@@ -224,8 +411,8 @@ pub(in crate::engine) struct PersistenceQueue {
     pub(super) drops_dirty: bool,
     pub(super) dirty_players: DirtyPlayers,
     pub(super) dirty_chunks: BTreeSet<ChunkPos>,
-    pub(super) in_flight: BTreeMap<PersistKey, (SaveGen, u8)>,
-    pub(super) failed: BTreeMap<PersistKey, PendingSave>,
+    pub(super) in_flight: FlightSaves,
+    pub(super) failed: FailedSaves,
     pub(super) retryable_failures: u64,
     pub(super) shutdown_checkpoint: bool,
     pub(super) latest_admission: BTreeMap<PlayerId, ConnGen>,
@@ -250,8 +437,8 @@ impl PersistenceQueue {
             drops_dirty: false,
             dirty_players: DirtyPlayers::default(),
             dirty_chunks: BTreeSet::new(),
-            in_flight: BTreeMap::new(),
-            failed: BTreeMap::new(),
+            in_flight: FlightSaves::default(),
+            failed: FailedSaves::default(),
             retryable_failures: 0,
             shutdown_checkpoint: false,
             latest_admission: BTreeMap::new(),
@@ -262,15 +449,30 @@ impl PersistenceQueue {
     pub(in crate::engine) fn pending_commands(&self) -> usize {
         self.pending.len()
     }
-
+    pub(crate) fn pending_save_commands(&self) -> usize { debug_assert!(self.pending.save_count <= self.pending_commands()); self.pending.save_count }
     pub(in crate::engine) fn metrics(&self) -> PersistMetrics {
         self.handle.metrics()
     }
-
+    pub(crate) fn is_worker_alive(&self) -> bool { self.handle.is_worker_alive() }
     pub(in crate::engine) fn dirty_key_count(&self) -> usize {
-        self.dirty_players.len() + self.dirty_chunks.len()
-            + usize::from(self.drops_dirty()) + self.failed.len() + self.in_flight.len()
-            + self.pending.save_count
+        [
+            self.dirty_players.len(), self.dirty_chunks.len(), usize::from(self.drops_dirty()),
+            self.failed.len(), self.in_flight.len(), self.pending.save_count,
+        ].into_iter().fold(0, gauge_add)
+    }
+
+    /// O(1) logical unsaved payload: actual pending saves, accepted saves
+    /// until observed completion, retry snapshots, and dirty key metadata.
+    /// Does not measure allocator slack/node headers, worker RSS, worker
+    /// serialization buffers, or live data not yet captured into a save.
+    /// usize::MAX means invalid measurement (an invariant fault was logged).
+    pub(in crate::engine) fn retained_unsaved_bytes(&self) -> usize {
+        [
+            self.pending.payload_bytes, self.in_flight.payload_bytes, self.failed.payload_bytes,
+            gauge_mul(self.dirty_players.len(), size_of::<PlayerId>() + size_of::<ConnGen>()),
+            gauge_mul(self.dirty_chunks.len(), size_of::<ChunkPos>()),
+            gauge_mul(usize::from(self.drops_dirty()), size_of::<bool>()),
+        ].into_iter().fold(0, gauge_add)
     }
 
     pub(in crate::engine) fn retryable_failures(&self) -> u64 { self.retryable_failures }

@@ -58,7 +58,7 @@ use crate::net::InboxMetrics;
 use crate::publish::{PublishError, PublishReport, Recipient, VISIBILITY_RADIUS};
 use crate::state::world::SpatialId;
 use arrow_protocol::ProtocolError;
-use crate::tick::{BacklogDepths, TickHooks, TickPhase, TickPhaseError, TickPhaseHook, TickTelemetry, TrafficCounters, WorkCounters};
+use crate::tick::{BacklogDepths, MemoryTelemetry, ThreadCpuSpan, ThreadTelemetry, TickHooks, TickPhase, TickPhaseError, TickPhaseHook, TickTelemetry, TrafficCounters, WorkCounters, WorkWaitTelemetry};
 use super::delivery::{chunk_of, inventory_content, within_view};
 use super::{ArrowEngine, EngineFault};
 
@@ -481,10 +481,13 @@ pub(super) struct RuntimePhases<'a> {
     pub(super) before_snapshot: crate::sdk::SnapshotMetrics,
     pub(super) before_closed_inputs: u64,
     pub(super) before_abnormal_disconnects: u64,
+    pub(super) before_completed_reservations: u64,
+    pub(super) before_spawned_entities: u64,
 }
 
 impl TickPhaseHook for RuntimePhases<'_> {
     fn run_phase(&mut self, phase: TickPhase) -> Result<Option<u64>, TickPhaseError> {
+        let cpu_span = ThreadCpuSpan::start();
         let result = (|| -> Result<(), EngineFault> {
             // Check even if no transaction is attempted: isolated-footprint
             // skips must not hide an already-corrupt reservation ledger.
@@ -515,41 +518,85 @@ impl TickPhaseHook for RuntimePhases<'_> {
             }
             self.engine.ensure_reservation_ledger()
         })();
+        let cpu_us = cpu_span.elapsed().and_then(|duration| u64::try_from(duration.as_nanos().div_ceil(1_000)).ok());
         result.map_err(|e| TickPhaseError::new(phase, e.to_string()))?;
-        // No CPU-clock sample exists; the real scheduler measures wall time.
-        Ok(None)
+        Ok(cpu_us)
     }
 }
 
 impl TickHooks for RuntimePhases<'_> {
     fn sample_telemetry(&mut self, _tick_index: u64) -> TickTelemetry {
-        let engine = &self.engine;
+        let engine = &mut *self.engine;
+        // Each boundary starts the next interval; this includes previous
+        // sampling/history work, pacing, idle and actual phase work.
+        let now = std::time::Instant::now();
+        let previous = std::mem::replace(&mut engine.last_telemetry_boundary, now);
+        let interval_elapsed_us = now.checked_duration_since(previous)
+            .and_then(|elapsed| u64::try_from(elapsed.as_nanos().div_ceil(1_000).max(1)).ok());
+        // Scoped observed/configured lanes: dedicated tick owner, the actual
+        // alive persistence worker, and the explicitly non-overlapping Tokio
+        // runtime. Not busy-thread time, process thread count, or Rayon lanes.
+        // For legacy/direct callers topology is unproven and remains None.
+        let threads = engine.runtime_worker_lanes.and_then(|lanes| {
+            let active_threads = lanes.checked_add(1)?
+                .checked_add(u32::from(engine.persistence.is_worker_alive()))?;
+            Some(ThreadTelemetry { active_threads, interval_elapsed_us: interval_elapsed_us? })
+        });
         let inbox = engine.inbox.metrics();
         let persist = engine.persistence.metrics();
         let snapshot = engine.sdk.snapshot_metrics();
-        let pending_inputs = engine.inputs.len() + engine.connections.endpoints.iter()
-            .map(|(&conn, io)| {
-                let pending_scheduler = engine.inbox.remaining_capacity(conn)
-                    .map_or(0, |room| engine.config.network.per_conn_inbox.saturating_sub(room));
-                io.pending_packets() + pending_scheduler
-            }).sum::<usize>();
+        let world = engine.state.world.metrics();
+        let wait = engine.inbox.wait_us_summary();
+        let pending_inputs = engine.inputs.len().checked_add(engine.inbox.pending_packets())
+            .and_then(|count| engine.connections.endpoints.values().try_fold(count, |sum, io|
+                sum.checked_add(io.pending_packets())))
+            .and_then(|count| u64::try_from(count).ok());
+        let spawned = engine.state.entities.spawned_entities_total();
+        let reservations = engine.post_commit.completed_reservation_slots();
+        let unsaved = engine.persistence.retained_unsaved_bytes();
+        let dirty = engine.persistence.dirty_key_count();
         TickTelemetry {
             completed: WorkCounters {
-                processed_inputs: Some(self.processed as u64),
-                completed_neighbor_updates: None,
+                completed_bot_goals: None, // external workload owner, not inferred from packets
+                processed_inputs: u64::try_from(self.processed).ok(),
+                completed_neighbor_updates: None, // R491: discarded_no_rule is not completed work
+                completed_reservations: (reservations != u64::MAX).then(|| reservations.checked_sub(self.before_completed_reservations)).flatten(),
+                spawned_entities: (spawned != u64::MAX).then(|| spawned.checked_sub(self.before_spawned_entities)).flatten(),
                 completed_saves: Some(persist.written.saturating_sub(self.before_persist.written)),
                 completed_chunk_encodes: Some(self.encodes),
                 completed_lighting: Some(self.lighting),
-                ..WorkCounters::default()
             },
             backlog: BacklogDepths {
-                pending_inputs: Some(pending_inputs as u64),
-                neighbor_updates: Some(engine.post_commit.pending_neighbors() as u64),
-                pending_saves: Some((persist.pending_saves + engine.persistence.pending_commands()) as u64),
-                pending_chunk_encodes: Some(engine.state.world.metrics().pending_bg_jobs as u64),
-                unsaved_changes: Some((engine.post_commit.pending_dirty_players() + engine.post_commit.pending_dirty_chunks()
-                    + engine.persistence.dirty_key_count()) as u64),
-                ..BacklogDepths::default()
+                pending_inputs,
+                neighbor_updates: u64::try_from(engine.post_commit.pending_neighbors()).ok(),
+                reservations: u64::try_from(engine.post_commit.reserved_neighbor_slots()).ok(),
+                // Spawn operations are synchronous sealed commits, with no
+                // separate asynchronous entity spawn queue at this boundary.
+                pending_entity_spawns: Some(0),
+                pending_saves: persist.pending_saves.checked_add(engine.persistence.pending_save_commands())
+                    .and_then(|count| u64::try_from(count).ok()),
+                pending_light_jobs: u64::try_from(world.pending_light_jobs).ok(),
+                // R506: registered Encode-kind tickets only; the combined
+                // Lighting + wire-bake queue is not measured by this gauge.
+                pending_chunk_encodes: u64::try_from(world.pending_chunk_encodes).ok(),
+                pending_snapshot_jobs: u64::try_from(engine.sdk.pending_snapshots()).ok(),
+                unsaved_changes: (dirty != usize::MAX).then(|| engine.post_commit.pending_dirty_players()
+                    .checked_add(engine.post_commit.pending_dirty_chunks())?.checked_add(dirty))
+                    .flatten().and_then(|count| u64::try_from(count).ok()),
+            },
+            work_wait: Some(WorkWaitTelemetry {
+                samples_since_start: wait.samples,
+                p99_us: (wait.samples != 0).then_some(wait.p99_us),
+                max_us: (wait.samples != 0).then_some(wait.max_us),
+            }),
+            // R479/R485: logical retained owner payloads, not process RSS,
+            // allocator overhead or unsnapshotted live dirty data.
+            memory: MemoryTelemetry {
+                resident_bytes: u64::try_from(world.resident_chunk_bytes).ok(),
+                snapshot_bytes: world.snapshot_retained_bytes.checked_add(engine.sdk.retained_snapshot_bytes())
+                    .and_then(|bytes| u64::try_from(bytes).ok()),
+                stale_arc_bytes: u64::try_from(world.stale_arc_bytes).ok(),
+                unsaved_bytes: (unsaved != usize::MAX).then(|| u64::try_from(unsaved).ok()).flatten(),
             },
             traffic: TrafficCounters {
                 dropped_inputs: Some((self.dropped as u64).saturating_add(engine.connections.closed_input_packets.saturating_sub(self.before_closed_inputs))),
@@ -560,7 +607,7 @@ impl TickHooks for RuntimePhases<'_> {
                 snapshot_overflows: Some(snapshot.overflow_failures.saturating_sub(self.before_snapshot.overflow_failures)),
                 abnormal_disconnects: Some(engine.connections.abnormal_disconnects.saturating_sub(self.before_abnormal_disconnects)),
             },
-            ..TickTelemetry::default()
+            threads,
         }
     }
 }

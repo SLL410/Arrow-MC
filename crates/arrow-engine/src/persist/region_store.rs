@@ -13,6 +13,11 @@ use arrow_world::{
 };
 use sha2::{Digest, Sha256};
 use crate::official::OfficialData;
+use arrow_world::arw::v2::{ChunkDurability,RegionDurability};
+#[path="arw_delta.rs"]
+mod arw_delta;
+pub use arw_delta::ArwRestoredChunk;
+use arw_delta::DurableChunkBase;
 
 #[derive(Clone)]
 enum Codec {
@@ -168,6 +173,11 @@ impl ArwV2RegionStore {
         Ok(())
     }
     fn decode<R: Read + Seek>(&self, region: RegionCoord, source: R) -> WalResult<ArwV2ArchiveInput> {
+        let (input,durable)=self.decode_image(region,source)?;
+        if !durable.is_empty() {return Err(invalid("durable archive requires explicit ARW-only mode"));}
+        Ok(input)
+    }
+    fn decode_image<R: Read + Seek>(&self, region: RegionCoord, source: R) -> WalResult<(ArwV2ArchiveInput,RegionDurability)> {
         let mut reader = match &self.codec {
             Codec::Ordinary(codec) => ArwV2FileReader::open(source, codec.as_ref()),
             Codec::Dictionary(codec) => ArwV2FileReader::open_with_dictionary(source, codec.as_ref()),
@@ -187,6 +197,7 @@ impl ArwV2RegionStore {
             }
         }
         let mut budget = header.metadata_len as usize;
+        let mut durability=RegionDurability::new();
         for bz in 0..header.grid.side() { for bx in 0..header.grid.side() {
             let Some(bucket) = reader.read_bucket(bx, bz).map_err(corrupt)? else { continue; };
             let wire = reader.read_bucket_wire_cache(bx, bz).map_err(corrupt)?;
@@ -209,6 +220,15 @@ impl ArwV2RegionStore {
                     || chunk.cz.checked_mul(16).and_then(|z| z.checked_add(15)).is_none() {
                     return Err(invalid("engine chunk coordinate overflow"));
                 }
+                if let Some(meta)=chunk.durability_meta(){
+                    let records=chunk.durable_block_entities();
+                    for be in records {
+                        let expanded=be.payload_bytes.len().checked_mul(64).ok_or(WalError::Limit("durable BE expansion budget"))?;
+                        charge(&mut budget,be.kind.len().saturating_add(expanded)
+                            .saturating_add(std::mem::size_of_val(be)))?;
+                    }
+                    durability.insert((chunk.cx,chunk.cz),ChunkDurability{meta:*meta,block_entities:records.to_vec()});
+                }
                 let mut value = ArwV2ChunkInput { cx: chunk.cx, cz: chunk.cz, block_sections: chunk.block_sections,
                     biome_sections: chunk.biome_sections, wire_cache: frames.next().and_then(|f| f.frame),
                     block_entities: Vec::new() };
@@ -228,7 +248,7 @@ impl ArwV2RegionStore {
         }}
         if input.chunks.len() != header.chunk_count as usize { return Err(WalError::Corrupt("region chunk count")); }
         normalize(&mut input);
-        Ok(input)
+        Ok((input,durability))
     }
     fn edit_allowed(&self, prior: u32, state: u32, has_be: bool) -> WalResult<bool> {
         if prior == state { return Ok(false); }
@@ -288,14 +308,22 @@ impl ArwV2RegionStore {
         let mut input = self.decode(region, Cursor::new(bytes))?;
         let mut palette = self.palette(&input)?;
         let mut seq = overlay.compacted_through_seq;
-        let mut changed = false;
+        let mut invalid_wire=BTreeSet::new();
         for record in &overlay.ordered_records {
             if seq.checked_add(1) != Some(record.seq) { return Err(WalError::Corrupt("WAL ordered replay")); }
-            changed |= self.apply(&mut input, &mut palette, &record.op)?;
+            if self.apply(&mut input,&mut palette,&record.op)? {
+                let coord=match &record.op {
+                    WalOp::SetBlockId{cx,cz,..}|WalOp::SetBlockIdBatch{cx,cz,..}=>(*cx,*cz),
+                    _=>return Err(invalid("unsupported wire invalidation op")),
+                };
+                arw_delta::mark_wire_neighbors(&mut invalid_wire,coord);
+            }
             seq = record.seq;
         }
         if seq != overlay.last_seq { return Err(WalError::Corrupt("WAL replay head")); }
-        if changed { for chunk in &mut input.chunks { chunk.wire_cache = None; } }
+        for chunk in &mut input.chunks{
+            if invalid_wire.contains(&(chunk.cx,chunk.cz)){chunk.wire_cache=None;}
+        }
         normalize(&mut input);
         Ok(input)
     }
@@ -440,6 +468,7 @@ struct ValidatedBase {
     region: RegionCoord,
     palette: PaletteIds,
     chunks: BTreeMap<(i32,i32), ValidatedChunk>,
+    durable: BTreeMap<(i32,i32),DurableChunkBase>,
 }
 impl ValidatedBase {
     fn validate_cells(&self, store: &ArwV2RegionStore, overlay: &RegionWalOverlay,
@@ -481,8 +510,9 @@ impl ValidatedBase {
     }
 }
 
-struct WriterValidator {
+pub(super) struct WriterValidator {
     store: ArwV2RegionStore,
+    durable: bool,
     // WalValidation is Send + Sync and takes &self. This lock only
     // publishes/reads an immutable base, never a mutable WAL overlay.
     // R2 boundary: scoped to one leased IO worker's immutable generation.
@@ -494,19 +524,24 @@ impl WalValidation for WriterValidator {
         self.store.validate_block_state_id(schema,state_id)
     }
     fn validate_base_bytes(&self, region: RegionCoord, bytes: &[u8]) -> WalResult<()> {
-        self.store.validate_base_bytes(region,bytes)
+        if self.durable {self.store.decode_durable(region,Cursor::new(bytes)).map(|_|())}
+        else {self.store.validate_base_bytes(region,bytes)}
     }
     fn validate_base_file(&self, region: RegionCoord, path: &Path) -> WalResult<()> {
         // Writer verifies manifest lineage/digest and passes its canonical
         // immutable generation path here on open, creation or cutover.
-        let input = self.store.decode(region,open_regular(path)?)?;
+        let (input,durable)=if self.durable {
+            let archive=self.store.decode_durable(region,open_regular(path)?)?;
+            let durable=arw_delta::base_metadata(archive.durability)?;
+            (archive.terrain,durable)
+        }else{(self.store.decode(region,open_regular(path)?)?,BTreeMap::new())};
         let palette = self.store.palette(&input)?;
         let chunks = input.chunks.into_iter().map(|chunk| ((chunk.cx,chunk.cz), ValidatedChunk {
             sections: chunk.block_sections,
             be_positions: chunk.block_entities.into_iter().map(|be| (be.x,be.y,be.z)).collect(),
         })).collect();
         *self.base.lock().map_err(|_| WalError::Poisoned)? = Some(ValidatedBase {
-            path: path.to_owned(), region, palette, chunks,
+            path: path.to_owned(), region, palette, chunks, durable,
         });
         Ok(())
     }
@@ -517,13 +552,15 @@ impl WalValidation for WriterValidator {
         // Only this writer can supply the ordered overlay: recovery advances
         // it after each verified ACK, append only after both fsyncs. No
         // fallback reread or state update on ordinary preflight/append.
-        image.validate(&self.store,overlay,op)
+        if self.durable {image.validate_durable(&self.store,overlay,op)}
+        else {image.validate(&self.store,overlay,op)}
     }
     fn validate_compaction(&self, region: RegionCoord, base: &Path, plan: &CompactionPlan, new_bytes: &[u8]) -> WalResult<()> {
         // Independent full semantic compaction validation is unchanged.
         // Candidate base hydration occurs via validate_base_file; a failed
         // cutover poisons the owning journal, and reopen constructs anew.
-        self.store.validate_compaction(region,base,plan,new_bytes)
+        if self.durable {self.store.validate_durable_compaction(region,base,plan,new_bytes)}
+        else {self.store.validate_compaction(region,base,plan,new_bytes)}
     }
 }
 
@@ -531,7 +568,7 @@ impl super::RegionArchiveCodec for ArwV2RegionStore {
     fn writer_validator(&self) -> Option<Arc<dyn WalValidation>> {
         Some(Arc::new(WriterValidator {
             store: Self { official: Arc::clone(&self.official), schema: self.schema, codec: self.codec.clone() },
-            base: Default::default(),
+            durable: false, base: Default::default(),
         }))
     }
     fn build_compaction(&self, region: RegionCoord, base: &Path, plan: &CompactionPlan) -> WalResult<Vec<u8>> {

@@ -267,6 +267,10 @@ impl InboxScheduler {
         WaitUsSummary { samples: self.wait_us_samples, p99_us, max_us: self.max_wait_us }
     }
 
+    /// Exact queued packet count in this scheduler, excluding transport and
+    /// already-drained engine staging queues.
+    pub fn pending_packets(&self) -> usize { self.queued_packets }
+
     pub fn metrics(&self) -> &InboxMetrics {
         &self.metrics
     }

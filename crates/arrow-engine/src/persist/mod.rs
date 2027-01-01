@@ -9,17 +9,18 @@
 //! held by the caller after backpressure.
 
 mod arw_wal;
+mod arw_be_codec;
 pub mod region_store;
 mod format;
 mod worker;
 
 pub use format::{
-    ChunkDeltaRecord, CoupledSaveOp, DropSaveRecord, PERSIST_SCHEMA_VERSION, PersistedDrop, PlayerSaveRecord,
+    ArwChunkDeltaRecord, PersistedBlockEntity, PersistedContainer, ChunkDeltaRecord, CoupledSaveOp, DropSaveRecord, PERSIST_SCHEMA_VERSION, PersistedDrop, PlayerSaveRecord,
     SavedEffect, WorldDeltaRecord, WorldStorageKey,
 };
 pub use arw_wal::PersistWalConfig;
 pub use arw_wal::RegionArchiveCodec;
-pub use region_store::RestoredRegionChunk;
+pub use region_store::{ArwRestoredChunk,RestoredRegionChunk};
 pub use worker::{
     PersistCommand, PersistError, PersistEvent, PersistHandle, PersistKey, PersistMetrics,
     PersistRecord, ShutdownReport, SubmitError,

@@ -5,12 +5,13 @@ use std::{collections::{BTreeMap, BTreeSet}, fs::{self, File, OpenOptions}, num:
 use arrow_game::{
     item::ItemStack,
     types::{
-        BlockStateId, ChunkPos, EntityKey, GameMode, LocalPos, MobEffectId, Rotation, SaveGen,
+        BlockEntityGen, BlockStateId, ChunkPos, EntityKey, GameMode, LocalPos, MobEffectId, Rotation, SaveGen,
         Vec3d,
     },
 };
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de::DeserializeOwned};
-use arrow_world::arw::wal::DirectorySync;
+use arrow_world::{arw::wal::DirectorySync, nbt::TypedNbtCompound};
+use sha2::{Digest,Sha256};
 use uuid::Uuid;
 
 use super::worker::{PersistError, PersistKey, PersistRecord};
@@ -114,6 +115,89 @@ impl ChunkDeltaRecord {
     }
 }
 
+/// ARW-only explicit postimages. Omission means untouched, never air or
+/// deletion. Reverts are explicit block values, BE removal explicit None.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ArwChunkDeltaRecord {
+    pub schema_version: u32,
+    pub chunk: ChunkPos,
+    pub save_gen: SaveGen,
+    #[serde(with = "block_entries")]
+    pub blocks: BTreeMap<LocalPos, BlockStateId>,
+    #[serde(with = "be_entries")]
+    pub block_entities: BTreeMap<LocalPos, Option<PersistedBlockEntity>>,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PersistedBlockEntity {
+    pub kind: String,
+    pub generation: BlockEntityGen,
+    pub nbt: TypedNbtCompound,
+    pub container: Option<PersistedContainer>,
+    pub container_rev: u64,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PersistedContainer {
+    pub capacity: usize,
+    pub revision: u64,
+    pub slots: BTreeMap<usize, ItemStack>,
+}
+impl ArwChunkDeltaRecord {
+    pub fn validate(&self) -> Result<(), PersistError> {
+        self.content_hash().map(|_| ())
+    }
+    /// Exact original input identity, including no-op SaveGen, explicit
+    /// revert and deletion. No dependence on current durable terrain.
+    pub fn content_hash(&self) -> Result<[u8;32],PersistError> {
+        validate_version(self.schema_version)?;
+        if self.save_gen.0==0 || self.blocks.len()>98_304 || self.block_entities.len()>98_304 {
+            return Err(invalid("invalid ARW chunk generation or count"));
+        }
+        let mut digest=Sha256::new();
+        digest.update(b"ARW-CHUNK-INPUT-v1\0");
+        digest.update(self.schema_version.to_le_bytes());
+        digest.update(self.chunk.x.to_le_bytes());digest.update(self.chunk.z.to_le_bytes());
+        digest.update(self.save_gen.0.to_le_bytes());
+        digest.update((self.blocks.len() as u32).to_le_bytes());
+        for (pos,state) in &self.blocks {
+            check_arw_pos(*pos)?;
+            digest.update([pos.x]);digest.update(pos.y.to_le_bytes());digest.update([pos.z]);
+            digest.update(state.0.to_le_bytes());
+        }
+        digest.update((self.block_entities.len() as u32).to_le_bytes());
+        let mut payload_bytes=0usize;
+        for (pos,be) in &self.block_entities {
+            check_arw_pos(*pos)?;
+            digest.update([pos.x]);digest.update(pos.y.to_le_bytes());digest.update([pos.z]);
+            if let Some(be)=be {
+                let bytes=be.encode_payload()?;
+                payload_bytes=payload_bytes.checked_add(bytes.len()).ok_or(invalid("ARW input payload bound"))?;
+                if payload_bytes>arrow_world::arw::wal::MAX_PAYLOAD { return Err(invalid("ARW input payload bound")); }
+                digest.update([1]);digest.update((bytes.len() as u32).to_le_bytes());digest.update(&bytes);
+            } else { digest.update([0]); }
+        }
+        Ok(digest.finalize().into())
+    }
+}
+fn check_arw_pos(pos:LocalPos)->Result<(),PersistError>{
+    LocalPos::new(pos.x,pos.y,pos.z).map(|_|()).ok_or(invalid("out-of-chunk ARW position"))
+}
+mod be_entries {
+    use super::*;
+    use serde::de;
+    pub fn serialize<S:Serializer>(entries:&BTreeMap<LocalPos,Option<PersistedBlockEntity>>,s:S)->Result<S::Ok,S::Error>{
+        s.collect_seq(entries)
+    }
+    pub fn deserialize<'de,D:Deserializer<'de>>(d:D)->Result<BTreeMap<LocalPos,Option<PersistedBlockEntity>>,D::Error>{
+        let mut out=BTreeMap::new();
+        for (pos,be) in Vec::<(LocalPos,Option<PersistedBlockEntity>)>::deserialize(d)?{
+            if out.insert(pos,be).is_some(){return Err(de::Error::custom("duplicate ARW BE position"));}
+        }
+        Ok(out)
+    }
+}
+
 /// Physical state for restoring a ground-item entity, including its generation.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PersistedDrop {
@@ -176,6 +260,7 @@ pub enum CoupledSaveOp {
     Player(PlayerSaveRecord),
     Chunk { world: WorldStorageKey, record: ChunkDeltaRecord },
     Drops { world: WorldStorageKey, record: DropSaveRecord },
+    ArwChunk { world: WorldStorageKey, record: ArwChunkDeltaRecord },
 }
 
 impl CoupledSaveOp {
@@ -183,11 +268,12 @@ impl CoupledSaveOp {
         match self {
             Self::Player(r) => (PersistKey::Player(r.uuid), r.save_gen),
             Self::Chunk { world, record } => (PersistKey::Chunk { world: world.clone(), chunk: record.chunk }, record.save_gen),
+            Self::ArwChunk { world, record } => (PersistKey::Chunk { world: world.clone(), chunk: record.chunk }, record.save_gen),
             Self::Drops { world, record } => (PersistKey::Drops { world: world.clone() }, record.save_gen),
         }
     }
     pub(super) fn validate(&self) -> Result<(), PersistError> {
-        match self { Self::Player(r) => r.validate(), Self::Chunk { record, .. } => record.validate(), Self::Drops { record, .. } => record.validate() }
+        match self { Self::Player(r) => r.validate(), Self::Chunk { record, .. } => record.validate(), Self::Drops { record, .. } => record.validate(), Self::ArwChunk { record, .. } => record.validate() }
     }
     /// Canonical serialization, not floating point PartialEq (e.g. -0.0).
     pub(super) fn matches(&self, disk: &PersistRecord) -> Result<bool, PersistError> {
@@ -205,7 +291,11 @@ impl CoupledSaveOp {
         let path = self.info().0.path(root);
         match self {
             Self::Player(record) => write_json_with(&path, record, Some(sync)),
-            Self::Chunk { record, .. } => write_json_with(&path, record, Some(sync)),
+            Self::Chunk { record, .. } => {
+                reject_arw_only_chunk_json(root)?;
+                write_json_with(&path, record, Some(sync))
+            },
+            Self::ArwChunk { .. } => Err(invalid("ARW-only chunks have no JSON writer")),
             Self::Drops { record, .. } => write_json_with(&path, record, Some(sync)),
         }
     }
@@ -319,7 +409,22 @@ pub(super) fn allocate_world_incarnation(root: &Path) -> Result<NonZeroU64, Pers
     Ok(next)
 }
 
+/// Marker existence is sufficient to reject chunk JSON access, even on a
+/// partial or damaged bootstrap. Never consult legacy file content in ARW mode.
+fn reject_arw_only_chunk_json(root:&Path)->Result<(),PersistError>{
+    for name in ["arw_v2.mode","arw_v2.ready"]{
+        let path=root.join(name);
+        match fs::symlink_metadata(&path){
+            Ok(_)=>return Err(PersistError::InvalidFormat("ARW-only chunk reads require the typed region owner".into())),
+            Err(error) if error.kind()==std::io::ErrorKind::NotFound=>{},
+            Err(error)=>return Err(io_error(&path,error)),
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn list_primary_chunk_deltas(root: &Path) -> Result<Vec<ChunkDeltaRecord>, PersistError> {
+    reject_arw_only_chunk_json(root)?;
     let world = WorldStorageKey::new("minecraft:overworld")?;
     let directory = root.join("worlds").join(world.directory_name()).join("chunks");
     match fs::symlink_metadata(&directory) {
@@ -370,6 +475,7 @@ pub(super) fn read_record(root: &Path, key: &PersistKey) -> Result<Option<Persis
             Ok(Some(PersistRecord::Player(record)))
         }
         PersistKey::Chunk { chunk, .. } => {
+            reject_arw_only_chunk_json(root)?;
             let Some(record) = read_json::<ChunkDeltaRecord>(&path)? else { return Ok(None) };
             record.validate()?;
             if record.chunk != *chunk {

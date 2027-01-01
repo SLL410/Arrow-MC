@@ -37,13 +37,14 @@ pub struct EntityStore {
     drop_ids: BTreeSet<EntityId>,
     next_id: EntityId,
     startup_restore_open: bool,
+    spawned_entities_total: u64,
 }
 
 impl EntityStore {
     /// Seed the shared fresh wire-ID allocator. Player admissions and new
     /// world entities draw from the same monotonic stream; only retired world slots reuse IDs.
     pub fn new(first_id: EntityId) -> Self {
-        Self { slots: BTreeMap::new(), free: BTreeSet::new(), live_ids: BTreeSet::new(), drop_ids: BTreeSet::new(), next_id: first_id, startup_restore_open: true }
+        Self { slots: BTreeMap::new(), free: BTreeSet::new(), live_ids: BTreeSet::new(), drop_ids: BTreeSet::new(), next_id: first_id, startup_restore_open: true, spawned_entities_total: 0 }
     }
 
     /// Fresh wire ID for player lifecycle. Calling this consumes the ID even
@@ -150,6 +151,10 @@ impl EntityStore {
         self.live_ids.iter().map(move |id| self.indexed_record(id))
     }
     pub fn record_count(&self) -> usize { self.live_ids.len() }
+    /// Gross committed new live entity generations, not net population,
+    /// allocator reservations, startup restores or player admissions.
+    /// u64::MAX is an exhausted measurement, not a valid later delta.
+    pub fn spawned_entities_total(&self) -> u64 { self.spawned_entities_total }
 
     /// Legacy drop projection; never serialize or process another kind as a drop.
     pub fn iter(&self) -> impl Iterator<Item = &DropEntityRecord> {
@@ -446,7 +451,9 @@ impl EntityStage<'_> {
     /// world spatial index and every other owner stage. No stale borrow can
     /// interleave while this stage holds the unique owner borrow.
     pub fn commit(self, _mint: &CommitMint) {
+        let mut spawned = 0u64;
         for (id, slot) in self.edits {
+            let installed_key = slot.record.as_ref().map(EntityRecord::key);
             if slot.record.as_ref().is_some_and(|record| record.as_drop().is_some()) {
                 self.owner.drop_ids.insert(id);
             } else {
@@ -463,10 +470,22 @@ impl EntityStage<'_> {
                 }
                 self.owner.live_ids.remove(&id);
             }
-            self.owner.slots.insert(id, slot);
+            let previous = self.owner.slots.insert(id, slot);
+            if let Some(key) = installed_key
+                && previous.as_ref().and_then(|slot| slot.record.as_ref()).is_none_or(|record| record.key() != key)
+            {
+                spawned += 1;
+            }
         }
         self.owner.next_id = self.next_id;
         self.owner.startup_restore_open = false;
         debug_assert_eq!(self.owner.live_ids.len(), self.live);
+        // Publish the count only after the sealed install finishes. Staged
+        // rollback and an interrupted/uncertain partial install do not count.
+        let total = self.owner.spawned_entities_total.saturating_add(spawned);
+        if total == u64::MAX && spawned != 0 {
+            tracing::error!("committed spawned entity telemetry exhausted");
+        }
+        self.owner.spawned_entities_total = total;
     }
 }

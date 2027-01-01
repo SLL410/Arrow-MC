@@ -1,6 +1,7 @@
 //! Drop timers, same-tick merge and player pickup through the common Flow.
 //! Read-only N3 solid-voxel motion planning is separate from its authoritative
 //! transaction and committed movement delivery.
+mod motion;
 mod tick;
 
 pub use tick::{DropTickInterruption, DropTickReport, run_drop_tick};
@@ -102,11 +103,11 @@ pub struct DropMotionPlan {
     pub after: DropPhysicsStep,
 }
 
-/// Plan from the actual borrowed drop record and explicit motion flags from
-/// the future authority. No flags are invented from the current drop record,
-/// which does not store them. Missing world or friction fails through the
-/// pure planner; callers must never retain a candidate across ticks or treat
-/// it as applied without a real CAS + CommitExecutor transaction.
+/// Plan from the actual borrowed drop record and explicit motion flags.
+/// N3 ordinary item drops use the stored collision result and always have
+/// gravity; restored drops rederive ground contact on their first motion tick.
+/// Unknown world or friction remains unavailable. A fresh single-owner plan
+/// must enter the generation-fenced CommitExecutor before any other mutation.
 pub fn plan_drop_motion(
     world: &WorldCollisionRead<'_>, drop: &DropEntityRecord, on_ground: bool, has_gravity: bool,
 ) -> Result<Option<DropMotionPlan>, DropPhysicsError> {

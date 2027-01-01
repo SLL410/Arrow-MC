@@ -375,8 +375,8 @@ impl TransactionBackend for CommitExecutor<'_> {
                             }
                         }
                         world.set_container_slot(*pos, *slot, item.clone()).map_err(backend_reject)?;
-                        // BE changes are real owner state but not terrain-only
-                        // overlay persistence. A distinct BE durable owner is pending.
+                        // Actual BE record changes enter the dirty scope after
+                        // commit; durable BE snapshots belong to persistence.
                     }
                     StateOp::SetBlockEntityField { pos, key, value } => {
                         require_owner_fence(block_gen_is(*pos))?;
@@ -586,6 +586,9 @@ impl TransactionBackend for CommitExecutor<'_> {
                 if self.world.block_state(pos) != before {
                     dirty_scope.chunks.insert(pos.chunk_pos());
                 }
+            }
+            if world_change.block_entities_changed != 0 {
+                dirty_scope.chunks.extend(world_change.changed_block_entities.iter().map(|pos| pos.chunk_pos()));
             }
             actual.dirty_chunks.extend(dirty_scope.chunks.iter().copied());
             grant.dirty_scope = dirty_scope;

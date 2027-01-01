@@ -4,23 +4,25 @@
 use super::{
     BoundContainer, ContainerFeatureError, ContainerProposal, OfficialData, StoredContainer,
     OfficialDataFurnaceRules, WorldState, bind_storage, block_at, capture,
-    effective_max_stack, player_view, stored_container_from_world,
+    effective_max_stack, player_view, stored_container_from_world, chest::{append_transfer, valid_menu_stack},
 };
 use crate::{
     features::inventory::menu::within_reach,
+    official::OfficialSmeltingRecipe,
     state::player::PlayerStore,
 };
 use arrow_game::{
     change::{MutationCause, PlannedTx, PlannedTxBuilder, Precondition, Reject, RejectCode, ResyncHint, StateOp},
     container::{
         ContainerItemRead, ContainerPlanError, ContainerTarget, ContainerTransferPlan, FURNACE_CAPACITY, FURNACE_INPUT, FURNACE_OUTPUT, FurnaceClickSlot,
-        FurnaceFuel, FurnaceRecipe, FurnaceRuleResolver, FurnaceTickPlan, FurnaceTickState,
+        FurnaceFuel, FurnaceRecipe, FurnaceRuleResolver, FurnaceTickDelta, FurnaceTickPlan, FurnaceTickState,
         plan_furnace_slot_click, plan_furnace_tick,
     },
-    item::{InventoryBox, InventoryRead, ItemComponents, ItemStack, SlotIndex},
-    types::{BlockEntityGen, BlockPos, ConnGen, GameMode, ItemId, PlayerId},
+    item::{InventoryBox, InventoryRead, ItemComponents, ItemStack},
+    types::{BlockEntityGen, BlockPos, ConnGen, GameMode, ItemId, ItemRead, PlayerId},
 };
 use std::collections::BTreeMap;
+use arrow_world::nbt::{TypedNbtCompound, TypedNbtValue};
 
 /// A resolved official stack fact; the result ID is always looked up by name.
 pub struct NamedStack<'a> {
@@ -270,8 +272,8 @@ pub struct FurnaceClickActor {
 /// inventories and official rules directly from their owners. The caller
 /// must validate its menu preimage and execute synchronously through the
 /// genuine flow owner; only a sealed applied receipt permits publication.
-/// No cursor or menu admission is implied. Until the timer/recipe-use/XP
-/// owners are wired, reject transfers that need those atomic side effects.
+/// No cursor change or menu admission is implied. Input identity resets are
+/// now atomic typed metadata changes; output extraction still needs XP owner.
 pub fn plan_furnace_click_official(
     world: &WorldState, official: &OfficialData, players: &PlayerStore,
     pos: BlockPos, actor: FurnaceClickActor, click: FurnaceClick,
@@ -296,76 +298,43 @@ pub fn plan_furnace_click_official(
     if fence.generation != actor.block_entity_generation {
         return Err(reject(RejectCode::StalePrecondition, "stale furnace block entity"));
     }
-    for write in &proposal.plan.writes {
-        if write.container_id != ContainerTarget::Container(pos) { continue; }
-        match write.slot_index {
-            FURNACE_INPUT => {
-                // Pinned 26.3 setItem: slot 0 identity/emptiness changes
-                // reset cookingTimer and recompute cookingTotalTime. The
-                // existing field operation has no exact timer CAS.
-                let before = proposal.slot_preimages.iter()
-                    .find(|preimage| preimage.target == write.container_id && preimage.index == FURNACE_INPUT)
-                    .ok_or_else(|| reject(RejectCode::InternalInvariant, "missing furnace input preimage"))?;
-                if !before.stack.as_ref().zip(write.new_stack.as_ref())
-                    .is_some_and(|(old, new)| old.can_stack_with(new))
-                {
-                    return Err(reject(RejectCode::RuleViolation, "furnace input change requires atomic timer reset"));
-                }
-            }
-            FURNACE_OUTPUT => {
-                // Player output extraction must award recipe-use/XP before
-                // clearing RecipesUsed. The current ChangeTx lacks this owner.
-                return Err(reject(RejectCode::RuleViolation, "furnace output extraction requires recipe-use and XP owner"));
-            }
-            _ => {}
-        }
+    for stack in proposal.slot_preimages.iter().filter_map(|before| before.stack.as_ref())
+        .chain(proposal.plan.writes.iter().filter_map(|write| write.new_stack.as_ref()))
+        .chain(record.cursor_item())
+    {
+        valid_menu_stack(stack, official)
+            .map_err(|error| Reject::new(RejectCode::InvalidInput, error.to_string(), Some(resync.clone())))?;
     }
     let mut tx = PlannedTxBuilder::new(MutationCause::PlayerAction);
     tx.resync(resync.clone())
         .require(Precondition::ConnGenIs { player, expected: actor.generation })
         .require(Precondition::InventoryRevIs { player, expected: inventory.revision() })
-        .require(Precondition::BlockStateIs { pos, expected: fence.state })
-        .require(Precondition::BlockEntityGenIs { pos, expected: fence.generation })
-        .require(Precondition::ContainerRevIs { pos, expected: fence.container_rev });
-    // InventoryRevIs fences all actual player slots captured by this plan;
-    // ContainerSlotIs additionally checks each touched furnace slot exactly.
-    for preimage in proposal.slot_preimages {
-        match preimage.target {
-            ContainerTarget::Container(target) if target == pos => {
-                tx.require(Precondition::ContainerSlotIs { pos, slot: preimage.index, expected: preimage.stack });
+        .require(Precondition::PlayerCursorIs { player, expected: record.cursor_item().cloned() });
+    for write in &proposal.plan.writes {
+        if write.container_id != ContainerTarget::Container(pos) { continue; }
+        match write.slot_index {
+            FURNACE_INPUT => {
+                let before = proposal.slot_preimages.iter()
+                    .find(|preimage| preimage.target == write.container_id && preimage.index == FURNACE_INPUT)
+                    .ok_or_else(|| reject(RejectCode::InternalInvariant, "missing furnace input preimage"))?;
+                reset_furnace_input(&mut tx, world, official, pos, before.stack.as_ref(), write.new_stack.as_ref())
+                    .map_err(|error| Reject::new(RejectCode::RuleViolation, error.to_string(), Some(resync.clone())))?;
             }
-            ContainerTarget::PlayerMain => {
-                let slot = u8::try_from(preimage.index).ok().filter(|&index| index < 36).map(SlotIndex)
-                    .ok_or_else(|| reject(RejectCode::InternalInvariant, "invalid furnace player-slot preimage"))?;
-                if inventory.slot(slot) != preimage.stack.as_ref() {
-                    return Err(reject(RejectCode::InternalInvariant, "mismatched furnace player-slot preimage"));
-                }
+            FURNACE_OUTPUT => {
+                return Err(reject(RejectCode::RuleViolation, "furnace output extraction requires recipe-use and XP owner"));
             }
-            _ => return Err(reject(RejectCode::InternalInvariant, "invalid furnace slot owner")),
+            _ => {}
         }
     }
-    for write in proposal.plan.writes {
-        let op = match write.container_id {
-            ContainerTarget::Container(target) if target == pos => StateOp::SetContainerSlot {
-                pos, slot: write.slot_index, item: write.new_stack,
-            },
-            ContainerTarget::PlayerMain => {
-                let slot = u8::try_from(write.slot_index).ok().filter(|&index| index < 36).map(SlotIndex)
-                    .ok_or_else(|| reject(RejectCode::InternalInvariant, "invalid furnace player slot"))?;
-                StateOp::SetPlayerSlot { player, slot, item: write.new_stack }
-            }
-            _ => return Err(reject(RejectCode::InternalInvariant, "invalid furnace write owner")),
-        };
-        tx.push(op)?;
-    }
+    append_transfer(&mut tx, &proposal.block_fences, proposal.slot_preimages, proposal.plan.writes, Some((player, inventory)))
+        .map_err(|error| Reject::new(RejectCode::InvalidInput, error.to_string(), Some(resync.clone())))?;
     Ok(tx.build())
 }
 
 /// Resolve an ordinary-speed furnace tick against actual world storage and
 /// the authoritative recipes/fuels, preserving the supplied owner's timing
-/// preimage. This is a pure proposal, NOT permission to write its timers:
-/// the current ChangeTx needs exact timer metadata fencing and a same-BE
-/// LIT state transition before the tick can be committed safely.
+/// preimage. Compatibility pure proposal only; the official tick transaction
+/// builder below additionally reads and fences the authoritative metadata.
 pub fn plan_furnace_tick_official(
     world: &WorldState, pos: BlockPos, official: &OfficialData,
     timers: FurnaceTickState,
@@ -374,4 +343,195 @@ pub fn plan_furnace_tick_official(
     // fast_cooking predicate matches exclusively blast_furnace and smoker.
     let rules = OfficialDataFurnaceRules::new(official, false);
     plan_update(world, pos, &stored_container_from_world, timers, official, &rules)
+}
+
+// Pinned 26.3 AbstractFurnaceBlockEntity load/saveAdditional: four Int
+// counters (missing defaults 0), Float speed default 1, recipe-key->Int map.
+const COOK_SPENT: &str = "cooking_time_spent";
+const COOK_TOTAL: &str = "cooking_total_time";
+const LIT_REMAINING: &str = "lit_time_remaining";
+const LIT_TOTAL: &str = "lit_total_time";
+const SPEED: &str = "speed_multiplier";
+const RECIPES_USED: &str = "RecipesUsed";
+const TIMER_FIELDS: [&str; 5] = [COOK_SPENT, COOK_TOTAL, LIT_REMAINING, LIT_TOTAL, SPEED];
+
+fn timer_value(nbt: &TypedNbtCompound, pos: BlockPos, key: &'static str) -> Result<u32, ContainerFeatureError> {
+    let invalid = || ContainerFeatureError::InvalidField { pos, key };
+    match nbt.get(key) {
+        None => Ok(0),
+        Some(TypedNbtValue::Int(value)) => u32::try_from(*value).map_err(|_| invalid()),
+        Some(_) => Err(invalid()),
+    }
+}
+
+fn read_timers(nbt: &TypedNbtCompound, pos: BlockPos) -> Result<FurnaceTickState, ContainerFeatureError> {
+    match nbt.get(SPEED) {
+        None => {}
+        Some(TypedNbtValue::FloatBits(bits)) if *bits == 1.0_f32.to_bits() => {}
+        Some(_) => return Err(ContainerFeatureError::InvalidField { pos, key: SPEED }),
+    }
+    let timers = FurnaceTickDelta {
+        cook_progress: timer_value(nbt, pos, COOK_SPENT)?,
+        burn_ticks_left: timer_value(nbt, pos, LIT_REMAINING)?,
+        fuel_total: timer_value(nbt, pos, LIT_TOTAL)?,
+    };
+    let cook_total = timer_value(nbt, pos, COOK_TOTAL)?;
+    if timers.burn_ticks_left > timers.fuel_total
+        || (timers.cook_progress != 0 && timers.cook_progress >= cook_total)
+    {
+        return Err(ContainerPlanError::InvalidFurnaceState.into());
+    }
+    Ok(FurnaceTickState { timers, cook_total, speed_multiplier: 1.0 })
+}
+
+/// Actual owner projection for post-commit furnace data packets.
+pub fn read_furnace_timers(
+    world: &WorldState, official: &OfficialData, pos: BlockPos,
+) -> Result<FurnaceTickState, ContainerFeatureError> {
+    furnace_at(world, official, pos, &stored_container_from_world)?;
+    let be = world.block_entity(pos).ok_or(ContainerFeatureError::InvalidStorage(pos))?;
+    read_timers(&be.nbt, pos)
+}
+
+fn official_recipe<'a>(
+    official: &'a OfficialData, input: Option<&ItemStack>,
+) -> Result<Option<&'a OfficialSmeltingRecipe>, ContainerFeatureError> {
+    let Some(input) = input else { return Ok(None); };
+    if input.components != ItemComponents::default() || official.item_name(input.item).is_none() {
+        return Err(ContainerPlanError::UnsupportedFurnaceEffect.into());
+    }
+    Ok(official.smelting_recipe_for(input.item))
+}
+
+fn stage_timers(
+    tx: &mut PlannedTxBuilder, pos: BlockPos, nbt: &TypedNbtCompound,
+    old: FurnaceTickState, next: FurnaceTickState,
+) -> Result<(), ContainerFeatureError> {
+    for key in TIMER_FIELDS {
+        tx.require(Precondition::BlockEntityFieldIs { pos, key: key.to_owned(), expected: nbt.get(key).cloned() });
+    }
+    for (key, before, after) in [
+        (COOK_SPENT, old.timers.cook_progress, next.timers.cook_progress),
+        (COOK_TOTAL, old.cook_total, next.cook_total),
+        (LIT_REMAINING, old.timers.burn_ticks_left, next.timers.burn_ticks_left),
+        (LIT_TOTAL, old.timers.fuel_total, next.timers.fuel_total),
+    ] {
+        if before != after {
+            let after = i32::try_from(after).map_err(|_| ContainerFeatureError::InvalidField { pos, key })?;
+            tx.push(StateOp::SetBlockEntityField { pos, key: key.to_owned(), value: Some(TypedNbtValue::Int(after)) })
+                .map_err(ContainerFeatureError::Transaction)?;
+        }
+    }
+    Ok(())
+}
+
+/// Pinned setItem slot0 resets progress and recomputes total only when the
+/// new item is empty or not the same nonempty item+components. The actual
+/// 26.3 getTotalCookTime(level,be) no-recipe fallback is 200, not load default.
+pub(super) fn reset_furnace_input(
+    tx: &mut PlannedTxBuilder, world: &WorldState, official: &OfficialData, pos: BlockPos,
+    before: Option<&ItemStack>, after: Option<&ItemStack>,
+) -> Result<(), ContainerFeatureError> {
+    if before.zip(after).is_some_and(|(old, new)| old.can_stack_with(new)) || before == after {
+        return Ok(());
+    }
+    let be = world.block_entity(pos).ok_or(ContainerFeatureError::InvalidStorage(pos))?;
+    let old = read_timers(&be.nbt, pos)?;
+    let cook_total = official_recipe(official, after)?.map_or(200, |recipe| recipe.cooking_ticks);
+    let next = FurnaceTickState {
+        timers: FurnaceTickDelta { cook_progress: 0, ..old.timers },
+        cook_total,
+        ..old
+    };
+    stage_timers(tx, pos, &be.nbt, old, next)
+}
+
+fn stage_recipe_use(
+    tx: &mut PlannedTxBuilder, pos: BlockPos, nbt: &TypedNbtCompound,
+    official: &OfficialData, recipe: &OfficialSmeltingRecipe,
+) -> Result<(), ContainerFeatureError> {
+    let invalid = || ContainerFeatureError::InvalidField { pos, key: RECIPES_USED };
+    // Actual <clinit>: Recipe.KEY_CODEC + Codec.INT -> unboundedMap.
+    // This retains recipe/XP entitlement; player extraction cannot clear it
+    // without the separate authoritative XP/recipe-award owner.
+    let mut used = match nbt.get(RECIPES_USED) {
+        None => TypedNbtCompound::new(),
+        Some(TypedNbtValue::Compound(used)) => used.clone(),
+        Some(_) => return Err(invalid()),
+    };
+    for (key, value) in used.iter() {
+        if !matches!(value, TypedNbtValue::Int(count) if *count > 0)
+            || !official.smelting_recipes().iter().any(|known| known.recipe_id == key)
+        {
+            return Err(invalid());
+        }
+    }
+    let count = match used.get(&recipe.recipe_id) {
+        None => 0,
+        Some(TypedNbtValue::Int(count)) => *count,
+        _ => return Err(invalid()),
+    };
+    let count = count.checked_add(1).ok_or_else(invalid)?;
+    used.insert(recipe.recipe_id.clone(), TypedNbtValue::Int(count));
+    tx.require(Precondition::BlockEntityFieldIs { pos, key: RECIPES_USED.to_owned(), expected: nbt.get(RECIPES_USED).cloned() });
+    tx.push(StateOp::SetBlockEntityField {
+        pos, key: RECIPES_USED.to_owned(), value: Some(TypedNbtValue::Compound(used)),
+    }).map_err(ContainerFeatureError::Transaction)?;
+    Ok(())
+}
+
+/// One ordinary-speed tick, including real recipe-use and same-gen LIT
+/// transition. Unsupported speed/remainder and malformed state fail closed.
+pub fn plan_furnace_tick_tx(
+    world: &WorldState, official: &OfficialData, pos: BlockPos,
+) -> Result<Option<PlannedTx>, ContainerFeatureError> {
+    let furnace = furnace_at(world, official, pos, &stored_container_from_world)?;
+    let be = world.block_entity(pos).ok_or(ContainerFeatureError::InvalidStorage(pos))?;
+    let old = read_timers(&be.nbt, pos)?;
+    let recipe = official_recipe(official, furnace.storage.slots.slot(FURNACE_INPUT))?;
+    let proposal = plan_furnace_tick_official(world, pos, official, old)?;
+    let completed = proposal.plan.transfer.writes.iter().any(|write| write.slot_index == FURNACE_OUTPUT);
+    let delta = proposal.plan.delta;
+    let ignited = old.timers.burn_ticks_left <= 1 && delta.burn_ticks_left > 0;
+    let mut next = FurnaceTickState { timers: delta, ..old };
+    if ignited || completed {
+        let recipe = recipe.ok_or(ContainerPlanError::InvalidFurnaceRule)?;
+        next.cook_total = recipe.cooking_ticks;
+    }
+    if !ignited && (completed || delta.cook_progress > old.timers.cook_progress)
+        && recipe.is_none_or(|recipe| old.cook_total != recipe.cooking_ticks)
+    {
+        return Err(ContainerPlanError::UnsupportedFurnaceEffect.into());
+    }
+    let mut properties = official.block_state_properties(furnace.state)
+        .ok_or(ContainerFeatureError::InvalidProperties(pos))?.clone();
+    let was_lit = match properties.get("lit").map(String::as_str) {
+        Some("true") => true, Some("false") => false,
+        _ => return Err(ContainerFeatureError::InvalidProperties(pos)),
+    };
+    let lit = delta.burn_ticks_left > 0;
+    let new_state = if lit != was_lit {
+        properties.insert("lit".to_owned(), lit.to_string());
+        let block = official.block_id(furnace.state).ok_or(ContainerFeatureError::UnknownBlock(pos))?;
+        official.block_state_by_properties(block, &properties).ok_or(ContainerFeatureError::InvalidProperties(pos))?
+    } else { furnace.state };
+    if old == next && proposal.plan.transfer.writes.is_empty() && new_state == furnace.state {
+        return Ok(None);
+    }
+    let mut tx = PlannedTxBuilder::new(MutationCause::Tick);
+    // Every furnace slot and timer read is fenced, including untouched slots.
+    for slot in 0..FURNACE_CAPACITY {
+        if !proposal.slot_preimages.iter().any(|before| before.index == slot) {
+            tx.require(Precondition::ContainerSlotIs { pos, slot, expected: furnace.storage.slots.slot(slot).cloned() });
+        }
+    }
+    stage_timers(&mut tx, pos, &be.nbt, old, next)?;
+    if completed {
+        stage_recipe_use(&mut tx, pos, &be.nbt, official, recipe.ok_or(ContainerPlanError::InvalidFurnaceRule)?)?;
+    }
+    append_transfer(&mut tx, &proposal.block_fences, proposal.slot_preimages, proposal.plan.transfer.writes, None)?;
+    if new_state != furnace.state {
+        tx.push(StateOp::UpdateBlockEntityState { pos, state: new_state }).map_err(ContainerFeatureError::Transaction)?;
+    }
+    Ok(Some(tx.build()))
 }

@@ -2,16 +2,27 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use arrow_game::types::{ChunkPos, ConnGen, EntityKey, PlayerId, Vec3d};
-use arrow_protocol::{Angle, ProtocolError, packets::display::{AddEntity, RemoveEntities}};
+use arrow_protocol::{Angle, ProtocolError, packets::{
+    display::{AddEntity, RemoveEntities, TeleportEntity}, play::PlayerPositionFlags,
+}};
 use uuid::Uuid;
 use crate::config::EngineConfig;
 use crate::features::inventory::game_to_wire_stack;
 use crate::net::InboxMetrics;
 use crate::official::OfficialData;
-use crate::publish::{PublishError, PublishReport, Recipient, RecipientRead, publish_drop_spawn, publish_entity_remove};
-use crate::state::entity::EntityStore;
+use crate::publish::{
+    OutboundFrame, PublishError, PublishReport, Recipient, RecipientRead,
+    publish_drop_motion, publish_drop_spawn, publish_entity_remove,
+};
+use crate::state::entity::{DropEntityRecord, EntityStore};
 use super::{WireError, chunk_of, within_view, wire_pos};
 use super::super::{EngineState, ingress::ConnectionLifecycle};
+
+type MotionSnapshot = (Vec3d, Vec3d, bool);
+
+fn motion_snapshot(drop: &DropEntityRecord) -> MotionSnapshot {
+    (drop.pos, drop.velocity, drop.on_ground)
+}
 
 /// R342/R350: UUIDs are assigned at actual restore/entity receipt, while
 /// view membership comes only from the actual spatial owner. No global drop
@@ -19,9 +30,10 @@ use super::super::{EngineState, ingress::ConnectionLifecycle};
 #[derive(Default)]
 pub(in crate::engine) struct DropVisibility {
     uuids: BTreeMap<EntityKey, Uuid>,
-    // Sparse membership: only viewers with a nonempty set are stored.
-    // This makes visible.is_empty() an exact constant-time witness.
-    visible: BTreeMap<(PlayerId, ConnGen), BTreeSet<EntityKey>>,
+    // Sparse membership and accepted motion baseline per exact viewer and
+    // EntityKey. A new viewer's spawn must not advance an older viewer's
+    // baseline while an actual motion receipt is still pending.
+    visible: BTreeMap<(PlayerId, ConnGen), BTreeMap<EntityKey, MotionSnapshot>>,
     centers: BTreeMap<(PlayerId, ConnGen), ChunkPos>,
     isolated: BTreeSet<EntityKey>,
 }
@@ -40,7 +52,7 @@ impl DropVisibility {
 
     fn spawn(
         &mut self, entity: EntityKey, recipient: Recipient, owners: &mut DropWireOwners<'_>,
-    ) -> Result<bool, WireError> {
+    ) -> Result<Option<MotionSnapshot>, WireError> {
         let drop = owners.state.entities.get(entity).ok_or(WireError::Unavailable("visible live drop"))?;
         let id = owners.official.entity_by_name("minecraft:item")
             .map(|id| i32::from(id.0)).ok_or(WireError::Unavailable("official item entity type"))?;
@@ -51,11 +63,15 @@ impl DropVisibility {
             pitch: Angle::default(), yaw: Angle::default(), head_yaw: Angle::default(), data: 0,
         };
         let stack = game_to_wire_stack(Some(&drop.stack), owners.official)?;
+        // AddEntity carries actual position and velocity, not a ground bit.
+        // Its accepted spawn establishes the current motion baseline; later
+        // changes include the real ground result in the absolute packet.
+        let motion = motion_snapshot(drop);
         let report = {
             let (_, mut sink) = owners.connections.publish_owners(owners.metrics);
             publish_drop_spawn(&mut sink, &[recipient], &packet, &stack)
         };
-        owners.retain_single(recipient, report)
+        Ok(owners.retain_single(recipient, report)?.then_some(motion))
     }
 
     fn remove_visible(
@@ -137,8 +153,8 @@ impl DropVisibility {
             if self.centers.get(&viewer) == Some(&center) { continue; }
             let desired = Self::desired_view(&owners, position, center, &self.isolated, &mut faults)?;
             let mut current = self.visible.remove(&viewer).unwrap_or_default();
-            let removed = current.difference(&desired).copied().collect::<Vec<_>>();
-            let added = desired.difference(&current).copied().collect::<Vec<_>>();
+            let removed = current.keys().copied().filter(|key| !desired.contains(key)).collect::<Vec<_>>();
+            let added = desired.iter().copied().filter(|key| !current.contains_key(key)).collect::<Vec<_>>();
             let mut live = true;
             for key in removed {
                 match self.remove_visible(key, recipient, &mut owners) {
@@ -154,8 +170,8 @@ impl DropVisibility {
                 for key in added {
                     if faults.contains(&key) { continue; }
                     match self.spawn(key, recipient, &mut owners) {
-                        Ok(true) => { current.insert(key); }
-                        Ok(false) => { live = false; break; }
+                        Ok(Some(motion)) => { current.insert(key, motion); }
+                        Ok(None) => { live = false; break; }
                         Err(error) => {
                             tracing::warn!(?key, %error, "drop wire spawn isolated");
                             faults.insert(key);
@@ -189,7 +205,7 @@ impl DropVisibility {
         &mut self, entity: EntityKey, owners: &mut DropWireOwners<'_>,
     ) -> Result<(), WireError> {
         use crate::state::world::SpatialId;
-        let previous = self.visible.iter().filter_map(|(&viewer, set)| set.contains(&entity).then_some(viewer))
+        let previous = self.visible.iter().filter_map(|(&viewer, set)| set.contains_key(&entity).then_some(viewer))
             .collect::<BTreeSet<_>>();
         let mut desired = BTreeSet::new();
         if let Some(drop) = owners.state.entities.get(entity) {
@@ -224,18 +240,20 @@ impl DropVisibility {
         }
         for &viewer in desired.difference(&previous) {
             if let Some(recipient) = owners.connections.read_directory().recipient(viewer.0).filter(|r| r.conn_gen == viewer.1)
-                && self.spawn(entity, recipient, owners)?
+                && let Some(motion) = self.spawn(entity, recipient, owners)?
             {
-                self.visible.entry(viewer).or_default().insert(entity);
+                self.visible.entry(viewer).or_default().insert(entity, motion);
             }
         }
-        // Existing viewers receive current metadata only, not a duplicate
-        // spawn packet. A newly visible item already included its stack.
+        // A newly visible item already included its stack. Existing viewers
+        // retain the generic metadata delivery and receive changed motion only
+        // from the current committed postimage, never the candidate planner.
         if let Some(drop) = owners.state.entities.get(entity) {
             let recipients = previous.intersection(&desired).filter_map(|&(id, generation)|
                 owners.connections.read_directory().recipient(id).filter(|r| r.conn_gen == generation)).collect::<Vec<_>>();
             let stack = game_to_wire_stack(Some(&drop.stack), owners.official)?;
             let id = i32::try_from(entity.id.0).map_err(|_| WireError::Unavailable("drop wire ID"))?;
+            let motion = motion_snapshot(drop);
             let report = {
                 let (_, mut sink) = owners.connections.publish_owners(owners.metrics);
                 crate::publish::publish_drop_update(&mut sink, &recipients, id, &stack)
@@ -245,7 +263,7 @@ impl DropVisibility {
                 // The grouped publisher encodes before any enqueue. A
                 // failing profile must not suppress unrelated recipients.
                 Err(PublishError::Protocol(ProtocolError::Compression(_) | ProtocolError::FrameTooLarge { .. })) => {
-                    for recipient in recipients {
+                    for &recipient in &recipients {
                         let result = {
                             let (_, mut sink) = owners.connections.publish_owners(owners.metrics);
                             crate::publish::publish_drop_update(&mut sink, &[recipient], id, &stack)
@@ -255,6 +273,66 @@ impl DropVisibility {
                 }
                 Err(error) => return Err(error.into()),
             }
+            // Metadata framing/retention can close a generation. Recheck the
+            // directory before sending motion, and never advance a baseline
+            // for a stale or unaccepted recipient.
+            let moving = recipients.into_iter().filter(|recipient|
+                owners.connections.read_directory().recipient(recipient.player) == Some(*recipient)
+                    && self.visible.get(&(recipient.player, recipient.conn_gen))
+                        .and_then(|set| set.get(&entity)).is_some_and(|last| *last != motion))
+                .collect::<Vec<_>>();
+            if !moving.is_empty() {
+                let packet = TeleportEntity {
+                    entity_id: id, position: wire_pos(motion.0), delta_movement: wire_pos(motion.1),
+                    yaw: 0.0, pitch: 0.0, flags: PlayerPositionFlags::empty(), on_ground: motion.2,
+                };
+                self.publish_motion(entity, motion, &packet, &moving, owners)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn record_motion(&mut self, entity: EntityKey, recipient: Recipient, motion: MotionSnapshot) {
+        if let Some(last) = self.visible.get_mut(&(recipient.player, recipient.conn_gen))
+            .and_then(|set| set.get_mut(&entity))
+        {
+            *last = motion;
+        }
+    }
+
+    fn publish_motion(
+        &mut self, entity: EntityKey, motion: MotionSnapshot, packet: &TeleportEntity,
+        recipients: &[Recipient], owners: &mut DropWireOwners<'_>,
+    ) -> Result<(), WireError> {
+        let result = {
+            let (_, mut sink) = owners.connections.publish_owners(owners.metrics);
+            publish_drop_motion(&mut sink, recipients, packet)
+        };
+        match result {
+            Ok(report) => {
+                for recipient in owners.retain_motion_report(recipients, report)? {
+                    self.record_motion(entity, recipient, motion);
+                }
+            }
+            // All profiles were pre-encoded before enqueue. Only actual
+            // profile errors permit a fresh single-recipient publication.
+            Err(PublishError::Protocol(ProtocolError::Compression(_) | ProtocolError::FrameTooLarge { .. })) => {
+                for &recipient in recipients {
+                    let result = {
+                        let (_, mut sink) = owners.connections.publish_owners(owners.metrics);
+                        publish_drop_motion(&mut sink, &[recipient], packet)
+                    };
+                    match result {
+                        Ok(report) => {
+                            for accepted in owners.retain_motion_report(&[recipient], report)? {
+                                self.record_motion(entity, accepted, motion);
+                            }
+                        }
+                        Err(error) => { owners.retain_single(recipient, Err(error))?; }
+                    }
+                }
+            }
+            Err(error) => return Err(error.into()),
         }
         Ok(())
     }
@@ -279,6 +357,48 @@ impl DropWireOwners<'_> {
             // Invalid entity data remains an entity fault at the caller.
             Err(error) => Err(error.into()),
         }
+    }
+
+    /// The absolute motion publisher supplies exactly one critical frame per
+    /// recipient. Its pending suffix identifies each unqueued exact generation;
+    /// the complement is accepted. Retain each suffix through the real FIFO
+    /// owner so failures never advance another viewer's motion baseline.
+    fn retain_motion_report(
+        &mut self, recipients: &[Recipient], report: PublishReport,
+    ) -> Result<Vec<Recipient>, WireError> {
+        let mut pending = BTreeSet::new();
+        let valid = report.dropped_visual_frames == 0
+            && report.unavailable.is_empty()
+            && report.queued_frames.checked_add(report.pending.len()) == Some(recipients.len())
+            && report.pending.iter().all(|delivery| {
+                recipients.binary_search_by_key(&delivery.recipient.player, |r| r.player).ok()
+                    .is_some_and(|index| recipients[index] == delivery.recipient)
+                    && matches!(delivery.frames.as_slice(), [OutboundFrame::Critical(_)])
+                    && pending.insert((delivery.recipient.player, delivery.recipient.conn_gen))
+            });
+        if !valid {
+            // Still transfer genuine pending work to its owner, but never
+            // manufacture a successful baseline from inconsistent accounting.
+            self.retain(report);
+            return Err(WireError::Unavailable("invalid drop motion publication accounting"));
+        }
+        let mut accepted = recipients.iter().copied().filter(|r|
+            !pending.contains(&(r.player, r.conn_gen))).collect::<Vec<_>>();
+        for delivery in report.pending {
+            let recipient = delivery.recipient;
+            let observed = self.connections.retain_publication(
+                PublishReport { pending: vec![delivery], ..PublishReport::default() },
+                self.config.network.critical_cap,
+            );
+            if observed.retained_frames == 1
+                && observed.closed_frames == 0 && observed.stale_frames == 0
+                && observed.indeterminate_frames == 0 && observed.closed_connections == 0
+            {
+                accepted.push(recipient);
+            }
+        }
+        accepted.retain(|r| self.connections.read_directory().recipient(r.player) == Some(*r));
+        Ok(accepted)
     }
 
     fn retain(&mut self, report: PublishReport) -> bool {

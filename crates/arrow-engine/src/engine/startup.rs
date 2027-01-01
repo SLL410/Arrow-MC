@@ -8,7 +8,8 @@ use arrow_game::types::{BlockPos, BlockStateId, ChunkPos, EntityId, EntityKey, I
 use arrow_protocol::EncodedPacket;
 use arrow_sdk::HostCommandBatch;
 use arrow_world::light::ChunkLightData;
-use arrow_world::v5_chunk_wire::{encode_borrowed_world_chunk_with_lighting, V5BorrowedChunkSnapshot, V5SectionRead};
+use arrow_world::nbt::TypedNbtCompound;
+use arrow_world::v5_chunk_wire::{encode_borrowed_world_chunk_with_lighting, encode_world_chunk_with_block_entities_and_light, V5BorrowedChunkSnapshot, V5ChunkSnapshot, V5SectionRead, V5WireBlockEntity};
 use thiserror::Error;
 use rayon::{ThreadPool, ThreadPoolBuilder};
 use rayon::prelude::{IntoParallelIterator, ParallelIterator};
@@ -24,7 +25,7 @@ use crate::sdk::{SdkHost, SdkHostError, SdkSnapshot};
 use crate::state::entity::EntityStore;
 use crate::state::player::PlayerStore;
 use crate::state::shared::{SharedStore, StoreError};
-use crate::state::world::{BackgroundJob, BackgroundKind, BackgroundRequest, BackgroundCompletion, ChunkSection, LightRevisionStamp, WorldError, WorldIncarnationAllocator, WorldState};
+use crate::state::world::{BackgroundJob, BackgroundKind, BackgroundRequest, BackgroundCompletion, ChunkSection, ChunkSnapshot, LightRevisionStamp, WorldError, WorldIncarnationAllocator, WorldState};
 
 use super::{EngineState, PRIMARY_WORLD, WorldRegistry};
 use super::connections::{inbox_config, listener_config, AdmissionIds, AdmissionError};
@@ -264,8 +265,9 @@ impl InitialChunkFrames {
         }
         let mut cache = Self { compression, frames: BTreeMap::new(), isolated: BTreeMap::new(), startup_isolations: 0 };
         // Only actual available tickets are queued before binding. Unqueued
-        // loaded targets have no cache entry and are retried by the ordinary
-        // tick request path. A large catalog is not a boot failure.
+        // loaded targets have no cache entry and their original install
+        // events remain queued for ordinary tick requests. A large catalog
+        // is not a boot failure.
         let mut jobs = Vec::new();
         for pos in catalog {
             match world.request_background(pos, BackgroundKind::Lighting) {
@@ -284,7 +286,8 @@ impl InitialChunkFrames {
         // nested Rayon work inside the real baker stays within that pool.
         let biome_registry = Arc::clone(&queue.biome_registry);
         let block_entity_states = Arc::clone(&queue.block_entity_states);
-        let results = queue.pool.install(move || bake_jobs(jobs, &biome_registry, compression, &block_entity_states));
+        let container_types = Arc::clone(&queue.container_types);
+        let results = queue.pool.install(move || bake_jobs(jobs, &biome_registry, compression, &block_entity_states, &container_types));
         let mut completion = WorldWireCompletion::default();
         let mut failure = None;
         for (job, result) in results {
@@ -298,6 +301,14 @@ impl InitialChunkFrames {
 
 
     pub(super) fn take_startup_isolations(&mut self) -> u64 { std::mem::take(&mut self.startup_isolations) }
+
+    // Both a current frame and an exact failed-stamp quarantine satisfy
+    // this wire generation. A later neighbor change invalidates either.
+    fn covers_current_stamp(&self, world: &WorldState, pos: ChunkPos) -> bool {
+        world.light_stamp(pos).is_some_and(|stamp|
+            self.frames.get(&pos).is_some_and(|cached| cached.stamp == stamp)
+                || self.isolated.get(&pos) == Some(&stamp))
+    }
 
     pub(super) fn frame_if_current(
         &self, world: &WorldState, pos: ChunkPos, compression: Option<usize>,
@@ -452,6 +463,10 @@ pub(super) struct WorldWireQueue {
     pool: ThreadPool,
     biome_registry: Arc<BTreeMap<String, i32>>,
     block_entity_states: Arc<BTreeSet<u32>>,
+    container_types: Arc<BTreeMap<u32, (i32, String)>>,
+    // Deduplicated coordinates, not snapshots. Unloaded keys are evicted
+    // by events; the existing world budget bounds actual accepted jobs.
+    dirty: BTreeSet<ChunkPos>,
     pending: Option<oneshot::Receiver<BakeCompletion>>,
 }
 
@@ -463,20 +478,33 @@ impl WorldWireQueue {
         let count = u32::try_from(official.state_count())
             .map_err(|_| StartupError::ChunkWire("official block state count exceeds u32".into()))?;
         let mut block_entity_states = BTreeSet::new();
+        let mut container_types = BTreeMap::new();
         for id in 0..count {
             let state = BlockStateId(id);
-            if official.block_id(state).is_none() {
-                return Err(StartupError::ChunkWire(format!("missing official block state ID {id}")));
-            }
-            if official.block_requires_block_entity(state) {
+            let block = official.block_id(state)
+                .ok_or_else(|| StartupError::ChunkWire(format!("missing official block state ID {id}")))?;
+            if let Some(be_id) = official.block_entity_type_for_state(state) {
                 block_entity_states.insert(id);
+                if matches!(official.block_name(block), Some(
+                    "minecraft:chest" | "minecraft:trapped_chest" | "minecraft:furnace" | "minecraft:hopper"
+                )) {
+                    let kind = official.block_entity_type_name(be_id)
+                        .ok_or_else(|| StartupError::ChunkWire(format!("missing official container BE type {be_id}")))?;
+                    container_types.insert(id, (be_id, kind.to_owned()));
+                }
             }
         }
         let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(4);
         let pool = ThreadPoolBuilder::new().num_threads(threads).build()
             .map_err(|error| StartupError::ChunkWire(format!("bounded chunk worker pool: {error}")))?;
-        Ok(Self { pool, biome_registry, block_entity_states: Arc::new(block_entity_states), pending: None })
+        let queue = Self { pool, biome_registry, block_entity_states: Arc::new(block_entity_states),
+            container_types: Arc::new(container_types), dirty: BTreeSet::new(), pending: None };
+        tracing::debug!(worker_threads = queue.worker_thread_count(), "world wire worker pool initialized");
+        Ok(queue)
     }
+
+    /// Actual configured threads in this owned Rayon pool, not active tasks.
+    pub(super) fn worker_thread_count(&self) -> u32 { self.pool.current_num_threads() as u32 }
 
     pub(super) fn pending(&self) -> bool { self.pending.is_some() }
 
@@ -488,19 +516,19 @@ impl WorldWireQueue {
         if cache.compression != compression {
             return Err(StartupError::ChunkWire("chunk cache compression profile changed".into()));
         }
-        // Only compare cheap revision stamps, not section/block data. A
-        // change invalidates exactly the changed chunk and its 3x3 viewers.
-        let dirty = world.loaded_chunk_positions().into_iter()
-            .filter(|&pos| cache.frame_if_current(world, pos, compression).is_none()
-                && !cache.isolated.get(&pos).is_some_and(|&stamp| world.light_stamp(pos) == Some(stamp)))
-            .collect::<Vec<_>>();
-        if dirty.is_empty() { return Ok(()); }
+        // poll() has drained the actual producer events. Consume only dirty
+        // candidates; no copy or scan of the unprocessed suffix at capacity.
         let mut jobs = Vec::new();
-        for pos in dirty {
+        let mut deferred = Vec::new();
+        while let Some(pos) = self.dirty.pop_first() {
+            if cache.covers_current_stamp(world, pos) { continue; }
             match world.request_background(pos, BackgroundKind::Lighting) {
                 BackgroundRequest::Started(job) => jobs.push(*job),
-                BackgroundRequest::AtCapacity => break, // retry next tick
-                BackgroundRequest::Coalesced => {} // existing owner, retry next tick
+                BackgroundRequest::AtCapacity => {
+                    self.dirty.insert(pos);
+                    break;
+                }
+                BackgroundRequest::Coalesced => deferred.push(pos),
                 BackgroundRequest::Unavailable => {
                     for job in jobs {
                         world.abort_background(job).map_err(|_| StartupError::ChunkWire("misrouted cancelled lighting job".into()))?;
@@ -509,12 +537,16 @@ impl WorldWireQueue {
                 }
             }
         }
+        // Reinsert coalesced candidates once per dispatch attempt, so an
+        // existing owner cannot spin on the same head or lose a refresh.
+        self.dirty.extend(deferred);
         if jobs.is_empty() { return Ok(()); }
         let (send, receive) = oneshot::channel();
         let biome_registry = Arc::clone(&self.biome_registry);
         let block_entity_states = Arc::clone(&self.block_entity_states);
+        let container_types = Arc::clone(&self.container_types);
         self.pool.spawn(move || {
-            let results = bake_jobs(jobs, &biome_registry, compression, &block_entity_states);
+            let results = bake_jobs(jobs, &biome_registry, compression, &block_entity_states, &container_types);
             let _ = send.send(BakeCompletion { results });
         });
         self.pending = Some(receive);
@@ -525,10 +557,23 @@ impl WorldWireQueue {
         &mut self, world: &mut WorldState, cache: &mut InitialChunkFrames,
     ) -> Result<WorldWireCompletion, StartupError> {
         let mut completion = WorldWireCompletion::default();
-        // An idle or still-running worker does not own cache eviction. Drop
-        // unloaded cached bytes regardless of whether a bake completed.
-        cache.frames.retain(|&pos, _| world.chunk(pos).is_some());
-        cache.isolated.retain(|&pos, _| world.chunk(pos).is_some());
+        // Even a pending worker does not own cache eviction. Drain actual
+        // change/unload keys each tick, never iterate the loaded catalog or
+        // unrelated cached entries. A reload has a fresh revision stamp.
+        for pos in world.take_wire_dirty() {
+            let loaded = world.chunk(pos).is_some();
+            if loaded && cache.covers_current_stamp(world, pos) {
+                self.dirty.remove(&pos);
+                continue;
+            }
+            cache.frames.remove(&pos);
+            cache.isolated.remove(&pos);
+            if loaded {
+                self.dirty.insert(pos);
+            } else {
+                self.dirty.remove(&pos);
+            }
+        }
         let Some(receiver) = self.pending.as_mut() else { return Ok(completion); };
         let complete = match receiver.try_recv() {
             Ok(complete) => complete,
@@ -542,11 +587,17 @@ impl WorldWireQueue {
         // valid unrelated completion because another target became stale.
         let mut failure = None;
         for (job, result) in complete.results {
+            let pos = job.ticket().chunk();
             if let Err(error) = adopt_bake(world, cache, job, result, &mut completion)
                 && failure.is_none() { failure = Some(error); }
+            // Fences are authoritative: a stale completion must retry the
+            // latest loaded stamp, but can never resurrect an unloaded key.
+            if world.chunk(pos).is_some() && !cache.covers_current_stamp(world, pos) {
+                self.dirty.insert(pos);
+            } else {
+                self.dirty.remove(&pos);
+            }
         }
-        cache.frames.retain(|&pos, _| world.chunk(pos).is_some());
-        cache.isolated.retain(|&pos, _| world.chunk(pos).is_some());
         if let Some(error) = failure { return Err(error); }
         Ok(completion)
     }
@@ -554,10 +605,10 @@ impl WorldWireQueue {
 
 fn bake_jobs(
     jobs: Vec<BackgroundJob>, biome_registry: &BTreeMap<String,i32>, compression: Option<usize>,
-    block_entity_states: &BTreeSet<u32>,
+    block_entity_states: &BTreeSet<u32>, container_types: &BTreeMap<u32, (i32, String)>,
 ) -> Vec<(BackgroundJob, BakeResult)> {
     let bake = |job: BackgroundJob| {
-        let result = bake_job(&job, biome_registry, compression, block_entity_states);
+        let result = bake_job(&job, biome_registry, compression, block_entity_states, container_types);
         (job, result)
     };
     // Both callers execute within the same bounded owned Rayon pool.
@@ -624,9 +675,32 @@ impl V5SectionRead for ChunkSection {
     }
 }
 
+/// The official type table is captured once from actual state/type/name
+/// records. In particular trapped chests use the official chest BE type.
+/// No private NBT, SlotBox, timers or recipe data is ever read here.
+fn project_container_rows(
+    pos: ChunkPos, snapshot: &ChunkSnapshot, container_types: &BTreeMap<u32, (i32, String)>,
+    empty_tag: &[u8],
+) -> Result<Vec<V5WireBlockEntity>, BakeFailure> {
+    let mut rows = Vec::with_capacity(snapshot.block_entities().len());
+    for (&local, be) in snapshot.block_entities() {
+        let invalid = || BakeFailure::Encode(format!("chunk {pos:?} invalid or unsupported block entity at {local:?}"));
+        let section = snapshot.section(local.section_index().ok_or_else(invalid)?)
+            .ok_or_else(invalid)?;
+        let state = section.get(local.section_block_index().ok_or_else(invalid)?);
+        let (type_id, kind) = container_types.get(&state.0).ok_or_else(invalid)?;
+        if be.kind.as_str() != kind.as_str() { return Err(invalid()); }
+        rows.push(V5WireBlockEntity {
+            local_x: local.x, y: i32::from(local.y), local_z: local.z,
+            block_entity_type_id: *type_id, nbt_bytes: empty_tag.to_vec(),
+        });
+    }
+    Ok(rows)
+}
+
 fn bake_job(
     job: &BackgroundJob, biome_registry: &BTreeMap<String,i32>, compression: Option<usize>,
-    block_entity_states: &BTreeSet<u32>,
+    block_entity_states: &BTreeSet<u32>, container_types: &BTreeMap<u32, (i32, String)>,
 ) -> BakeResult {
     let target = job.ticket().chunk();
     let stamp = job.ticket().light_stamp().ok_or_else(||
@@ -645,10 +719,35 @@ fn bake_job(
             sections, biome_registry_id: biome, has_unsupported_block_entities: !snapshot.block_entities().is_empty(),
         }).is_some() { return Err(BakeFailure::Invariant(StartupError::ChunkWire("duplicate lighting snapshot".into()))); }
     }
-    // R369: real cross-border bake on actual loaded neighborhood, encode
-    // only the dirty target, not all supplied neighbors.
-    let (frame, light) = encode_borrowed_world_chunk_with_lighting(
-        &input, (target.x, target.z), biome_registry, compression, block_entity_states,
-    ).map_err(|error| BakeFailure::Encode(error.to_string()))?;
+    // R369: every actual loaded neighbor must retain its influence and
+    // pass its own BE validation. Keep the borrowed path when the entire
+    // neighborhood has no BE records. The explicit BE encoder currently
+    // requires dense input, so use it only when real BE rows are present.
+    let (frame, light) = if job.snapshots().iter().any(|(_, snapshot)| !snapshot.block_entities().is_empty()) {
+        let mut rows = BTreeMap::new();
+        let mut dense = BTreeMap::new();
+        let empty_tag = TypedNbtCompound::new().encode_network()
+            .map_err(|error| BakeFailure::Encode(error.to_string()))?;
+        for (pos, snapshot) in job.snapshots() {
+            let coord = (pos.x, pos.z);
+            let borrowed = input.get(&coord).ok_or_else(||
+                BakeFailure::Invariant(StartupError::ChunkWire("missing validated neighborhood input".into())))?;
+            if !snapshot.block_entities().is_empty() {
+                rows.insert(coord, project_container_rows(*pos, snapshot, container_types, &empty_tag)?);
+            }
+            dense.insert(coord, V5ChunkSnapshot {
+                sections: borrowed.sections.iter().map(|section| section.to_dense_u32()).collect(),
+                biome_registry_id: borrowed.biome_registry_id,
+                has_unsupported_block_entities: false,
+            });
+        }
+        encode_world_chunk_with_block_entities_and_light(
+            &dense, &rows, (target.x, target.z), biome_registry, compression, block_entity_states,
+        ).map_err(BakeFailure::Encode)?
+    } else {
+        encode_borrowed_world_chunk_with_lighting(
+            &input, (target.x, target.z), biome_registry, compression, block_entity_states,
+        ).map_err(|error| BakeFailure::Encode(error.to_string()))?
+    };
     Ok((CachedChunkFrame { stamp, frame: EncodedPacket(frame) }, light))
 }

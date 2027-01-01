@@ -3,11 +3,11 @@
 use std::{collections::{BTreeMap, BTreeSet}, fs::{self, File, OpenOptions}, io::{Read, Write}, path::{Path, PathBuf}, sync::Arc};
 use arrow_game::types::ChunkPos;
 use arrow_world::arw::v2::{ArwV2ArchiveInput, CompactSection};
-use arrow_world::arw::wal::{ArchiveWalValidator, CompactionPlan, DirectorySync, RegionCoord, RegionWalWriter, StdDirectorySync, WalError, WalOp, WalResult, WalSchemaBinding, WalValidation, open_region_v2, region_arw_path};
+use arrow_world::arw::wal::{ArchiveWalValidator, CompactionPlan, DirectorySync, RegionCoord, RegionWalWriter, StdDirectorySync, WalBlockEdit, WalBlockEntityChange, WalError, WalOp, WalResult, WalSchemaBinding, WalValidation, open_region_v2, region_arw_path};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use super::region_store::{ArwV2RegionStore, RestoredRegionChunk};
-use super::{format::{ChunkDeltaRecord, CoupledSaveOp, WorldStorageKey, check_regular_or_absent, ensure_durable_directory, io_error, read_record}, worker::{PersistError, PersistKey, PersistRecord}};
+use super::region_store::{ArwV2RegionStore, ArwRestoredChunk, RestoredRegionChunk,WriterValidator};
+use super::{format::{ChunkDeltaRecord, CoupledSaveOp, WorldStorageKey, check_regular_or_absent, ensure_durable_directory, io_error, read_record}, worker::{PersistError, PersistRecord}};
 
 
 const BEGIN: &[u8; 8] = b"ARWCPW01";
@@ -212,7 +212,31 @@ struct WalIntent { schema: WalSchemaBinding, generation: u64, seq: u64 }
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct JournalEntry { op: CoupledSaveOp, wal: Option<WalIntent> }
+struct JournalEntry {
+    op: CoupledSaveOp,
+    wal: Option<WalIntent>,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    delta: Option<ExactDeltaIntent>,
+}
+
+/// Exact serialized tag12 op; recovery reuses these precise fields, not a
+/// mutation recomputed from partially applied durable terrain.
+#[derive(Debug,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExactDeltaIntent{
+    cx:i32,cz:i32,save_gen:u64,content_hash:[u8;32],block_palette:Vec<String>,
+    block_edits:Vec<WalBlockEdit>,be_changes:Vec<WalBlockEntityChange>,
+}
+impl ExactDeltaIntent{
+    fn from_op(op:WalOp)->Result<Self,PersistError>{
+        let WalOp::CommitChunkDelta{cx,cz,save_gen,content_hash,block_palette,block_edits,be_changes}=op
+            else{return Err(invalid("not durable chunk intent"));};
+        Ok(Self{cx,cz,save_gen,content_hash,block_palette,block_edits,be_changes})
+    }
+    fn op(&self)->WalOp{WalOp::CommitChunkDelta{cx:self.cx,cz:self.cz,save_gen:self.save_gen,
+        content_hash:self.content_hash,block_palette:self.block_palette.clone(),
+        block_edits:self.block_edits.clone(),be_changes:self.be_changes.clone()}}
+}
 
 pub(super) type RegionKey = (WorldStorageKey, RegionCoord);
 
@@ -221,229 +245,22 @@ pub(super) struct ArwV2Bootstrap {
     pub(super) baseline_regions: BTreeMap<RegionKey, ArwV2ArchiveInput>,
 }
 
-const MODE: &str = "arw_v2.mode";
-const READY: &str = "arw_v2.ready";
-const MAX_DISCOVERY_ENTRIES: usize = 1_048_576;
-
-fn invalid_format(message: &str) -> PersistError { PersistError::InvalidFormat(message.into()) }
-fn exists(path: &Path) -> Result<bool, PersistError> {
-    match fs::symlink_metadata(path) {
-        Ok(_) => Ok(true),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(io_error(path, error)),
-    }
-}
-fn entries(path: &Path) -> Result<Option<fs::ReadDir>, PersistError> {
-    match fs::symlink_metadata(path) {
-        Ok(meta) if meta.is_dir() => fs::read_dir(path).map(Some).map_err(|e| io_error(path,e)),
-        Ok(_) => Err(invalid_format("non-directory persistence catalog")),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(io_error(path,error)),
-    }
-}
-fn checked_entry(entry: std::io::Result<fs::DirEntry>, path: &Path, index: usize) -> Result<fs::DirEntry, PersistError> {
-    if index >= MAX_DISCOVERY_ENTRIES { return Err(invalid_format("persistence catalog entry limit")); }
-    entry.map_err(|e| io_error(path,e))
-}
-fn nonempty_dir(path: &Path) -> Result<bool, PersistError> {
-    entries(path)?.and_then(|mut dir| dir.next()).transpose().map(|e| e.is_some()).map_err(|e| io_error(path,e))
-}
-fn marker_present(root: &Path) -> Result<bool, PersistError> {
-    Ok(exists(&root.join(MODE))? || exists(&root.join(READY))?)
-}
-fn guard_json(root: &Path) -> Result<(), PersistError> {
-    if marker_present(root)? || nonempty_dir(&root.join("regions"))? {
-        return Err(invalid_format("ARW storage cannot be opened as JSON"));
-    }
-    let worlds = root.join("worlds");
-    for (index, entry) in entries(&worlds)?.into_iter().flatten().enumerate() {
-        let entry = checked_entry(entry, &worlds, index)?;
-        if !entry.file_type().map_err(|e| io_error(&entry.path(),e))?.is_dir() {
-            return Err(invalid_format("non-directory world storage"));
-        }
-        if nonempty_dir(&entry.path().join("region_wal"))? {
-            return Err(invalid_format("region WAL cannot be opened as JSON"));
-        }
-    }
-    Ok(())
-}
-fn world_key(name: &str) -> Result<WorldStorageKey, PersistError> {
-    let bytes = hex::decode(name).map_err(|_| invalid_format("malformed world storage key"))?;
-    let name_text = String::from_utf8(bytes).map_err(|_| invalid_format("invalid world key UTF-8"))?;
-    let key = WorldStorageKey::new(name_text)?;
-    if key.directory_name() != name { return Err(invalid_format("noncanonical world key")); }
-    Ok(key)
-}
-fn coordinate(text: &str) -> Result<i32, PersistError> {
-    let value = text.parse::<i32>().map_err(|_| invalid_format("invalid region/chunk coordinate"))?;
-    if value.to_string() != text { return Err(invalid_format("noncanonical region/chunk coordinate")); }
-    Ok(value)
-}
-fn generation(text: &str) -> bool {
-    text.len() == 20 && text.bytes().all(|b| b.is_ascii_digit()) && text.parse::<u64>().is_ok()
-}
-fn attempt(text: &str) -> bool {
-    text.len() == 16 && text.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-}
-// Discover coordinate names only; the actual RegionWalWriter verifies every
-// manifest's lineage, schema, digest, active paths and acknowledged WAL.
-fn region_file(name: &str) -> Result<(RegionCoord, bool, bool), PersistError> {
-    let mut parts = name.splitn(4,'.');
-    if parts.next() != Some("r") { return Err(invalid_format("unexpected region artifact name")); }
-    let rx = coordinate(parts.next().ok_or(invalid_format("missing region x"))?)?;
-    let rz = coordinate(parts.next().ok_or(invalid_format("missing region z"))?)?;
-    let suffix = parts.next().ok_or(invalid_format("missing region artifact suffix"))?;
-    let coord = RegionCoord { rx, rz };
-    if suffix == "arw.lock" { return Ok((coord,false,false)); }
-    if matches!(suffix,"arw" | "arw.wal" | "arw.wal.ack") { return Ok((coord,false,true)); }
-    if let Some(value) = suffix.strip_prefix("arw.g")
-        && let Some((g,tail)) = value.split_once('.') && generation(g) {
-        if tail == "manifest" { return Ok((coord,true,true)); }
-        if let Some((a,kind)) = tail.split_once('.') && attempt(a) && kind == "manifest.tmp" {
-            return Ok((coord,false,true));
-        }
-    }
-    if let Some(value) = suffix.strip_prefix('g')
-        && let Some((g,tail)) = value.split_once('.') && generation(g)
-        && let Some((a,kind)) = tail.split_once('.') && attempt(a)
-        && matches!(kind,"arw" | "arw.wal" | "arw.wal.ack")
-    { return Ok((coord,false,true)); }
-    Err(invalid_format("malformed region artifact name"))
-}
-
-#[derive(Default)]
-struct DiskCatalog { manifests: BTreeSet<RegionKey>, json_chunks: Vec<PersistKey> }
-fn scan_catalog(root: &Path) -> Result<DiskCatalog, PersistError> {
-    if nonempty_dir(&root.join("regions"))? { return Err(invalid_format("unknown region storage layout")); }
-    let worlds = root.join("worlds");
-    let mut catalog = DiskCatalog::default();
-    let mut artifacts = BTreeSet::new();
-    for (index, entry) in entries(&worlds)?.into_iter().flatten().enumerate() {
-        let entry = checked_entry(entry,&worlds,index)?;
-        let path = entry.path();
-        if !entry.file_type().map_err(|e| io_error(&path,e))?.is_dir() { return Err(invalid_format("non-directory world")); }
-        let world = world_key(entry.file_name().to_str().ok_or(invalid_format("invalid world directory name"))?)?;
-        let regions = path.join("region_wal");
-        for (index, entry) in entries(&regions)?.into_iter().flatten().enumerate() {
-            let entry = checked_entry(entry,&regions,index)?;
-            if !entry.file_type().map_err(|e| io_error(&entry.path(),e))?.is_file() {
-                return Err(invalid_format("nonregular region artifact"));
-            }
-            let (coord,manifest,artifact) = region_file(entry.file_name().to_str().ok_or(invalid_format("invalid region filename"))?)?;
-            if manifest { catalog.manifests.insert((world.clone(),coord)); }
-            if artifact { artifacts.insert((world.clone(),coord)); }
-        }
-        let chunks = path.join("chunks");
-        for (index, entry) in entries(&chunks)?.into_iter().flatten().enumerate() {
-            let entry = checked_entry(entry,&chunks,index)?;
-            let path = entry.path();
-            if path.extension().and_then(|ext| ext.to_str()) != Some("json") { continue; }
-            if !entry.file_type().map_err(|e| io_error(&path,e))?.is_file() {
-                return Err(invalid_format("nonregular chunk JSON"));
-            }
-            let (x,z) = path.file_stem().and_then(|stem| stem.to_str()).and_then(|stem| stem.split_once('_'))
-                .ok_or(invalid_format("malformed chunk JSON name"))?;
-            let key = PersistKey::Chunk { world: world.clone(), chunk: ChunkPos::new(coordinate(x)?,coordinate(z)?) };
-            if key.path(root) != path { return Err(invalid_format("chunk JSON identity")); }
-            catalog.json_chunks.push(key);
-        }
-    }
-    if artifacts.iter().any(|key| !catalog.manifests.contains(key)) {
-        return Err(invalid_format("region artifacts without published manifest"));
-    }
-    for key in &catalog.json_chunks {
-        if let PersistKey::Chunk { world, chunk } = key
-            && !catalog.manifests.contains(&(world.clone(),RegionCoord::from_chunk(chunk.x,chunk.z))) {
-            return Err(invalid_format("unmigrated JSON chunk without region manifest"));
-        }
-    }
-    Ok(catalog)
-}
-fn check_marker(path: &Path, expected: &[u8]) -> Result<bool, PersistError> {
-    if !exists(path)? { return Ok(false); }
-    check_regular_or_absent(path)?;
-    let mut bytes = Vec::new();
-    File::open(path).and_then(|f| f.take(expected.len() as u64+1).read_to_end(&mut bytes)).map_err(|e| io_error(path,e))?;
-    if bytes != expected { return Err(invalid_format("ARWWLD02 marker/schema/catalog mismatch")); }
-    Ok(true)
-}
-fn seal_marker(path: &Path, bytes: &[u8], durability: &dyn DirectorySync) -> Result<(), PersistError> {
-    if !check_marker(path,bytes)? {
-        let mut file = OpenOptions::new().create_new(true).write(true).open(path).map_err(|e| io_error(path,e))?;
-        file.write_all(bytes).and_then(|()| file.sync_all()).map_err(|e| io_error(path,e))?;
-    } else { File::open(path).and_then(|file| file.sync_all()).map_err(|e| io_error(path,e))?; }
-    durability.sync_dir(path.parent().ok_or(invalid_format("marker parent"))?)?;
-    Ok(())
-}
-
-struct PreparedBootstrap {
-    store: Arc<ArwV2RegionStore>,
-    baseline: BTreeMap<RegionKey,Vec<(ChunkPos,u32)>>,
-    marker: Vec<u8>,
-    staged: Vec<PathBuf>,
-}
-fn prepare_bootstrap(root: &Path, config: &mut WalCodecConfig, bootstrap: ArwV2Bootstrap) -> Result<PreparedBootstrap,PersistError> {
-    let catalog = scan_catalog(root)?;
-    let keys: BTreeSet<_> = bootstrap.baseline_regions.keys().cloned().collect();
-    if keys.is_empty() || keys.len() > MAX_DISCOVERY_ENTRIES || !catalog.manifests.is_subset(&keys) {
-        return Err(invalid_format("ARW region catalog differs from startup baseline"));
-    }
-    // Binary marker binds the exact canonical baseline and schema, not a
-    // competing JSON terrain snapshot. Partial boot cannot mix changed seeds.
-    let mut marker = b"ARWWLD02".to_vec();
-    marker.extend_from_slice(&config.schema.data_version.to_le_bytes());
-    marker.extend_from_slice(&config.schema.palette_hash);
-    marker.extend_from_slice(&(keys.len() as u64).to_le_bytes());
-    let mut baseline = BTreeMap::new();
-    for (key,input) in &bootstrap.baseline_regions {
-        if key.1 != input.region { return Err(invalid_format("baseline region identity")); }
-        let image = bootstrap.store.baseline_sections(input.clone())?;
-        let world = key.0.as_str().as_bytes();
-        marker.extend_from_slice(&(world.len() as u16).to_le_bytes()); marker.extend_from_slice(world);
-        marker.extend_from_slice(&key.1.rx.to_le_bytes()); marker.extend_from_slice(&key.1.rz.to_le_bytes());
-        let mut digest = Sha256::new();
-        digest.update((image.len() as u64).to_le_bytes());
-        for chunk in &image {
-            digest.update(chunk.chunk.x.to_le_bytes()); digest.update(chunk.chunk.z.to_le_bytes());
-            digest.update(chunk.biome_registry_id.to_le_bytes());
-            for section in &chunk.block_sections { match section.as_ref() {
-                CompactSection::Uniform(id) => { digest.update([0]); digest.update(id.to_le_bytes()); }
-                CompactSection::Dense(cells) => { digest.update([1]); for id in cells.iter() { digest.update(id.to_le_bytes()); } }
-            }}
-        }
-        marker.extend_from_slice(&digest.finalize());
-        if marker.len() > MAX_JOURNAL_BYTES { return Err(invalid_format("ARW marker size limit")); }
-        baseline.insert(key.clone(),image.into_iter().map(|c| (c.chunk,c.biome_registry_id)).collect());
-    }
-    let started = check_marker(&root.join(MODE),&marker)?;
-    let ready = check_marker(&root.join(READY),&marker)?;
-    if !started && !catalog.manifests.is_empty() { return Err(invalid_format("unmarked region storage requires explicit migration")); }
-    if ready && (!started || catalog.manifests != keys) { return Err(invalid_format("missing published region manifest or mode marker")); }
-    ensure_durable_directory(root,config.durability.as_ref())?;
-    seal_marker(&root.join(MODE),&marker,config.durability.as_ref())?;
-    let stages = root.join("arw_v2_staging");
-    let mut staged = Vec::new();
-    for (key,input) in bootstrap.baseline_regions {
-        if catalog.manifests.contains(&key) { continue; }
-        ensure_durable_directory(&stages,config.durability.as_ref())?;
-        let path = stages.join(format!("r.{}.{}.{}.arw",key.1.rx,key.1.rz,uuid::Uuid::new_v4()));
-        bootstrap.store.write_region_snapshot(&path,input,config.durability.as_ref())?;
-        config.initial_regions.insert(key,path.clone());
-        staged.push(path);
-    }
-    Ok(PreparedBootstrap {store:bootstrap.store,baseline,marker,staged})
-}
-
+#[path="arw_journal_delta.rs"]
+mod arw_journal_delta;
+use arw_journal_delta::{MODE,READY,PreparedBootstrap,guard_json,invalid_format,marker_present,prepare_bootstrap,scan_catalog,seal_marker};
 
 // Exact bounds/charging from the merged ARWWAL02 writer. Preflight aggregate
 // multi-chunk capacity before the coupled commit so normal backpressure can
 // be resolved by explicit compaction without stranding a committed intent.
 struct RegionBudget { seq: u64, bytes: u64, expanded: u64, records: usize }
 impl RegionBudget {
-    fn reserve(&mut self, op: &WalOp) -> Result<u64, PersistError> {
-        let WalOp::SetBlockIdBatch { palette, edits, .. } = op else { return Err(invalid("not integer chunk batch")); };
-        self.bytes += 33 + 4 * palette.len() as u64 + 6 * edits.len() as u64;
-        self.expanded += 256 + 4 * palette.len() as u64 + 164 * edits.len() as u64;
+    fn from_writer(writer:&RegionWalWriter)->Self{
+        Self{seq:writer.last_seq(),bytes:writer.wal_bytes(),expanded:writer.overlay().expanded_cost(),
+            records:writer.overlay().pending_edit_count+usize::from(writer.overlay().compacted_through_seq>0)}
+    }
+    fn reserve(&mut self, region:RegionCoord, op: &WalOp) -> Result<u64, PersistError> {
+        self.bytes=self.bytes.checked_add(op.encoded_record_len(region)?).ok_or(invalid("region WAL length"))?;
+        self.expanded=self.expanded.checked_add(op.expanded_cost()).ok_or(invalid("region WAL expansion"))?;
         self.records += 1;
         if self.bytes > 128 * 1024 * 1024 || self.expanded > 256 * 1024 * 1024 || self.records > 262_144 {
             return Err(PersistError::Wal(WalError::Limit("region WAL full, compact before coupled save")));
@@ -463,7 +280,7 @@ impl Write for BoundedPayload {
     fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
 }
 
-struct JournalRegion { writer: RegionWalWriter, validator: Arc<dyn WalValidation> }
+struct JournalRegion { writer: RegionWalWriter, validator: Arc<dyn WalValidation>, durable: Option<Arc<WriterValidator>> }
 
 pub(super) struct WalJournal {
     root: PathBuf,
@@ -502,33 +319,27 @@ impl WalJournal {
     pub(super) fn tracked_regions(&self) -> Vec<RegionKey> { self.regions.keys().cloned().collect() }
     pub(super) fn read_region_sections(&self, world: &WorldStorageKey, region: RegionCoord) -> Result<Vec<RestoredRegionChunk>,PersistError> {
         self.healthy()?;
+        if self.arw_only(){return Err(invalid_format("ARW-only restore requires typed read_arw_region"));}
         let store = self.v2_store.as_ref().ok_or(invalid_format("ARW v2 startup restore unavailable"))?;
         let writer = &self.regions.get(&(world.clone(),region)).ok_or(invalid_format("region not tracked"))?.writer;
         Ok(store.read_region_sections(region,writer)?)
     }
+    pub(super) fn arw_only(&self)->bool{self.v2_store.is_some()}
+    pub(super) fn read_arw_region(&self,world:&WorldStorageKey,region:RegionCoord)->Result<Vec<ArwRestoredChunk>,PersistError>{
+        self.healthy()?;
+        let store=self.v2_store.as_ref().ok_or(invalid_format("ARW-only storage required"))?;
+        let writer=&self.regions.get(&(world.clone(),region)).ok_or(invalid_format("durable region not tracked"))?.writer;
+        Ok(store.read_arw_region(region,writer)?)
+    }
     fn finish_bootstrap(&self, prepared: PreparedBootstrap) -> Result<(),PersistError> {
         let catalog = scan_catalog(&self.root)?;
         if catalog.manifests.iter().ne(prepared.baseline.keys()) { return Err(invalid_format("published ARW region catalog mismatch")); }
-        let mut mirrors = BTreeMap::new();
-        for key in catalog.json_chunks {
-            let Some(PersistRecord::Chunk(record)) = read_record(&self.root,&key)? else { return Err(invalid_format("durable chunk JSON disappeared")); };
-            mirrors.insert(key,record);
-        }
         for ((world,region),baseline) in prepared.baseline {
-            let actual = self.read_region_sections(&world,region)?;
-            if actual.iter().map(|c| (c.chunk,c.biome_registry_id))
-                .ne(baseline) {
+            let actual = self.read_arw_region(&world,region)?;
+            if actual.iter().map(|c|(c.pos,c.biome)).ne(baseline){
                 return Err(invalid_format("ARW restored chunk/biome catalog mismatch"));
             }
-            for chunk in actual {
-                let key = PersistKey::Chunk {world:world.clone(),chunk:chunk.chunk};
-                if let Some(record) = mirrors.remove(&key)
-                    && record.blocks.iter().any(|(&pos,&state)| chunk.block_state(pos)!=Some(state)) {
-                    return Err(invalid_format("ARW restored block / durable overlay mismatch"));
-                }
-            }
         }
-        if !mirrors.is_empty() { return Err(invalid_format("durable overlay outside restored chunk catalog")); }
         // Only delete staging files created by this invocation, after actual
         // immutable generation publication and full startup validation.
         for path in prepared.staged {
@@ -557,7 +368,11 @@ impl WalJournal {
             std::collections::btree_map::Entry::Vacant(entry) => {
                 let cfg = self.config.as_ref().ok_or_else(|| invalid("WAL intent requires open_with_wal"))?;
                 ensure_durable_directory(&dir, cfg.durability.as_ref())?;
-                let validator = cfg.codec.writer_validator().unwrap_or_else(|| cfg.codec.clone());
+                let durable=self.v2_store.as_ref().map(|store|store.durable_writer_validator());
+                let validator:Arc<dyn WalValidation>=match &durable{
+                    Some(typed)=>typed.clone(),
+                    None=>cfg.codec.writer_validator().unwrap_or_else(||cfg.codec.clone()),
+                };
                 let (writer, _) = match open_region_v2(&dir, coord, cfg.schema, validator.clone(), cfg.durability.clone()) {
                     Ok(value) => value,
                     Err(WalError::MissingManifest) => {
@@ -572,7 +387,7 @@ impl WalJournal {
                     }
                     Err(error) => return Err(error.into()),
                 };
-                Ok(entry.insert(JournalRegion { writer, validator }))
+                Ok(entry.insert(JournalRegion { writer, validator, durable }))
             }
         }
     }
@@ -583,6 +398,12 @@ impl WalJournal {
         use arrow_game::types::{BlockStateId, ChunkPos, LocalPos};
         for ((world, _), region) in &self.regions {
             let writer = &region.writer;
+            if self.arw_only(){
+                if writer.overlay().ordered_records.iter().any(|r|!matches!(&r.op,WalOp::CommitChunkDelta{..})){
+                    return Err(invalid("legacy WAL record in ARW-only mode"));
+                }
+                continue;
+            }
             if writer.overlay().ordered_records.iter().any(|r| !matches!(&r.op, WalOp::SetBlockIdBatch { .. })) {
                 return Err(invalid("unsupported non-engine region WAL operation"));
             }
@@ -600,6 +421,9 @@ impl WalJournal {
     /// Validate the actual current generation before any target is modified.
     /// Never let a committed older intent overwrite a newer snapshot.
     fn current(&self, op: &CoupledSaveOp) -> Result<(bool, Option<PersistRecord>), PersistError> {
+        if matches!(op,CoupledSaveOp::ArwChunk{..})||(self.arw_only()&&matches!(op,CoupledSaveOp::Chunk{..})){
+            return Err(invalid_format("ARW-only chunk cannot use legacy JSON snapshot path"));
+        }
         let (key, generation) = op.info();
         check_regular_or_absent(&key.path(&self.root))?;
         let disk = read_record(&self.root, &key)?;
@@ -620,8 +444,16 @@ impl WalJournal {
         let mut planned = Vec::with_capacity(ops.len());
         let mut sequences = BTreeMap::new();
         for op in ops {
-            op.validate()?;
             if !keys.insert(op.info().0) { return Err(invalid("duplicate coupled save key")); }
+            if let CoupledSaveOp::ArwChunk{world,record}=op{
+                let (wal,delta)=match self.plan_arw(world,record,&mut sequences)?{
+                    Some((wal,delta))=>(Some(wal),Some(delta)),
+                    None=>{equal+=1;(None,None)}
+                };
+                planned.push(JournalEntry{op:op.clone(),wal,delta});
+                continue;
+            }
+            op.validate()?;
             let (current, disk) = self.current(op)?;
             equal += usize::from(current);
             let mut wal = None;
@@ -642,15 +474,12 @@ impl WalJournal {
                     if let WalOp::SetBlockIdBatch { palette, .. } = &blocks {
                         for &state in palette { validator.validate_block_state_id(schema, state)?; }
                     }
-                    let budget = sequences.entry((world.clone(),coord)).or_insert_with(|| RegionBudget {
-                        seq: writer.last_seq(), bytes: writer.wal_bytes(), expanded: writer.overlay().expanded_cost(),
-                        records: writer.overlay().pending_edit_count + usize::from(writer.overlay().compacted_through_seq > 0),
-                    });
-                    let seq = budget.reserve(&blocks)?;
+                    let budget = sequences.entry((world.clone(),coord)).or_insert_with(||RegionBudget::from_writer(writer));
+                    let seq = budget.reserve(coord,&blocks)?;
                     wal = Some(WalIntent { schema, generation: writer.generation(), seq });
                 }
             }
-            planned.push(JournalEntry { op: op.clone(), wal });
+            planned.push(JournalEntry { op: op.clone(), wal, delta:None });
         }
         if equal == ops.len() { Ok(None) }
         else if equal != 0 { Err(invalid("mixed equal and new coupled save generations")) }
@@ -670,7 +499,12 @@ impl WalJournal {
             }
         };
         let Some(entries) = entries else {
-            for op in ops { self.sync_target(op)?; }
+            for op in ops {
+                if let Err(error)=self.sync_target(op){
+                    if matches!(&error,PersistError::Wal(WalError::Uncertain(_)|WalError::Poisoned)){self.poisoned=true;}
+                    return Err(error);
+                }
+            }
             return Ok(());
         };
         let mut payloads = Vec::with_capacity(entries.len());
@@ -728,9 +562,15 @@ impl WalJournal {
     fn apply(&mut self, entries: &[JournalEntry]) -> Result<(), PersistError> {
         let mut keys = BTreeSet::new();
         let mut equal = Vec::with_capacity(entries.len());
+        let mut sequences=BTreeMap::new();
         for entry in entries {
-            entry.op.validate()?;
             if !keys.insert(entry.op.info().0) { return Err(invalid("duplicate committed coupled key")); }
+            if let CoupledSaveOp::ArwChunk{world,record}=&entry.op{
+                equal.push(self.preflight_arw(entry,world,record,&mut sequences)?);
+                continue;
+            }
+            if entry.delta.is_some(){return Err(invalid("typed delta on a legacy coupled target"));}
+            entry.op.validate()?;
             let (current, disk) = self.current(&entry.op)?;
             if entry.wal.is_some() && let (CoupledSaveOp::Chunk { record, .. }, Some(PersistRecord::Chunk(old))) = (&entry.op, disk)
                 && old.blocks.keys().any(|pos| !record.blocks.contains_key(pos)) {
@@ -741,6 +581,10 @@ impl WalJournal {
         // Real region append receipts precede any snapshot rename. Replay
         // recognizes the precise sequence, schema and op, never guesses it.
         for entry in entries {
+            if let CoupledSaveOp::ArwChunk{world,record}=&entry.op{
+                self.append_arw(entry,world,record)?;
+                continue;
+            }
             if let Some(intent) = entry.wal {
                 let CoupledSaveOp::Chunk { world, record } = &entry.op else { return Err(invalid("non-chunk WAL intent")); };
                 let blocks = chunk_wal_op(record)?.ok_or_else(|| invalid("empty region WAL intent"))?;
@@ -757,13 +601,18 @@ impl WalJournal {
             }
         }
         for (entry, current) in entries.iter().zip(equal) {
+            if matches!(&entry.op,CoupledSaveOp::ArwChunk{..}){continue;}
             if current { self.sync_target(&entry.op)?; }
             else { entry.op.write_durable(&self.root, self.sync())?; }
         }
         Ok(())
     }
 
-    fn sync_target(&self, op: &CoupledSaveOp) -> Result<(), PersistError> {
+    fn sync_target(&mut self, op: &CoupledSaveOp) -> Result<(), PersistError> {
+        if let CoupledSaveOp::ArwChunk{world,record}=op{return self.sync_arw_target(world,record);}
+        if self.arw_only()&&matches!(op,CoupledSaveOp::Chunk{..}){
+            return Err(invalid_format("legacy chunk sync forbidden in ARW-only mode"));
+        }
         let path = op.info().0.path(&self.root);
         File::open(&path).and_then(|f| f.sync_all()).map_err(|e| io_error(&path,e))?;
         self.sync().sync_dir(path.parent().ok_or_else(|| invalid("target parent missing"))?)?;
@@ -782,12 +631,18 @@ impl WalJournal {
     pub(super) fn compact(&mut self, world: &WorldStorageKey, coord: RegionCoord) -> Result<(), PersistError> {
         self.healthy()?;
         let codec = self.config.as_ref().map(|c| c.codec.clone()).ok_or_else(|| invalid("region compaction requires WAL config"))?;
+        let durable=self.v2_store.clone();
+        if durable.is_some()&&!self.regions.contains_key(&(world.clone(),coord)){
+            return Err(invalid_format("untracked durable compaction region"));
+        }
         let logical = region_arw_path(&self.region_dir(world), coord);
         let writer = &mut self.region(world, coord)?.writer;
         if writer.overlay().pending_edit_count == 0 { return Ok(()); }
         let plan = writer.begin_compaction().ok_or_else(|| invalid("region compaction plan unavailable"))?;
-        let result = codec.build_compaction(coord, writer.active_base_path(), &plan)
-            .and_then(|bytes| writer.commit_compaction(&logical, &bytes, plan.snapshot_through_seq));
+        let candidate=if let Some(store)=durable{
+            store.build_durable_compaction(coord,writer.active_base_path(),&plan)
+        }else{codec.build_compaction(coord,writer.active_base_path(),&plan)};
+        let result=candidate.and_then(|bytes|writer.commit_compaction(&logical,&bytes,plan.snapshot_through_seq));
         match result {
             Ok(_) => Ok(()),
             Err(error) => { self.poisoned = true; Err(error.into()) }

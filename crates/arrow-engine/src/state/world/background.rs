@@ -210,6 +210,12 @@ impl WorldState {
         self.metrics.pending_save_jobs = save;
     }
 
+    /// Consume the coalesced wire invalidations from authoritative installs,
+    /// revisions and unloads. No cache ownership belongs to WorldState.
+    pub(crate) fn take_wire_dirty(&mut self) -> BTreeSet<ChunkPos> {
+        std::mem::take(&mut self.wire_dirty)
+    }
+
     /// A section replacement can affect only jobs that captured this chunk:
     /// at most nine lighting centers plus its own encode/save jobs. Recount
     /// each such job's bounded snapshot to preserve the exact stale gauge,
@@ -218,6 +224,20 @@ impl WorldState {
         // This also follows committed section/BE/overlay installs and unload.
         // A chunk without any watching jobs still owns its resident payload.
         self.refresh_resident_chunk(pos);
+        // The changed coordinate itself also records an unload. Every
+        // loaded center whose 3x3 stamp includes it may need new wire.
+        // Record changes even when there are no active snapshot watchers.
+        self.wire_dirty.insert(pos);
+        for dz in -1..=1 {
+            for dx in -1..=1 {
+                if let (Some(x), Some(z)) = (pos.x.checked_add(dx), pos.z.checked_add(dz)) {
+                    let center = ChunkPos { x, z };
+                    if self.chunks.contains_key(&center) {
+                        self.wire_dirty.insert(center);
+                    }
+                }
+            }
+        }
         let Some(watchers) = self.jobs_watching_chunk.get(&pos) else {
             return;
         };

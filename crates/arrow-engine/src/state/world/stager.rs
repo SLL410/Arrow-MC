@@ -21,6 +21,8 @@ struct StagedSection {
 pub struct StagedWorldChange {
     pub blocks_changed: usize,
     pub block_entities_changed: usize,
+    /// Actually changed BE records, including removals, in BlockPos order.
+    pub changed_block_entities: Vec<BlockPos>,
     pub chunks_changed: usize,
 }
 
@@ -262,10 +264,13 @@ impl<'a> ChunkTickStager<'a> {
         for ((chunk_pos, local), desired) in self.entities {
             if self.world.chunks[&chunk_pos].block_entities.get(&local) != desired.as_ref() {
                 change.block_entities_changed += 1;
+                change.changed_block_entities.push(WorldState::block_entity_position(chunk_pos, local));
                 touched.insert(chunk_pos);
                 entities.insert((chunk_pos,local),desired);
             }
         }
+
+        change.changed_block_entities.sort_unstable();
 
         // Each committed live BE generation must remain below or equal to
         // the actual session revision after this commit, even if replacing an
@@ -315,11 +320,18 @@ impl PreparedWorldAndSpatial<'_> {
             chunk.sections[section] = value;
         }
         for ((pos, local), desired) in self.entities {
+            let block_pos = WorldState::block_entity_position(pos, local);
+            let generation = desired.as_ref().map(|data| data.r#gen.0);
+            let timed = desired.as_ref().is_some_and(WorldState::is_timed_block_entity);
             let chunk = self.world.chunks.get_mut(&pos).expect("prepared loaded chunk");
             match desired {
                 Some(data) => { chunk.block_entities.insert(local,data); }
                 None => { chunk.block_entities.remove(&local); }
             }
+            if let Some(generation) = generation {
+                self.world.seed_be_gen_high_water(generation);
+            }
+            self.world.update_timed_block_entity(block_pos, timed);
         }
         for (pos, updates) in self.overlay {
             self.world.dirty_overlay.entry(pos).or_default().extend(updates);

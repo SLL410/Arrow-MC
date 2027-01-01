@@ -64,6 +64,8 @@ pub struct WorldState {
     resident_local_bytes: usize,
     pub(super) revision: WorldRev,
     be_gen_high_water: u64,
+    // Derived from committed loaded BE records; used without an idle scan.
+    timed_block_entities: BTreeSet<BlockPos>,
     pub(super) jobs: BTreeMap<(ChunkPos, BackgroundKind), InFlight>,
     // Each dispatch watches only its actual loaded snapshot subset.
     pub(super) jobs_watching_chunk: BTreeMap<ChunkPos, BTreeSet<(ChunkPos, BackgroundKind)>>,
@@ -75,6 +77,7 @@ pub struct WorldState {
     world_incarnation: Option<NonZeroU64>,
     restore_open: bool,
     shared_air_section: Arc<ChunkSection>,
+    pub(super) wire_dirty: BTreeSet<ChunkPos>,
 }
 
 impl WorldState {
@@ -89,6 +92,7 @@ impl WorldState {
             resident_local_bytes: 0,
             revision: WorldRev(0),
             be_gen_high_water: 0,
+            timed_block_entities: BTreeSet::new(),
             jobs: BTreeMap::new(),
             jobs_watching_chunk: BTreeMap::new(),
             coalesced_refreshes: 0,
@@ -98,6 +102,7 @@ impl WorldState {
             world_incarnation: None,
             restore_open: true,
             shared_air_section: Arc::new(ChunkSection::filled(BlockStateId::AIR)),
+            wire_dirty: BTreeSet::new(),
         }
     }
 
@@ -125,6 +130,36 @@ impl WorldState {
     }
 
     pub fn be_gen_high_water(&self) -> u64 { self.be_gen_high_water }
+
+    /// Deterministic loaded furnace/hopper positions, derived only at owner
+    /// mutation boundaries. Callers must recheck the actual BE before use.
+    pub fn timed_block_entities(&self) -> &BTreeSet<BlockPos> { &self.timed_block_entities }
+    pub fn has_timed_block_entities(&self) -> bool { !self.timed_block_entities.is_empty() }
+
+    /// The chunk and local coordinates have already passed owner validation.
+    /// A representable chunk origin is a multiple of 16, so adding 0..=15
+    /// cannot overflow even at the positive i32 boundary.
+    pub(super) fn block_entity_position(chunk: ChunkPos, local: LocalPos) -> BlockPos {
+        BlockPos::new(chunk.x * 16 + i32::from(local.x), i32::from(local.y),
+            chunk.z * 16 + i32::from(local.z))
+    }
+
+    pub(super) fn is_timed_block_entity(data: &BlockEntityData) -> bool {
+        matches!(data.kind.as_str(), "minecraft:furnace" | "minecraft:hopper")
+    }
+
+    pub(super) fn update_timed_block_entity(&mut self, pos: BlockPos, timed: bool) {
+        if timed { self.timed_block_entities.insert(pos); }
+        else { self.timed_block_entities.remove(&pos); }
+    }
+
+    fn index_timed_chunk(&mut self, pos: ChunkPos, chunk: &Chunk) {
+        for (&local, data) in chunk.block_entities() {
+            if Self::is_timed_block_entity(data) {
+                self.timed_block_entities.insert(Self::block_entity_position(pos, local));
+            }
+        }
+    }
     pub fn metrics(&self) -> &ChunkMetrics { &self.metrics }
     pub fn spatial(&self) -> &SpatialCellGrid { &self.spatial }
 
@@ -232,6 +267,7 @@ impl WorldState {
         self.seed_be_gen_high_water(generation_floor);
         chunk.revision = self.advance_revision();
         chunk.light_stamp = None;
+        self.index_timed_chunk(pos, &chunk);
         self.chunks.insert(pos, chunk);
         self.refresh_chunk_watchers(pos);
         self.refresh_pending();
@@ -257,6 +293,7 @@ impl WorldState {
         self.seed_be_gen_high_water(be_gen_high_water.max(generation_floor));
         self.revision = WorldRev(self.revision.0.max(chunk.revision().0));
         chunk.light_stamp = None;
+        self.index_timed_chunk(pos, &chunk);
         self.chunks.insert(pos, chunk);
         self.refresh_chunk_watchers(pos);
         self.refresh_pending();
@@ -415,6 +452,9 @@ impl WorldState {
 
     pub fn remove_chunk(&mut self, pos: ChunkPos) -> Option<Chunk> {
         let chunk = self.chunks.remove(&pos)?;
+        for &local in chunk.block_entities().keys() {
+            self.timed_block_entities.remove(&Self::block_entity_position(pos, local));
+        }
         self.advance_revision();
         // The returned chunk may be moved into a save; its old generation
         // can never be accepted as light for a replacement.

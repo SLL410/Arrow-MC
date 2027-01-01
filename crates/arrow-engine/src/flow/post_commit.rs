@@ -66,6 +66,16 @@ pub trait PostCommitSink {
         conn_gen: Option<ConnGen>,
         hint: &PublishHint,
     ) -> bool;
+
+    /// One contiguous committed-position run, at its original publication
+    /// position. One actual downstream acceptance result per input, in order.
+    /// A sink without a batch owner preserves the exact single-hint behavior.
+    fn publish_committed_positions(&mut self, positions: &[(PlayerId, Option<ConnGen>)]) -> Vec<bool> {
+        positions.iter().map(|&(player, generation)| self.publish_current(
+            PublicationOrigin::Committed, generation,
+            &PublishHint::Resync(ResyncHint::PlayerPosition(player)),
+        )).collect()
+    }
 }
 
 #[derive(Debug, Default)]
@@ -503,14 +513,36 @@ impl PostCommitDispatcher {
                 true
             }
         });
-        self.packet_hints.retain(|(origin, hint), conn_gen| {
-            if sink.publish_current(*origin, *conn_gen, hint) {
-                report.accepted_packets += 1;
-                false
-            } else {
-                true
+        // Walk the actual ordered hints, retaining each false disposition.
+        // Only adjacent committed positions enter one callback; every other
+        // hint (including rejected positions) is an observable order barrier.
+        let mut pending = std::mem::take(&mut self.packet_hints).into_iter().peekable();
+        while let Some(((origin, hint), generation)) = pending.next() {
+            match (origin, hint) {
+                (PublicationOrigin::Committed, PublishHint::Resync(ResyncHint::PlayerPosition(player))) => {
+                    let mut positions = vec![(player, generation)];
+                    while let Some(((PublicationOrigin::Committed, PublishHint::Resync(ResyncHint::PlayerPosition(player))), generation)) = pending.peek() {
+                        positions.push((*player, *generation));
+                        let _ = pending.next();
+                    }
+                    let accepted = sink.publish_committed_positions(&positions);
+                    // A malformed acceptance vector is an unrecoverable sink
+                    // contract violation, never an invitation to replay.
+                    assert_eq!(accepted.len(), positions.len(), "movement acceptance count mismatch");
+                    for ((player, generation), accepted) in positions.into_iter().zip(accepted) {
+                        if accepted { report.accepted_packets += 1; }
+                        else {
+                            self.packet_hints.insert((PublicationOrigin::Committed,
+                                PublishHint::Resync(ResyncHint::PlayerPosition(player))), generation);
+                        }
+                    }
+                }
+                (origin, hint) => {
+                    if sink.publish_current(origin, generation, &hint) { report.accepted_packets += 1; }
+                    else { self.packet_hints.insert((origin, hint), generation); }
+                }
             }
-        });
+        }
         report
     }
 }

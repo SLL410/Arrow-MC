@@ -1,6 +1,6 @@
 //! Play socket I/O: bounded transport KeepAlive, FIFO writer batching and flush receipts.
 
-use super::outbound_budget::{BudgetCharge, WriterFrame, wait_outbound_budget_close};
+use super::outbound_budget::{BudgetCharge, PendingBatch, WriterFrame, next_pending_batch, wait_outbound_budget_close};
 use super::{BoundaryCounters, DisconnectReason, SocketQueues};
 use super::super::codec::{PacketCodec, transport_error, write_frame};
 use super::super::{ConnId, InboundPacket};
@@ -67,6 +67,7 @@ impl SocketQueues {
         framer.set_compression_threshold(compression);
         let mut write_buf = BytesMut::with_capacity(BATCH_BYTES);
         let mut pending: Option<WriterFrame> = None;
+        let mut pending_batch: Option<PendingBatch> = None;
         loop {
             let first = if let Some(staged) = pending.take() {
                 if staged.keepalive {
@@ -81,6 +82,14 @@ impl SocketQueues {
                         Err(mpsc::error::TryRecvError::Disconnected) => Err(DisconnectReason::OwnerClosed),
                     }
                 }
+            } else if pending_batch.is_some() {
+                // The unstaged continuation owns the current order token.
+                // Transport control can preempt it, but no later gameplay can.
+                match keepalives.try_recv() {
+                    Ok(id) => WriterFrame::keepalive(&framer, id),
+                    Err(mpsc::error::TryRecvError::Empty) => next_pending_batch(&mut pending_batch, &framer),
+                    Err(mpsc::error::TryRecvError::Disconnected) => Err(DisconnectReason::OwnerClosed),
+                }
             } else {
                 tokio::select! {
                     // A congested gameplay queue must not starve transport control.
@@ -94,7 +103,7 @@ impl SocketQueues {
                     }
                     class = self.order.recv() => {
                         match class {
-                            Some(class) => self.ordered_writer_frame(&framer, class),
+                            Some(class) => self.ordered_writer_frame(&framer, class, &mut pending_batch),
                             None => Err(DisconnectReason::OwnerClosed),
                         }
                     }
@@ -120,8 +129,10 @@ impl SocketQueues {
                     let next = match keepalives.try_recv() {
                         Ok(id) => WriterFrame::keepalive(&framer, id),
                         Err(mpsc::error::TryRecvError::Disconnected) => Err(DisconnectReason::OwnerClosed),
+                        Err(mpsc::error::TryRecvError::Empty) if pending_batch.is_some() =>
+                            next_pending_batch(&mut pending_batch, &framer),
                         Err(mpsc::error::TryRecvError::Empty) => match self.order.try_recv() {
-                            Ok(class) => self.ordered_writer_frame(&framer, class),
+                            Ok(class) => self.ordered_writer_frame(&framer, class, &mut pending_batch),
                             Err(mpsc::error::TryRecvError::Disconnected) => Err(DisconnectReason::OwnerClosed),
                             Err(mpsc::error::TryRecvError::Empty) => break,
                         },

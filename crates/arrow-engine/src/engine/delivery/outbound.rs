@@ -1,12 +1,15 @@
 //! Real socket publication and retained ordered suffix ownership.
 
-use std::collections::{BTreeMap, VecDeque};
-use arrow_game::types::{ConnGen, PlayerId};
-use arrow_protocol::{ClientboundPacket, PacketFramer, ProtocolError};
+use std::{collections::{BTreeMap, VecDeque}, ops::Range};
+use arrow_game::types::{ConnGen, PlayerId, Vec3d};
+use arrow_protocol::{ClientboundPacket, PacketFramer, ProtocolError, ProtocolState, TaggedPacket};
+use arrow_protocol::packets::{display::TeleportEntity, play::PlayerPositionFlags};
+use glam::DVec3;
 use crate::net::{ConnId, ConnectionIo, InboxMetrics, OutboundError};
-use crate::publish::{DeliveryStop, EnqueueProgress, OutboundFrame, PublishReport, PublishSink, Recipient, PendingDelivery};
+use crate::publish::{DeliveryStop, EnqueueProgress, OutboundFrame, PublishReport, PublishSink, Recipient, RecipientRead, PendingDelivery, VISIBILITY_RADIUS};
+use crate::state::world::SpatialId;
 use super::super::ingress::{ConnectionEntry, ConnectionLifecycle, LifecyclePhase};
-use super::super::connections::ConnectionRead;
+use super::super::{EngineState, connections::ConnectionRead};
 
 /// Real ordered enqueue owner. Pending suffixes for an older generation
 /// never target a replacement connection.
@@ -135,6 +138,223 @@ pub(in crate::engine) struct DeliveryObservations {
     pub(in crate::engine) stale_frames: usize,
     pub(in crate::engine) indeterminate_frames: usize,
     pub(in crate::engine) closed_connections: usize,
+}
+
+impl DeliveryObservations {
+    fn merge(&mut self, other: Self) {
+        self.queued_frames += other.queued_frames;
+        self.visual_drops += other.visual_drops;
+        self.retained_frames += other.retained_frames;
+        self.closed_frames += other.closed_frames;
+        self.stale_frames += other.stale_frames;
+        self.indeterminate_frames += other.indeterminate_frames;
+        self.closed_connections += other.closed_connections;
+    }
+}
+
+// Only this contiguous receipt invocation owns these immutable observations.
+// The live state and lifecycle remain the authoritative sources.
+struct DenseObserver {
+    conn: ConnId,
+    recipient: Recipient,
+    position: Vec3d,
+}
+struct DenseMovementBatch {
+    observers: Vec<DenseObserver>,
+    movers: Vec<PlayerId>,
+    frames: Vec<TaggedPacket>,
+}
+impl DenseMovementBatch {
+    fn ranges(&self, player: PlayerId) -> [Range<usize>; 2] {
+        let count = self.frames.len();
+        match self.movers.binary_search(&player) {
+            Ok(index) => [0..index, index + 1..count],
+            Err(_) => [0..count, count..count],
+        }
+    }
+}
+struct DenseFailure {
+    recipient: Recipient,
+    first: usize,
+    stop: DeliveryStop,
+    ambiguous_end: Option<usize>,
+}
+
+// Match the spatial owner's checked floor/divide including radius-expanded
+// bounds, and the existing visibility pass's finite 3D diagonal proof.
+fn valid_radius_position(pos: Vec3d) -> bool {
+    let radius = VISIBILITY_RADIUS;
+    pos.is_finite() && [pos.x, pos.z, pos.x - radius, pos.x + radius, pos.z - radius, pos.z + radius]
+        .into_iter().all(|value| {
+            let cell = (value / 16.0).floor();
+            cell.is_finite() && (f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(&cell)
+        })
+}
+fn dense_cluster(first: Vec3d, positions: impl Iterator<Item = Vec3d>) -> bool {
+    if !valid_radius_position(first) { return false; }
+    let (mut min, mut max) = (first, first);
+    for pos in positions {
+        if !valid_radius_position(pos) { return false; }
+        min = Vec3d::new(min.x.min(pos.x), min.y.min(pos.y), min.z.min(pos.z));
+        max = Vec3d::new(max.x.max(pos.x), max.y.max(pos.y), max.z.max(pos.z));
+    }
+    max.distance_sq(min) <= VISIBILITY_RADIUS * VISIBILITY_RADIUS
+}
+
+impl ConnectionLifecycle {
+    /// Proof/encoding happens entirely before any submission. Backpressure,
+    /// mixed profile, stale/inconsistent observer, or spatial uncertainty
+    /// takes the existing mover-major publisher, preserving its exact policy.
+    fn prepare_dense_movement(&self, state: &EngineState, positions: &[(PlayerId, Option<ConnGen>)])
+        -> Option<DenseMovementBatch> {
+        if !positions.windows(2).all(|pair| pair[0].0 < pair[1].0) { return None; }
+        let movers: Vec<_> = positions.iter().filter_map(|&(player, generation)| {
+            let record = state.players.get(player)?;
+            (generation == Some(record.conn_gen())).then_some((player, record))
+        }).collect();
+        if movers.len() < 2 { return None; }
+
+        let mut observers = Vec::new();
+        for (&player, &conn) in &self.active_by_player {
+            let entry = self.entries.get(&conn)?;
+            let LifecyclePhase::Ready(session) = &entry.phase else { continue; };
+            let record = state.players.get(player)?;
+            let io = self.endpoints.get(&conn)?;
+            if session.player != player || session.generation != record.conn_gen()
+                || io.compression_threshold() != entry.compression
+                || self.pending_frames.get(&conn).is_some_and(|pending| !pending.is_empty())
+            { return None; }
+            observers.push(DenseObserver { conn, recipient: Recipient { player,
+                conn_gen: session.generation, compression_threshold: entry.compression,
+                protocol_state: ProtocolState::Play }, position: record.position() });
+        }
+        let compression = observers.first()?.recipient.compression_threshold;
+        if !observers.iter().all(|observer| observer.recipient.compression_threshold == compression) { return None; }
+
+        // Valid mover records need not themselves have a Ready recipient.
+        // Include ALL of them in the proof before assuming all-pairs fanout.
+        let center = movers.first()?.1.position();
+        if !dense_cluster(center, movers.iter().map(|(_, record)| record.position())
+            .chain(observers.iter().map(|observer| observer.position))) { return None; }
+
+        // One actual spatial-owner query suffices inside the proven bbox.
+        // Both query and active directory have sorted PlayerId order.
+        let query = state.world.spatial().query_radius(center, VISIBILITY_RADIUS).ok()?;
+        let mut remaining = observers.iter();
+        let mut next = remaining.next();
+        for entry in query.entries {
+            if let SpatialId::Player(id) = entry.id
+                && next.is_some_and(|observer| observer.recipient.player == id)
+            {
+                if next?.position != entry.position { return None; }
+                next = remaining.next();
+            }
+        }
+        if next.is_some() { return None; }
+
+        let mut framer = PacketFramer::new();
+        framer.set_compression_threshold(compression);
+        let mut mover_ids = Vec::with_capacity(movers.len());
+        let mut frames = Vec::with_capacity(movers.len());
+        for (player, record) in movers {
+            let entity_id = i32::try_from(record.entity_id().0).ok()?;
+            let pos = record.position();
+            let rot = record.rotation();
+            // The same authoritative pose and validation as the existing
+            // publish_committed_movement -> publish_entity_move Critical path.
+            if entity_id < 0 || !pos.is_finite() || !rot.yaw.is_finite() || !rot.pitch.is_finite() { return None; }
+            let frame = framer.encode_tagged(&TeleportEntity {
+                entity_id, position: DVec3::new(pos.x, pos.y, pos.z), delta_movement: DVec3::ZERO,
+                yaw: rot.yaw, pitch: rot.pitch,
+                flags: PlayerPositionFlags::DELTA_X | PlayerPositionFlags::DELTA_Y | PlayerPositionFlags::DELTA_Z,
+                on_ground: record.on_ground(),
+            }).ok()?;
+            mover_ids.push(player);
+            frames.push(frame);
+        }
+
+        // Preserve the original mover-major pressure behavior instead of
+        // changing which connection first overflows or retains a suffix.
+        // At this point only the sole tick producer can reserve more; the
+        // socket can only free credits and bytes. A closure can still race.
+        let total = frames.iter().try_fold(0usize, |bytes, frame| bytes.checked_add(frame.len()))?;
+        for observer in &observers {
+            let skip = mover_ids.binary_search(&observer.recipient.player).ok();
+            let count = frames.len() - usize::from(skip.is_some());
+            let bytes = total.checked_sub(skip.map_or(0, |index| frames[index].len()))?;
+            if !self.endpoints.get(&observer.conn)?.can_send_critical_batch(count, bytes) { return None; }
+        }
+        Some(DenseMovementBatch { observers, movers: mover_ids, frames })
+    }
+
+    /// All valid moves in this contiguous receipt run are independently
+    /// framed Critical packets. Per-observer batches share queue admission,
+    /// not wire identity. None means no effects and exact original fallback.
+    pub(in crate::engine) fn try_publish_dense_movement(&mut self, state: &EngineState,
+        positions: &[(PlayerId, Option<ConnGen>)], metrics: &mut InboxMetrics, cap: usize)
+        -> Option<DeliveryObservations> {
+        let batch = self.prepare_dense_movement(state, positions)?;
+        let mut observed = DeliveryObservations::default();
+        let mut failures = Vec::new();
+        for observer in &batch.observers {
+            let ranges = batch.ranges(observer.recipient.player);
+            let Some(io) = self.endpoints.get_mut(&observer.conn) else {
+                if let Some(range) = ranges.iter().find(|range| !range.is_empty()) {
+                    failures.push(DenseFailure { recipient: observer.recipient, first: range.start,
+                        stop: DeliveryStop::Closed, ambiguous_end: None });
+                }
+                continue;
+            };
+            for range in ranges {
+                if range.is_empty() { continue; }
+                let start = range.start;
+                let frames = &batch.frames[range];
+                let (accepted, error) = io.try_send_critical_batch(frames, metrics);
+                if accepted > frames.len() || error.is_none() != (accepted == frames.len()) {
+                    failures.push(DenseFailure { recipient: observer.recipient, first: start,
+                        stop: DeliveryStop::InvalidProgress, ambiguous_end: Some(start + frames.len()) });
+                    break;
+                }
+                observed.queued_frames += accepted;
+                if let Some(error) = error {
+                    let stop = match error {
+                        OutboundError::CriticalFull(_) => DeliveryStop::Backpressure,
+                        OutboundError::Closed => DeliveryStop::Closed,
+                        OutboundError::VisualDropped => DeliveryStop::InvalidProgress,
+                    };
+                    failures.push(DenseFailure { recipient: observer.recipient, first: start + accepted,
+                        stop, ambiguous_end: None });
+                    break;
+                }
+            }
+        }
+        if failures.is_empty() { return Some(observed); }
+
+        // Only unexpected Full/closure races reach here after preflight.
+        // Resolve first unaccepted and any retained suffix one original mover
+        // at a time, then in original observer order. This preserves the
+        // existing per-frame cap/byte overflow and exact lifecycle close order.
+        // Do not replay an accepted prefix or count later moves for a peer
+        // the earlier disposition already removed from the live directory.
+        for (index, frame) in batch.frames.iter().enumerate() {
+            for failure in &failures {
+                if index < failure.first || batch.movers[index] == failure.recipient.player
+                    || (index > failure.first && failure.stop != DeliveryStop::Backpressure)
+                    || self.read_directory().recipient(failure.recipient.player) != Some(failure.recipient)
+                { continue; }
+                let reason = if index == failure.first { failure.stop } else { DeliveryStop::Backpressure };
+                let unaccepted = if let Some(end) = failure.ambiguous_end {
+                    // Invalid progress makes the attempted slice indeterminate;
+                    // isolate it via the existing owner instead of replaying.
+                    batch.frames[index..end].iter().map(|frame| OutboundFrame::Critical(frame.packet().clone())).collect()
+                } else { vec![OutboundFrame::Critical(frame.packet().clone())] };
+                let report = PublishReport { pending: vec![PendingDelivery { recipient: failure.recipient,
+                    frames: unaccepted, reason }], ..PublishReport::default() };
+                observed.merge(self.retain_publication(report, cap));
+            }
+        }
+        Some(observed)
+    }
 }
 
 impl ConnectionLifecycle {

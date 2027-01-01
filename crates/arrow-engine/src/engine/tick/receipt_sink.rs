@@ -266,6 +266,27 @@ impl PostCommitSink for ReceiptSink<'_> {
             Err(error) => { self.fail(error); false }
         }
     }
+
+    fn publish_committed_positions(&mut self, positions: &[(PlayerId, Option<ConnGen>)]) -> Vec<bool> {
+        if let Some(observed) = self.connections.try_publish_dense_movement(
+            self.state, positions, self.metrics, self.config.network.critical_cap,
+        ) {
+            if observed.indeterminate_frames != 0 {
+                tracing::warn!(frames = observed.indeterminate_frames, "receipt publication connection isolated");
+            }
+            // Every valid move now has actual queued, retained, or explicit
+            // closed-generation disposition; absent/stale hints are the
+            // same acknowledged no-ops as the original per-hint sink.
+            return vec![true; positions.len()];
+        }
+        // No new frame was submitted by the failed dense proof. Keep the
+        // existing per-mover validation, grouped/per-observer codec fallback,
+        // isolation and actual per-hint acceptance at this exact run.
+        positions.iter().map(|&(player, generation)| self.publish_current(
+            PublicationOrigin::Committed, generation,
+            &PublishHint::Resync(ResyncHint::PlayerPosition(player)),
+        )).collect()
+    }
 }
 
 impl ArrowEngine {

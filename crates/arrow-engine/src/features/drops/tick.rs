@@ -616,6 +616,7 @@ fn contact_live_players<H: PreEventHook + PostEventHook>(
     sink: &mut impl PublishSink,
     report: &mut DropTickReport,
 ) -> Result<(), DropTickInterruption> {
+    if executor.entities().is_empty() { return Ok(()); }
     let players: Vec<_> = executor.players().iter().map(|(id, _)| id).collect();
     for player in players {
         let Some(record) = executor.players().get(player) else { continue };
@@ -695,6 +696,7 @@ pub fn run_drop_tick<H: PreEventHook + PostEventHook>(
     read: &impl RecipientRead,
     sink: &mut impl PublishSink,
 ) -> DropTickReport {
+    if executor.entities().is_empty() { return DropTickReport::default(); }
     let mut report = DropTickReport::default();
     let keys: Vec<_> = executor.entities().iter().map(|drop| drop.key).collect();
     report.interrupted = apply_drop_timers(executor, &keys, hooks, &mut report)

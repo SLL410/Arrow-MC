@@ -177,6 +177,10 @@ struct OutboundBudget {
     used: AtomicUsize,
 }
 impl OutboundBudget {
+    fn can_reserve(&self, bytes: usize) -> bool {
+        self.used.load(Ordering::Relaxed).checked_add(bytes).is_some_and(|next| next <= self.limit)
+    }
+
     fn reserve(&self, bytes: usize) -> bool {
         if bytes == 0 { return true; }
         let mut current = self.used.load(Ordering::Relaxed);
@@ -202,17 +206,46 @@ impl OutboundBudget {
     }
 }
 
+// R2 boundary: physical packet occupancy is shared only between the tick
+// producer and socket consumer. A queue entry may contain several packets,
+// but neither it nor the writer's unstaged suffix may conceal any slot.
+struct FrameCredits {
+    limit: usize,
+    used: AtomicUsize,
+}
+impl FrameCredits {
+    fn new(limit: usize) -> Self { Self { limit, used: AtomicUsize::new(0) } }
+
+    fn can_reserve(&self, count: usize) -> bool {
+        self.used.load(Ordering::Relaxed).checked_add(count).is_some_and(|next| next <= self.limit)
+    }
+
+    fn reserve(&self, count: usize) -> bool {
+        self.used.try_update(Ordering::Relaxed, Ordering::Relaxed, |used|
+            used.checked_add(count).filter(|&next| next <= self.limit)).is_ok()
+    }
+
+    fn release(&self, count: usize) {
+        if count == 0 { return; }
+        assert!(self.used.try_update(Ordering::Relaxed, Ordering::Relaxed, |used|
+            used.checked_sub(count)).is_ok(), "outbound packet credit underflow");
+    }
+}
+
 /// Tick-owned connection endpoint (not Clone, so one ordered outbound producer).
 pub struct ConnectionIo {
     packets: Receiver<InboundPacket>,
     critical: Sender<ChargedFrame>,
     visual: Sender<ChargedFrame>,
+    critical_credits: Arc<FrameCredits>,
+    visual_credits: Arc<FrameCredits>,
     budget: Arc<OutboundBudget>,
     retained_bytes: usize,
     budget_closed: watch::Sender<bool>,
     counters: Arc<BoundaryCounters>,
-    // One order notification per successfully enqueued frame. Its maximum
-    // outstanding length is bounded by the sum of the two frame queue capacities.
+    // One order notification per enqueued entry, including a contiguous
+    // batch. Packet credits still bound the physical packet count in both
+    // queues and any unstaged batch suffix by the original capacities.
     order: Option<mpsc::Sender<FrameClass>>,
     compression: Option<usize>,
     teleports: TeleportIds,
@@ -249,6 +282,8 @@ fn connection_channels_with_budget(
     (
         ConnectionIo {
             packets, critical, visual, order: Some(order), compression: config.compression_threshold,
+            critical_credits: Arc::new(FrameCredits::new(config.critical_capacity)),
+            visual_credits: Arc::new(FrameCredits::new(config.visual_capacity)),
             budget: Arc::clone(&budget), retained_bytes: 0, budget_closed, counters,
             teleports: TeleportIds::default(), delivery: Arc::clone(&delivery), _admission: admission,
         },

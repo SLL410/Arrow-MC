@@ -26,6 +26,8 @@ import sys
 from typing import Any
 
 PASS_RE = re.compile(r"^test\s+([^\s]+)\s+\.\.\.\s+ok\s*$")
+START_RE = re.compile(r"^test\s+([^\s]+)\s+\.\.\.(?:\s+(.*))?$")
+TERMINAL_OUTCOME_RE = re.compile(r"^(ok|FAILED|ignored)\s*$")
 TIER_ORDER = {"T1": 1, "T2": 2, "T3": 3, "T4": 4}
 
 
@@ -34,18 +36,43 @@ def load_json(path: pathlib.Path) -> Any:
 
 
 def parse_passing_tests(log_paths: list[pathlib.Path]) -> set[str]:
+    """Parse exact passing cargo-test names (single-line and serial `--nocapture` multiline)."""
     passed: set[str] = set()
+
+    def record(full: str) -> None:
+        passed.add(full)
+        if "::" in full:
+            passed.add(full.split("::")[-1])
+
     for lp in log_paths:
         if not lp.exists():
             raise FileNotFoundError(f"test log not found: {lp}")
-        for line in lp.read_text(encoding="utf-8", errors="replace").splitlines():
-            m = PASS_RE.match(line.strip())
-            if m:
-                full = m.group(1)
-                passed.add(full)
-                # Also allow unqualified leaf match when unique in claim map
-                if "::" in full:
-                    passed.add(full.split("::")[-1])
+        pending_serial: str | None = None
+        for raw_line in lp.read_text(encoding="utf-8", errors="replace").splitlines():
+            line = raw_line.strip()
+            m_pass = PASS_RE.match(line)
+            if m_pass:
+                record(m_pass.group(1))
+                pending_serial = None
+                continue
+            m_start = START_RE.match(line)
+            if m_start:
+                tail = (m_start.group(2) or "").strip()
+                if tail in ("FAILED", "ignored") or tail.startswith("FAILED"):
+                    pending_serial = None
+                else:
+                    # Serial `--nocapture` header (`test <name> ... <child stdout>`);
+                    # wait for standalone `ok` without another test header intervening.
+                    pending_serial = m_start.group(1)
+                continue
+            if line.startswith("test result:"):
+                pending_serial = None
+                continue
+            m_term = TERMINAL_OUTCOME_RE.match(line)
+            if m_term and pending_serial is not None:
+                if m_term.group(1) == "ok":
+                    record(pending_serial)
+                pending_serial = None
     return passed
 
 
@@ -53,6 +80,7 @@ def compute_ledger(
     root: pathlib.Path,
     log_paths: list[pathlib.Path],
     claims_path: pathlib.Path | None = None,
+    verify_claims: bool = False,
 ) -> dict[str, Any]:
     catalog_path = root / "roadmap" / "obligations_v5.json"
     catalog = load_json(catalog_path)
@@ -64,6 +92,7 @@ def compute_ledger(
     claims = claims_doc.get("claims", [])
 
     passed_tests = parse_passing_tests(log_paths) if log_paths else set()
+    source_cache: dict[str, str | None] = {}
 
     # Validate claim integrity (coordinator/verify owned only, valid IDs)
     errors: list[str] = []
@@ -87,6 +116,22 @@ def compute_ledger(
         if not (source_file.startswith("verify/v5-contracts/") or source_file.startswith("crates/arrow-game/") or source_file.startswith("crates/arrow-engine/")):
             errors.append(f"claim[{idx}]: disallowed claim source '{source_file}' for {oid}")
             continue
+        if verify_claims:
+            if source_file not in source_cache:
+                sp = root / source_file
+                source_cache[source_file] = sp.read_text(encoding="utf-8") if sp.is_file() else None
+            src_text = source_cache[source_file]
+            if src_text is None:
+                errors.append(f"claim[{idx}]: source file not found '{source_file}' for {oid}")
+                continue
+            missing_fn = False
+            for tname in tests:
+                leaf = tname.split("::")[-1]
+                if not re.search(rf"\bfn\s+{re.escape(leaf)}\s*\(", src_text):
+                    errors.append(f"claim[{idx}]: fn '{leaf}' not found in '{source_file}' for {oid}")
+                    missing_fn = True
+            if missing_fn:
+                continue
         prev_c = claimed_tier.get(oid)
         if prev_c is None or TIER_ORDER[tier] > TIER_ORDER[prev_c]:
             claimed_tier[oid] = tier
@@ -186,10 +231,11 @@ def main() -> int:
     ap.add_argument("--claims", type=pathlib.Path, default=None, help="override claims json path")
     ap.add_argument("--domains", action="store_true", help="print per-domain breakdown")
     ap.add_argument("--json", action="store_true", help="emit machine-readable JSON for Agent Bridge dashboard")
+    ap.add_argument("--verify-claims", action="store_true", help="verify every claimed source file and fn definition exists")
     ap.add_argument("--strict", action="store_true", help="exit non-zero if any claim errors exist")
     args = ap.parse_args()
 
-    report = compute_ledger(args.root, args.log, args.claims)
+    report = compute_ledger(args.root, args.log, args.claims, verify_claims=args.verify_claims)
     if args.json:
         print(json.dumps(report, indent=2, ensure_ascii=False))
     else:

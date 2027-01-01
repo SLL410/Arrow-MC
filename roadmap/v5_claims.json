@@ -1,5 +1,792 @@
 {
   "schema": "arrow-v5-claims/v1",
-  "note": "Coordinator-managed obligation claim table; verified_dev counts require real passing cargo test logs.",
-  "claims": []
+  "note": "Coordinator-adopted conservative Track 1 claim table (D-033): W11 #1555 audited baseline + Wave 23B D-035 outer-entrypoint container/ARW witnesses. verified_dev requires real passing cargo test logs (e.g. W4 #1693 on main @ 99e874a); T4 verified_live remains 0 until N5 freeze.",
+  "claims": [
+    {
+      "obligation_id": "VAN-COMMAND-SETBLOCK",
+      "tier": "T2",
+      "source": "crates/arrow-engine/src/features/command/tests.rs",
+      "tests": [
+        "features::command::tests::command_resolver_and_ingress_wire_all_six_n2_commands"
+      ]
+    },
+    {
+      "obligation_id": "VAN-COMMAND-TELEPORT",
+      "tier": "T2",
+      "source": "crates/arrow-engine/src/features/command/tests.rs",
+      "tests": [
+        "features::command::tests::command_resolver_and_ingress_wire_all_six_n2_commands"
+      ]
+    },
+    {
+      "obligation_id": "VAN-COMMAND-GAMEMODE",
+      "tier": "T2",
+      "source": "crates/arrow-engine/src/features/command/tests.rs",
+      "tests": [
+        "features::command::tests::command_resolver_and_ingress_wire_all_six_n2_commands"
+      ]
+    },
+    {
+      "obligation_id": "VAN-COMMAND-GIVE",
+      "tier": "T2",
+      "source": "crates/arrow-engine/src/features/command/tests.rs",
+      "tests": [
+        "features::command::tests::command_resolver_and_ingress_wire_all_six_n2_commands"
+      ]
+    },
+    {
+      "obligation_id": "VAN-COMMAND-CLEAR",
+      "tier": "T2",
+      "source": "crates/arrow-engine/src/features/command/tests.rs",
+      "tests": [
+        "features::command::tests::command_resolver_and_ingress_wire_all_six_n2_commands"
+      ]
+    },
+    {
+      "obligation_id": "VAN-COMMAND-EFFECT",
+      "tier": "T2",
+      "source": "crates/arrow-engine/src/features/command/tests.rs",
+      "tests": [
+        "features::command::tests::command_resolver_and_ingress_wire_all_six_n2_commands"
+      ]
+    },
+    {
+      "obligation_id": "VAN-COMBAT-MINING_SPEED",
+      "tier": "T1",
+      "source": "crates/arrow-game/src/mining/tests.rs",
+      "tests": [
+        "mining::tests::jump_and_water_apply_263_speed_penalties",
+        "mining::tests::haste_and_mining_fatigue_scale_progress"
+      ]
+    },
+    {
+      "obligation_id": "VAN-PLAYER-BLOCK_BREAKING",
+      "tier": "T2",
+      "source": "crates/arrow-engine/src/features/mining/tests.rs",
+      "tests": [
+        "features::mining::tests::mining_ingress_start_tick_finish_and_tool_transform",
+        "features::mining::tests::mining_sdk_pre_cancel_and_block_drops_override_suppression"
+      ]
+    },
+    {
+      "obligation_id": "VAN-PLAYER-ITEM_PICKUP",
+      "tier": "T2",
+      "source": "crates/arrow-engine/src/features/drops/tests.rs",
+      "tests": [
+        "features::drops::tests::drops_tick_advances_timers_merges_and_picks_up_with_owner_gate"
+      ]
+    },
+    {
+      "obligation_id": "VAN-ENGINE-MUTATION_RECEIPT",
+      "tier": "T2",
+      "source": "verify/v5-contracts/tests/t2_engine_contracts.rs",
+      "tests": [
+        "t2_multi_owner_tx_rollback_preserves_world_player_entity_and_spatial",
+        "t2_rejected_tx_emits_resync_without_mutating_state_or_firing_post_events"
+      ]
+    },
+    {
+      "obligation_id": "VAN-ENGINE-WRITER_BACKPRESSURE",
+      "tier": "T2",
+      "source": "crates/arrow-engine/src/net/tests.rs",
+      "tests": [
+        "net::tests::net_v3_conn_delivery_counter_tracks_flushed_outbound",
+        "net::tests::play_write_timeout_disconnects_stalled_peer"
+      ]
+    },
+    {
+      "obligation_id": "VAN-ENGINE-DISK_ACTOR",
+      "tier": "T2",
+      "source": "crates/arrow-engine/src/persist/tests.rs",
+      "tests": [
+        "persist::tests::out_of_order_savegen_never_overwrites_newer_snapshot_even_after_restart",
+        "persist::tests::shutdown_drains_all_pending_writes_with_bounded_full_completion_queue"
+      ]
+    },
+    {
+      "obligation_id": "VAN-ENGINE-INVENTORY_DIFF",
+      "tier": "T2",
+      "source": "crates/arrow-engine/src/features/inventory/tests.rs",
+      "tests": [
+        "features::inventory::tests::inventory_ingress_hotbar_cursor_and_stale_menu_state_resync"
+      ]
+    },
+    {
+      "obligation_id": "VAN-PERSISTENCE-ARW_REGION",
+      "tier": "T2",
+      "source": "verify/v5-contracts/tests/t2_n3_wiring_suite/arw_region_store_and_drops_contracts.rs",
+      "tests": [
+        "arw_region_store_and_drops_contracts::t2_arw_v2_region_store_wal_codec_coupled_save_replay_and_compaction"
+      ]
+    },
+    {
+      "obligation_id": "VAN-PERSISTENCE-CHUNK_SAVE",
+      "tier": "T2",
+      "source": "crates/arrow-engine/src/state/world/tests.rs",
+      "tests": [
+        "state::world::tests::world_incarnation_and_dirty_overlay_delta_roundtrip"
+      ]
+    },
+    {
+      "obligation_id": "VAN-PERSISTENCE-MUTABLE_WORLDS",
+      "tier": "T2",
+      "source": "crates/arrow-engine/src/features/command/tests.rs",
+      "tests": [
+        "features::command::tests::command_resolver_and_ingress_wire_all_six_n2_commands",
+        "features::command::tests::setblock_destroy_uses_official_loot_and_drop_position"
+      ]
+    },
+    {
+      "obligation_id": "VAN-SESSION-HANDSHAKE_LOGIN",
+      "tier": "T2",
+      "source": "verify/v5-contracts/tests/t2_n3_wiring_suite/n3a_ram_spike_and_fast_join_contracts.rs",
+      "tests": [
+        "n3a_ram_spike_and_fast_join_contracts::t2_n3a_fast_config_join_single_buffer_and_known_packs"
+      ]
+    },
+    {
+      "obligation_id": "VAN-SESSION-REGISTRY_SYNC",
+      "tier": "T2",
+      "source": "verify/v5-contracts/tests/t2_n3_wiring_suite/n3a_ram_spike_and_fast_join_contracts.rs",
+      "tests": [
+        "n3a_ram_spike_and_fast_join_contracts::t2_n3a_fast_config_join_single_buffer_and_known_packs"
+      ]
+    },
+    {
+      "obligation_id": "PKT-HANDSHAKE-C2S-INTENTION",
+      "tier": "T2",
+      "source": "verify/v5-contracts/tests/t2_n3_wiring_suite/n3a_ram_spike_and_fast_join_contracts.rs",
+      "tests": [
+        "n3a_ram_spike_and_fast_join_contracts::t2_n3a_fast_config_join_single_buffer_and_known_packs"
+      ]
+    },
+    {
+      "obligation_id": "PKT-LOGIN-C2S-HELLO",
+      "tier": "T2",
+      "source": "verify/v5-contracts/tests/t2_n3_wiring_suite/n3a_ram_spike_and_fast_join_contracts.rs",
+      "tests": [
+        "n3a_ram_spike_and_fast_join_contracts::t2_n3a_fast_config_join_single_buffer_and_known_packs"
+      ]
+    },
+    {
+      "obligation_id": "PKT-LOGIN-C2S-LOGIN_ACKNOWLEDGED",
+      "tier": "T2",
+      "source": "verify/v5-contracts/tests/t2_n3_wiring_suite/n3a_ram_spike_and_fast_join_contracts.rs",
+      "tests": [
+        "n3a_ram_spike_and_fast_join_contracts::t2_n3a_fast_config_join_single_buffer_and_known_packs"
+      ]
+    },
+    {
+      "obligation_id": "PKT-LOGIN-S2C-LOGIN_FINISHED",
+      "tier": "T2",
+      "source": "verify/v5-contracts/tests/t2_n3_wiring_suite/n3a_ram_spike_and_fast_join_contracts.rs",
+      "tests": [
+        "n3a_ram_spike_and_fast_join_contracts::t2_n3a_fast_config_join_single_buffer_and_known_packs"
+      ]
+    },
+    {
+      "obligation_id": "PKT-LOGIN-S2C-LOGIN_COMPRESSION",
+      "tier": "T2",
+      "source": "verify/v5-contracts/tests/t2_n3_wiring_suite/n3a_ram_spike_and_fast_join_contracts.rs",
+      "tests": [
+        "n3a_ram_spike_and_fast_join_contracts::t2_n3a_fast_config_join_single_buffer_and_known_packs"
+      ]
+    },
+    {
+      "obligation_id": "PKT-CONFIGURATION-S2C-UPDATE_ENABLED_FEATURES",
+      "tier": "T2",
+      "source": "verify/v5-contracts/tests/t2_n3_wiring_suite/n3a_ram_spike_and_fast_join_contracts.rs",
+      "tests": [
+        "n3a_ram_spike_and_fast_join_contracts::t2_n3a_fast_config_join_single_buffer_and_known_packs"
+      ]
+    },
+    {
+      "obligation_id": "PKT-CONFIGURATION-S2C-SELECT_KNOWN_PACKS",
+      "tier": "T2",
+      "source": "verify/v5-contracts/tests/t2_n3_wiring_suite/n3a_ram_spike_and_fast_join_contracts.rs",
+      "tests": [
+        "n3a_ram_spike_and_fast_join_contracts::t2_n3a_fast_config_join_single_buffer_and_known_packs"
+      ]
+    },
+    {
+      "obligation_id": "PKT-CONFIGURATION-C2S-SELECT_KNOWN_PACKS",
+      "tier": "T2",
+      "source": "verify/v5-contracts/tests/t2_n3_wiring_suite/n3a_ram_spike_and_fast_join_contracts.rs",
+      "tests": [
+        "n3a_ram_spike_and_fast_join_contracts::t2_n3a_fast_config_join_single_buffer_and_known_packs"
+      ]
+    },
+    {
+      "obligation_id": "PKT-CONFIGURATION-S2C-REGISTRY_DATA",
+      "tier": "T2",
+      "source": "verify/v5-contracts/tests/t2_n3_wiring_suite/n3a_ram_spike_and_fast_join_contracts.rs",
+      "tests": [
+        "n3a_ram_spike_and_fast_join_contracts::t2_n3a_fast_config_join_single_buffer_and_known_packs"
+      ]
+    },
+    {
+      "obligation_id": "PKT-CONFIGURATION-S2C-UPDATE_TAGS",
+      "tier": "T2",
+      "source": "verify/v5-contracts/tests/t2_n3_wiring_suite/n3a_ram_spike_and_fast_join_contracts.rs",
+      "tests": [
+        "n3a_ram_spike_and_fast_join_contracts::t2_n3a_fast_config_join_single_buffer_and_known_packs"
+      ]
+    },
+    {
+      "obligation_id": "PKT-CONFIGURATION-S2C-FINISH_CONFIGURATION",
+      "tier": "T2",
+      "source": "verify/v5-contracts/tests/t2_n3_wiring_suite/n3a_ram_spike_and_fast_join_contracts.rs",
+      "tests": [
+        "n3a_ram_spike_and_fast_join_contracts::t2_n3a_fast_config_join_single_buffer_and_known_packs"
+      ]
+    },
+    {
+      "obligation_id": "PKT-CONFIGURATION-C2S-FINISH_CONFIGURATION",
+      "tier": "T2",
+      "source": "verify/v5-contracts/tests/t2_n3_wiring_suite/n3a_ram_spike_and_fast_join_contracts.rs",
+      "tests": [
+        "n3a_ram_spike_and_fast_join_contracts::t2_n3a_fast_config_join_single_buffer_and_known_packs"
+      ]
+    },
+    {
+      "obligation_id": "PKT-PLAY-S2C-KEEP_ALIVE",
+      "tier": "T2",
+      "source": "crates/arrow-engine/src/net/tests.rs",
+      "tests": [
+        "net::tests::play_keepalive_valid_response_keeps_connection_alive",
+        "net::tests::play_keepalive_timeout_disconnects_explicitly"
+      ]
+    },
+    {
+      "obligation_id": "PKT-PLAY-C2S-KEEP_ALIVE",
+      "tier": "T2",
+      "source": "crates/arrow-engine/src/net/tests.rs",
+      "tests": [
+        "net::tests::play_keepalive_valid_response_keeps_connection_alive",
+        "net::tests::play_keepalive_timeout_disconnects_explicitly"
+      ]
+    },
+    {
+      "obligation_id": "PKT-PLAY-C2S-ACCEPT_TELEPORTATION",
+      "tier": "T2",
+      "source": "crates/arrow-engine/src/engine/tests.rs",
+      "tests": [
+        "engine::tests::p1_7_rejected_sequenced_inputs_always_emit_ack"
+      ]
+    },
+    {
+      "obligation_id": "PKT-PLAY-S2C-CHUNK_BATCH_FINISHED",
+      "tier": "T2",
+      "source": "crates/arrow-engine/src/engine/tests.rs",
+      "tests": [
+        "engine::tests::p1_7_rejected_sequenced_inputs_always_emit_ack"
+      ]
+    },
+    {
+      "obligation_id": "PKT-PLAY-C2S-USE_ITEM_ON",
+      "tier": "T2",
+      "source": "crates/arrow-engine/src/features/mining/tests.rs",
+      "tests": [
+        "features::mining::tests::mining_ingress_start_tick_finish_and_tool_transform"
+      ]
+    },
+    {
+      "obligation_id": "PKT-PLAY-C2S-PLAYER_ACTION",
+      "tier": "T2",
+      "source": "crates/arrow-engine/src/features/mining/tests.rs",
+      "tests": [
+        "features::mining::tests::mining_ingress_start_tick_finish_and_tool_transform"
+      ]
+    },
+    {
+      "obligation_id": "PKT-PLAY-C2S-CHAT",
+      "tier": "T2",
+      "source": "crates/arrow-engine/src/features/chat/tests.rs",
+      "tests": [
+        "features::chat::tests::chat_slice_broadcasts_and_honors_sdk_cancel"
+      ]
+    },
+    {
+      "obligation_id": "PKT-PLAY-S2C-SYSTEM_CHAT",
+      "tier": "T2",
+      "source": "crates/arrow-engine/src/features/chat/tests.rs",
+      "tests": [
+        "features::chat::tests::chat_slice_broadcasts_and_honors_sdk_cancel"
+      ]
+    },
+    {
+      "obligation_id": "PKT-PLAY-C2S-CHAT_COMMAND",
+      "tier": "T2",
+      "source": "crates/arrow-engine/src/features/command/tests.rs",
+      "tests": [
+        "features::command::tests::command_resolver_and_ingress_wire_all_six_n2_commands"
+      ]
+    },
+    {
+      "obligation_id": "PKT-PLAY-C2S-MOVE_PLAYER_POS_ROT",
+      "tier": "T2",
+      "source": "crates/arrow-engine/src/features/movement/tests.rs",
+      "tests": [
+        "features::movement::tests::movement_slice_commits_valid_move_and_resyncs_rejected_step"
+      ]
+    },
+    {
+      "obligation_id": "PKT-PLAY-S2C-TELEPORT_ENTITY",
+      "tier": "T2",
+      "source": "crates/arrow-engine/src/features/movement/tests.rs",
+      "tests": [
+        "features::movement::tests::movement_slice_commits_valid_move_and_resyncs_rejected_step"
+      ]
+    },
+    {
+      "obligation_id": "PKT-PLAY-S2C-PLAYER_POSITION",
+      "tier": "T2",
+      "source": "crates/arrow-engine/src/features/movement/tests.rs",
+      "tests": [
+        "features::movement::tests::movement_slice_commits_valid_move_and_resyncs_rejected_step"
+      ]
+    },
+    {
+      "obligation_id": "PKT-PLAY-C2S-PLAYER_ABILITIES",
+      "tier": "T2",
+      "source": "crates/arrow-engine/src/features/flight/tests.rs",
+      "tests": [
+        "features::flight::tests::flight_slice_permits_creative_and_rejects_survival_with_abilities_resync"
+      ]
+    },
+    {
+      "obligation_id": "PKT-PLAY-S2C-PLAYER_ABILITIES",
+      "tier": "T2",
+      "source": "crates/arrow-engine/src/features/flight/tests.rs",
+      "tests": [
+        "features::flight::tests::flight_slice_permits_creative_and_rejects_survival_with_abilities_resync"
+      ]
+    },
+    {
+      "obligation_id": "PKT-PLAY-C2S-CONTAINER_CLICK",
+      "tier": "T2",
+      "source": "crates/arrow-engine/src/features/inventory/tests.rs",
+      "tests": [
+        "features::inventory::tests::inventory_ingress_hotbar_cursor_and_stale_menu_state_resync"
+      ]
+    },
+    {
+      "obligation_id": "PKT-PLAY-C2S-SET_CARRIED_ITEM",
+      "tier": "T2",
+      "source": "crates/arrow-engine/src/features/inventory/tests.rs",
+      "tests": [
+        "features::inventory::tests::inventory_ingress_hotbar_cursor_and_stale_menu_state_resync"
+      ]
+    },
+    {
+      "obligation_id": "PKT-PLAY-S2C-SET_HELD_SLOT",
+      "tier": "T2",
+      "source": "crates/arrow-engine/src/features/inventory/tests.rs",
+      "tests": [
+        "features::inventory::tests::inventory_ingress_hotbar_cursor_and_stale_menu_state_resync"
+      ]
+    },
+    {
+      "obligation_id": "PKT-PLAY-S2C-BLOCK_DESTRUCTION",
+      "tier": "T2",
+      "source": "crates/arrow-engine/src/features/mining/tests.rs",
+      "tests": [
+        "features::mining::tests::mining_ingress_start_tick_finish_and_tool_transform"
+      ]
+    },
+    {
+      "obligation_id": "PKT-PLAY-S2C-BLOCK_CHANGED_ACK",
+      "tier": "T2",
+      "source": "crates/arrow-engine/src/features/mining/tests.rs",
+      "tests": [
+        "features::mining::tests::mining_ingress_start_tick_finish_and_tool_transform"
+      ]
+    },
+    {
+      "obligation_id": "PKT-PLAY-S2C-ADD_ENTITY",
+      "tier": "T2",
+      "source": "crates/arrow-engine/src/publish/tests.rs",
+      "tests": [
+        "publish::tests::block_inventory_entity_and_chat_publishers_encode_valid_protocol_777_frames"
+      ]
+    },
+    {
+      "obligation_id": "PKT-PLAY-S2C-BLOCK_UPDATE",
+      "tier": "T2",
+      "source": "crates/arrow-engine/src/publish/tests.rs",
+      "tests": [
+        "publish::tests::block_inventory_entity_and_chat_publishers_encode_valid_protocol_777_frames"
+      ]
+    },
+    {
+      "obligation_id": "PKT-PLAY-S2C-TAKE_ITEM_ENTITY",
+      "tier": "T2",
+      "source": "crates/arrow-engine/src/features/drops/tests.rs",
+      "tests": [
+        "features::drops::tests::drops_tick_advances_timers_merges_and_picks_up_with_owner_gate"
+      ]
+    },
+    {
+      "obligation_id": "PKT-PLAY-S2C-UPDATE_MOB_EFFECT",
+      "tier": "T2",
+      "source": "verify/v5-contracts/tests/t2_n3_wiring_suite/hygiene_contracts.rs",
+      "tests": [
+        "hygiene_contracts::t2_n3_unloaded_saved_pose_relog_restores_at_courtyard"
+      ]
+    },
+    {
+      "obligation_id": "VAN-COMMAND-SETBLOCK",
+      "tier": "T3",
+      "source": "verify/v5-contracts/tests/t3_n1_n2_live.rs",
+      "tests": [
+        "t3_n2_flight_toggle_and_all_six_real_commands"
+      ]
+    },
+    {
+      "obligation_id": "VAN-COMMAND-TELEPORT",
+      "tier": "T3",
+      "source": "verify/v5-contracts/tests/t3_n1_n2_live.rs",
+      "tests": [
+        "t3_n2_flight_toggle_and_all_six_real_commands"
+      ]
+    },
+    {
+      "obligation_id": "VAN-COMMAND-GAMEMODE",
+      "tier": "T3",
+      "source": "verify/v5-contracts/tests/t3_n1_n2_live.rs",
+      "tests": [
+        "t3_n2_flight_toggle_and_all_six_real_commands"
+      ]
+    },
+    {
+      "obligation_id": "VAN-COMMAND-GIVE",
+      "tier": "T3",
+      "source": "verify/v5-contracts/tests/t3_n1_n2_live.rs",
+      "tests": [
+        "t3_n2_flight_toggle_and_all_six_real_commands"
+      ]
+    },
+    {
+      "obligation_id": "VAN-COMMAND-CLEAR",
+      "tier": "T3",
+      "source": "verify/v5-contracts/tests/t3_n1_n2_live.rs",
+      "tests": [
+        "t3_n2_flight_toggle_and_all_six_real_commands"
+      ]
+    },
+    {
+      "obligation_id": "VAN-COMMAND-EFFECT",
+      "tier": "T3",
+      "source": "verify/v5-contracts/tests/t3_n1_n2_live.rs",
+      "tests": [
+        "t3_n2_flight_toggle_and_all_six_real_commands"
+      ]
+    },
+    {
+      "obligation_id": "PKT-PLAY-C2S-CHAT_COMMAND",
+      "tier": "T3",
+      "source": "verify/v5-contracts/tests/t3_n1_n2_live.rs",
+      "tests": [
+        "t3_n2_flight_toggle_and_all_six_real_commands"
+      ]
+    },
+    {
+      "obligation_id": "PKT-PLAY-C2S-PLAYER_ABILITIES",
+      "tier": "T3",
+      "source": "verify/v5-contracts/tests/t3_n1_n2_live.rs",
+      "tests": [
+        "t3_n2_flight_toggle_and_all_six_real_commands"
+      ]
+    },
+    {
+      "obligation_id": "PKT-PLAY-S2C-PLAYER_ABILITIES",
+      "tier": "T3",
+      "source": "verify/v5-contracts/tests/t3_n1_n2_live.rs",
+      "tests": [
+        "t3_n2_flight_toggle_and_all_six_real_commands"
+      ]
+    },
+    {
+      "obligation_id": "PKT-PLAY-S2C-PLAYER_POSITION",
+      "tier": "T3",
+      "source": "verify/v5-contracts/tests/t3_n1_n2_live.rs",
+      "tests": [
+        "t3_n2_flight_toggle_and_all_six_real_commands"
+      ]
+    },
+    {
+      "obligation_id": "PKT-PLAY-S2C-UPDATE_MOB_EFFECT",
+      "tier": "T3",
+      "source": "verify/v5-contracts/tests/t3_n1_n2_live.rs",
+      "tests": [
+        "t3_n2_flight_toggle_and_all_six_real_commands"
+      ]
+    },
+    {
+      "obligation_id": "PKT-PLAY-S2C-REMOVE_MOB_EFFECT",
+      "tier": "T3",
+      "source": "verify/v5-contracts/tests/t3_n1_n2_live.rs",
+      "tests": [
+        "t3_n2_flight_toggle_and_all_six_real_commands"
+      ]
+    },
+    {
+      "obligation_id": "VAN-SESSION-HANDSHAKE_LOGIN",
+      "tier": "T3",
+      "source": "verify/v5-contracts/tests/t3_n1_n2_live.rs",
+      "tests": [
+        "t3_engine_identity_and_n1_walking_server_visibility_chat"
+      ]
+    },
+    {
+      "obligation_id": "PKT-HANDSHAKE-C2S-INTENTION",
+      "tier": "T3",
+      "source": "verify/v5-contracts/tests/t3_n1_n2_live.rs",
+      "tests": [
+        "t3_engine_identity_and_n1_walking_server_visibility_chat"
+      ]
+    },
+    {
+      "obligation_id": "PKT-LOGIN-C2S-HELLO",
+      "tier": "T3",
+      "source": "verify/v5-contracts/tests/t3_n1_n2_live.rs",
+      "tests": [
+        "t3_engine_identity_and_n1_walking_server_visibility_chat"
+      ]
+    },
+    {
+      "obligation_id": "PKT-LOGIN-C2S-LOGIN_ACKNOWLEDGED",
+      "tier": "T3",
+      "source": "verify/v5-contracts/tests/t3_n1_n2_live.rs",
+      "tests": [
+        "t3_engine_identity_and_n1_walking_server_visibility_chat"
+      ]
+    },
+    {
+      "obligation_id": "PKT-LOGIN-S2C-LOGIN_FINISHED",
+      "tier": "T3",
+      "source": "verify/v5-contracts/tests/t3_n1_n2_live.rs",
+      "tests": [
+        "t3_engine_identity_and_n1_walking_server_visibility_chat"
+      ]
+    },
+    {
+      "obligation_id": "PKT-PLAY-S2C-LOGIN",
+      "tier": "T3",
+      "source": "verify/v5-contracts/tests/t3_n1_n2_live.rs",
+      "tests": [
+        "t3_engine_identity_and_n1_walking_server_visibility_chat"
+      ]
+    },
+    {
+      "obligation_id": "PKT-PLAY-C2S-CHAT",
+      "tier": "T3",
+      "source": "verify/v5-contracts/tests/t3_n1_n2_live.rs",
+      "tests": [
+        "t3_engine_identity_and_n1_walking_server_visibility_chat"
+      ]
+    },
+    {
+      "obligation_id": "PKT-PLAY-S2C-SYSTEM_CHAT",
+      "tier": "T3",
+      "source": "verify/v5-contracts/tests/t3_n1_n2_live.rs",
+      "tests": [
+        "t3_engine_identity_and_n1_walking_server_visibility_chat"
+      ]
+    },
+    {
+      "obligation_id": "PKT-PLAY-C2S-MOVE_PLAYER_POS_ROT",
+      "tier": "T3",
+      "source": "verify/v5-contracts/tests/t3_n1_n2_live.rs",
+      "tests": [
+        "t3_engine_identity_and_n1_walking_server_visibility_chat"
+      ]
+    },
+    {
+      "obligation_id": "PKT-PLAY-S2C-TELEPORT_ENTITY",
+      "tier": "T3",
+      "source": "verify/v5-contracts/tests/t3_n1_n2_live.rs",
+      "tests": [
+        "t3_engine_identity_and_n1_walking_server_visibility_chat"
+      ]
+    },
+    {
+      "obligation_id": "PKT-PLAY-S2C-ADD_ENTITY",
+      "tier": "T3",
+      "source": "verify/v5-contracts/tests/t3_n1_n2_live.rs",
+      "tests": [
+        "t3_engine_identity_and_n1_walking_server_visibility_chat"
+      ]
+    },
+    {
+      "obligation_id": "VAN-PLAYER-BLOCK_BREAKING",
+      "tier": "T3",
+      "source": "verify/v5-contracts/tests/t3_n1_n2_live.rs",
+      "tests": [
+        "t3_n2_mining_drops_durability_effects_and_tool_transforms"
+      ]
+    },
+    {
+      "obligation_id": "VAN-PLAYER-ITEM_PICKUP",
+      "tier": "T3",
+      "source": "verify/v5-contracts/tests/t3_n1_n2_live.rs",
+      "tests": [
+        "t3_n2_mining_drops_durability_effects_and_tool_transforms"
+      ]
+    },
+    {
+      "obligation_id": "PKT-PLAY-C2S-PLAYER_ACTION",
+      "tier": "T3",
+      "source": "verify/v5-contracts/tests/t3_n1_n2_live.rs",
+      "tests": [
+        "t3_n2_mining_drops_durability_effects_and_tool_transforms"
+      ]
+    },
+    {
+      "obligation_id": "PKT-PLAY-C2S-USE_ITEM_ON",
+      "tier": "T3",
+      "source": "verify/v5-contracts/tests/t3_n1_n2_live.rs",
+      "tests": [
+        "t3_n2_mining_drops_durability_effects_and_tool_transforms"
+      ]
+    },
+    {
+      "obligation_id": "PKT-PLAY-S2C-BLOCK_CHANGED_ACK",
+      "tier": "T3",
+      "source": "verify/v5-contracts/tests/t3_n1_n2_live.rs",
+      "tests": [
+        "t3_n2_mining_drops_durability_effects_and_tool_transforms"
+      ]
+    },
+    {
+      "obligation_id": "PKT-PLAY-S2C-BLOCK_UPDATE",
+      "tier": "T3",
+      "source": "verify/v5-contracts/tests/t3_n1_n2_live.rs",
+      "tests": [
+        "t3_n2_mining_drops_durability_effects_and_tool_transforms"
+      ]
+    },
+    {
+      "obligation_id": "PKT-PLAY-S2C-REMOVE_ENTITIES",
+      "tier": "T3",
+      "source": "verify/v5-contracts/tests/t3_n1_n2_live.rs",
+      "tests": [
+        "t3_n2_mining_drops_durability_effects_and_tool_transforms"
+      ]
+    },
+    {
+      "obligation_id": "VAN-PERSISTENCE-MUTABLE_WORLDS",
+      "tier": "T3",
+      "source": "verify/v5-contracts/tests/t3_n1_n2_live.rs",
+      "tests": [
+        "t3_n1_n2_restart_persistence_player_world_drops"
+      ]
+    },
+    {
+      "obligation_id": "PKT-PLAY-S2C-SET_HELD_SLOT",
+      "tier": "T3",
+      "source": "verify/v5-contracts/tests/t3_n1_n2_live.rs",
+      "tests": [
+        "t3_n1_n2_restart_persistence_player_world_drops"
+      ]
+    },
+    {
+      "obligation_id": "VAN-PERSISTENCE-ARW_REGION",
+      "tier": "T2",
+      "source": "verify/v5-contracts/tests/t2_n3_wiring_suite/arw_v2_live_boot_gate.rs",
+      "tests": [
+        "arw_v2_live_boot_gate::t2_arw_v2_live_boot_roundtrip_revert_be_no_chunk_json",
+        "arw_v2_live_boot_gate::t2_arw_v2_live_boot_crash_recovery_and_fail_closed"
+      ]
+    },
+    {
+      "obligation_id": "PKT-PLAY-S2C-OPEN_SCREEN",
+      "tier": "T2",
+      "source": "verify/v5-contracts/tests/t2_n3_wiring_suite/live_container_gate.rs",
+      "tests": [
+        "live_container_gate::t2_live_container_menu_cursor_and_viewer_conservation"
+      ]
+    },
+    {
+      "obligation_id": "PKT-PLAY-C2S-CONTAINER_CLOSE",
+      "tier": "T2",
+      "source": "verify/v5-contracts/tests/t2_n3_wiring_suite/live_container_gate.rs",
+      "tests": [
+        "live_container_gate::t2_live_container_menu_cursor_and_viewer_conservation"
+      ]
+    },
+    {
+      "obligation_id": "PKT-PLAY-S2C-CONTAINER_CLOSE",
+      "tier": "T2",
+      "source": "verify/v5-contracts/tests/t2_n3_wiring_suite/live_container_gate.rs",
+      "tests": [
+        "live_container_gate::t2_live_container_menu_cursor_and_viewer_conservation"
+      ]
+    },
+    {
+      "obligation_id": "VAN-BLOCK_ENTITY-CHEST",
+      "tier": "T2",
+      "source": "verify/v5-contracts/tests/t2_n3_wiring_suite/live_container_gate.rs",
+      "tests": [
+        "live_container_gate::t2_live_container_menu_cursor_and_viewer_conservation"
+      ]
+    },
+    {
+      "obligation_id": "VAN-BLOCK_ENTITY-FURNACE",
+      "tier": "T2",
+      "source": "verify/v5-contracts/tests/t2_n3_wiring_suite/live_container_gate.rs",
+      "tests": [
+        "live_container_gate::t2_live_furnace_hopper_scheduled_commit_and_recovery"
+      ]
+    },
+    {
+      "obligation_id": "VAN-BLOCK_ENTITY-HOPPER",
+      "tier": "T2",
+      "source": "verify/v5-contracts/tests/t2_n3_wiring_suite/live_container_gate.rs",
+      "tests": [
+        "live_container_gate::t2_live_furnace_hopper_scheduled_commit_and_recovery"
+      ]
+    },
+    {
+      "obligation_id": "VAN-CONTAINER-CHEST",
+      "tier": "T2",
+      "source": "verify/v5-contracts/tests/t2_n3_wiring_suite/live_container_gate.rs",
+      "tests": [
+        "live_container_gate::t2_live_container_menu_cursor_and_viewer_conservation"
+      ]
+    },
+    {
+      "obligation_id": "VAN-CONTAINER-FURNACE",
+      "tier": "T2",
+      "source": "verify/v5-contracts/tests/t2_n3_wiring_suite/live_container_gate.rs",
+      "tests": [
+        "live_container_gate::t2_live_furnace_hopper_scheduled_commit_and_recovery"
+      ]
+    },
+    {
+      "obligation_id": "VAN-CONTAINER-HOPPER_UI",
+      "tier": "T2",
+      "source": "verify/v5-contracts/tests/t2_n3_wiring_suite/live_container_gate.rs",
+      "tests": [
+        "live_container_gate::t2_live_container_menu_cursor_and_viewer_conservation"
+      ]
+    },
+    {
+      "obligation_id": "VAN-WORLD-BLOCK_ENTITY_NBT",
+      "tier": "T2",
+      "source": "verify/v5-contracts/tests/t2_n3_wiring_suite/live_container_gate.rs",
+      "tests": [
+        "live_container_gate::t2_live_furnace_hopper_scheduled_commit_and_recovery"
+      ]
+    },
+    {
+      "obligation_id": "VAN-ENGINE-ARW_COMPACTOR",
+      "tier": "T2",
+      "source": "verify/v5-contracts/tests/t2_n3_wiring_suite/arw_v2_live_boot_gate.rs",
+      "tests": [
+        "arw_v2_live_boot_gate::t2_arw_v2_live_boot_roundtrip_revert_be_no_chunk_json",
+        "arw_v2_live_boot_gate::t2_arw_v2_live_boot_crash_recovery_and_fail_closed"
+      ]
+    }
+  ]
 }

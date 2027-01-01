@@ -2,9 +2,10 @@
 //! Retain the manually supplied table adapter for compatibility, but the
 //! official entrypoints use the authoritative immutable resolver directly.
 use super::{
-    BoundContainer, ContainerFeatureError, ContainerProposal, OfficialData, StoredContainer,
+    BoundContainer, ChestClick, ChestClickActor, ContainerFeatureError, ContainerProposal, OfficialData, StoredContainer,
     OfficialDataFurnaceRules, WorldState, bind_storage, block_at, capture,
-    effective_max_stack, player_view, stored_container_from_world, chest::{append_transfer, valid_menu_stack},
+    effective_max_stack, player_view, stored_container_from_world,
+    chest::{append_transfer, counted_stack, menu_plan, menu_slot, valid_menu_stack},
 };
 use crate::{
     features::inventory::menu::within_reach,
@@ -14,9 +15,9 @@ use crate::{
 use arrow_game::{
     change::{MutationCause, PlannedTx, PlannedTxBuilder, Precondition, Reject, RejectCode, ResyncHint, StateOp},
     container::{
-        ContainerItemRead, ContainerPlanError, ContainerTarget, ContainerTransferPlan, FURNACE_CAPACITY, FURNACE_INPUT, FURNACE_OUTPUT, FurnaceClickSlot,
+        ChestSlot, ContainerItemRead, ContainerPlanError, ContainerTarget, ContainerTransferPlan, FURNACE_CAPACITY, FURNACE_INPUT, FURNACE_OUTPUT, FurnaceClickSlot,
         FurnaceFuel, FurnaceRecipe, FurnaceRuleResolver, FurnaceTickDelta, FurnaceTickPlan, FurnaceTickState,
-        plan_furnace_slot_click, plan_furnace_tick,
+        SlotWrite, can_place_furnace_item, plan_furnace_slot_click, plan_furnace_tick,
     },
     item::{InventoryBox, InventoryRead, ItemComponents, ItemStack},
     types::{BlockEntityGen, BlockPos, ConnGen, GameMode, ItemId, ItemRead, PlayerId},
@@ -278,6 +279,81 @@ pub fn plan_furnace_click_official(
     world: &WorldState, official: &OfficialData, players: &PlayerStore,
     pos: BlockPos, actor: FurnaceClickActor, click: FurnaceClick,
 ) -> Result<PlannedTx, Reject> {
+    plan_furnace_action(world, official, players, pos, actor, FurnaceAction::Transfer(click))
+}
+
+/// Actual bound ordinary furnace menu. Output extraction remains fail-closed
+/// until recipe-use/XP awards have a committed owner (R509); no QuickMove.
+pub fn plan_furnace_click_tx(
+    world: &WorldState, official: &OfficialData, players: &PlayerStore,
+    pos: BlockPos, actor: ChestClickActor, click: ChestClick,
+) -> Result<PlannedTx, Reject> {
+    let hint = || Some(ResyncHint::Batch(vec![ResyncHint::PlayerInventory(actor.player), ResyncHint::Block(pos)]));
+    if actor.primary.0 != pos || actor.secondary.is_some() {
+        return Err(Reject::new(RejectCode::StalePrecondition, "stale furnace menu identity", hint()));
+    }
+    let ChestClick::Pickup { slot, button } = click else {
+        return Err(Reject::new(RejectCode::InvalidInput, "unsupported furnace click", hint()));
+    };
+    if slot == ChestSlot::Chest(FURNACE_OUTPUT) {
+        return Err(Reject::new(RejectCode::RuleViolation, "furnace output extraction requires recipe-use and XP owner", hint()));
+    }
+    let actor = FurnaceClickActor { player: actor.player, generation: actor.generation,
+        block_entity_generation: actor.primary.1 };
+    plan_furnace_action(world, official, players, pos, actor, FurnaceAction::Pickup { slot, button })
+}
+
+enum FurnaceAction {
+    Transfer(FurnaceClick),
+    Pickup { slot: ChestSlot, button: i8 },
+}
+
+fn furnace_pickup(
+    furnace: &BoundContainer<'_>, inventory: &InventoryBox, cursor: Option<&ItemStack>,
+    slot: ChestSlot, button: i8, official: &OfficialData,
+) -> Result<(ContainerProposal<ContainerTransferPlan>, Option<ItemStack>), ContainerFeatureError> {
+    if !matches!(button, 0 | 1) { return Err(ContainerPlanError::InvalidCount.into()); }
+    let blocks = [furnace];
+    let (target, index, before) = menu_slot(&blocks, inventory, slot)?;
+    for stack in [before, cursor].into_iter().flatten() { valid_menu_stack(stack, official)?; }
+    let (new_slot, new_cursor) = match (before, cursor) {
+        (None, None) => (None, None),
+        (Some(stack), None) => {
+            let take = if button == 0 { stack.count } else { stack.count.div_ceil(2) };
+            (counted_stack(stack, stack.count - take), counted_stack(stack, take))
+        }
+        (None, Some(stack)) => {
+            let put = if button == 0 { stack.count } else { 1 };
+            (counted_stack(stack, put), counted_stack(stack, stack.count - put))
+        }
+        (Some(slot), Some(carried)) if slot.can_stack_with(carried) => {
+            let max = valid_menu_stack(slot, official)?;
+            let put = (if button == 0 { carried.count } else { 1 }).min(max - slot.count);
+            (counted_stack(slot, slot.count + put), counted_stack(carried, carried.count - put))
+        }
+        (Some(slot), Some(carried)) => (Some(carried.clone()), Some(slot.clone())),
+    };
+    // A pure extraction may leave a remainder of the existing stack; only
+    // insertion/merge/swap requires the genuine official placement rule.
+    if matches!(target, ContainerTarget::Container(_))
+        && let Some(new) = new_slot.as_ref()
+        && before.is_none_or(|old| !old.can_stack_with(new) || new.count > old.count)
+        && !can_place_furnace_item(index, new, &OfficialDataFurnaceRules::new(official, false))?
+    {
+        return Err(ContainerPlanError::InvalidPlacement.into());
+    }
+    let mut plan = menu_plan(&blocks, inventory);
+    if before != new_slot.as_ref() {
+        plan.writes.push(SlotWrite { container_id: target, slot_index: index, new_stack: new_slot });
+    }
+    let (block_fences, slot_preimages) = capture(&plan, &blocks, Some(inventory))?;
+    Ok((ContainerProposal { plan, block_fences, slot_preimages }, new_cursor))
+}
+
+fn plan_furnace_action(
+    world: &WorldState, official: &OfficialData, players: &PlayerStore,
+    pos: BlockPos, actor: FurnaceClickActor, action: FurnaceAction,
+) -> Result<PlannedTx, Reject> {
     let player = actor.player;
     let resync = ResyncHint::Batch(vec![ResyncHint::PlayerInventory(player), ResyncHint::Block(pos)]);
     let reject = |code, message| Reject::new(code, message, Some(resync.clone()));
@@ -290,8 +366,14 @@ pub fn plan_furnace_click_official(
     // fast_cooking predicate matches exclusively blast_furnace and smoker.
     let rules = OfficialDataFurnaceRules::new(official, false);
     let inventory = record.inventory();
-    let proposal = plan_click(world, pos, &stored_container_from_world, inventory, click, official, &rules)
-        .map_err(|error| Reject::new(RejectCode::InvalidInput, error.to_string(), Some(resync.clone())))?;
+    let cursor = record.cursor_item();
+    let plan = match action {
+        FurnaceAction::Transfer(click) => plan_click(world, pos, &stored_container_from_world, inventory, click, official, &rules)
+            .map(|proposal| (proposal, cursor.cloned())),
+        FurnaceAction::Pickup { slot, button } => furnace_at(world, official, pos, &stored_container_from_world)
+            .and_then(|furnace| furnace_pickup(&furnace, inventory, cursor, slot, button, official)),
+    };
+    let (proposal, new_cursor) = plan.map_err(|error| Reject::new(RejectCode::InvalidInput, error.to_string(), Some(resync.clone())))?;
     let [fence] = proposal.block_fences.as_slice() else {
         return Err(reject(RejectCode::InternalInvariant, "furnace proposal has invalid owner fences"));
     };
@@ -300,7 +382,7 @@ pub fn plan_furnace_click_official(
     }
     for stack in proposal.slot_preimages.iter().filter_map(|before| before.stack.as_ref())
         .chain(proposal.plan.writes.iter().filter_map(|write| write.new_stack.as_ref()))
-        .chain(record.cursor_item())
+        .chain(cursor).chain(new_cursor.as_ref())
     {
         valid_menu_stack(stack, official)
             .map_err(|error| Reject::new(RejectCode::InvalidInput, error.to_string(), Some(resync.clone())))?;
@@ -328,6 +410,7 @@ pub fn plan_furnace_click_official(
     }
     append_transfer(&mut tx, &proposal.block_fences, proposal.slot_preimages, proposal.plan.writes, Some((player, inventory)))
         .map_err(|error| Reject::new(RejectCode::InvalidInput, error.to_string(), Some(resync.clone())))?;
+    if cursor != new_cursor.as_ref() { tx.push(StateOp::SetPlayerCursor { player, item: new_cursor })?; }
     Ok(tx.build())
 }
 

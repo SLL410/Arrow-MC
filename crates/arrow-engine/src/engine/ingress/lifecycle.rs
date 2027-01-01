@@ -1,6 +1,6 @@
 //! Actual admission, disconnect, final-save and lifecycle dispatch.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::net::SocketAddr;
 
 use arrow_game::types::{ConnGen, DeterministicRng, PlayerId};
@@ -27,6 +27,7 @@ impl ConnectionLifecycle {
     pub(in crate::engine) fn new(ids: AdmissionIds) -> Self {
         Self {
             entries: BTreeMap::new(),
+            initial_eligible: BTreeSet::new(),
             endpoints: BTreeMap::new(),
             active_by_player: BTreeMap::new(),
             pending_frames: BTreeMap::new(),
@@ -257,6 +258,7 @@ impl ConnectionLifecycle {
             return Err(ActionFault::protocol(conn, "unexpected or stale lifecycle connection"));
         };
         entry.phase = LifecyclePhase::ConfigComplete { session, information, initial_teleport: None };
+        self.initial_eligible.insert(conn);
         Ok(())
     }
 
@@ -274,6 +276,7 @@ impl ConnectionLifecycle {
         }
         self.mining_acks.remove(&conn);
         self.closed_unsent_frames = self.closed_unsent_frames.saturating_add(unsent);
+        self.initial_eligible.remove(&conn);
         let Some(entry) = self.entries.remove(&conn) else { return unsent };
         self.bump_ready_topology();
         let session = match entry.phase {

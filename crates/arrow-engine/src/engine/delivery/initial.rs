@@ -215,11 +215,18 @@ impl ConnectionLifecycle {
         chunks: &InitialChunkFrames,
         metrics: &mut InboxMetrics,
     ) -> InitialPlayDelivery {
-        let ids = self.entries.iter().filter_map(|(&conn, entry)| {
-            matches!(entry.phase, LifecyclePhase::ConfigComplete { initial_teleport: None, .. }).then_some(conn)
-        }).collect::<Vec<_>>();
+        if self.initial_eligible.is_empty() {
+            return InitialPlayDelivery::default();
+        }
+        // Same ConnId order as the former entries scan; only currently
+        // eligible connections are visited. A send may retire an endpoint.
+        let ids = self.initial_eligible.iter().copied().collect::<Vec<_>>();
         let mut delivery = InitialPlayDelivery::default();
         for conn in ids {
+            if !self.awaiting_initial_play(conn) {
+                self.initial_eligible.remove(&conn);
+                continue;
+            }
             match self.send_one_initial_play(conn, config, official, state, chunks, metrics) {
                 Ok(Some(report)) => delivery.reports.push(report),
                 Ok(None) => {}
@@ -324,6 +331,7 @@ impl ConnectionLifecycle {
                 return Err(WireError::Unavailable("initial connection generation changed"));
             }
             *initial_teleport = Some(teleport);
+            self.initial_eligible.remove(&conn);
             self.chunk_views.insert((recipient.player, recipient.conn_gen), ChunkView::initial(center, visible));
             self.all_chunks_idle_proof = None;
         }
@@ -342,6 +350,7 @@ impl ConnectionLifecycle {
                 {
                     return None;
                 }
+                self.initial_eligible.remove(&conn);
                 let LifecyclePhase::ConfigComplete { session, .. } =
                     std::mem::replace(&mut entry.phase, LifecyclePhase::Closing) else { return None };
                 let ready = (session.player, session.generation);

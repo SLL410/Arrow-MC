@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use arrow_game::change::{PlannedTx, Precondition, Reject, RejectCode, ResyncHint, StateOp};
 use arrow_game::types::{BlockPos, BlockRead, DeterministicRng, GameMode, PlayerId};
 use arrow_protocol::{PacketReader, ProtocolError, RawPacket, ServerboundPacket};
-use arrow_protocol::packets::play::{AcceptTeleportation, ChunkBatchReceived, PlayerAction, UseItemOn};
+use arrow_protocol::packets::play::{AcceptTeleportation, ChunkBatchReceived, PlayerAction, PlayerLoaded, UseItemOn};
 use arrow_protocol::packets::inventory::{ContainerClickC2S, ContainerCloseC2S};
 use arrow_sdk::{HostEvent, PlayerRef, abi::WorldRef};
 
@@ -70,6 +70,7 @@ impl ActionSequences {
 enum PlayIngressPacket {
     AcceptTeleportation(AcceptTeleportation),
     ChunkBatchReceived(ChunkBatchReceived),
+    PlayerLoaded(PlayerLoaded),
     EventFree(EventFreePacket),
     ContainerClick(ContainerClickC2S),
     ContainerClose(ContainerCloseC2S),
@@ -99,6 +100,12 @@ impl PlayIngressPacket {
         let route = match packet.id {
             AcceptTeleportation::PACKET_ID => Self::AcceptTeleportation(decode_exact(&packet)?),
             ChunkBatchReceived::PACKET_ID => Self::ChunkBatchReceived(decode_exact(&packet)?),
+            PlayerLoaded::PACKET_ID => match decode_exact(&packet) {
+                Ok(loaded) => Self::PlayerLoaded(loaded),
+                // Preserve the prior Unsupported rejection and its connection
+                // identity check for malformed advisory bodies.
+                Err(_) => Self::Unsupported { packet_id: packet.id },
+            },
             PlayerAction::PACKET_ID => match decode_player_action(decode_exact(&packet)?) {
                 Ok(dig) => Self::Mining(MiningAction::Dig(dig)),
                 Err(action) => Self::UnsupportedPlayerAction(action),
@@ -296,6 +303,16 @@ impl ArrowEngine {
                 {
                     self.connections.receive_chunk_batch(recipient, ack.chunks_per_tick);
                 }
+                Ok(())
+            }
+            PlayIngressPacket::PlayerLoaded(PlayerLoaded) => {
+                let recipient = self.play_recipient(conn)?;
+                if self.pending_teleport(conn)
+                    || self.state.players.get(recipient.player).is_none_or(|record| record.conn_gen() != recipient.conn_gen)
+                {
+                    return Err(ActionFault::input(format!("packet {} outside N2 ingress", PlayerLoaded::PACKET_ID)));
+                }
+                // Advisory only: the teleport ACK owns readiness and SDK join.
                 Ok(())
             }
             PlayIngressPacket::Mining(action) => {

@@ -15,6 +15,7 @@ pub use listener::{
     LoginDecision, NetHandle, OutboundError, TcpServerListener,
 };
 pub use phase::ConnPhase;
+pub(crate) use listener::PreparedCriticalBatch;
 
 #[cfg(test)]
 mod tests;

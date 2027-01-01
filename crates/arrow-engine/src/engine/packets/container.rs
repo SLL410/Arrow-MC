@@ -8,7 +8,7 @@ use arrow_protocol::packets::inventory::{ClickType, ContainerClickC2S, Container
 use arrow_protocol::packets::play::InteractionHand;
 
 use crate::features::container::{
-    ChestClick, ChestClickActor, plan_chest_click_tx, plan_hopper_click_tx, stored_container_from_world,
+    ChestClick, ChestClickActor, plan_chest_click_tx, plan_furnace_click_tx, plan_hopper_click_tx, stored_container_from_world,
 };
 use crate::features::inventory::menu::{ContainerMenuKind, OpenContainerMenu};
 use crate::features::mining::TransformCandidate;
@@ -21,9 +21,7 @@ use super::super::{ArrowEngine, fault::{ActionFault, EngineFault}};
 use super::super::delivery::container::{MenuPublication, logical_slot, menu_content_covered, resolve_binding, valid_binding};
 
 fn packet_click(menu: OpenContainerMenu, packet: &ContainerClickC2S) -> Option<ChestClick> {
-    if packet.container_id != i32::from(menu.window_id) || packet.state_id != menu.menu_state_id
-        || menu.kind == ContainerMenuKind::Furnace3
-    {
+    if packet.container_id != i32::from(menu.window_id) || packet.state_id != menu.menu_state_id {
         return None;
     }
     let index = usize::try_from(packet.slot).ok().filter(|&index| index < menu.kind.total_slots())?;
@@ -35,7 +33,7 @@ fn packet_click(menu: OpenContainerMenu, packet: &ContainerClickC2S) -> Option<C
     };
     match (packet.click_type, packet.button) {
         (ClickType::Pickup, button @ (0 | 1)) => Some(ChestClick::Pickup { slot, button }),
-        (ClickType::QuickMove, 0) => Some(ChestClick::QuickMove { source: slot }),
+        (ClickType::QuickMove, 0) if menu.kind != ContainerMenuKind::Furnace3 => Some(ChestClick::QuickMove { source: slot }),
         _ => None,
     }
 }
@@ -142,7 +140,8 @@ impl ArrowEngine {
                 plan_chest_click_tx(&self.state.world, &self.official, &self.state.players, menu.primary, actor, click),
             ContainerMenuKind::Hopper5 =>
                 plan_hopper_click_tx(&self.state.world, &self.official, &self.state.players, menu.primary, actor, click),
-            ContainerMenuKind::Furnace3 => return self.resync_menu_rejection(recipient, "furnace wire click unsupported"),
+            ContainerMenuKind::Furnace3 =>
+                plan_furnace_click_tx(&self.state.world, &self.official, &self.state.players, menu.primary, actor, click),
         };
         // Exact writes, not the read-inclusive transaction footprint. Capture
         // real preimages before FlowRunner consumes the move-only plan.

@@ -32,6 +32,7 @@ pub(super) use play_io::KeepAliveConfig;
 // Private listener child in the net boundary; avoid a public module export.
 #[path = "outbound_budget.rs"]
 mod outbound_budget;
+pub(crate) use outbound_budget::PreparedCriticalBatch;
 use outbound_budget::ChargedFrame;
 
 #[derive(Debug, PartialEq, Eq)]

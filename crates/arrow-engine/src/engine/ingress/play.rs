@@ -268,14 +268,22 @@ impl ArrowEngine {
         // Always drain: queued packets may remain even with empty socket
         // queues. The scheduler's empty path advances its fair cursor and
         // resets wait telemetry without allocating a packet buffer.
+        let was_empty = self.inputs.is_empty();
         let drained = self.inbox.drain_tick(tick);
         if drained.is_empty() && self.inputs.is_empty() { return Ok(dropped); }
         // Still account for any staged FIFO from a previous tick even when
         // the scheduler delivered nothing new.
         self.inputs.extend(drained);
-        // No connection can exceed its staged bound when the entire FIFO
-        // fits within that bound. Keep the exact overflow pass otherwise.
-        if self.inputs.len() <= self.config.network.per_conn_inbox { return Ok(dropped); }
+        // The scheduler uses this same boot-time network tick budget and
+        // visits each active connection at most once per drain. With no
+        // prior staging, each connection therefore contributes at most
+        // max_per_conn_tick inputs, regardless of the aggregate length.
+        let cap = self.config.network.per_conn_inbox;
+        if self.inputs.len() <= cap || (was_empty && self.config.network.max_per_conn_tick <= cap) {
+            return Ok(dropped);
+        }
+        // Residual staging or a larger tick budget still needs the exact
+        // overflow pass when the aggregate exceeds the cap.
         // A connection may have an exact pending mining correction. Keep its
         // FIFO in the bounded staging queue; one stalled socket cannot grow
         // without limit or block unrelated connections.

@@ -1,6 +1,6 @@
 //! Actual recipient directory, per-generation visibility and player-state publication.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{collections::{BTreeMap, BTreeSet}, sync::Arc};
 
 use arrow_game::types::{ConnGen, GameMode, PlayerId, Vec3d};
 use arrow_protocol::{Angle, ClientboundPacket, PacketFramer, ProtocolError, ProtocolState, TaggedPacket};
@@ -10,7 +10,7 @@ use glam::DVec3;
 use uuid::Uuid;
 
 use crate::config::EngineConfig;
-use crate::net::{ConnId, DisconnectReason, InboxMetrics, OutboundError};
+use crate::net::{ConnId, DisconnectReason, InboxMetrics, OutboundError, PreparedCriticalBatch};
 use crate::official::OfficialData;
 use crate::publish::{DeliveryStop, OutboundFrame, PendingDelivery, PublishReport, Recipient, RecipientRead};
 use crate::state::player::{PlayerRecord, player_cell as visibility_cell};
@@ -39,16 +39,44 @@ impl ConnectionLifecycle {
     }
 }
 
+struct SharedAdditions {
+    packets: Arc<PreparedCriticalBatch>, skip: usize, bytes: usize,
+}
+impl SharedAdditions {
+    fn len(&self) -> usize { self.packets.frames().len() - 1 }
+    fn iter(&self) -> impl Iterator<Item = &TaggedPacket> {
+        self.packets.frames()[..self.skip].iter().chain(&self.packets.frames()[self.skip + 1..])
+    }
+
+    // Preflight all segments; contradictions prove only preceding segments.
+    fn send(&self, io: &mut crate::net::ConnectionIo, prefix: &[TaggedPacket], metrics: &mut InboxMetrics)
+        -> (usize, Option<OutboundError>) {
+        let mut total = 0;
+        for (part, count) in [prefix.len(), self.skip, self.len() - self.skip].into_iter().enumerate() {
+            if count == 0 { continue; }
+            let (accepted, error) = match part {
+                0 => io.try_send_critical_batch(prefix, metrics),
+                1 => io.try_send_critical_shared_batch(&self.packets, 0..self.skip, metrics),
+                _ => io.try_send_critical_shared_batch(&self.packets, self.skip + 1..self.packets.frames().len(), metrics),
+            };
+            if accepted > count || error.is_none() != (accepted == count) {
+                return (total, Some(OutboundError::VisualDropped));
+            }
+            total += accepted;
+            if error.is_some() { return (total, error); }
+        }
+        (total, None)
+    }
+}
+
 impl ConnectionLifecycle {
-    /// Only immediate accepted frames keep metadata. An earlier retained
-    /// suffix, stale recipient or unavailable endpoint uses the established
-    /// raw publication owner; a newly blocked suffix returns to that same
-    /// owner without changing its byte charges or FIFO order.
+    // Retain exact unaccepted suffix; pending bytes use original combined path.
     fn publish_critical_tagged_frames(
-        &mut self, recipient: Recipient, frames: Vec<TaggedPacket>,
+        &mut self, recipient: Recipient, frames: &mut Vec<TaggedPacket>, mut shared: Option<SharedAdditions>,
         metrics: &mut InboxMetrics, capacity: usize,
     ) -> DeliveryObservations {
-        if frames.is_empty() { return DeliveryObservations::default(); }
+        let count = frames.len() + shared.as_ref().map_or(0, SharedAdditions::len);
+        if count == 0 { return DeliveryObservations::default(); }
         let direct = self.active_by_player.get(&recipient.player).copied().filter(|conn| {
             recipient.protocol_state == ProtocolState::Play
                 && self.entries.get(conn).is_some_and(|entry| {
@@ -61,13 +89,21 @@ impl ConnectionLifecycle {
         });
         let Some(io) = direct.and_then(|conn| self.endpoints.get_mut(&conn)) else {
             return self.publish_critical_frames(recipient,
-                frames.into_iter().map(|frame| OutboundFrame::Critical(frame.into_packet())).collect(),
-                metrics, capacity);
+                frames.iter().chain(shared.iter().flat_map(|s| s.iter()))
+                    .map(|frame| OutboundFrame::Critical(frame.packet().clone())).collect(), metrics, capacity);
         };
-        let (accepted, error) = io.try_send_critical_batch(&frames, metrics);
-        let (accepted, reason) = if accepted > frames.len() || error.is_none() != (accepted == frames.len()) {
-            // Contradictory progress proves no prefix. The existing owner
-            // isolates the exact generation; ambiguous bytes are never replayed.
+        let (accepted, error) = if let Some(adds) = shared.as_ref().filter(|adds|
+            frames.iter().try_fold(adds.bytes, |sum, f| sum.checked_add(f.len()))
+                .is_some_and(|bytes| io.can_send_critical_batch(count, bytes))) {
+            adds.send(io, frames, metrics)
+        } else {
+            if let Some(adds) = shared.take() {
+                frames.reserve_exact(adds.len());
+                frames.extend(adds.iter().cloned());
+            }
+            io.try_send_critical_batch(frames, metrics)
+        };
+        let (accepted, reason) = if accepted > count || error.is_none() != (accepted == count) {
             (0, DeliveryStop::InvalidProgress)
         } else if let Some(error) = error {
             (accepted, match error {
@@ -79,8 +115,8 @@ impl ConnectionLifecycle {
             return DeliveryObservations { queued_frames: accepted, ..DeliveryObservations::default() };
         };
         let report = PublishReport { queued_frames: accepted, pending: vec![PendingDelivery {
-            recipient, reason, frames: frames.into_iter().skip(accepted)
-                .map(|frame| OutboundFrame::Critical(frame.into_packet())).collect(),
+            recipient, reason, frames: frames.iter().chain(shared.iter().flat_map(|s| s.iter())).skip(accepted)
+                .map(|frame| OutboundFrame::Critical(frame.packet().clone())).collect(),
         }], ..PublishReport::default() };
         self.retain_publication(report, capacity)
     }
@@ -112,20 +148,22 @@ impl VisibilityDelta {
 /// A single-recipient publication may synchronously remove exactly its own
 /// live generation. Later viewers must not announce it from the dense snapshot.
 fn prune_dense_target(
-    all_live: &mut Option<VisiblePlayers>, shared: &mut Option<VisibilityDelta>,
+    all_live: &mut Option<Arc<VisiblePlayers>>, shared: &mut Option<VisibilityDelta>,
     all_live_ids: &mut Vec<PlayerId>, cache: &mut VisibilityFrameCache,
     recipient: Recipient, connections: &ConnectionLifecycle,
 ) {
     if let Some(all_live) = all_live
         && connections.read_directory().recipient(recipient.player) != Some(recipient)
     {
-        if all_live.remove(&recipient.player).is_some() {
+        if all_live.contains_key(&recipient.player) {
+            Arc::make_mut(all_live).remove(&recipient.player);
             // A removed ID changes the positional block keys for every
             // later viewer. The per-ID singleton/AddEntity keys remain exact
             // because authoritative state is immutable during this pass.
             all_live_ids.clear();
             all_live_ids.extend(all_live.keys().copied());
             cache.block_info.clear();
+            cache.dense_add.clear();
         }
         *shared = None;
     }
@@ -248,135 +286,152 @@ fn encode_info_ids(framer: &PacketFramer, state: &EngineState, ids: &[PlayerId])
 }
 
 /// Immutable same-profile bytes, scoped to one visibility pass only.
-/// Encoding never mutates visibility membership or submits a frame.
+type AddFrames = BTreeMap<(PlayerId, Option<usize>), TaggedPacket>;
 #[derive(Default)]
 struct VisibilityFrameCache {
     info: BTreeMap<(Option<usize>, Vec<PlayerId>), Vec<TaggedPacket>>,
-    add: BTreeMap<(PlayerId, Option<usize>), TaggedPacket>,
+    add: AddFrames,
+    dense_add: BTreeMap<Option<usize>, Arc<PreparedCriticalBatch>>,
     block_info: BTreeMap<(Option<usize>, usize), Vec<TaggedPacket>>,
     single_info: BTreeMap<(PlayerId, Option<usize>), Vec<TaggedPacket>>,
 }
 
+#[derive(Clone, Copy)]
 struct VisibilityEncodeScope<'a> {
-    all_live_ids: Option<&'a [PlayerId]>,
-    settled: bool,
-    // Do not introduce extra frames behind an actual retained FIFO suffix.
-    // Count/byte caps are checked on the complete encoded candidate before
-    // submission; current transport charges still belong to the wire owner.
-    block_limits: Option<(usize, usize)>,
+    all_live: Option<&'a VisiblePlayers>, all_live_ids: &'a [PlayerId],
+    settled: bool, block_limits: Option<(usize, usize)>,
 }
 
 impl VisibilityEncodeScope<'_> {
-    fn full_dense_block(&self, viewer: PlayerId, ids: &[PlayerId]) -> Option<(&[PlayerId], usize)> {
-        let all = self.all_live_ids?;
-        if self.settled || self.block_limits.is_none() || ids.len() <= 1
-            || all.len().checked_sub(1) != Some(ids.len())
-            || !ids.iter().copied().eq(all.iter().copied().filter(|&id| id != viewer))
-        {
-            return None;
-        }
-        Some((all, all.binary_search(&viewer).ok()? / INFO_BLOCK_SIZE))
+    fn fits(self, frames: &[TaggedPacket], extra_count: usize, extra_bytes: usize) -> bool {
+        self.block_limits.is_some_and(|(frame_cap, byte_cap)|
+            frames.len().checked_add(extra_count).is_some_and(|n| n <= frame_cap)
+            && frames.iter().try_fold(extra_bytes, |sum, frame| sum.checked_add(frame.len()))
+                .is_some_and(|n| n <= byte_cap))
     }
 }
 
+fn cached_add<'a>(cache: &'a mut AddFrames, framer: &PacketFramer, player: &PlayerRecord,
+    id: PlayerId, profile: Option<usize>, entity_type: i32) -> Result<&'a TaggedPacket, WireError> {
+    Ok(match cache.entry((id, profile)) {
+        std::collections::btree_map::Entry::Occupied(cached) => cached.into_mut(),
+        std::collections::btree_map::Entry::Vacant(vacant) => {
+            let rot = player.rotation();
+            vacant.insert(framer.encode_tagged(&AddEntity {
+                entity_id: i32::try_from(player.entity_id().0).map_err(|_| WireError::Unavailable("player wire ID"))?,
+                entity_uuid: player.uuid(), entity_type, position: wire_pos(player.position()),
+                velocity: DVec3::ZERO, pitch: Angle::from_degrees(rot.pitch),
+                yaw: Angle::from_degrees(rot.yaw), head_yaw: Angle::from_degrees(rot.yaw), data: 0,
+            })?)
+        }
+    })
+}
+
 impl VisibilityFrameCache {
+    // New empty dense viewer only; one ordered source per profile.
+    fn encode_full_dense(&mut self, state: &EngineState, recipient: Recipient, entity_type: i32,
+        scope: VisibilityEncodeScope<'_>, frames: &mut Vec<TaggedPacket>) -> Result<SharedAdditions, WireError> {
+        frames.clear();
+        let all = scope.all_live.ok_or(WireError::Unavailable("dense visibility proof"))?;
+        let ids = scope.all_live_ids;
+        let skip = ids.binary_search(&recipient.player).map_err(|_| WireError::Unavailable("dense viewer missing"))?;
+        let profile = recipient.compression_threshold; let mut framer = PacketFramer::new();
+        framer.set_compression_threshold(profile);
+        let packets = match self.dense_add.entry(profile) {
+            std::collections::btree_map::Entry::Occupied(cached) => cached.into_mut(),
+            std::collections::btree_map::Entry::Vacant(vacant) => {
+                let mut encoded = Vec::with_capacity(all.len());
+                for (&id, &identity) in all {
+                    let player = state.players.get(id).ok_or(WireError::Unavailable("new visible player"))?;
+                    if (player.conn_gen(), player.entity_id(), player.uuid()) != identity {
+                        return Err(WireError::Unavailable("dense visible player identity changed"));
+                    }
+                    encoded.push(cached_add(&mut self.add, &framer, player, id, profile, entity_type)?.clone());
+                }
+                let prepared = PreparedCriticalBatch::new(Arc::from(encoded))
+                    .ok_or(WireError::Unavailable("dense addition batch proof"))?;
+                vacant.insert(Arc::new(prepared))
+            }
+        };
+        if packets.frames().len() != ids.len() { return Err(WireError::Unavailable("dense addition membership")); }
+        let shared = SharedAdditions { packets: Arc::clone(packets), skip,
+            bytes: packets.total_bytes().checked_sub(packets.frames().get(skip).ok_or(WireError::Unavailable("dense viewer index"))?.len()).ok_or(WireError::Unavailable("dense addition byte count"))? };
+        // Preserve existing block/singleton framing and complete caps.
+        match self.append_dense_info(&framer, state, recipient, ids, skip / INFO_BLOCK_SIZE, frames) {
+            Ok(()) if scope.fits(frames, shared.len(), shared.bytes) => {}
+            Ok(()) | Err(WireError::Protocol(_)) => {
+                frames.clear();
+                critical_player_info(&framer, frames, profile_entries(state, &ids.iter().copied()
+                    .filter(|&id| id != recipient.player).collect::<Vec<_>>())?)?;
+            }
+            Err(error) => return Err(error),
+        }
+        Ok(shared)
+    }
+
     fn encode_delta(
         &mut self, state: &EngineState, recipient: Recipient, delta: &VisibilityDelta,
-        entity_type: i32, scope: VisibilityEncodeScope<'_>,
-    ) -> Result<Vec<TaggedPacket>, WireError> {
+        entity_type: i32, scope: VisibilityEncodeScope<'_>, frames: &mut Vec<TaggedPacket>,
+    ) -> Result<(), WireError> {
+        frames.clear();
         let mut framer = PacketFramer::new();
         framer.set_compression_threshold(recipient.compression_threshold);
-        let mut frames = Vec::new();
         let mut removed_entities = Vec::new();
         let mut removed_profiles = Vec::new();
         for &(id, identity) in &delta.removed {
             if id == recipient.player { continue; }
-            removed_entities.push(i32::try_from(identity.1.0)
-                .map_err(|_| WireError::Unavailable("player wire ID"))?);
+            removed_entities.push(i32::try_from(identity.1.0).map_err(|_| WireError::Unavailable("player wire ID"))?);
             removed_profiles.push(identity.2);
         }
         if !removed_entities.is_empty() {
-            critical_batch(&framer, &mut frames, removed_entities,
-                |entity_ids| RemoveEntities { entity_ids }, |packet| packet.entity_ids)?;
-            critical_batch(&framer, &mut frames, removed_profiles,
-                |ids| PlayerInfoRemove { ids }, |packet| packet.ids)?;
+            critical_batch(&framer, frames, removed_entities, |entity_ids| RemoveEntities { entity_ids }, |p| p.entity_ids)?;
+            critical_batch(&framer, frames, removed_profiles, |ids| PlayerInfoRemove { ids }, |p| p.ids)?;
         }
-        let mut entries = Vec::new();
-        let mut additions = Vec::new();
-        let ids = delta.added.iter().filter_map(|&(id, _)| (id != recipient.player).then_some(id)).collect::<Vec<_>>();
-        // One exact ordered addition batch per compression profile.
-        // Do not retain a distinct large full-profile batch for every
-        // newly joined viewer; identical settled batches and singletons share.
-        let cacheable = scope.all_live_ids.is_some() && (scope.settled || ids.len() == 1);
-        let info_key = (recipient.compression_threshold, ids);
-        let full_dense = scope.full_dense_block(recipient.player, &info_key.1);
+        let info_key = (recipient.compression_threshold, delta.added.iter()
+            .filter_map(|&(id, _)| (id != recipient.player).then_some(id)).collect::<Vec<_>>());
+        let cacheable = scope.all_live.is_some() && (scope.settled || info_key.1.len() == 1);
         let cached_info = if cacheable { self.info.get(&info_key) } else { None };
+        let full_dense = scope.all_live.filter(|all| !scope.settled && scope.block_limits.is_some()
+            && info_key.1.len() > 1 && all.len().checked_sub(1) == Some(info_key.1.len())
+            && info_key.1.iter().copied().eq(scope.all_live_ids.iter().copied().filter(|&id| id != recipient.player)));
+        let mut entries = Vec::new();
+        let start = frames.len();
+        frames.reserve_exact(info_key.1.len());
         for &(id, identity) in &delta.added {
             if id == recipient.player { continue; }
             let player = state.players.get(id).ok_or(WireError::Unavailable("new visible player"))?;
             if full_dense.is_some() && (player.conn_gen(), player.entity_id(), player.uuid()) != identity {
                 return Err(WireError::Unavailable("dense visible player identity changed"));
             }
-            if cached_info.is_none() && full_dense.is_none() {
-                entries.push(player_info_entry(player));
-            }
-            let cache_key = (id, recipient.compression_threshold);
-            let encoded = match self.add.entry(cache_key) {
-                std::collections::btree_map::Entry::Occupied(cached) => cached.into_mut(),
-                std::collections::btree_map::Entry::Vacant(vacant) => {
-                    let rot = player.rotation();
-                    vacant.insert(framer.encode_tagged(&AddEntity {
-                        entity_id: i32::try_from(player.entity_id().0)
-                            .map_err(|_| WireError::Unavailable("player wire ID"))?,
-                        entity_uuid: player.uuid(), entity_type, position: wire_pos(player.position()),
-                        velocity: DVec3::ZERO, pitch: Angle::from_degrees(rot.pitch),
-                        yaw: Angle::from_degrees(rot.yaw), head_yaw: Angle::from_degrees(rot.yaw), data: 0,
-                    })?)
-                }
-            };
-            additions.push(encoded.clone());
+            if cached_info.is_none() && full_dense.is_none() { entries.push(player_info_entry(player)); }
+            frames.push(cached_add(&mut self.add, &framer, player, id, recipient.compression_threshold, entity_type)?.clone());
         }
-        if let Some(cached) = cached_info {
-            frames.extend(cached.iter().cloned());
-        } else {
+        let add_end = frames.len();
+        if let Some(cached) = cached_info { frames.extend(cached.iter().cloned()); }
+        else {
             let mut emitted_blocks = false;
-            if let Some((all, own_block)) = full_dense {
-                // A candidate is never partially submitted. If block framing
-                // fails or its extra frames alone exceed configured limits,
-                // fall back to the original whole ordered profile packet.
-                match self.encode_dense_info(&framer, state, recipient, all, own_block) {
-                    Ok(block_frames) => {
-                        if let Some((frame_cap, byte_cap)) = scope.block_limits
-                            && frames.len().checked_add(block_frames.len()).and_then(|n| n.checked_add(additions.len()))
-                                .is_some_and(|n| n <= frame_cap)
-                            && frames.iter().chain(&block_frames).chain(&additions)
-                                .try_fold(0usize, |sum, frame| sum.checked_add(frame.len()))
-                                .is_some_and(|n| n <= byte_cap)
-                        {
-                            frames.extend(block_frames);
-                            emitted_blocks = true;
-                        }
-                    }
-                    Err(WireError::Protocol(_)) => {}
+            if full_dense.is_some() {
+                let own = scope.all_live_ids.binary_search(&recipient.player).map_err(|_| WireError::Unavailable("dense viewer missing"))?;
+                match self.append_dense_info(&framer, state, recipient, scope.all_live_ids, own / INFO_BLOCK_SIZE, frames) {
+                    Ok(()) if scope.fits(frames, 0, 0) => emitted_blocks = true,
+                    Ok(()) | Err(WireError::Protocol(_)) => frames.truncate(add_end),
                     Err(error) => return Err(error),
                 }
                 if !emitted_blocks { entries = profile_entries(state, &info_key.1)?; }
             }
             if !emitted_blocks && !entries.is_empty() {
-                let start = frames.len();
-                critical_player_info(&framer, &mut frames, entries)?;
-                if cacheable {
-                    self.info.insert(info_key, frames[start..].to_vec());
-                }
+                critical_player_info(&framer, frames, entries)?;
+                if cacheable { self.info.insert(info_key, frames[add_end..].to_vec()); }
             }
         }
-        frames.extend(additions);
-        Ok(frames)
+        // Remove first, then profiles, then additions; move tags in place.
+        let profile_count = frames.len() - add_end;
+        frames[start..].rotate_right(profile_count);
+        Ok(())
     }
 
-    fn encode_dense_info(&mut self, framer: &PacketFramer, state: &EngineState,
-        recipient: Recipient, all_live_ids: &[PlayerId], own_block: usize) -> Result<Vec<TaggedPacket>, WireError> {
-        let mut frames = Vec::new();
+    fn append_dense_info(&mut self, framer: &PacketFramer, state: &EngineState,
+        recipient: Recipient, all_live_ids: &[PlayerId], own_block: usize, frames: &mut Vec<TaggedPacket>) -> Result<(), WireError> {
         for (block_idx, block) in all_live_ids.chunks(INFO_BLOCK_SIZE).enumerate() {
             if block_idx == own_block {
                 for &peer_id in block {
@@ -391,19 +446,19 @@ impl VisibilityFrameCache {
             } else {
                 let cached = match self.block_info.entry((recipient.compression_threshold, block_idx)) {
                     std::collections::btree_map::Entry::Occupied(cached) => cached.into_mut(),
-                    std::collections::btree_map::Entry::Vacant(vacant) =>
-                        vacant.insert(encode_info_ids(framer, state, block)?),
+                    std::collections::btree_map::Entry::Vacant(vacant) => vacant.insert(encode_info_ids(framer, state, block)?),
                 };
                 frames.extend(cached.iter().cloned());
             }
         }
-        Ok(frames)
+        Ok(())
     }
 }
 
 #[derive(Default)]
 pub(in crate::engine) struct PlayerVisibility {
-    seen: BTreeMap<(PlayerId, ConnGen), VisiblePlayers>,
+    // Shared accepted dense image; own ID excluded logically.
+    seen: BTreeMap<(PlayerId, ConnGen), Arc<VisiblePlayers>>,
     pending_retry: BTreeSet<(PlayerId, ConnGen)>,
     last_cells: BTreeMap<(PlayerId, ConnGen), (i32, i32, i32)>,
     dense_cell_proof: Option<(u64, u64, usize)>,
@@ -416,13 +471,15 @@ impl PlayerVisibility {
     /// When the previous pass observed every pair, recover its complete
     /// membership from two existing wire observations, not another cache.
     /// A singleton's own identity is irrelevant to that sole surviving viewer.
-    fn previous_complete(&self) -> Option<VisiblePlayers> {
+    fn previous_complete(&self) -> Option<Arc<VisiblePlayers>> {
         if !self.all_pairs_seen { return None; }
-        let Some(&(first, _)) = self.last_positions.first() else { return Some(BTreeMap::new()); };
-        let mut previous = self.seen.get(&(first.player, first.conn_gen))?.clone();
+        let Some(&(first, _)) = self.last_positions.first() else { return Some(Arc::default()); };
+        let observed = self.seen.get(&(first.player, first.conn_gen))?;
+        if observed.contains_key(&first.player) { return Some(Arc::clone(observed)); }
+        let mut previous = Arc::clone(observed);
         if let Some(&(second, _)) = self.last_positions.get(1) {
-            let own_identity = *self.seen.get(&(second.player, second.conn_gen))?.get(&first.player)?;
-            previous.insert(first.player, own_identity);
+            let own = *self.seen.get(&(second.player, second.conn_gen))?.get(&first.player)?;
+            Arc::make_mut(&mut previous).insert(first.player, own);
         }
         Some(previous)
     }
@@ -449,15 +506,15 @@ impl PlayerVisibility {
         false
     }
 
-    fn dense_membership(&self, state: &EngineState) -> Result<Option<VisiblePlayers>, WireError> {
+    fn dense_membership(&self, state: &EngineState) -> Result<Option<Arc<VisiblePlayers>>, WireError> {
         // This is the very same finite 3D radius proof used by the dirty skip.
         // No spatial query is needed for any viewer in a proven complete cluster.
         let all_live = if cluster_in_radius(&self.viewers) {
-            Some(self.viewers.iter().map(|(recipient, _)| {
+            Some(Arc::new(self.viewers.iter().map(|(recipient, _)| {
                 let id = recipient.player;
                 let record = state.players.get(id).ok_or(WireError::Unavailable("player visibility owner"))?;
                 Ok((id, (record.conn_gen(), record.entity_id(), record.uuid())))
-            }).collect::<Result<VisiblePlayers, WireError>>()?)
+            }).collect::<Result<VisiblePlayers, WireError>>()?))
         } else { None };
         Ok(all_live)
     }
@@ -484,26 +541,6 @@ impl PlayerVisibility {
         self.pending_retry.retain(|&(id, conn_gen)| connections.read_directory().recipient(id).is_some_and(|r| r.conn_gen == conn_gen));
     }
 
-    fn install_accepted_membership(
-        current: &mut VisiblePlayers, wanted: VisiblePlayers, delta: &VisibilityDelta,
-        dense: bool, viewer: PlayerId,
-    ) {
-        // Queued or retained FIFO suffixes belong to the actual delivery
-        // owner; retrying such a clean result would duplicate frames.
-        // Apply only accepted membership changes, including generation
-        // replacements (old removal before new insertion).
-        if !dense {
-            *current = wanted;
-        } else {
-            for &(id, _) in &delta.removed {
-                if id != viewer { current.remove(&id); }
-            }
-            for &(id, identity) in &delta.added {
-                if id != viewer { current.insert(id, identity); }
-            }
-        }
-    }
-
     /// Rebuild only the accepted pass observation and the complete-pair proof.
     fn finish_pass(&mut self, state: &EngineState, connections: &ConnectionLifecycle) {
         self.retain_live_viewers(connections);
@@ -527,7 +564,8 @@ impl PlayerVisibility {
         let count = self.last_positions.len();
         self.all_pairs_seen = self.pending_retry.is_empty() && count == self.viewers.len()
             && self.seen.len() == count
-            && self.seen.values().all(|peers| peers.len() == count.saturating_sub(1));
+            && self.seen.iter().all(|(&(viewer, _), peers)|
+                peers.len() - usize::from(peers.contains_key(&viewer)) == count.saturating_sub(1));
         self.install_dense_cell_proof(state, connections);
     }
 
@@ -567,6 +605,8 @@ impl PlayerVisibility {
         self.retain_live_viewers(connections);
         let mut cache = VisibilityFrameCache::default();
         let mut all_live_ids = all_live.as_ref().map_or_else(Vec::new, |live| live.keys().copied().collect());
+        let mut frames = Vec::with_capacity(all_live_ids.len().saturating_sub(1).saturating_mul(2));
+        let empty = Arc::default();
         for &(recipient, position) in &self.viewers {
             if connections.read_directory().recipient(recipient.player) != Some(recipient) {
                 prune_dense_target(&mut all_live, &mut shared_delta, &mut all_live_ids, &mut cache, recipient, connections);
@@ -582,36 +622,35 @@ impl PlayerVisibility {
             } else { BTreeMap::new() };
             let retrying = self.pending_retry.contains(&key);
             let settled = !retrying && self.seen.contains_key(&key);
-            let current = self.seen.entry(key).or_default();
-            // Retain the sparse path's cheap equality check before any delta
-            // work, and its original complete-map install after acceptance.
-            if all_live.is_none() && *current == wanted {
+            let current = self.seen.entry(key).or_insert_with(|| Arc::clone(&empty));
+            if all_live.is_none() && current.as_ref() == &wanted {
                 self.pending_retry.remove(&key);
                 continue;
             }
-            let local_delta;
-            let delta = if let Some(shared) = shared_delta.as_ref().filter(|_| settled) {
-                shared
-            } else {
-                local_delta = VisibilityDelta::between(current, all_live.as_ref().unwrap_or(&wanted), Some(recipient.player));
-                &local_delta
-            };
-            if delta.removed.iter().chain(&delta.added).all(|(id, _)| *id == recipient.player) {
-                self.pending_retry.remove(&key);
-                continue;
-            }
-            // UUID/wire-ID uniqueness comes from PlayerStore admission;
-            // state does not mutate during this pass. Keep partial/retried
-            // deltas and an existing retained suffix on the original path.
             let block_limits = (!settled && !retrying && connections.active_by_player.get(&recipient.player).is_some_and(|conn|
                 connections.pending_frames.get(conn).is_none_or(|pending| pending.is_empty())))
                 .then_some((config.network.critical_cap, config.network.max_outbound_bytes));
-            let scope = VisibilityEncodeScope {
-                all_live_ids: all_live.as_ref().map(|_| all_live_ids.as_slice()), settled, block_limits,
+            let scope = VisibilityEncodeScope { all_live: all_live.as_deref(), all_live_ids: &all_live_ids, settled, block_limits };
+            // Failed shared candidate submitted nothing; use exact own-excluding fallback.
+            let shared = if current.is_empty() && all_live_ids.len() > 2 && block_limits.is_some() {
+                cache.encode_full_dense(state, recipient, entity_type, scope, &mut frames).ok()
+            } else { None };
+            let built = if shared.is_some() { Ok(shared) } else {
+                let local_delta;
+                let delta = if let Some(shared) = shared_delta.as_ref().filter(|_| settled) { shared }
+                    else {
+                        local_delta = VisibilityDelta::between(current, all_live.as_deref().unwrap_or(&wanted), Some(recipient.player));
+                        &local_delta
+                    };
+                if delta.removed.iter().chain(&delta.added).all(|(id, _)| *id == recipient.player) {
+                    frames.clear();
+                    Ok(None)
+                } else {
+                    cache.encode_delta(state, recipient, delta, entity_type, scope, &mut frames).map(|()| None)
+                }
             };
-            let built = cache.encode_delta(state, recipient, delta, entity_type, scope);
-            let frames = match built {
-                Ok(frames) => frames,
+            let shared = match built {
+                Ok(shared) => shared,
                 Err(error @ (WireError::Protocol(_) | WireError::Publish(_))) => {
                     let _ = connections.isolate_publication::<(), _>(recipient, Err(error));
                     prune_dense_target(&mut all_live, &mut shared_delta, &mut all_live_ids, &mut cache, recipient, connections);
@@ -620,25 +659,21 @@ impl PlayerVisibility {
                 }
                 Err(error) => return Err(error), // missing authoritative owner / wire ID
             };
-            if !frames.is_empty() {
-                let observed = connections.publish_critical_tagged_frames(recipient, frames, metrics, config.network.critical_cap);
+            if !frames.is_empty() || shared.is_some() {
+                let observed = connections.publish_critical_tagged_frames(recipient, &mut frames, shared, metrics, config.network.critical_cap);
                 if observed.indeterminate_frames != 0 || observed.closed_connections != 0 || observed.stale_frames != 0 {
                     prune_dense_target(&mut all_live, &mut shared_delta, &mut all_live_ids, &mut cache, recipient, connections);
                     self.pending_retry.insert(key);
                     continue;
                 }
             }
-            Self::install_accepted_membership(current, wanted, delta, all_live.is_some(), recipient.player);
+            *current = all_live.as_ref().map_or_else(|| Arc::new(wanted), Arc::clone);
             self.pending_retry.remove(&key);
         }
         self.finish_pass(state, connections);
         Ok(())
     }
 }
-
-
-
-
 
 /// Last observed effect countdown and accepted wire observations, not a second owner.
 /// State changes and expiry are planned/committed by the shared flow.
@@ -716,9 +751,9 @@ impl PlayerStateWire {
                 }
                 Ok(frames)
             })();
-            let Some(frames) = connections.isolate_publication(recipient, built) else { clean = false; continue; };
+            let Some(mut frames) = connections.isolate_publication(recipient, built) else { clean = false; continue; };
             if !frames.is_empty() {
-                let observed = connections.publish_critical_tagged_frames(recipient, frames, metrics, config.network.critical_cap);
+                let observed = connections.publish_critical_tagged_frames(recipient, &mut frames, None, metrics, config.network.critical_cap);
                 if observed.indeterminate_frames != 0 || observed.closed_connections != 0 || observed.stale_frames != 0 {
                     clean = false;
                     continue;

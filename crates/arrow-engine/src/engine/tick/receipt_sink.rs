@@ -1,6 +1,7 @@
 //! Receipt-derived publication and dirty-state ownership at the actual dispatch boundary.
 
 use arrow_game::change::{PublishHint, ResyncHint};
+use arrow_game::item::SlotIndex;
 use arrow_game::types::{BlockPos, BlockRead, ChunkPos, ConnGen, PlayerId};
 use arrow_protocol::ProtocolError;
 
@@ -54,7 +55,7 @@ impl ReceiptSink<'_> {
         &mut self, origin: PublicationOrigin, generation: Option<ConnGen>, hint: &PublishHint,
     ) -> Result<(), EngineFault> {
         use crate::publish::{publish_inventory_content, publish_block_update};
-        use crate::features::inventory::{publish_current_cursor, publish_current_held_slot};
+        use crate::features::inventory::{publish_current_cursor, publish_current_held_slot, publish_current_inventory_slot};
         use arrow_protocol::packets::play::BlockUpdate;
         match hint {
             PublishHint::Resync(ResyncHint::PlayerInventory(player)) => {
@@ -63,7 +64,25 @@ impl ReceiptSink<'_> {
                 let generation = record.conn_gen();
                 if super::super::delivery::container::publish_active_menu_resync_for_owners(
                     self.config, self.official, self.state, self.connections, self.metrics, *player, generation,
-                )? { return Ok(()); }
+                )? {
+                    // Nonzero menus cover owner slots 0..35, not offhand 40.
+                    // Resolve again after menu publication: it may have closed
+                    // this exact generation rather than accepting its frames.
+                    let Some(recipient) = self.connections.read_directory().recipient(*player)
+                        .filter(|recipient| recipient.conn_gen == generation)
+                    else { return Ok(()); };
+                    let report = {
+                        let (_, mut sink) = self.connections.publish_owners(self.metrics);
+                        publish_current_inventory_slot(&self.state.players, *player, generation, recipient,
+                            SlotIndex(40), self.official, &mut sink)
+                    };
+                    // The existing retained FIFO keeps this behind any menu
+                    // suffix; isolate only the actual recipient on wire error.
+                    if let Some(report) = self.connections.isolate_publication(recipient, report) {
+                        self.retain(report)?;
+                    }
+                    return Ok(());
+                }
                 let Some(recipient) = self.connections.read_directory().recipient(*player) else { return Ok(()); };
                 let content = inventory_content(record, self.official);
                 let Some(content) = self.connections.isolate_publication(recipient, content) else { return Ok(()); };

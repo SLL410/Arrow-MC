@@ -57,6 +57,45 @@ fn outbound_invariant(reason: &str) -> DisconnectReason {
     DisconnectReason::Transport(format!("outbound ownership invariant: {reason}"))
 }
 
+/// Immutable dense-batch ownership and proofs, prepared once before fanout.
+pub(crate) struct PreparedCriticalBatch {
+    frames: Arc<[TaggedPacket]>,
+    prefix_bytes: Box<[usize]>,
+    uniform_meta: Option<PacketMeta>,
+}
+
+fn uniform_meta(frames: &[TaggedPacket]) -> Option<PacketMeta> {
+    frames.first().and_then(TaggedPacket::verified_meta)
+        .filter(|meta| frames.iter().all(|frame| frame.verified_meta() == Some(*meta)))
+}
+
+impl PreparedCriticalBatch {
+    pub(crate) fn new(frames: Arc<[TaggedPacket]>) -> Option<Self> {
+        let mut prefix_bytes = Vec::with_capacity(frames.len().checked_add(1)?);
+        prefix_bytes.push(0);
+        let mut total = 0usize;
+        for frame in frames.iter() {
+            total = total.checked_add(frame.len())?;
+            prefix_bytes.push(total);
+        }
+        let uniform_meta = uniform_meta(&frames);
+        Some(Self { frames, prefix_bytes: prefix_bytes.into_boxed_slice(), uniform_meta })
+    }
+
+    pub(crate) fn range_bytes(&self, range: &Range<usize>) -> Option<usize> {
+        if range.start > range.end || range.end > self.frames.len() { return None; }
+        Some(self.prefix_bytes[range.end] - self.prefix_bytes[range.start])
+    }
+
+    pub(crate) fn total_bytes(&self) -> usize {
+        self.prefix_bytes[self.frames.len()]
+    }
+
+    pub(crate) fn frames(&self) -> &[TaggedPacket] {
+        &self.frames
+    }
+}
+
 impl ConnectionIo {
     /// Caller must retry a full critical frame before submitting later frames.
     pub fn try_send_critical(&mut self, frame: EncodedPacket, metrics: &mut InboxMetrics) -> Result<(), OutboundError> {
@@ -89,31 +128,44 @@ impl ConnectionIo {
     /// Allocate immutable ownership for a legacy slice only on the batch path.
     pub(crate) fn try_send_critical_batch(&mut self, frames: &[TaggedPacket], metrics: &mut InboxMetrics)
         -> (usize, Option<OutboundError>) {
-        self.try_send_critical_batch_from(frames, || (Arc::from(frames), 0..frames.len()), metrics)
+        self.try_send_critical_batch_from(
+            frames,
+            || frames.iter().try_fold(0usize, |total, frame| total.checked_add(frame.len())),
+            || uniform_meta(frames),
+            || (Arc::from(frames), 0..frames.len()),
+            metrics,
+        )
     }
 
     /// Borrow a validated contiguous range of the actual immutable packets.
     /// Accepted count is relative to range.start, not an absolute array index.
     pub(crate) fn try_send_critical_shared_batch(
-        &mut self, frames: &Arc<[TaggedPacket]>, range: Range<usize>, metrics: &mut InboxMetrics,
+        &mut self, batch: &PreparedCriticalBatch, range: Range<usize>, metrics: &mut InboxMetrics,
     ) -> (usize, Option<OutboundError>) {
-        let Some(slice) = frames.get(range.clone()) else {
+        let Some(slice) = batch.frames.get(range.clone()) else {
             // Structural InvalidProgress sentinel used by the critical
             // publication owner. No visual send/drop metric or wire effect.
             return (0, Some(OutboundError::VisualDropped));
         };
-        self.try_send_critical_batch_from(slice, || (Arc::clone(frames), range), metrics)
+        self.try_send_critical_batch_from(
+            slice,
+            || batch.range_bytes(&range),
+            || batch.uniform_meta,
+            || (Arc::clone(&batch.frames), range.clone()),
+            metrics,
+        )
     }
 
     fn try_send_critical_batch_from(
-        &mut self, frames: &[TaggedPacket], share: impl FnOnce() -> (Arc<[TaggedPacket]>, Range<usize>),
-        metrics: &mut InboxMetrics,
+        &mut self, frames: &[TaggedPacket], bytes: impl FnOnce() -> Option<usize>,
+        meta: impl FnOnce() -> Option<PacketMeta>,
+        share: impl FnOnce() -> (Arc<[TaggedPacket]>, Range<usize>), metrics: &mut InboxMetrics,
     ) -> (usize, Option<OutboundError>) {
         if frames.is_empty() { return (0, None); }
         if self.order.is_none() { return (0, Some(OutboundError::Closed)); }
         if frames.len() > 1
-            && let Some(bytes) = frames.iter().try_fold(0usize, |total, frame| total.checked_add(frame.len()))
-            && let Some(result) = self.offer_critical_batch(frames, bytes, share, metrics)
+            && let Some(bytes) = bytes()
+            && let Some(result) = self.offer_critical_batch(frames, bytes, meta, share, metrics)
         { return result; }
 
         // The whole batch did not fit. Use the exact old single-frame
@@ -127,7 +179,7 @@ impl ConnectionIo {
     }
 
     fn offer_critical_batch(
-        &mut self, frames: &[TaggedPacket], bytes: usize,
+        &mut self, frames: &[TaggedPacket], bytes: usize, meta: impl FnOnce() -> Option<PacketMeta>,
         share: impl FnOnce() -> (Arc<[TaggedPacket]>, Range<usize>), metrics: &mut InboxMetrics,
     ) -> Option<(usize, Option<OutboundError>)> {
         let Some(order) = self.order.as_ref() else { return Some((0, Some(OutboundError::Closed))); };
@@ -135,8 +187,9 @@ impl ConnectionIo {
         let charge = BudgetCharge { budget: Arc::clone(&self.budget), bytes };
         if !self.critical_credits.reserve(frames.len()) { return None; }
         let slots = SlotCharge { credits: Arc::clone(&self.critical_credits), count: frames.len() };
-        let shared_meta = frames.first().and_then(TaggedPacket::verified_meta)
-            .filter(|meta| frames.iter().all(|frame| frame.verified_meta() == Some(*meta)));
+        // For a prepared batch the proof is already O(1); the legacy slice
+        // still evaluates its own range only after both full reservations.
+        let shared_meta = meta();
         // The source creates ownership only after BOTH full reservations.
         // Dense fanout clones just the existing Arc, never individual tags.
         let (packets, range) = share();

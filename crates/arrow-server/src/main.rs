@@ -152,7 +152,6 @@ async fn main() -> Result<(), Box<dyn Error>> {
             .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")))
         .with_writer(std::io::stderr)
         .try_init().map_err(io::Error::other)?;
-    let engine = ArrowEngine::boot(config).await?;
-    engine.run_until_signal().await?;
+    ArrowEngine::run_dedicated_until_signal(config).await?;
     Ok(())
 }

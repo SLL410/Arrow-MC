@@ -2,10 +2,10 @@
 
 use std::{collections::{BTreeMap, VecDeque}, ops::Range, sync::Arc};
 use arrow_game::types::{ConnGen, PlayerId, Vec3d};
-use arrow_protocol::{ClientboundPacket, PacketFramer, ProtocolError, ProtocolState, TaggedPacket};
+use arrow_protocol::{ClientboundPacket, PacketFramer, ProtocolError, ProtocolState};
 use arrow_protocol::packets::{display::TeleportEntity, play::PlayerPositionFlags};
 use glam::DVec3;
-use crate::net::{ConnId, ConnectionIo, InboxMetrics, OutboundError};
+use crate::net::{ConnId, ConnectionIo, InboxMetrics, OutboundError, PreparedCriticalBatch};
 use crate::publish::{DeliveryStop, EnqueueProgress, OutboundFrame, PublishReport, PublishSink, Recipient, RecipientRead, PendingDelivery, VISIBILITY_RADIUS};
 use crate::state::world::SpatialId;
 use super::super::ingress::{ConnectionEntry, ConnectionLifecycle, LifecyclePhase};
@@ -162,11 +162,11 @@ struct DenseObserver {
 struct DenseMovementBatch {
     observers: Vec<DenseObserver>,
     movers: Vec<PlayerId>,
-    frames: Arc<[TaggedPacket]>,
+    frames: PreparedCriticalBatch,
 }
 impl DenseMovementBatch {
     fn ranges(&self, player: PlayerId) -> [Range<usize>; 2] {
-        let count = self.frames.len();
+        let count = self.frames.frames().len();
         match self.movers.binary_search(&player) {
             Ok(index) => [0..index, index + 1..count],
             Err(_) => [0..count, count..count],
@@ -277,14 +277,15 @@ impl ConnectionLifecycle {
         // changing which connection first overflows or retains a suffix.
         // At this point only the sole tick producer can reserve more; the
         // socket can only free credits and bytes. A closure can still race.
-        let total = frames.iter().try_fold(0usize, |bytes, frame| bytes.checked_add(frame.len()))?;
+        let frames = PreparedCriticalBatch::new(Arc::from(frames))?;
+        let total = frames.total_bytes();
         for observer in &observers {
             let skip = mover_ids.binary_search(&observer.recipient.player).ok();
-            let count = frames.len() - usize::from(skip.is_some());
-            let bytes = total.checked_sub(skip.map_or(0, |index| frames[index].len()))?;
+            let count = frames.frames().len() - usize::from(skip.is_some());
+            let bytes = total.checked_sub(skip.map_or(0, |index| frames.frames()[index].len()))?;
             if !self.endpoints.get(&observer.conn)?.can_send_critical_batch(count, bytes) { return None; }
         }
-        Some(DenseMovementBatch { observers, movers: mover_ids, frames: Arc::from(frames) })
+        Some(DenseMovementBatch { observers, movers: mover_ids, frames })
     }
 
     /// All valid moves in this contiguous receipt run are independently
@@ -336,7 +337,7 @@ impl ConnectionLifecycle {
         // existing per-frame cap/byte overflow and exact lifecycle close order.
         // Do not replay an accepted prefix or count later moves for a peer
         // the earlier disposition already removed from the live directory.
-        for (index, frame) in batch.frames.iter().enumerate() {
+        for (index, frame) in batch.frames.frames().iter().enumerate() {
             for failure in &failures {
                 if index < failure.first || batch.movers[index] == failure.recipient.player
                     || (index > failure.first && failure.stop != DeliveryStop::Backpressure)
@@ -346,7 +347,7 @@ impl ConnectionLifecycle {
                 let unaccepted = if let Some(end) = failure.ambiguous_end {
                     // Invalid progress makes the attempted slice indeterminate;
                     // isolate it via the existing owner instead of replaying.
-                    batch.frames[index..end].iter().map(|frame| OutboundFrame::Critical(frame.packet().clone())).collect()
+                    batch.frames.frames()[index..end].iter().map(|frame| OutboundFrame::Critical(frame.packet().clone())).collect()
                 } else { vec![OutboundFrame::Critical(frame.packet().clone())] };
                 let report = PublishReport { pending: vec![PendingDelivery { recipient: failure.recipient,
                     frames: unaccepted, reason }], ..PublishReport::default() };

@@ -11,7 +11,7 @@ pub use bridge::{OfficialDataFurnaceRules, official_menu_type_id, stored_contain
 pub use chest::{ChestClick, ChestClickActor, ChestSelection, discover_chest, plan_chest_click_tx};
 pub use furnace::{
     FurnaceClick, FurnaceClickActor, FurnaceRecipeTable, NamedCompletion, NamedFuel, NamedRecipe, NamedStack,
-    OfficialFurnaceRules, plan_furnace_click, plan_furnace_click_official, plan_furnace_update,
+    OfficialFurnaceRules, plan_furnace_click, plan_furnace_click_official, plan_furnace_click_tx, plan_furnace_update,
     plan_furnace_tick_official, plan_furnace_tick_tx, read_furnace_timers,
 };
 pub use hopper::{

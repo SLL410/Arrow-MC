@@ -1,9 +1,11 @@
 use super::{TickPhase, TickPhaseCpuTimings, TickPhaseTimings, TICK_PHASE_ORDER};
 use serde::Serialize;
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, VecDeque};
 use std::num::NonZeroUsize;
 
 pub const TICK_BUDGET_US: u64 = 50_000;
+const MAX_EXPORTED_OVERRUN_TICKS: usize = 32;
 
 /// All counters are actual completed operations in this tick, not scheduled
 /// requests or accepted work. Missing observation is None, not observed zero.
@@ -141,6 +143,33 @@ impl TickReport {
     }
 }
 
+/// Shutdown diagnostic projection of one actual retained tick. A missing
+/// phase remains absent; a present CPU observation of unavailable time is null.
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+pub struct TickSampleExport {
+    pub tick_index: u64,
+    pub duration_us: u64,
+    pub phase_wall_us: BTreeMap<TickPhase, u64>,
+    pub phase_cpu_us: BTreeMap<TickPhase, Option<u64>>,
+    pub backlog: BacklogDepths,
+    pub traffic: TrafficCounters,
+    pub completed: WorkCounters,
+}
+
+impl From<&TickReport> for TickSampleExport {
+    fn from(report: &TickReport) -> Self {
+        Self {
+            tick_index: report.tick_index,
+            duration_us: report.duration_us,
+            phase_wall_us: report.phase_timings.iter().map(|(&phase, &us)| (phase, us)).collect(),
+            phase_cpu_us: report.phase_cpu_timings.iter().map(|(&phase, &us)| (phase, us)).collect(),
+            backlog: report.telemetry.backlog,
+            traffic: report.telemetry.traffic,
+            completed: report.telemetry.completed,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct DurationStats {
     pub observed_samples: usize,
@@ -234,6 +263,15 @@ pub struct TickSummaryReport {
     /// False whenever a required measurement is absent. This is an
     /// observation-completeness marker, not a performance/behavior pass.
     pub complete_for_load_evaluation: bool,
+    /// Max duration among retained observations, ties by earliest tick index.
+    pub max_duration_tick: Option<TickSampleExport>,
+    /// At most 32 actual over-budget observations; duration descending,
+    /// then tick index ascending (identical ties in retained order).
+    pub retained_overrun_ticks: Vec<TickSampleExport>,
+    /// All actual over-budget observations in the retained window, before cap.
+    pub retained_overrun_count: usize,
+    /// Lifetime over-budget observations omitted by history eviction or export cap.
+    pub omitted_overrun_count: u64,
 }
 
 pub struct TickMetrics {
@@ -331,6 +369,17 @@ impl TickMetrics {
         let thread_throughput = self.thread_throughput();
         let tick_duration = DurationStats::from_samples(self.samples.iter().map(|r| Some(r.duration_us)), window_samples);
         let history_covers_full_run = u64::try_from(window_samples).ok() == Some(self.total_recorded);
+        // Export-only diagnostics; never capture, allocate or sort on record().
+        let max_duration_tick = self.samples.iter().min_by_key(|r| (Reverse(r.duration_us), r.tick_index))
+            .map(TickSampleExport::from);
+        let mut retained: Vec<_> = self.samples.iter().filter(|r| r.over_budget()).collect();
+        let retained_overrun_count = retained.len();
+        retained.sort_by_key(|r| (Reverse(r.duration_us), r.tick_index));
+        let retained_overrun_ticks: Vec<_> = retained.into_iter().take(MAX_EXPORTED_OVERRUN_TICKS)
+            .map(TickSampleExport::from).collect();
+        // Every exported row is a counted lifetime overrun; the cap bounds
+        // conversion to u64 and subtraction is exact for that subset.
+        let omitted_overrun_count = self.overrun_count().saturating_sub(retained_overrun_ticks.len() as u64);
         let complete_for_load_evaluation = history_covers_full_run && self.missed_tick_indices.is_some()
             && tick_duration.complete(window_samples)
             && phase_timings.values().all(|p| p.wall.complete(window_samples) && p.cpu.complete(window_samples))
@@ -345,7 +394,7 @@ impl TickMetrics {
             first_tick_index: self.samples.front().map(|r| r.tick_index),
             last_tick_index: self.last_tick_index, total_recorded: self.total_recorded,
             tick_duration, phase_timings, skipped_ticks: self.skipped_ticks,
-            window_skipped_ticks: self.samples.iter().filter(|r| r.over_budget()).count(),
+            window_skipped_ticks: retained_overrun_count,
             missed_tick_indices: self.missed_tick_indices,
             non_monotonic_tick_indices: self.non_monotonic_tick_indices,
             completed, backlog_latest, backlog_peak, traffic,
@@ -355,6 +404,7 @@ impl TickMetrics {
                 _ => None,
             },
             work_wait, memory, thread_throughput, complete_for_load_evaluation,
+            max_duration_tick, retained_overrun_ticks, retained_overrun_count, omitted_overrun_count,
         }
     }
 

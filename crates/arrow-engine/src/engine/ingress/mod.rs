@@ -5,7 +5,7 @@ mod play;
 
 pub(super) use play::{return_cursor_before_final_save, CursorReturn, CursorReturnError};
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::net::SocketAddr;
 use std::num::NonZeroU64;
 use std::sync::Arc;
@@ -78,6 +78,9 @@ pub(super) type AllChunksIdleProof = (NonZeroU64, WorldRev, u64, u64, u64, u8, u
 /// must happen before the game ingress can service that connection.
 pub(super) struct ConnectionLifecycle {
     pub(super) entries: BTreeMap<ConnId, ConnectionEntry>,
+    /// Exact phase index: ConfigComplete with no installed initial teleport.
+    /// Dirty center chunks retain membership until the next delivery attempt.
+    pub(super) initial_eligible: BTreeSet<ConnId>,
     pub(super) endpoints: BTreeMap<ConnId, ConnectionIo>,
     pub(super) active_by_player: BTreeMap<PlayerId, ConnId>,
     /// Every retained frame's logical bytes are charged to its exact

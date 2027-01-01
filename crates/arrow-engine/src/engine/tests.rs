@@ -1831,3 +1831,43 @@ async fn n3_arw_mixed_1002_containers_committed_checkpoint_reload() {
     assert_mixed_arw_stop(reboot.shutdown().await.unwrap(), false);
     assert_mixed_arw_layout(&root.0);
 }
+
+/// 300 players joining at once on ARW: one load per tick kept the last ones
+/// waiting past the 15 s negotiation timeout. One dispatch must hand over
+/// every waiting load, so no second dispatch happens in this test.
+#[cfg(unix)]
+#[tokio::test]
+async fn n3_arw_player_loads_are_dispatched_together() {
+    const LOADS: usize = 300;
+    let root = TestRoot::new();
+    let mut engine = ArrowEngine::boot(mixed_arw_config(&root)).await.unwrap();
+    assert!(engine.persistence_arw_only());
+    let mut waiting = BTreeSet::new();
+    for _ in 0..LOADS {
+        let uuid = uuid::Uuid::new_v4();
+        assert!(waiting.insert(uuid));
+        engine
+            .persistence
+            .enqueue(PersistCommand::Load(PersistKey::Player(uuid)))
+            .unwrap();
+    }
+    engine
+        .persistence
+        .dispatch_ready_loads(&engine.connections.ids, &engine.post_commit)
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !waiting.is_empty() {
+            match engine.persistence.poll_event().unwrap() {
+                Some(PersistEvent::Loaded {
+                    key: PersistKey::Player(uuid),
+                    ..
+                }) => assert!(waiting.remove(&uuid), "completed twice: {uuid}"),
+                Some(event) => panic!("unexpected completion: {event:?}"),
+                None => tokio::time::sleep(Duration::from_millis(1)).await,
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{} loads were never handed over", waiting.len()));
+    assert_mixed_arw_stop(engine.shutdown().await.unwrap(), false);
+}

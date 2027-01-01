@@ -1,9 +1,9 @@
 //! One-item deterministic push/pull proposals. The engine supplies actual
 //! neighboring containers, enabled state and the post-decrement cooldown.
 use super::{
-    ChestView, ContainerPlanError, ContainerTarget, ContainerTransferPlan, ContainerView,
-    FURNACE_CAPACITY, FURNACE_FUEL, FURNACE_INPUT, FURNACE_OUTPUT, FurnaceRuleResolver,
-    can_place_furnace_item, merge_slot, remaining, stack_limit,
+    ChestView, ContainerItemRead, ContainerPlanError, ContainerTarget, ContainerTransferPlan,
+    ContainerView, FURNACE_CAPACITY, FURNACE_FUEL, FURNACE_INPUT, FURNACE_OUTPUT,
+    FurnaceRuleResolver, can_place_furnace_item, merge_slot, remaining, stack_limit,
 };
 
 pub const HOPPER_CAPACITY: usize = 5;
@@ -180,4 +180,83 @@ pub fn plan_hopper_pull(
     rules: &(impl FurnaceRuleResolver + ?Sized),
 ) -> Result<HopperTransferPlan, ContainerPlanError> {
     plan_hopper_transfer(hopper, source, false, enabled, cooldown_ticks, rules)
+}
+
+/// A single item entity may fill several slots, in ascending slot order.
+/// Its remainder stays with the same entity; the caller owns identity CAS.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HopperPickupPlan {
+    pub transfer: ContainerTransferPlan,
+    pub remainder: Option<crate::item::ItemStack>,
+}
+
+pub fn plan_hopper_pickup(
+    hopper: ContainerView<'_>,
+    item: &crate::item::ItemStack,
+    enabled: bool,
+    cooldown_ticks: u32,
+    rules: &(impl ContainerItemRead + ?Sized),
+) -> Result<Option<HopperPickupPlan>, ContainerPlanError> {
+    validate_hopper(hopper)?;
+    if !enabled || cooldown_ticks != 0 {
+        return Ok(None);
+    }
+    let max = stack_limit(rules, item)?;
+    let mut left = item.count;
+    let mut transfer = ContainerTransferPlan::default();
+    transfer.expect(hopper)?;
+    // HopperBlockEntity.addItem scans the destination's slots in order,
+    // not a merge-first pass followed by an empty-slot pass.
+    for slot in 0..HOPPER_CAPACITY {
+        if left == 0 {
+            break;
+        }
+        if let Some((moved, updated)) = merge_slot(hopper.read(slot)?, item, left, max)? {
+            transfer.write(hopper, slot, Some(updated))?;
+            left -= moved;
+        }
+    }
+    if left == item.count {
+        return Ok(None);
+    }
+    Ok(Some(HopperPickupPlan {
+        transfer,
+        remainder: remaining(item, item.count - left)?,
+    }))
+}
+
+// Pinned Hopper.SUCK_AABB = Block.column(16, 11, 32), shifted by the
+// hopper block origin. ItemEntity's ordinary size is 0.25 by 0.25.
+const SUCK_MIN_Y: f64 = 11.0 / 16.0;
+const SUCK_MAX_Y: f64 = 2.0;
+const ITEM_HALF_WIDTH: f64 = 0.125;
+const ITEM_HEIGHT: f64 = 0.25;
+
+pub fn hopper_pickup_contact(pos: crate::types::BlockPos, foot: crate::types::Vec3d) -> bool {
+    let (x, y, z) = (f64::from(pos.x), f64::from(pos.y), f64::from(pos.z));
+    foot.is_finite()
+        && foot.x + ITEM_HALF_WIDTH > x
+        && foot.x - ITEM_HALF_WIDTH < x + 1.0
+        && foot.y + ITEM_HEIGHT > y + SUCK_MIN_Y
+        && foot.y < y + SUCK_MAX_Y
+        && foot.z + ITEM_HALF_WIDTH > z
+        && foot.z - ITEM_HALF_WIDTH < z + 1.0
+}
+
+/// Broad phase for the actual foot-position spatial index. The final
+/// candidate must still pass the exact strict AABB overlap above.
+pub fn hopper_pickup_search(pos: crate::types::BlockPos) -> (crate::types::Vec3d, f64) {
+    let low_y = SUCK_MIN_Y - ITEM_HEIGHT;
+    let mid_y = (low_y + SUCK_MAX_Y) * 0.5;
+    let half_y = (SUCK_MAX_Y - low_y) * 0.5;
+    let half_xz = 0.5 + ITEM_HALF_WIDTH;
+    let radius = (2.0 * half_xz * half_xz + half_y * half_y).sqrt();
+    (
+        crate::types::Vec3d::new(
+            f64::from(pos.x) + 0.5,
+            f64::from(pos.y) + mid_y,
+            f64::from(pos.z) + 0.5,
+        ),
+        radius.next_up(),
+    )
 }

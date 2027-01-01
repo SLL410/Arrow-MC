@@ -285,28 +285,14 @@ fn resolve_checkpoint_error(
     error: super::persistence::PersistQueueError,
     shutdown: bool,
 ) -> Result<(), EngineFault> {
-    use super::persistence::{CheckpointDelay, CheckpointFailure, PersistQueueError};
+    use super::persistence::CheckpointFailure;
     match error.classify() {
-        CheckpointFailure::Deferred(reason @ CheckpointDelay::EpochTooLarge { count, limit }) => {
-            // Never split an atomic transfer or report a clean shutdown.
-            if shutdown {
-                return Err(EngineFault::Persistence(Box::new(
-                    PersistQueueError::Deferred(reason),
-                )));
-            }
-            tracing::error!(
-                count,
-                limit,
-                "checkpoint exceeds journal capacity; dirty owners retained"
-            );
+        CheckpointFailure::Deferred(reason) => {
+            tracing::debug!(?reason, shutdown, "checkpoint pending");
             Ok(())
         }
-        CheckpointFailure::Deferred(
-            reason @ (CheckpointDelay::OutstandingOwners | CheckpointDelay::QueueFull),
-        ) => {
-            tracing::debug!(?reason, "checkpoint pending");
-            Ok(())
-        }
+        // An oversized epoch is permanent even during play: never split
+        // the atomic owner transfer or continue without a durable cut.
         CheckpointFailure::Fatal(source) => Err(EngineFault::Persistence(Box::new(source))),
     }
 }
@@ -620,10 +606,6 @@ mod checkpoint_fault_tests {
         let delays = [
             CheckpointDelay::OutstandingOwners,
             CheckpointDelay::QueueFull,
-            CheckpointDelay::EpochTooLarge {
-                count: 257,
-                limit: 256,
-            },
         ];
         for reason in delays {
             assert!(matches!(
@@ -632,6 +614,21 @@ mod checkpoint_fault_tests {
             ));
             assert!(resolve_checkpoint_error(PersistQueueError::Deferred(reason), false).is_ok());
         }
+        let reason = CheckpointDelay::EpochTooLarge {
+            count: 257,
+            limit: 256,
+        };
+        assert!(matches!(
+            PersistQueueError::Deferred(reason).classify(),
+            CheckpointFailure::Fatal(PersistQueueError::Deferred(actual)) if actual == reason
+        ));
+        assert!(matches!(
+            persistence_source(resolve_checkpoint_error(
+                PersistQueueError::Deferred(reason),
+                false,
+            )),
+            PersistQueueError::Deferred(actual) if actual == reason
+        ));
     }
 
     #[test]

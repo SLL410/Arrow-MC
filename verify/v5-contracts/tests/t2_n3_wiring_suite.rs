@@ -12,10 +12,14 @@ mod arw_v2_live_boot_gate;
 mod chunk_and_arw_contracts;
 #[path = "t2_n3_wiring_suite/common.rs"]
 mod common;
+#[path = "t2_n3_wiring_suite/container_crash_gate.rs"]
+mod container_crash_gate;
 #[path = "t2_n3_wiring_suite/container_menu_and_official_contracts.rs"]
 mod container_menu_and_official_contracts;
 #[path = "t2_n3_wiring_suite/container_physics_entity_contracts.rs"]
 mod container_physics_entity_contracts;
+#[path = "t2_n3_wiring_suite/hopper_pickup_gate.rs"]
+mod hopper_pickup_gate;
 #[path = "t2_n3_wiring_suite/hygiene_contracts.rs"]
 mod hygiene_contracts;
 #[path = "t2_n3_wiring_suite/live_container_gate.rs"]

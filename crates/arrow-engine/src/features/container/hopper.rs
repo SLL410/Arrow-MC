@@ -12,19 +12,22 @@ use super::{
     furnace::{furnace_at, reset_furnace_input},
     stored_container_from_world,
 };
-use crate::state::player::PlayerStore;
+use crate::state::{entity::EntityStore, player::PlayerStore, world::SpatialId};
 use arrow_game::{
-    change::{MutationCause, PlannedTx, PlannedTxBuilder, Precondition, Reject, StateOp},
+    change::{
+        MutationCause, PlannedTx, PlannedTxBuilder, Precondition, Reject, RejectCode, StateOp,
+    },
     container::{
         ChestSlot, ContainerPlanError, ContainerTarget, ContainerTransferPlan, FURNACE_INPUT,
         FurnaceRuleResolver, HOPPER_CAPACITY, HOPPER_TRANSFER_COOLDOWN_TICKS, HopperEndpoint,
-        HopperFace, HopperTransferPlan, SlotWrite, plan_hopper_pull as pure_pull,
+        HopperFace, HopperTransferPlan, SlotWrite, hopper_pickup_contact, hopper_pickup_search,
+        plan_hopper_pickup as pure_pickup, plan_hopper_pull as pure_pull,
         plan_hopper_push as pure_push,
     },
-    item::InventoryBox,
-    types::{BlockPos, BlockStateId},
+    item::{InventoryBox, ItemStack},
+    types::{BlockPos, BlockStateId, EntityKey, ItemRead},
 };
-use arrow_world::nbt::TypedNbtValue;
+use arrow_world::{block_props::official_block_physics_26_3, nbt::TypedNbtValue};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HopperFacing {
@@ -148,6 +151,11 @@ fn endpoint<'a>(
             HOPPER_CAPACITY,
         )?),
         "minecraft:furnace" => Endpoint::Furnace(furnace_at(world, official, pos, lookup)?, face),
+        // The pinned exception tag contains beehives (not inventory
+        // containers). Permit pickup through these actual known noncontainers.
+        "minecraft:beehive" | "minecraft:bee_nest" if face == HopperFace::Bottom => {
+            return Ok(None);
+        }
         // Known ordinary block has no supported slot endpoint. An unsupported
         // block-entity kind is not guessed to be an empty/absent container.
         _ if !official.block_requires_block_entity(state) => return Ok(None),
@@ -250,11 +258,179 @@ pub fn plan_hopper_pull<'a>(
 
 const COOLDOWN: &str = "TransferCooldown";
 
+struct HopperDropEdit {
+    key: EntityKey,
+    before: ItemStack,
+    remainder: Option<ItemStack>,
+    above: BlockPos,
+    above_state: BlockStateId,
+}
+
+impl HopperDropEdit {
+    fn append(self, tx: &mut PlannedTxBuilder) -> Result<(), ContainerFeatureError> {
+        tx.require(Precondition::BlockStateIs {
+            pos: self.above,
+            expected: self.above_state,
+        })
+        .require(Precondition::EntityAlive { entity: self.key })
+        .require(Precondition::DropStackIs {
+            entity: self.key,
+            expected: self.before,
+        });
+        let op = match self.remainder {
+            Some(item) => StateOp::SetDropStack {
+                entity: self.key,
+                item,
+                pickup_delay_ticks: None,
+                age_ticks: None,
+            },
+            None => StateOp::DespawnEntity { entity: self.key },
+        };
+        tx.push(op).map_err(ContainerFeatureError::Transaction)?;
+        Ok(())
+    }
+}
+
+struct TickTransfer {
+    proposal: ContainerProposal<HopperTransferPlan>,
+    drop: Option<HopperDropEdit>,
+}
+
+// Called only after the real pull lookup establishes no source container.
+fn pickup_above(
+    world: &WorldState,
+    official: &OfficialData,
+    pos: BlockPos,
+    hopper: &BoundContainer<'_>,
+    entities: &EntityStore,
+    rules: &OfficialDataFurnaceRules<'_>,
+) -> Result<Option<TickTransfer>, ContainerFeatureError> {
+    if entities.is_empty() {
+        return Ok(None);
+    }
+    let above =
+        HopperOrientation::pull_target(pos).ok_or(ContainerFeatureError::InvalidProperties(pos))?;
+    let (above_state, _) = block_at(world, official, above)?;
+    let block = official
+        .block_id(above_state)
+        .ok_or(ContainerFeatureError::UnknownBlock(above))?;
+    // HopperBlockEntity.suckInItems uses the full collision predicate and
+    // DOES_NOT_BLOCK_HOPPERS, not heightmap or rendered opacity. Pinned
+    // uncached/dynamic collision is unavailable and fails closed.
+    if !official.tag_contains("minecraft:does_not_block_hoppers", block) {
+        let physics = official_block_physics_26_3(above_state.0)
+            .ok_or(ContainerFeatureError::UnknownBlock(above))?;
+        if !physics.is_air() {
+            if !physics.has_cached_support() {
+                return Err(ContainerFeatureError::UnsupportedEffect(above));
+            }
+            if physics.full_collision_in_empty_context() {
+                return Ok(None);
+            }
+        }
+    }
+    let (center, radius) = hopper_pickup_search(pos);
+    let query = world
+        .spatial()
+        .query_radius(center, radius)
+        .map_err(|error| {
+            ContainerFeatureError::Transaction(Reject::new(
+                RejectCode::InternalInvariant,
+                format!("hopper pickup spatial query: {error:?}"),
+                None,
+            ))
+        })?;
+    // Existing spatial query order is deterministic by typed entity key.
+    // Java iterates its accessible section/entity list; no distance sorting.
+    // The current Arrow spatial owner does not retain Java list insertion order.
+    for entry in query.entries {
+        let SpatialId::Entity(key) = entry.id else {
+            continue;
+        };
+        let Some(drop) = entities.get(key) else {
+            continue;
+        };
+        if drop.pos != entry.position {
+            return Err(ContainerFeatureError::Transaction(Reject::new(
+                RejectCode::InternalInvariant,
+                "hopper pickup spatial preimage mismatch",
+                None,
+            )));
+        }
+        if !hopper_pickup_contact(pos, drop.pos) {
+            continue;
+        }
+        // Vanilla's alive ItemEntity query does not use player pickup delay
+        // or pickup-owner affinity. Both remain unchanged on a partial move.
+        let Some(plan) = pure_pickup(hopper.view(), &drop.stack, true, 0, rules)? else {
+            continue;
+        };
+        let (block_fences, slot_preimages) = capture(&plan.transfer, &[hopper], None)?;
+        return Ok(Some(TickTransfer {
+            proposal: ContainerProposal {
+                plan: HopperTransferPlan {
+                    transfer: plan.transfer,
+                    new_cooldown_ticks: HOPPER_TRANSFER_COOLDOWN_TICKS,
+                },
+                block_fences,
+                slot_preimages,
+            },
+            drop: Some(HopperDropEdit {
+                key,
+                before: drop.stack.clone(),
+                remainder: plan.remainder,
+                above,
+                above_state,
+            }),
+        }));
+    }
+    Ok(None)
+}
+
+fn choose_tick_transfer(
+    world: &WorldState,
+    official: &OfficialData,
+    pos: BlockPos,
+    hopper: &BoundContainer<'_>,
+    directions: &[Transfer],
+    entities: Option<&EntityStore>,
+) -> Result<Option<TickTransfer>, ContainerFeatureError> {
+    let rules = OfficialDataFurnaceRules::new(official, false);
+    for &direction in directions {
+        match plan(
+            world,
+            pos,
+            &stored_container_from_world,
+            0,
+            official,
+            &rules,
+            direction,
+        )? {
+            Some(proposal) if !proposal.plan.transfer.writes.is_empty() => {
+                return Ok(Some(TickTransfer {
+                    proposal,
+                    drop: None,
+                }));
+            }
+            // Even an empty/full source container above has priority; only
+            // actual absence authorizes the item-entity fallback.
+            None if matches!(direction, Transfer::Pull) => {
+                if let Some(entities) = entities {
+                    return pickup_above(world, official, pos, hopper, entities, &rules);
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(None)
+}
+
 fn hopper_tick(
     world: &WorldState,
     official: &OfficialData,
     pos: BlockPos,
     directions: &[Transfer],
+    entities: Option<&EntityStore>,
 ) -> Result<Option<PlannedTx>, ContainerFeatureError> {
     let (state, orientation) = hopper_state(world, official, pos)?;
     let hopper = bind_storage(
@@ -281,34 +457,20 @@ fn hopper_tick(
     } else {
         before
     };
-    let mut chosen = None;
-    // R509: one bounded action per hopper tick; reaching zero may transfer
-    // now, not one tick later. Try the directions in deterministic order.
-    if after <= 0 && orientation.enabled {
-        let rules = OfficialDataFurnaceRules::new(official, false);
-        for &direction in directions {
-            let Some(proposal) = plan(
-                world,
-                pos,
-                &stored_container_from_world,
-                0,
-                official,
-                &rules,
-                direction,
-            )?
-            else {
-                continue;
-            };
-            if !proposal.plan.transfer.writes.is_empty() {
-                if proposal.plan.new_cooldown_ticks != HOPPER_TRANSFER_COOLDOWN_TICKS {
-                    return Err(ContainerPlanError::InvalidTarget.into());
-                }
-                after = i32::try_from(proposal.plan.new_cooldown_ticks)
-                    .map_err(|_| ContainerFeatureError::InvalidField { pos, key: COOLDOWN })?;
-                chosen = Some(proposal);
-                break;
-            }
+    // At most one positive transfer, including a partial entity pickup.
+    // Vanilla would keep looking after a partial pickup (addItem returns
+    // false); R509 deliberately stops here with the eight-tick cooldown.
+    let chosen = if after <= 0 && orientation.enabled {
+        choose_tick_transfer(world, official, pos, &hopper, directions, entities)?
+    } else {
+        None
+    };
+    if let Some(action) = &chosen {
+        if action.proposal.plan.new_cooldown_ticks != HOPPER_TRANSFER_COOLDOWN_TICKS {
+            return Err(ContainerPlanError::InvalidTarget.into());
         }
+        after = i32::try_from(action.proposal.plan.new_cooldown_ticks)
+            .map_err(|_| ContainerFeatureError::InvalidField { pos, key: COOLDOWN })?;
     }
     if chosen.is_none() && before == after {
         return Ok(None);
@@ -322,7 +484,7 @@ fn hopper_tick(
         key: COOLDOWN.to_owned(),
         expected: raw.cloned(),
     });
-    if let Some(proposal) = chosen {
+    if let Some(TickTransfer { proposal, drop }) = chosen {
         for write in &proposal.plan.transfer.writes {
             let ContainerTarget::Container(target) = write.container_id else {
                 return Err(ContainerFeatureError::InvalidOwner(write.container_id));
@@ -370,6 +532,9 @@ fn hopper_tick(
             proposal.plan.transfer.writes,
             None,
         )?;
+        if let Some(drop) = drop {
+            drop.append(&mut tx)?;
+        }
     }
     if before != after {
         tx.push(StateOp::SetBlockEntityField {
@@ -382,15 +547,21 @@ fn hopper_tick(
     Ok(Some(tx.build()))
 }
 
-/// Preferred tick-owner entrypoint: push first, then pull as fallback,
-/// committing at most one transfer with a single cooldown transition.
-/// R509 defers composed same-tick push+pull and receiving-hopper timing.
+/// Preferred tick-owner entrypoint: push, container pull, then item entity
+/// only when no pull source exists. One transfer with one cooldown transition.
 pub fn plan_hopper_tick_tx(
     world: &WorldState,
     official: &OfficialData,
     pos: BlockPos,
+    entities: &EntityStore,
 ) -> Result<Option<PlannedTx>, ContainerFeatureError> {
-    hopper_tick(world, official, pos, &[Transfer::Push, Transfer::Pull])
+    hopper_tick(
+        world,
+        official,
+        pos,
+        &[Transfer::Push, Transfer::Pull],
+        Some(entities),
+    )
 }
 
 /// Mutually exclusive alternative to push or tick. Never call two of
@@ -400,7 +571,7 @@ pub fn plan_hopper_pull_tx(
     official: &OfficialData,
     pos: BlockPos,
 ) -> Result<Option<PlannedTx>, ContainerFeatureError> {
-    hopper_tick(world, official, pos, &[Transfer::Pull])
+    hopper_tick(world, official, pos, &[Transfer::Pull], None)
 }
 
 /// Mutually exclusive alternative to pull or tick. Never call two of
@@ -410,7 +581,7 @@ pub fn plan_hopper_push_tx(
     official: &OfficialData,
     pos: BlockPos,
 ) -> Result<Option<PlannedTx>, ContainerFeatureError> {
-    hopper_tick(world, official, pos, &[Transfer::Push])
+    hopper_tick(world, official, pos, &[Transfer::Push], None)
 }
 
 /// HopperMenu uses five storage slots followed by 27 player-main slots and

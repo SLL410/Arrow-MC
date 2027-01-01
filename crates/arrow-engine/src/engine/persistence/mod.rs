@@ -71,11 +71,16 @@ pub(super) enum CheckpointFailure {
 
 impl PersistQueueError {
     // New errors must make an explicit choice here. A deferred checkpoint
-    // has issued no generation and still owns every dirty key.
+    // has issued no generation and still owns every dirty key. Transient
+    // queue/owner pressure can clear, but an oversized whole epoch cannot
+    // shrink without saving it; do not let gameplay continue silently.
     pub(super) fn classify(self) -> CheckpointFailure {
         match self {
-            Self::Deferred(reason) => CheckpointFailure::Deferred(reason),
-            Self::Persist(_)
+            Self::Deferred(
+                reason @ (CheckpointDelay::OutstandingOwners | CheckpointDelay::QueueFull),
+            ) => CheckpointFailure::Deferred(reason),
+            Self::Deferred(CheckpointDelay::EpochTooLarge { .. })
+            | Self::Persist(_)
             | Self::Store(_)
             | Self::Closed
             | Self::GenerationExhausted

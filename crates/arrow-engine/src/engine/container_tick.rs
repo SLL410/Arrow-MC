@@ -4,9 +4,9 @@
 use std::collections::BTreeMap;
 
 use arrow_game::{
-    change::{MutationCause, PlannedTx, Reject, RejectCode, StateOp},
+    change::{MutationCause, PlannedTx, Precondition, Reject, RejectCode, StateOp},
     item::ItemStack,
-    types::{BlockEntityGen, BlockPos, BlockRead, BlockStateId},
+    types::{BlockEntityGen, BlockPos, BlockRead, BlockStateId, EntityKey},
 };
 use arrow_world::nbt::TypedNbtValue;
 
@@ -14,7 +14,10 @@ use crate::{
     features::container::{plan_furnace_tick_tx, plan_hopper_tick_tx},
     flow::{CommitExecutor, FlowOutcome, FlowRunner, PostCommitDispatcher},
     official::OfficialData,
-    state::world::WorldState,
+    state::{
+        entity::{DropEntityRecord, EntityStore},
+        world::WorldState,
+    },
 };
 
 use super::{ArrowEngine, EngineFault, EngineState, packets::EventFreeHooks};
@@ -37,6 +40,17 @@ struct BeforeContainer {
     block_state: Option<BlockStateId>,
 }
 
+struct BeforeDrop {
+    key: EntityKey,
+    expected: Option<DropEntityRecord>,
+}
+
+#[derive(Default)]
+struct BeforeScheduled {
+    containers: BTreeMap<BlockPos, BeforeContainer>,
+    drop: Option<BeforeDrop>,
+}
+
 fn stale_owner(pos: BlockPos) -> Reject {
     Reject::new(
         RejectCode::StalePrecondition,
@@ -49,13 +63,80 @@ fn invariant(message: impl Into<String>) -> EngineFault {
     EngineFault::InvariantFault(message.into())
 }
 
+fn capture_drop_write(
+    entities: &EntityStore,
+    plan: &PlannedTx,
+    op: &StateOp,
+) -> Result<Option<BeforeDrop>, Reject> {
+    let (key, remainder) = match op {
+        StateOp::DespawnEntity { entity } => (*entity, None),
+        StateOp::SetDropStack {
+            entity,
+            item,
+            pickup_delay_ticks: None,
+            age_ticks: None,
+        } => (*entity, Some(item)),
+        StateOp::SetDropStack { .. } => {
+            return Err(Reject::new(
+                RejectCode::InternalInvariant,
+                "hopper pickup must preserve drop timers",
+                None,
+            ));
+        }
+        _ => return Ok(None),
+    };
+    let current = entities.get(key).ok_or_else(|| {
+        Reject::new(
+            RejectCode::StalePrecondition,
+            "scheduled pickup entity unavailable",
+            None,
+        )
+    })?;
+    if !plan
+        .preconditions()
+        .iter()
+        .any(|p| matches!(p, Precondition::EntityAlive { entity } if *entity == key))
+        || !plan.preconditions().iter().any(|p| {
+            matches!(p, Precondition::DropStackIs { entity, expected }
+            if *entity == key && expected == &current.stack)
+        })
+    {
+        return Err(Reject::new(
+            RejectCode::StalePrecondition,
+            "scheduled pickup missing current entity/stack fence",
+            None,
+        ));
+    }
+    let expected = match remainder {
+        None => None,
+        Some(item) => {
+            if item.count == 0
+                || item.count >= current.stack.count
+                || item.item != current.stack.item
+                || item.components != current.stack.components
+            {
+                return Err(Reject::new(
+                    RejectCode::InternalInvariant,
+                    "invalid scheduled pickup remainder",
+                    None,
+                ));
+            }
+            let mut expected = (*current).clone();
+            expected.stack = item.clone();
+            Some(expected)
+        }
+    };
+    Ok(Some(BeforeDrop { key, expected }))
+}
+
 /// Capture only actual candidate write positions, not read-only footprint
 /// positions, and clone only touched slots/fields from their current owner.
 /// The actual transaction rechecks its own preconditions before installation.
 fn capture_writes(
     world: &WorldState,
+    entities: &EntityStore,
     plan: &PlannedTx,
-) -> Result<BTreeMap<BlockPos, BeforeContainer>, Reject> {
+) -> Result<BeforeScheduled, Reject> {
     if plan.cause() != MutationCause::Tick {
         return Err(Reject::new(
             RejectCode::InternalInvariant,
@@ -63,8 +144,18 @@ fn capture_writes(
             None,
         ));
     }
-    let mut before = BTreeMap::new();
+    let mut before = BeforeScheduled::default();
     for op in plan.operations() {
+        if let Some(drop) = capture_drop_write(entities, plan, op)? {
+            if before.drop.replace(drop).is_some() {
+                return Err(Reject::new(
+                    RejectCode::InternalInvariant,
+                    "more than one scheduled pickup entity",
+                    None,
+                ));
+            }
+            continue;
+        }
         let pos = match op {
             StateOp::SetContainerSlot { pos, .. }
             | StateOp::SetBlockEntityField { pos, .. }
@@ -78,13 +169,16 @@ fn capture_writes(
             }
         };
         let be = world.block_entity(pos).ok_or_else(|| stale_owner(pos))?;
-        let item = before.entry(pos).or_insert_with(|| BeforeContainer {
-            generation: be.r#gen,
-            container_rev: be.container_rev(),
-            slots: BTreeMap::new(),
-            fields: BTreeMap::new(),
-            block_state: None,
-        });
+        let item = before
+            .containers
+            .entry(pos)
+            .or_insert_with(|| BeforeContainer {
+                generation: be.r#gen,
+                container_rev: be.container_rev(),
+                slots: BTreeMap::new(),
+                fields: BTreeMap::new(),
+                block_state: None,
+            });
         match op {
             StateOp::SetContainerSlot { slot, .. } => {
                 let stack = be
@@ -120,23 +214,47 @@ fn public_furnace_field(key: &str) -> bool {
     )
 }
 
+/// Applied owner observations share the same fail-closed disposition.
+/// The caller supplies the exact checked postimage and its owner-specific
+/// diagnostic; None is never interpreted as a successful observation.
+fn require_applied_postimage<T>(
+    observed: Option<T>,
+    mismatch: impl FnOnce() -> String,
+) -> Result<T, EngineFault> {
+    observed.ok_or_else(|| invariant(mismatch()))
+}
+
 /// Called only after FlowRunner consumed a real Applied receipt. An
 /// unexpected missing/replaced owner now is an invariant fault, never
 /// a fabricated delivery or a successful empty result.
 fn observe_applied(
     world: &WorldState,
-    before: BTreeMap<BlockPos, BeforeContainer>,
+    entities: &EntityStore,
+    before: BeforeScheduled,
     changes: &mut BTreeMap<BlockPos, ContainerTickChange>,
 ) -> Result<(), EngineFault> {
-    for (pos, preimage) in before {
-        let be = world
-            .block_entity(pos)
-            .filter(|be| be.r#gen == preimage.generation)
-            .ok_or_else(|| {
-                invariant(format!(
-                    "applied scheduled container owner replaced at {pos:?}"
-                ))
-            })?;
+    if let Some(drop) = before.drop {
+        let valid = match &drop.expected {
+            Some(expected) => entities.get(drop.key) == Some(expected),
+            None => entities.get_record(drop.key).is_none(),
+        };
+        require_applied_postimage(valid.then_some(()), || {
+            format!(
+                "applied scheduled pickup postimage mismatch for {:?}",
+                drop.key
+            )
+        })?;
+        // The actual executor minted Entity(drop.key) on the same receipt;
+        // its normal sink marks aggregate drops dirty and publishes the stack
+        // update or despawn. Never emit a second publication here.
+    }
+    for (pos, preimage) in before.containers {
+        let be = require_applied_postimage(
+            world
+                .block_entity(pos)
+                .filter(|be| be.r#gen == preimage.generation),
+            || format!("applied scheduled container owner replaced at {pos:?}"),
+        )?;
         let mut changed_slots = Vec::new();
         for (slot, previous) in preimage.slots {
             let actual = be
@@ -243,7 +361,7 @@ fn run_scheduled(
         // furnace or its neighbor. R509 allows one hopper action per tick.
         let plan = match be.kind.as_str() {
             "minecraft:furnace" => plan_furnace_tick_tx(&state.world, official, pos),
-            "minecraft:hopper" => plan_hopper_tick_tx(&state.world, official, pos),
+            "minecraft:hopper" => plan_hopper_tick_tx(&state.world, official, pos, &state.entities),
             _ => {
                 tracing::warn!(?pos, ?generation, kind = %be.kind, "unsupported timed BE index member; skipped");
                 continue;
@@ -265,7 +383,7 @@ fn run_scheduled(
         if dispatcher.is_footprint_isolated(plan.footprint()) {
             continue;
         }
-        let before = match capture_writes(&state.world, &plan) {
+        let before = match capture_writes(&state.world, &state.entities, &plan) {
             Ok(before) => before,
             Err(reject) if reject.code == RejectCode::InternalInvariant => {
                 return Err(invariant(reject.message));
@@ -299,7 +417,9 @@ fn run_scheduled(
             return Err(invariant("commit reservation ledger corrupted"));
         }
         match outcome {
-            FlowOutcome::Applied(_) => observe_applied(&state.world, before, &mut changes)?,
+            FlowOutcome::Applied(_) => {
+                observe_applied(&state.world, &state.entities, before, &mut changes)?
+            }
             FlowOutcome::Unchanged(_) => {}
             FlowOutcome::Rejected(reject) if reject.code == RejectCode::InternalInvariant => {
                 return Err(invariant(reject.message));
@@ -366,5 +486,286 @@ impl ArrowEngine {
             self.publish_scheduled_container_changes(incarnation, &changes)?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod hopper_pickup_tests {
+    use super::*;
+    use crate::state::{
+        player::PlayerStore,
+        shared::SharedStore,
+        world::{
+            BlockEntityData, Chunk, ChunkSection, SECTION_COUNT, SECTION_VOLUME,
+            WorldIncarnationAllocator,
+        },
+    };
+    use arrow_game::{
+        change::PlannedTxBuilder,
+        item::SlotBox,
+        types::{EntityId, ItemId, ItemRead, Vec3d},
+    };
+    use arrow_world::nbt::TypedNbtCompound;
+    use std::{num::NonZeroU64, path::Path, sync::Arc};
+
+    const HOPPERS: [BlockPos; 9] = [
+        BlockPos { x: 2, y: 64, z: 2 },
+        BlockPos { x: 5, y: 64, z: 2 },
+        BlockPos { x: 8, y: 64, z: 2 },
+        BlockPos { x: 11, y: 64, z: 2 },
+        BlockPos { x: 2, y: 64, z: 5 },
+        BlockPos { x: 5, y: 64, z: 5 },
+        BlockPos { x: 8, y: 64, z: 5 },
+        BlockPos { x: 11, y: 64, z: 5 },
+        BlockPos { x: 12, y: 64, z: 5 },
+    ];
+
+    fn fixture(official: &OfficialData, item: ItemId, max: u16) -> (EngineState, BlockPos) {
+        let air = official.block_state_by_name("minecraft:air").unwrap();
+        let local = HOPPERS[0].local_pos().unwrap();
+        let section = local.section_index().unwrap();
+        let mut dense = Box::new([air; SECTION_VOLUME]);
+        let mut records = BTreeMap::new();
+        let mut generation = 1;
+        let source = HOPPERS[4].offset(0, 1, 0).unwrap();
+        {
+            let mut place = |pos: BlockPos, name: &str, slots: Option<SlotBox>| {
+                let state = official.block_state_by_name(name).unwrap();
+                let local = pos.local_pos().unwrap();
+                assert_eq!(local.section_index(), Some(section));
+                dense[local.section_block_index().unwrap()] = state;
+                if let Some(slots) = slots {
+                    let kind = official
+                        .block_entity_type_for_state(state)
+                        .and_then(|id| official.block_entity_type_name(id))
+                        .unwrap();
+                    let record = BlockEntityData::with_container(
+                        kind.to_owned(),
+                        BlockEntityGen(generation),
+                        TypedNbtCompound::new(),
+                        slots,
+                    );
+                    generation += 1;
+                    assert!(records.insert(local, record).is_none());
+                }
+            };
+            for (i, pos) in HOPPERS.into_iter().enumerate() {
+                let mut slots = SlotBox::new(5).unwrap();
+                if i == 0 {
+                    // Earlier empty slot must win over a later compatible stack.
+                    assert!(
+                        slots
+                            .set_slot(1, Some(ItemStack::new(item, max - 1)))
+                            .unwrap()
+                    );
+                } else if i == 1 || i == 2 {
+                    for slot in 0..5 {
+                        let count = if i == 1 && slot == 0 { max - 2 } else { max };
+                        assert!(
+                            slots
+                                .set_slot(slot, Some(ItemStack::new(item, count)))
+                                .unwrap()
+                        );
+                    }
+                }
+                let name = if i == 3 {
+                    "minecraft:hopper[facing=down,enabled=false]"
+                } else {
+                    "minecraft:hopper[facing=down,enabled=true]"
+                };
+                place(pos, name, Some(slots));
+            }
+            let mut chest = SlotBox::new(27).unwrap();
+            assert!(chest.set_slot(0, Some(ItemStack::new(item, 1))).unwrap());
+            place(
+                source,
+                "minecraft:chest[facing=north,type=single]",
+                Some(chest),
+            );
+            place(HOPPERS[6].offset(0, 1, 0).unwrap(), "minecraft:stone", None);
+        }
+        let mut allocator = WorldIncarnationAllocator::new(NonZeroU64::new(1).unwrap());
+        let mut world = allocator.create_world(4).unwrap();
+        let empty = Arc::new(ChunkSection::filled(air));
+        let mut sections = vec![empty; SECTION_COUNT];
+        sections[section] = Arc::new(ChunkSection::from_blocks(dense));
+        world
+            .insert_chunk(
+                HOPPERS[0].chunk_pos(),
+                Chunk::new(sections.into_boxed_slice(), records).unwrap(),
+            )
+            .unwrap();
+        world.finish_startup_restore();
+        (
+            EngineState {
+                world,
+                players: PlayerStore::new(),
+                entities: EntityStore::new(EntityId(1)),
+                shared: SharedStore::new(),
+            },
+            source,
+        )
+    }
+
+    fn spawn(
+        state: &mut EngineState,
+        dispatcher: &mut PostCommitDispatcher,
+        official: &OfficialData,
+        item: ItemId,
+        count: u16,
+        position: Vec3d,
+    ) -> EntityKey {
+        let mut plan = PlannedTxBuilder::new(MutationCause::Tick);
+        plan.push(StateOp::SpawnItemDrop {
+            position,
+            velocity: Vec3d::new(0.0, 0.0, 0.0),
+            item: ItemStack::new(item, count),
+            pickup_delay_ticks: 40,
+            pickup_owner: None,
+        })
+        .unwrap();
+        let mut hooks = EventFreeHooks::default();
+        let outcome = {
+            let mut executor = CommitExecutor::new_with_official(
+                &mut state.world,
+                &mut state.players,
+                &mut state.entities,
+                &mut state.shared,
+                dispatcher,
+                official,
+            );
+            FlowRunner::run(&mut executor, Ok(plan.build()), &mut hooks)
+        };
+        assert!(matches!(outcome, FlowOutcome::Applied(_)));
+        assert!(hooks.into_fault().is_none());
+        state
+            .entities
+            .iter()
+            .find(|drop| drop.pos == position)
+            .unwrap()
+            .key
+    }
+
+    fn foot(pos: BlockPos) -> Vec3d {
+        Vec3d::new(
+            f64::from(pos.x) + 0.5,
+            f64::from(pos.y) + 1.0,
+            f64::from(pos.z) + 0.5,
+        )
+    }
+
+    fn slots(state: &EngineState, pos: BlockPos) -> &SlotBox {
+        state.world.block_entity(pos).unwrap().container().unwrap()
+    }
+
+    fn cooldown(state: &EngineState, pos: BlockPos) -> Option<i32> {
+        match state
+            .world
+            .block_entity(pos)
+            .unwrap()
+            .nbt
+            .get("TransferCooldown")
+        {
+            Some(TypedNbtValue::Int(value)) => Some(*value),
+            _ => None,
+        }
+    }
+
+    fn conserved_total(state: &EngineState, source: BlockPos, item: ItemId) -> u32 {
+        HOPPERS
+            .into_iter()
+            .chain([source])
+            .map(|pos| slots(state, pos).count_item(item))
+            .sum::<u32>()
+            + state
+                .entities
+                .iter()
+                .filter(|drop| drop.stack.item == item)
+                .map(|drop| u32::from(drop.stack.count))
+                .sum::<u32>()
+    }
+
+    #[test]
+    fn hopper_pickup_scheduler_conserves_partial_and_competing_drops() {
+        let official = OfficialData::load_from_env_or_root(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."),
+        )
+        .unwrap();
+        let item = official.item_by_name("minecraft:stone").unwrap();
+        let max = official.max_stack_size(item).unwrap();
+        assert!(max >= 5);
+        let (mut state, source) = fixture(&official, item, max);
+        let mut dispatcher = PostCommitDispatcher::new(128);
+        let mut keys = Vec::new();
+        for (i, pos) in HOPPERS.into_iter().take(8).enumerate() {
+            let mut position = foot(pos);
+            if i == 5 {
+                position.x = f64::from(pos.x) + 1.126;
+            }
+            if i == 7 {
+                position.x = f64::from(HOPPERS[8].x);
+            }
+            keys.push(spawn(
+                &mut state,
+                &mut dispatcher,
+                &official,
+                item,
+                5,
+                position,
+            ));
+        }
+        let mut partial = (*state.entities.get(keys[1]).unwrap()).clone();
+        partial.stack.count = 3;
+        let total = conserved_total(&state, source, item);
+        let changes = run_scheduled(&mut state, &mut dispatcher, &official).unwrap();
+        assert!(
+            changes
+                .iter()
+                .any(|change| change.pos == HOPPERS[0] && change.changed_slots == [0])
+        );
+        assert!(state.entities.get(keys[0]).is_none());
+        assert_eq!(slots(&state, HOPPERS[0]).slot(0).unwrap().count, 5);
+        assert_eq!(slots(&state, HOPPERS[0]).slot(1).unwrap().count, max - 1);
+        assert_eq!(state.entities.get(keys[1]), Some(&partial));
+        assert_eq!(slots(&state, HOPPERS[1]).slot(0).unwrap().count, max);
+        assert_eq!(
+            slots(&state, HOPPERS[2]).count_item(item),
+            u32::from(max) * 5
+        );
+        assert!(slots(&state, HOPPERS[3]).iter().next().is_none());
+        assert_eq!(slots(&state, HOPPERS[4]).count_item(item), 1);
+        assert!(slots(&state, source).iter().next().is_none());
+        for i in [2, 3, 4, 5, 6] {
+            assert_eq!(state.entities.get(keys[i]).unwrap().stack.count, 5);
+        }
+        assert!(slots(&state, HOPPERS[5]).iter().next().is_none());
+        assert!(slots(&state, HOPPERS[6]).iter().next().is_none());
+        // Both hopper AABBs intersect this item. The sorted scheduler's first
+        // owner consumes it, the other plans fresh against its absent key.
+        assert!(state.entities.get(keys[7]).is_none());
+        assert_eq!(slots(&state, HOPPERS[7]).count_item(item), 5);
+        assert_eq!(slots(&state, HOPPERS[8]).count_item(item), 0);
+        assert_eq!(conserved_total(&state, source, item), total);
+        for i in [0, 1, 4, 7] {
+            assert_eq!(cooldown(&state, HOPPERS[i]), Some(8));
+        }
+        let second = spawn(
+            &mut state,
+            &mut dispatcher,
+            &official,
+            item,
+            1,
+            foot(HOPPERS[0]),
+        );
+        for remaining in (1..8).rev() {
+            run_scheduled(&mut state, &mut dispatcher, &official).unwrap();
+            assert_eq!(cooldown(&state, HOPPERS[0]), Some(remaining));
+            assert!(state.entities.get(second).is_some());
+            assert_eq!(state.entities.get(keys[4]).unwrap().stack.count, 5);
+        }
+        run_scheduled(&mut state, &mut dispatcher, &official).unwrap();
+        assert!(state.entities.get(second).is_none());
+        assert_eq!(cooldown(&state, HOPPERS[0]), Some(8));
+        assert_eq!(conserved_total(&state, source, item), total + 1);
     }
 }

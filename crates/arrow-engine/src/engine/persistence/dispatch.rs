@@ -23,6 +23,9 @@ use super::queue_payload::{MAX_OPS, coupled_info};
 use super::{CheckpointDelay, PersistQueueError};
 const MAX_SAVE_ATTEMPTS: u8 = 3;
 const MAX_PRIORITIZED_LOADS: u8 = 4;
+// Leave half the whole-epoch operation capacity as headroom while a
+// checkpoint is in flight or another owner temporarily prevents dispatch.
+const ARW_CHECKPOINT_WATERMARK: usize = MAX_OPS / 2;
 
 impl PendingCommand {
     /// The existing PersistHandle returns the exact rejected command on Full
@@ -474,7 +477,15 @@ impl PersistenceQueue {
             return Ok(());
         }
         let arw = self.arw_only();
-        if arw && (self.arw_dispatch_busy() || self.arw_failed.is_some()) {
+        // Loads change nothing, and the worker runs commands in order, so any
+        // number may wait together. One load per tick let a burst of 300
+        // logins run into the negotiation timeout. A write still goes alone:
+        // arw_dispatch_busy holds it until every accepted load has completed.
+        if arw
+            && (self.arw_flight.is_some()
+                || self.arw_failed.is_some()
+                || self.arw_compaction_failed.is_some())
+        {
             return Ok(());
         }
         for _ in 0..count {
@@ -508,11 +519,6 @@ impl PersistenceQueue {
                     }
                     break;
                 }
-            }
-            // A successful ARW load still owns the sole accepted command
-            // until its actual completion is observed by the tick owner.
-            if arw {
-                break;
             }
         }
         Ok(())
@@ -742,6 +748,21 @@ fn checked_checkpoint_epoch_size(
     Ok(count)
 }
 
+/// ARW capacity safety exception to the ordinary autosave cadence. No
+/// payload scan, snapshot, generation change or separate epoch is required
+/// to decide when to attempt the existing whole-owner checkpoint.
+fn arw_checkpoint_due(
+    dirty_count: usize,
+    final_requested: bool,
+    tick: u64,
+    shutdown: bool,
+) -> bool {
+    shutdown
+        || final_requested
+        || tick.is_multiple_of(AUTOSAVE_INTERVAL_TICKS)
+        || dirty_count >= ARW_CHECKPOINT_WATERMARK
+}
+
 fn arw_error(reason: &str) -> PersistQueueError {
     PersistError::InvalidRecord(reason.into()).into()
 }
@@ -766,16 +787,33 @@ impl PersistenceQueue {
                 "ARW checkpoint or compaction failed permanently; retained owner requires reconciliation",
             ));
         }
-        if !shutdown
-            && self.arw_final_requested.is_empty()
-            && !tick.is_multiple_of(AUTOSAVE_INTERVAL_TICKS)
-        {
+        // Count actual dirty keys before any cadence or owner-wait gate.
+        // A single tick can exceed even the hard bound; waiting cannot shrink
+        // that set, so return its exact permanent capacity fault immediately.
+        let dirty_count = checked_checkpoint_epoch_size(
+            self.dirty_players.len(),
+            self.dirty_chunks.len(),
+            self.drops_dirty,
+        )?;
+        if !arw_checkpoint_due(
+            dirty_count,
+            !self.arw_final_requested.is_empty(),
+            tick,
+            shutdown,
+        ) {
             return Ok(());
         }
         if !shutdown || !self.shutdown_checkpoint {
             self.drops_dirty |= !state.entities.is_empty();
             self.shutdown_checkpoint |= shutdown;
         }
+        // The periodic/final drop snapshot can itself add one owner. Check
+        // this complete prospective epoch before returning a transient wait.
+        checked_checkpoint_epoch_size(
+            self.dirty_players.len(),
+            self.dirty_chunks.len(),
+            self.drops_dirty,
+        )?;
         // A cursor is part of its player's snapshot. Wait only for owners
         // whose changes have not yet reached this atomic checkpoint.
         if dispatcher.pending_nonisolated_dirty() != 0
@@ -1304,7 +1342,44 @@ impl PersistenceQueue {
 
 #[cfg(test)]
 mod checkpoint_epoch_tests {
-    use super::{CheckpointDelay, MAX_OPS, PersistQueueError, checked_checkpoint_epoch_size};
+    use super::{
+        ARW_CHECKPOINT_WATERMARK, AUTOSAVE_INTERVAL_TICKS, CheckpointDelay, MAX_OPS,
+        PersistQueueError, arw_checkpoint_due, checked_checkpoint_epoch_size,
+    };
+
+    #[test]
+    fn arw_checkpoint_watermark_preserves_ordinary_cadence() {
+        let below = checked_checkpoint_epoch_size(ARW_CHECKPOINT_WATERMARK - 2, 1, false).unwrap();
+        let at = checked_checkpoint_epoch_size(ARW_CHECKPOINT_WATERMARK - 2, 1, true).unwrap();
+        let above = checked_checkpoint_epoch_size(ARW_CHECKPOINT_WATERMARK, 1, false).unwrap();
+        assert_eq!(ARW_CHECKPOINT_WATERMARK, 2048);
+        for count in [0, 1, below] {
+            assert!(!arw_checkpoint_due(count, false, 1, false));
+            assert!(!arw_checkpoint_due(
+                count,
+                false,
+                AUTOSAVE_INTERVAL_TICKS - 1,
+                false,
+            ));
+        }
+        for count in [at, above, MAX_OPS] {
+            assert!(arw_checkpoint_due(count, false, 1, false));
+            assert!(arw_checkpoint_due(
+                count,
+                false,
+                AUTOSAVE_INTERVAL_TICKS - 1,
+                false,
+            ));
+        }
+        assert!(arw_checkpoint_due(
+            below,
+            false,
+            AUTOSAVE_INTERVAL_TICKS,
+            false,
+        ));
+        assert!(arw_checkpoint_due(below, true, 1, false));
+        assert!(arw_checkpoint_due(below, false, 1, true));
+    }
 
     #[test]
     fn whole_epoch_capacity_preflight_includes_drop_owner_and_never_splits() {

@@ -205,14 +205,24 @@ impl ArwChunkDeltaRecord {
             if let Some(be) = be {
                 // R565: the durable SaveGen identity is the original v1
                 // canonical input, independent of the current disk codec.
-                let bytes =
-                    be.encode_payload_version(super::arw_be_codec::LEGACY_PAYLOAD_VERSION)?;
+                let bounded_input_error = || {
+                    invalid(&format!(
+                        "ARW chunk ({},{}) input payload limit {} bytes; whole epoch retained",
+                        self.chunk.x,
+                        self.chunk.z,
+                        arrow_world::arw::wal::MAX_PAYLOAD
+                    ))
+                };
+                let bytes = be.encode_payload_version(super::arw_be_codec::LEGACY_PAYLOAD_VERSION)
+                    .map_err(|error| invalid(&format!(
+                        "ARW chunk ({},{}) BE ({},{},{}) input validation (max {} bytes): {error}",
+                        self.chunk.x, self.chunk.z, pos.x, pos.y, pos.z,
+                        arrow_world::arw::wal::MAX_PAYLOAD
+                    )))?;
                 payload_bytes = payload_bytes
                     .checked_add(bytes.len())
-                    .ok_or(invalid("ARW input payload bound"))?;
-                if payload_bytes > arrow_world::arw::wal::MAX_PAYLOAD {
-                    return Err(invalid("ARW input payload bound"));
-                }
+                    .filter(|&size| size <= arrow_world::arw::wal::MAX_PAYLOAD)
+                    .ok_or_else(bounded_input_error)?;
                 digest.update([1]);
                 digest.update((bytes.len() as u32).to_le_bytes());
                 digest.update(&bytes);

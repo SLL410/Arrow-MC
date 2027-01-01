@@ -268,6 +268,204 @@ mod disk {
         assert!(r.corrupt_tail_detected);
     }
     #[test]
+    fn zero_unacknowledged_wal_tail_recovers_and_appends() {
+        for len in [REC_HEAD, ACK_LEN, MAX_PAYLOAD + REC_OVERHEAD + 1] {
+            let t = Temp::new();
+            let mut w = create(&t);
+            assert_eq!(w.append(block(0, "a")).unwrap(), 1);
+            let wal_path = w.paths.base.with_extension("arw.wal");
+            let ack_path = w.paths.ack.clone();
+            let wal_prefix = fs::read(&wal_path).unwrap();
+            let ack_prefix = fs::read(&ack_path).unwrap();
+            w.wal.seek(SeekFrom::End(0)).unwrap();
+            w.wal.write_all(&vec![0; len]).unwrap();
+            w.wal.sync_all().unwrap();
+            drop(w);
+
+            let (mut w, r) = open(&t).unwrap();
+            assert_eq!(
+                (r.valid_records, r.last_seq, r.truncated_tail_bytes),
+                (1, 1, len)
+            );
+            assert!(r.corrupt_tail_detected);
+            assert_eq!(w.overlay.block_edits[&(0, 0)][&(0, 64, 0)], "a");
+            assert_eq!(fs::read(&wal_path).unwrap(), wal_prefix);
+            assert_eq!(fs::read(&ack_path).unwrap(), ack_prefix);
+            assert_eq!(w.append(block(1, "b")).unwrap(), 2);
+            drop(w);
+            let (w, r) = open(&t).unwrap();
+            assert_eq!(
+                (r.valid_records, r.last_seq, r.truncated_tail_bytes),
+                (2, 2, 0)
+            );
+            assert!(!r.corrupt_tail_detected);
+            assert_eq!(w.overlay.block_edits[&(0, 0)][&(0, 64, 0)], "a");
+            assert_eq!(w.overlay.block_edits[&(0, 0)][&(1, 64, 0)], "b");
+        }
+
+        // A zero header is not enough: reject a nonzero byte later in the
+        // suffix, and do not modify either physical file on failure.
+        let t = Temp::new();
+        let mut w = create(&t);
+        w.append(block(0, "a")).unwrap();
+        let mut mixed = vec![0; 65_537];
+        *mixed.last_mut().unwrap() = 1;
+        w.wal.seek(SeekFrom::End(0)).unwrap();
+        w.wal.write_all(&mixed).unwrap();
+        w.wal.sync_all().unwrap();
+        let wal_path = w.paths.wal.clone();
+        let ack_path = w.paths.ack.clone();
+        let before = (fs::read(&wal_path).unwrap(), fs::read(&ack_path).unwrap());
+        drop(w);
+        assert!(matches!(open(&t), Err(WalError::Corrupt(_))));
+        assert_eq!(
+            (fs::read(&wal_path).unwrap(), fs::read(&ack_path).unwrap()),
+            before
+        );
+    }
+
+    #[test]
+    fn zero_last_receipt_recovers_exact_next_record_and_appends() {
+        // The same physical state can be an interrupted receipt write or
+        // damage to the previously acknowledged last receipt. In both cases
+        // the exact valid WAL record is preserved, never discarded.
+        for already_acknowledged in [false, true] {
+            let t = Temp::new();
+            let mut w = create(&t);
+            assert_eq!(w.append(block(0, "a")).unwrap(), 1);
+            let ack_offset = w.ack_end;
+            let wal_end = w.wal_end;
+            let wal_path = w.paths.wal.clone();
+            let ack_path = w.paths.ack.clone();
+            let ack_prefix = fs::read(&ack_path).unwrap();
+            let next = encode_record(
+                c(),
+                &WalRecord {
+                    seq: 2,
+                    op: block(1, "b"),
+                },
+            )
+            .unwrap();
+            if already_acknowledged {
+                assert_eq!(w.append(block(1, "b")).unwrap(), 2);
+            } else {
+                w.wal.seek(SeekFrom::End(0)).unwrap();
+                w.wal.write_all(&next).unwrap();
+                w.wal.sync_all().unwrap();
+            }
+            let expected_receipt = receipt(2, wal_end + next.len() as u64, &next);
+            w.ack.seek(SeekFrom::Start(ack_offset)).unwrap();
+            w.ack.write_all(&[0; ACK_LEN]).unwrap();
+            w.ack.sync_all().unwrap();
+            let wal_before = fs::read(&wal_path).unwrap();
+            drop(w);
+
+            let (mut w, r) = open(&t).unwrap();
+            assert_eq!(
+                (r.valid_records, r.last_seq, r.truncated_tail_bytes),
+                (2, 2, 0)
+            );
+            assert!(r.corrupt_tail_detected);
+            assert_eq!(fs::read(&wal_path).unwrap(), wal_before);
+            assert_eq!(
+                fs::read(&ack_path).unwrap(),
+                [ack_prefix, expected_receipt].concat()
+            );
+            assert_eq!(w.overlay.block_edits[&(0, 0)][&(0, 64, 0)], "a");
+            assert_eq!(w.overlay.block_edits[&(0, 0)][&(1, 64, 0)], "b");
+            assert_eq!(w.append(block(2, "c")).unwrap(), 3);
+            drop(w);
+            let (w, r) = open(&t).unwrap();
+            assert_eq!(
+                (r.valid_records, r.last_seq, r.truncated_tail_bytes),
+                (3, 3, 0)
+            );
+            assert!(!r.corrupt_tail_detected);
+            for (x, name) in [(0, "a"), (1, "b"), (2, "c")] {
+                assert_eq!(w.overlay.block_edits[&(0, 0)][&(x, 64, 0)], name);
+            }
+        }
+
+        // Invalid earlier receipt, more than one next WAL record, bad WAL
+        // CRC, and a CRC-valid receipt binding different bytes all refuse.
+        #[derive(Debug)]
+        enum Damage {
+            EarlierReceipt,
+            TwoRecords,
+            BadWalCrc,
+            WrongReceiptDigest,
+        }
+        for damage in [
+            Damage::EarlierReceipt,
+            Damage::TwoRecords,
+            Damage::BadWalCrc,
+            Damage::WrongReceiptDigest,
+        ] {
+            let t = Temp::new();
+            let mut w = create(&t);
+            w.append(block(0, "a")).unwrap();
+            let wal_path = w.paths.wal.clone();
+            let ack_path = w.paths.ack.clone();
+            if matches!(damage, Damage::EarlierReceipt) {
+                w.append(block(1, "b")).unwrap();
+                w.ack.seek(SeekFrom::Start(ACK_HEADER as u64)).unwrap();
+                w.ack.write_all(&[0; ACK_LEN]).unwrap();
+            } else {
+                let mut next = encode_record(
+                    c(),
+                    &WalRecord {
+                        seq: 2,
+                        op: block(1, "b"),
+                    },
+                )
+                .unwrap();
+                if matches!(damage, Damage::BadWalCrc) {
+                    *next.last_mut().unwrap() ^= 1;
+                }
+                w.wal.seek(SeekFrom::End(0)).unwrap();
+                w.wal.write_all(&next).unwrap();
+                if matches!(damage, Damage::TwoRecords) {
+                    let extra = encode_record(
+                        c(),
+                        &WalRecord {
+                            seq: 3,
+                            op: block(2, "c"),
+                        },
+                    )
+                    .unwrap();
+                    w.wal.write_all(&extra).unwrap();
+                }
+                w.wal.sync_all().unwrap();
+                w.ack.seek(SeekFrom::End(0)).unwrap();
+                if matches!(damage, Damage::WrongReceiptDigest) {
+                    let wrong = encode_record(
+                        c(),
+                        &WalRecord {
+                            seq: 2,
+                            op: block(1, "x"),
+                        },
+                    )
+                    .unwrap();
+                    assert_eq!(wrong.len(), next.len());
+                    w.ack
+                        .write_all(&receipt(2, w.wal_end + next.len() as u64, &wrong))
+                        .unwrap();
+                } else {
+                    w.ack.write_all(&[0; ACK_LEN]).unwrap();
+                }
+            }
+            w.ack.sync_all().unwrap();
+            let before = (fs::read(&wal_path).unwrap(), fs::read(&ack_path).unwrap());
+            drop(w);
+            assert!(matches!(open(&t), Err(WalError::Corrupt(_))), "{damage:?}");
+            assert_eq!(
+                (fs::read(&wal_path).unwrap(), fs::read(&ack_path).unwrap()),
+                before
+            );
+        }
+    }
+
+    #[test]
     fn crc_bad_acked_quarantine() {
         let t = Temp::new();
         let mut w = create(&t);

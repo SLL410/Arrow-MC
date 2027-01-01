@@ -187,6 +187,13 @@ fn scan_frames(mut bytes: &[u8]) -> Result<Vec<CommittedFrame<'_>>, PersistError
     }
     let mut frames = Vec::new();
     while !bytes.is_empty() {
+        // A torn recognized Begin is safe to discard; an unknown format
+        // is not an incomplete transaction and must never be cleared.
+        if !bytes.starts_with(BEGIN) && !BEGIN.starts_with(bytes) {
+            return Err(invalid_format(
+                "unrecognized coupled.wal frame; MC-N3-FIX-ARW-JOURNAL-BYTES requires exact legacy or versioned journal recovery",
+            ));
+        }
         let Some(parsed) = parse_frame(bytes) else {
             if bytes.len() >= COMMIT_LEN
                 && &bytes[bytes.len() - COMMIT_LEN..bytes.len() - 12] == COMMIT
@@ -376,8 +383,8 @@ pub(super) struct ArwV2Bootstrap {
 #[path = "arw_journal_delta.rs"]
 mod arw_journal_delta;
 use arw_journal_delta::{
-    MODE, PreparedBootstrap, READY, guard_json, invalid_format, marker_present, prepare_bootstrap,
-    scan_catalog, seal_marker,
+    ARW_ENTRY_MAGIC, MODE, PreparedBootstrap, READY, decode_arw_entry, encode_arw_entry,
+    guard_json, invalid_format, marker_present, prepare_bootstrap, scan_catalog, seal_marker,
 };
 
 // Exact bounds/charging from the merged ARWWAL02 writer. Preflight aggregate
@@ -427,6 +434,22 @@ impl RegionBudget {
 struct BoundedPayload {
     data: Vec<u8>,
     limit: usize,
+}
+impl BoundedPayload {
+    fn put(&mut self, bytes: &[u8]) -> Result<(), PersistError> {
+        self.write_all(bytes).map_err(|e| invalid(&e.to_string()))
+    }
+    fn count(&mut self, count: usize) -> Result<(), PersistError> {
+        self.put(
+            &u32::try_from(count)
+                .map_err(|_| invalid("coupled entry count"))?
+                .to_le_bytes(),
+        )
+    }
+    fn blob(&mut self, bytes: &[u8]) -> Result<(), PersistError> {
+        self.count(bytes.len())?;
+        self.put(bytes)
+    }
 }
 impl Write for BoundedPayload {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
@@ -774,6 +797,8 @@ impl WalJournal {
                                     world: world.clone(),
                                     region: coord,
                                 }
+                            } else if matches!(&error, PersistError::Wal(WalError::Limit(_))) {
+                                invalid(&format!("ARW chunk ({},{}) in {}: {error}; tag12 payload limit {} bytes; whole epoch retained", record.chunk.x, record.chunk.z, world.as_str(), arrow_world::arw::wal::MAX_PAYLOAD))
                             } else {
                                 error
                             }
@@ -891,14 +916,25 @@ impl WalJournal {
         let mut payloads = Vec::with_capacity(entries.len());
         let mut remaining = MAX_JOURNAL_BYTES - 20 - COMMIT_LEN;
         for entry in &entries {
-            remaining = remaining
-                .checked_sub(13)
-                .ok_or_else(|| invalid("coupled WAL frame limit"))?;
+            remaining = remaining.checked_sub(13).ok_or_else(|| {
+                invalid(&format!(
+                    "coupled WAL frame limit {} bytes before {:?}; whole epoch retained",
+                    MAX_JOURNAL_BYTES,
+                    entry.op.info().0
+                ))
+            })?;
             let mut payload = BoundedPayload {
                 data: Vec::new(),
                 limit: remaining.min(MAX_ENTRY_BYTES),
             };
-            serde_json::to_writer(&mut payload, entry).map_err(|e| invalid(&e.to_string()))?;
+            if let CoupledSaveOp::ArwChunk { world, record } = &entry.op {
+                encode_arw_entry(entry, &mut payload).map_err(|error| invalid(&format!(
+                    "ARW chunk ({},{}) in {}: coupled WAL entry limit {} bytes (available {} bytes): {error}; whole epoch retained",
+                    record.chunk.x, record.chunk.z, world.as_str(), MAX_ENTRY_BYTES, payload.limit
+                )))?;
+            } else {
+                serde_json::to_writer(&mut payload, entry).map_err(|e| invalid(&e.to_string()))?;
+            }
             remaining -= payload.data.len();
             payloads.push(payload.data);
         }
@@ -957,8 +993,20 @@ impl WalJournal {
                     .entries
                     .iter()
                     .map(|payload| {
-                        serde_json::from_slice::<JournalEntry>(payload)
-                            .map_err(|e| invalid(&e.to_string()))
+                        if payload.starts_with(ARW_ENTRY_MAGIC) {
+                            let store = self.v2_store.as_deref().ok_or(invalid_format(
+                                "binary coupled chunk entry requires ARW-only storage",
+                            ))?;
+                            decode_arw_entry(payload, store)
+                        } else {
+                            // Keep the historical exact JSON form readable;
+                            // unknown or malformed entries are never ignored.
+                            serde_json::from_slice::<JournalEntry>(payload).map_err(|e| {
+                                invalid_format(&format!(
+                                    "legacy coupled journal decode failed after MC-N3-FIX-ARW-JOURNAL-BYTES: {e}; preserve journal for recovery"
+                                ))
+                            })
+                        }
                     })
                     .collect::<Result<Vec<_>, _>>()?;
                 tracing::debug!(

@@ -347,7 +347,291 @@ pub(super) fn prepare_bootstrap(
 // Typed ARW-only members of a coupled intent use the same outer CRC,
 // file/directory barrier and recovery order as legacy members. No chunk
 // JSON read, rename or fsync belongs to these paths.
-use crate::persist::ArwChunkDeltaRecord;
+use crate::persist::{ArwChunkDeltaRecord, PersistedBlockEntity, arw_be_codec::PAYLOAD_VERSION};
+use arrow_game::types::{BlockStateId, LocalPos, SaveGen};
+use arrow_world::arw::wal::{decode_commit_chunk_delta_payload, encode_commit_chunk_delta_payload};
+
+// Entry version is independent of the CRC-framed ARWCPW01 transaction.
+// Only changed cells are in the existing tag12 payload. Explicit original
+// no-op cells are not represented by tag12, but ARE in the v1 input hash;
+// store just that disjoint witness (including omitted deletion requests).
+// Layout: magic, world blob, input schema u32, WAL schema u32+SHA256,
+// generation u64, seq u64, tag12 blob, one u32 ID per tag12 palette name,
+// original-only block count+rows, original-only BE count+rows.
+// Integers are little endian; local position is x:u8,y:i16,z:u8.
+// Optional BE is 0 or 1+version:u16+binary payload blob.
+pub(super) const ARW_ENTRY_MAGIC: &[u8; 8] = b"ARWCPD02";
+const MAX_INPUT_CELLS: usize = 98_304;
+
+fn local(x: u8, y: i16, z: u8) -> Result<LocalPos, PersistError> {
+    LocalPos::new(x, y, z).ok_or(invalid("invalid coupled input cell"))
+}
+
+fn put_local(out: &mut BoundedPayload, pos: LocalPos) -> Result<(), PersistError> {
+    out.put(&[pos.x])?;
+    out.put(&pos.y.to_le_bytes())?;
+    out.put(&[pos.z])
+}
+
+fn block_witness(
+    record: &ArwChunkDeltaRecord,
+    delta: &ExactDeltaIntent,
+) -> Result<(Vec<BlockStateId>, BTreeSet<LocalPos>), PersistError> {
+    let mut ids = vec![None; delta.block_palette.len()];
+    let mut changed = BTreeSet::new();
+    for edit in &delta.block_edits {
+        let pos = local(edit.x, edit.y, edit.z)?;
+        let id = *record
+            .blocks
+            .get(&pos)
+            .ok_or(invalid("tag12 block not in input"))?;
+        let slot = ids
+            .get_mut(edit.palette_index as usize)
+            .ok_or(invalid("tag12 palette index"))?;
+        if slot.is_some_and(|prior| prior != id) || !changed.insert(pos) {
+            return Err(invalid("tag12 input palette witness conflict"));
+        }
+        *slot = Some(id);
+    }
+    let ids = ids
+        .into_iter()
+        .map(|id| id.ok_or(invalid("unused tag12 palette")))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok((ids, changed))
+}
+
+fn encode_input_witness(
+    out: &mut BoundedPayload,
+    record: &ArwChunkDeltaRecord,
+    delta: &ExactDeltaIntent,
+) -> Result<(), PersistError> {
+    let (ids, changed) = block_witness(record, delta)?;
+    for id in ids {
+        out.put(&id.0.to_le_bytes())?;
+    }
+    out.count(record.blocks.len() - changed.len())?;
+    for (&pos, &id) in record
+        .blocks
+        .iter()
+        .filter(|(pos, _)| !changed.contains(*pos))
+    {
+        put_local(out, pos)?;
+        out.put(&id.0.to_le_bytes())?;
+    }
+    let mut changed = BTreeSet::new();
+    for change in &delta.be_changes {
+        let pos = local(change.x, change.y, change.z)?;
+        if !record.block_entities.contains_key(&pos) || !changed.insert(pos) {
+            return Err(invalid("tag12 BE not in input or duplicate"));
+        }
+    }
+    out.count(record.block_entities.len() - changed.len())?;
+    for (&pos, post) in record
+        .block_entities
+        .iter()
+        .filter(|(pos, _)| !changed.contains(*pos))
+    {
+        put_local(out, pos)?;
+        match post {
+            None => out.put(&[0])?,
+            Some(be) => {
+                out.put(&[1])?;
+                out.put(&PAYLOAD_VERSION.to_le_bytes())?;
+                out.blob(&be.encode_payload()?)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn encode_arw_entry(
+    entry: &JournalEntry,
+    out: &mut BoundedPayload,
+) -> Result<(), PersistError> {
+    let CoupledSaveOp::ArwChunk { world, record } = &entry.op else {
+        return Err(invalid("expected typed coupled chunk entry"));
+    };
+    let intent = entry
+        .wal
+        .ok_or(invalid("missing typed chunk WAL identity"))?;
+    let delta = entry
+        .delta
+        .as_ref()
+        .ok_or(invalid("missing tag12 payload"))?;
+    out.put(ARW_ENTRY_MAGIC)?;
+    out.blob(world.as_str().as_bytes())?;
+    out.put(&record.schema_version.to_le_bytes())?;
+    out.put(&intent.schema.data_version.to_le_bytes())?;
+    out.put(&intent.schema.palette_hash)?;
+    out.put(&intent.generation.to_le_bytes())?;
+    out.put(&intent.seq.to_le_bytes())?;
+    out.blob(&encode_commit_chunk_delta_payload(&delta.op())?)?;
+    encode_input_witness(out, record, delta)
+}
+
+struct InputReader<'a>(&'a [u8]);
+impl<'a> InputReader<'a> {
+    fn fixed<const N: usize>(&mut self) -> Result<[u8; N], PersistError> {
+        take(&mut self.0).ok_or(invalid("truncated binary coupled input"))
+    }
+    fn u32(&mut self) -> Result<u32, PersistError> {
+        Ok(u32::from_le_bytes(self.fixed()?))
+    }
+    fn u64(&mut self) -> Result<u64, PersistError> {
+        Ok(u64::from_le_bytes(self.fixed()?))
+    }
+    fn blob(&mut self, max: usize) -> Result<&'a [u8], PersistError> {
+        let len = self.u32()? as usize;
+        if len > max {
+            return Err(invalid("binary coupled input blob limit"));
+        }
+        let (bytes, rest) = self
+            .0
+            .split_at_checked(len)
+            .ok_or(invalid("truncated binary coupled input blob"))?;
+        self.0 = rest;
+        Ok(bytes)
+    }
+    fn local(&mut self) -> Result<LocalPos, PersistError> {
+        let [x] = self.fixed()?;
+        let y = i16::from_le_bytes(self.fixed()?);
+        let [z] = self.fixed()?;
+        local(x, y, z)
+    }
+    fn count(&mut self, already: usize) -> Result<usize, PersistError> {
+        let n = self.u32()? as usize;
+        if n > MAX_INPUT_CELLS.saturating_sub(already) {
+            return Err(invalid("binary coupled input cell count"));
+        }
+        Ok(n)
+    }
+}
+
+fn decode_tag12_input(
+    reader: &mut InputReader<'_>,
+    store: &ArwV2RegionStore,
+    record: &mut ArwChunkDeltaRecord,
+    delta: &ExactDeltaIntent,
+) -> Result<(), PersistError> {
+    let mut ids = Vec::with_capacity(delta.block_palette.len());
+    for name in &delta.block_palette {
+        let id = reader.u32()?;
+        if store.state_name(id)? != *name {
+            return Err(invalid("binary coupled input palette identity"));
+        }
+        ids.push(BlockStateId(id));
+    }
+    for edit in &delta.block_edits {
+        let pos = local(edit.x, edit.y, edit.z)?;
+        if record
+            .blocks
+            .insert(pos, ids[edit.palette_index as usize])
+            .is_some()
+        {
+            return Err(invalid("duplicate tag12 block"));
+        }
+    }
+    for change in &delta.be_changes {
+        let pos = local(change.x, change.y, change.z)?;
+        let post = change
+            .postimage
+            .as_ref()
+            .map(|post| {
+                let be = PersistedBlockEntity::decode_payload(
+                    post.payload_version,
+                    &post.payload_bytes,
+                )?;
+                if be.kind != post.kind || be.generation.0 != post.generation {
+                    return Err(invalid("binary coupled BE identity mismatch"));
+                }
+                Ok(be)
+            })
+            .transpose()?;
+        if record.block_entities.insert(pos, post).is_some() {
+            return Err(invalid("duplicate tag12 BE"));
+        }
+    }
+    Ok(())
+}
+
+fn decode_input_witness(
+    reader: &mut InputReader<'_>,
+    record: &mut ArwChunkDeltaRecord,
+) -> Result<(), PersistError> {
+    for _ in 0..reader.count(record.blocks.len())? {
+        let pos = reader.local()?;
+        let id = BlockStateId(reader.u32()?);
+        if record.blocks.insert(pos, id).is_some() {
+            return Err(invalid("duplicate original-only block"));
+        }
+    }
+    for _ in 0..reader.count(record.block_entities.len())? {
+        let pos = reader.local()?;
+        let post = match reader.fixed::<1>()? {
+            [0] => None,
+            [1] => {
+                let version = u16::from_le_bytes(reader.fixed()?);
+                Some(PersistedBlockEntity::decode_payload(
+                    version,
+                    reader.blob(MAX_ENTRY_BYTES)?,
+                )?)
+            }
+            _ => return Err(invalid("binary coupled input BE option")),
+        };
+        if record.block_entities.insert(pos, post).is_some() {
+            return Err(invalid("duplicate original-only BE"));
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn decode_arw_entry(
+    payload: &[u8],
+    store: &ArwV2RegionStore,
+) -> Result<JournalEntry, PersistError> {
+    let mut reader = InputReader(
+        payload
+            .strip_prefix(ARW_ENTRY_MAGIC)
+            .ok_or(invalid("binary coupled entry version"))?,
+    );
+    let world = WorldStorageKey::new(
+        std::str::from_utf8(reader.blob(100)?)
+            .map_err(|_| invalid("binary coupled world UTF-8"))?,
+    )?;
+    let schema_version = reader.u32()?;
+    let schema = WalSchemaBinding {
+        data_version: reader.u32()?,
+        palette_hash: reader.fixed()?,
+    };
+    let wal = WalIntent {
+        schema,
+        generation: reader.u64()?,
+        seq: reader.u64()?,
+    };
+    if schema != store.schema_binding() || wal.seq == 0 {
+        return Err(invalid("binary coupled WAL identity"));
+    }
+    let delta = ExactDeltaIntent::from_op(decode_commit_chunk_delta_payload(
+        reader.blob(MAX_ENTRY_BYTES)?,
+    )?)?;
+    let mut record = ArwChunkDeltaRecord {
+        schema_version,
+        chunk: ChunkPos::new(delta.cx, delta.cz),
+        save_gen: SaveGen(delta.save_gen),
+        blocks: BTreeMap::new(),
+        block_entities: BTreeMap::new(),
+    };
+    decode_tag12_input(&mut reader, store, &mut record, &delta)?;
+    decode_input_witness(&mut reader, &mut record)?;
+    if !reader.0.is_empty() || record.content_hash()? != delta.content_hash {
+        return Err(invalid("binary coupled input hash or trailing bytes"));
+    }
+    Ok(JournalEntry {
+        op: CoupledSaveOp::ArwChunk { world, record },
+        wal: Some(wal),
+        delta: Some(delta),
+    })
+}
 
 fn exact_record(writer: &RegionWalWriter, seq: u64, op: &WalOp) -> bool {
     let overlay = writer.overlay();

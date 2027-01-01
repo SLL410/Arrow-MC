@@ -142,6 +142,26 @@ pub(super) fn payload(op: &WalOp) -> Result<Vec<u8>> {
     }
     Ok(v)
 }
+/// Encode the existing region WAL tag-12 payload, without its record
+/// envelope. Coupled intent uses these same bytes and validates the
+/// operation before publication; other tags are not accepted here.
+pub fn encode_commit_chunk_delta_payload(op: &WalOp) -> WalResult<Vec<u8>> {
+    let WalOp::CommitChunkDelta { cx, cz, .. } = op else {
+        return invalid("expected tag12 payload");
+    };
+    op.validate(RegionCoord::from_chunk(*cx, *cz))?;
+    payload(op)
+}
+
+/// Decode exactly one existing tag-12 payload. The embedded coordinates
+/// determine its region; the caller still checks its own owner identity.
+pub fn decode_commit_chunk_delta_payload(bytes: &[u8]) -> WalResult<WalOp> {
+    limit(bytes.len(), MAX_PAYLOAD, "payload")?;
+    let mut reader = Reader { left: bytes };
+    let coord = RegionCoord::from_chunk(reader.i32()?, reader.i32()?);
+    parse_payload(12, bytes, coord)
+}
+
 pub(super) struct Reader<'a> {
     pub(super) left: &'a [u8],
 }

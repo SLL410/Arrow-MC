@@ -37,7 +37,7 @@ mod tests;
 mod validator;
 mod writer;
 
-pub use codec::WalRecord;
+pub use codec::{WalRecord, decode_commit_chunk_delta_payload, encode_commit_chunk_delta_payload};
 pub use ops::{WalBlockEdit, WalBlockEntityChange, WalBlockEntityRecord, WalOp};
 pub use overlay::{
     BlockEntityEdit, CompactionPlan, CompactionResult, DurableBlockEntityEdits, LocalBlockEdits,

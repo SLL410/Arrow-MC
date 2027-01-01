@@ -390,6 +390,22 @@ pub(super) fn read_receipt(b: &[u8]) -> Result<(u64, u64, Hash)> {
     }
     Ok((s, end, hash))
 }
+// Read at most the already-validated physical WAL extent, with bounded
+// scratch space. A zero header alone is not proof that the suffix is torn.
+fn all_zero_suffix(f: &mut File, start: u64, mut len: u64) -> Result<bool> {
+    f.seek(SeekFrom::Start(start))?;
+    let mut buffer = [0; 65_536];
+    while len > 0 {
+        let n = len.min(buffer.len() as u64) as usize;
+        f.read_exact(&mut buffer[..n])?;
+        if buffer[..n].iter().any(|&byte| byte != 0) {
+            return Ok(false);
+        }
+        len -= n as u64;
+    }
+    Ok(true)
+}
+
 /// Validates a suffix that is provably NOT acknowledged. The single writer
 /// stops at first IO error, so any additional record bytes are corruption.
 pub(super) fn uncommitted_tail(
@@ -403,13 +419,18 @@ pub(super) fn uncommitted_tail(
     if len == 0 {
         return Ok(false);
     }
-    if len > MAX_PAYLOAD as u64 + REC_OVERHEAD as u64 {
-        return corrupt("multiple/unbounded uncommitted records");
-    }
     if len < REC_HEAD as u64 {
         return Ok(true);
     }
     let h = read_exact_at(f, start, REC_HEAD)?;
+    if h.iter().all(|&byte| byte == 0) && all_zero_suffix(f, start, len)? {
+        // Beyond the last valid receipt, a wholly zero physical suffix
+        // cannot contain a record identity. It is safe to discard.
+        return Ok(true);
+    }
+    if len > MAX_PAYLOAD as u64 + REC_OVERHEAD as u64 {
+        return corrupt("multiple/unbounded uncommitted records");
+    }
     let mut r = Reader { left: &h };
     let seq = r.u64()?;
     let tag = r.u8()?;
@@ -436,6 +457,47 @@ pub(super) fn uncommitted_tail(
     decode_record(c, &b)?;
     Ok(false)
 }
+// A CRC-valid receipt is binding evidence: a digest or bounds mismatch
+// is not repairable. Only a CRC-invalid final receipt may be rebuilt from
+// the exact single complete next record consuming the remaining WAL.
+fn read_recovery_record(
+    c: RegionCoord,
+    wal: &mut File,
+    off: u64,
+    seq: u64,
+    wal_len: u64,
+    a: &[u8],
+    allow_repair: bool,
+) -> Result<(WalRecord, u64, Option<Vec<u8>>)> {
+    let (s, end, hash) = match read_receipt(a) {
+        Ok((s, end, hash)) => (s, end, Some(hash)),
+        Err(WalError::Corrupt("receipt CRC")) if allow_repair => (seq, wal_len, None),
+        Err(error) => return Err(error),
+    };
+    let n = end
+        .checked_sub(off)
+        .ok_or(WalError::Corrupt("receipt offset"))?;
+    if s != seq
+        || end > wal_len
+        || n < REC_OVERHEAD as u64
+        || n > MAX_PAYLOAD as u64 + REC_OVERHEAD as u64
+    {
+        return corrupt("acknowledged record bounds/sequence");
+    }
+    let b = read_exact_at(wal, off, n as usize)?;
+    if hash.is_some_and(|hash| sha(&b) != hash) {
+        return corrupt("acknowledged record digest");
+    }
+    let rec = decode_record(c, &b).map_err(|_| WalError::Corrupt("invalid acknowledged record"))?;
+    if rec.seq != s {
+        return corrupt("receipt sequence mismatch");
+    }
+    // The ordinary transition validator still checks the recovered op
+    // before the caller may write these canonical receipt bytes.
+    let repair = hash.is_none().then(|| receipt(s, end, &b));
+    Ok((rec, end, repair))
+}
+
 pub(super) fn recover(
     c: RegionCoord,
     m: &Manifest,
@@ -478,34 +540,20 @@ pub(super) fn recover(
     if m.through != 0 && count == 0 {
         return corrupt("missing checkpoint receipt");
     }
+    let mut repaired_receipt = None;
     for idx in 0..count {
-        let a = read_exact_at(
-            &mut ack,
-            ACK_HEADER as u64 + idx as u64 * ACK_LEN as u64,
-            ACK_LEN,
-        )?;
-        let (s, end, hash) = read_receipt(&a)?;
-        let n = end
-            .checked_sub(off)
-            .ok_or(WalError::Corrupt("receipt offset"))?;
-        if s != seq
-            || end > wal_len
-            || n < REC_OVERHEAD as u64
-            || n > MAX_PAYLOAD as u64 + REC_OVERHEAD as u64
-        {
-            return corrupt("acknowledged record bounds/sequence");
-        }
-        let b = read_exact_at(&mut wal, off, n as usize)?;
-        if sha(&b) != hash {
-            return corrupt("acknowledged record digest");
-        }
-        let rec =
-            decode_record(c, &b).map_err(|_| WalError::Corrupt("invalid acknowledged record"))?;
+        let receipt_offset = ACK_HEADER as u64 + idx as u64 * ACK_LEN as u64;
+        let a = read_exact_at(&mut ack, receipt_offset, ACK_LEN)?;
+        let allow_repair = !mismatch
+            && idx + 1 == count
+            && ack_end == ack_len
+            && receipt_offset >= m.ack_seed_len
+            && off >= m.wal_seed_len
+            && last >= m.published_seq;
+        let (rec, end, repair) =
+            read_recovery_record(c, &mut wal, off, seq, wal_len, &a, allow_repair)?;
         if rec.op.requires_schema() && m.schema.is_none() {
             return corrupt("integer WAL operation without schema binding");
-        }
-        if rec.seq != s {
-            return corrupt("receipt sequence mismatch");
         }
         if idx == 0 && m.through > 0 {
             if rec.op
@@ -526,6 +574,9 @@ pub(super) fn recover(
                 validate_transition(v, c, &p.base, &o, &rec.op)?;
                 o.apply(rec);
             }
+        }
+        if let Some(bytes) = repair {
+            repaired_receipt = Some((receipt_offset, bytes));
         }
         off = end;
         if idx + 1 < count {
@@ -560,6 +611,15 @@ pub(super) fn recover(
     // including any provably uncommitted tail. Same-schema recovery retains
     // the original truncation protocol.
     if !mismatch {
+        if let Some((offset, bytes)) = &repaired_receipt {
+            // Preserve every WAL byte; publish a repaired receipt only
+            // after the record and all preceding evidence were validated.
+            // Preserve the existing WAL-before-receipt durability order.
+            wal.sync_all()?;
+            ack.seek(SeekFrom::Start(*offset))?;
+            ack.write_all(bytes)?;
+            ack.sync_all()?;
+        }
         if ack_tail > 0 {
             ack.set_len(ack_end)?;
             ack.sync_all()?;
@@ -574,7 +634,7 @@ pub(super) fn recover(
         last_seq: last,
         compacted_through_seq: m.through,
         truncated_tail_bytes: if mismatch { 0 } else { tail as usize },
-        corrupt_tail_detected: torn || ack_tail > 0,
+        corrupt_tail_detected: torn || ack_tail > 0 || repaired_receipt.is_some(),
     };
     Ok((wal, ack, o, report, off, ack_end))
 }

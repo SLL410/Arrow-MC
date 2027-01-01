@@ -1404,3 +1404,403 @@ fn arw_be_v1_intents_recover_replay_and_mixed_versions() {
         advance_legacy_be_generations(&fixture, &scratch);
     }
 }
+
+// A real chunk with eight MiB of legal item component text distributed
+// over actual chest slots. The old coupled journal serializes the same
+// changed BE bytes both as hex and JSON byte lists.
+fn journal_large_container_record(
+    fixture: &LegacyBeRecoveryFixture,
+    chests: usize,
+) -> ArwChunkDeltaRecord {
+    use arrow_game::{item::TextComponent, types::BlockEntityGen};
+    let mut record = ArwChunkDeltaRecord {
+        schema_version: PERSIST_SCHEMA_VERSION,
+        chunk: fixture.chunk,
+        save_gen: SaveGen(2),
+        blocks: BTreeMap::new(),
+        block_entities: BTreeMap::new(),
+    };
+    let stone = fixture.be.container.as_ref().unwrap().slots[&0].item;
+    for i in 0..chests {
+        let local = LocalPos::new(
+            u8::try_from(i % 16).unwrap(),
+            66 + i16::try_from(i / 16).unwrap(),
+            3,
+        )
+        .unwrap();
+        let mut be = fixture.be.clone();
+        be.generation = BlockEntityGen(u64::try_from(i).unwrap() + 2);
+        let container = be.container.as_mut().unwrap();
+        container.slots.clear();
+        for slot in 0..16 {
+            let mut item = ItemStack::new(stone, 1);
+            let text = format!("{i:04x}{slot:04x}").repeat(2048);
+            assert_eq!(text.len(), 16 * 1024);
+            item.components.custom_name = ComponentPatchEntry::Add(TextComponent::Plain(text));
+            container.slots.insert(slot, item);
+        }
+        assert!(record.blocks.insert(local, fixture.state).is_none());
+        assert!(record.block_entities.insert(local, Some(be)).is_none());
+    }
+    // Include explicit original no-op inputs that tag 12 omits.
+    assert_eq!(fixture.store.state_name(0).unwrap(), "minecraft:air");
+    let air = LocalPos::new(0, 65, 0).unwrap();
+    record.blocks.insert(air, BlockStateId(0));
+    record.block_entities.insert(air, None);
+    record.blocks.insert(fixture.local, fixture.state);
+    record
+        .block_entities
+        .insert(fixture.local, Some(fixture.be.clone()));
+    record
+}
+
+// The actual journal file has been written and fsync'ed before this
+// directory barrier. Refuse only that barrier, leaving recoverable bytes.
+struct FailNewJournalBarrier(PathBuf);
+impl arrow_world::arw::wal::DirectorySync for FailNewJournalBarrier {
+    fn sync_dir(&self, dir: &std::path::Path) -> arrow_world::arw::wal::WalResult<()> {
+        use arrow_world::arw::wal::{StdDirectorySync, WalError};
+        if dir == self.0 && fs::metadata(dir.join("coupled.wal")).is_ok_and(|m| m.len() != 0) {
+            return Err(WalError::Io(std::io::Error::other(
+                "injected coupled journal directory barrier",
+            )));
+        }
+        StdDirectorySync.sync_dir(dir)
+    }
+}
+
+fn journal_seed_existing_chest(fixture: &LegacyBeRecoveryFixture, scratch: &TestStorage) {
+    let mut first = fixture.open(scratch);
+    first
+        .try_submit(PersistCommand::SaveCoupled {
+            tx_id: 1,
+            ops: vec![CoupledSaveOp::ArwChunk {
+                world: fixture.world.clone(),
+                record: fixture.record.clone(),
+            }],
+        })
+        .unwrap();
+    let report = first.shutdown_and_drain(Duration::from_secs(60)).unwrap();
+    assert!(
+        report
+            .events
+            .iter()
+            .any(|event| matches!(event, PersistEvent::CoupledSaved { tx_id: 1, .. }))
+    );
+}
+
+#[test]
+fn arw_journal_eight_mib_container_epoch_roundtrip() {
+    use std::sync::Arc;
+    let fixture = legacy_be_recovery_fixture();
+    let scratch = TestStorage::new();
+    journal_seed_existing_chest(&fixture, &scratch);
+    let record = journal_large_container_record(&fixture, 32);
+    let changed_bytes: usize = record
+        .block_entities
+        .iter()
+        .filter(|(pos, _)| **pos != fixture.local)
+        .filter_map(|(_, be)| be.as_ref())
+        .map(|be| be.encode_payload().unwrap().len())
+        .sum();
+    assert!(changed_bytes >= 8 * 1024 * 1024);
+    let hash = record.content_hash().unwrap();
+    let mut worker = PersistHandle::open_or_bootstrap_arw_v2(
+        scratch.0.clone(),
+        16,
+        fixture.schema,
+        Arc::clone(&fixture.store),
+        Arc::new(FailNewJournalBarrier(scratch.0.clone())),
+        fixture.baseline.clone(),
+    )
+    .unwrap();
+    worker
+        .try_submit(PersistCommand::SaveCoupled {
+            tx_id: 2,
+            ops: vec![CoupledSaveOp::ArwChunk {
+                world: fixture.world.clone(),
+                record: record.clone(),
+            }],
+        })
+        .unwrap();
+    let Err(PersistError::ShutdownFailed(report)) =
+        worker.shutdown_and_drain(Duration::from_secs(120))
+    else {
+        panic!("expected actual refused post-intent directory barrier");
+    };
+    assert_eq!(report.metrics.written, 0);
+    assert_eq!(report.metrics.unresolved_failed_saves, 1);
+    let (_, error) = report
+        .events
+        .iter()
+        .find_map(|event| match event {
+            PersistEvent::Failed {
+                command: PersistCommand::SaveCoupled { tx_id: 2, ops },
+                error,
+            } => Some((ops, error)),
+            _ => None,
+        })
+        .unwrap();
+    let journal = scratch.0.join("coupled.wal");
+    let durable_bytes = fs::metadata(&journal).map_or(0, |m| m.len());
+    eprintln!(
+        "ARW_JOURNAL_EIGHT_MIB changed_payload_bytes={changed_bytes} journal_bytes={durable_bytes} error={error}"
+    );
+    assert!(
+        matches!(error, PersistError::JournalUncertain),
+        "expected sealed intent and refused barrier, got {error}"
+    );
+    assert!(durable_bytes > changed_bytes as u64 && durable_bytes < 16 * 1024 * 1024);
+    let sealed = fs::read(&journal).unwrap();
+    // Independently locate the tag12 blob inside actual durable bytes:
+    // transaction Begin20, entry envelope13, magic8, world blob, schema,
+    // generation and sequence. Compare it to the actual region receipt below.
+    let mut cursor = 20 + 13;
+    assert_eq!(&sealed[cursor..cursor + 8], b"ARWCPD02");
+    cursor += 8;
+    let world_len = u32::from_le_bytes(sealed[cursor..cursor + 4].try_into().unwrap()) as usize;
+    cursor += 4 + world_len + 4 + 4 + 32 + 8 + 8;
+    let tag12_len = u32::from_le_bytes(sealed[cursor..cursor + 4].try_into().unwrap()) as usize;
+    let stored_tag12 = &sealed[cursor + 4..cursor + 4 + tag12_len];
+    let before = fixture.open_writer(&scratch);
+    assert_eq!(before.last_seq(), 1, "no new region append before recovery");
+    drop(before);
+
+    let mut restored = fixture.open(&scratch);
+    assert_eq!(fs::metadata(&journal).unwrap().len(), 0);
+    let rows = restored
+        .read_arw_region(fixture.world.clone(), fixture.region)
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].durability.save_gen, 2);
+    assert_eq!(rows[0].durability.last_input_sha256, hash);
+    assert_eq!(rows[0].block_entities.len(), 33);
+    for (pos, desired) in &record.block_entities {
+        assert_eq!(
+            rows[0]
+                .block_entities
+                .get(pos)
+                .map(|be| PersistedBlockEntity::from_live(be).unwrap()),
+            *desired
+        );
+    }
+    for (pos, desired) in &record.blocks {
+        assert_eq!(
+            rows[0].sections[pos.section_index().unwrap()].get(pos.section_block_index().unwrap()),
+            *desired
+        );
+    }
+    restored
+        .shutdown_and_drain(Duration::from_secs(120))
+        .unwrap();
+    let writer = fixture.open_writer(&scratch);
+    assert_eq!(writer.last_seq(), 2);
+    let actual_tag12 = arrow_world::arw::wal::encode_commit_chunk_delta_payload(
+        &writer.overlay().ordered_records[1].op,
+    )
+    .unwrap();
+    assert_eq!(stored_tag12, actual_tag12);
+    eprintln!("ARW_JOURNAL_EIGHT_MIB exact_tag12_bytes={tag12_len}");
+    drop(writer);
+
+    // A separate normal large save returns a real coupled receipt and
+    // clears intent, not merely a recovery after the injected barrier.
+    let clean = TestStorage::new();
+    journal_seed_existing_chest(&fixture, &clean);
+    let mut normal = fixture.open(&clean);
+    normal
+        .try_submit(PersistCommand::SaveCoupled {
+            tx_id: 2,
+            ops: vec![CoupledSaveOp::ArwChunk {
+                world: fixture.world.clone(),
+                record: record.clone(),
+            }],
+        })
+        .unwrap();
+    let report = normal.shutdown_and_drain(Duration::from_secs(120)).unwrap();
+    assert!(report.events.iter().any(|event| matches!(event,
+        PersistEvent::CoupledSaved { tx_id: 2, generations }
+        if generations.as_slice() == [(PersistKey::Chunk {
+            world: fixture.world.clone(), chunk: fixture.chunk,
+        }, SaveGen(2))])));
+    assert_eq!(fs::metadata(clean.0.join("coupled.wal")).unwrap().len(), 0);
+    let mut restarted = fixture.open(&clean);
+    let rows = restarted
+        .read_arw_region(fixture.world.clone(), fixture.region)
+        .unwrap();
+    assert_eq!(rows[0].durability.last_input_sha256, hash);
+    for (pos, desired) in &record.block_entities {
+        assert_eq!(
+            rows[0]
+                .block_entities
+                .get(pos)
+                .map(|be| PersistedBlockEntity::from_live(be).unwrap()),
+            *desired
+        );
+    }
+    restarted
+        .shutdown_and_drain(Duration::from_secs(120))
+        .unwrap();
+}
+
+#[test]
+fn arw_journal_legacy_json_recovery_and_corrupt_refusal() {
+    use arrow_world::arw::wal::{DirectorySync, StdDirectorySync};
+    use std::{io::Write, sync::Arc};
+    let fixture = legacy_be_recovery_fixture();
+    // Frozen old JSON/tag12 version-1 payload, both unappended and
+    // already-acknowledged disk cuts. Existing helpers are unchanged.
+    for acknowledged in [false, true] {
+        let scratch = TestStorage::new();
+        recover_legacy_be_cut(&fixture, &scratch, acknowledged);
+    }
+
+    // A committed old entry with valid external CRC but bad JSON cannot
+    // be ignored or treated as a harmless torn transaction.
+    let scratch = TestStorage::new();
+    journal_seed_existing_chest(&fixture, &scratch);
+    let frame = legacy_be_intent_frame(br#"{"op":null,"wal":null}"#, 9);
+    let path = scratch.0.join("coupled.wal");
+    let mut file = fs::File::create(&path).unwrap();
+    file.write_all(&frame).unwrap();
+    file.sync_all().unwrap();
+    StdDirectorySync.sync_dir(&scratch.0).unwrap();
+    drop(file);
+
+    let opened = PersistHandle::open_or_bootstrap_arw_v2(
+        scratch.0.clone(),
+        16,
+        fixture.schema,
+        Arc::clone(&fixture.store),
+        Arc::new(StdDirectorySync),
+        fixture.baseline.clone(),
+    );
+    let Err(PersistError::InvalidFormat(message)) = opened else {
+        panic!("bad committed old JSON must refuse startup");
+    };
+    assert!(message.contains("MC-N3-FIX-ARW-JOURNAL-BYTES"));
+    assert_eq!(fs::read(&path).unwrap(), frame);
+    let writer = fixture.open_writer(&scratch);
+    assert_eq!(writer.last_seq(), 1, "failed recovery must not append");
+}
+
+#[test]
+fn arw_journal_oversize_retains_whole_epoch_without_partial_publish() {
+    let mut fixture = legacy_be_recovery_fixture();
+    let baseline = fixture
+        .baseline
+        .get_mut(&(fixture.world.clone(), fixture.region))
+        .unwrap();
+    let mut other = baseline.chunks[0].clone();
+    other.cx = 1;
+    let other_chunk = ChunkPos::new(1, 0);
+    baseline.chunks.push(other);
+    let scratch = TestStorage::new();
+    journal_seed_existing_chest(&fixture, &scratch);
+
+    // The original BE input and exact tag12 remain within 16 MiB;
+    // original-only explicit no-op block positions push the total
+    // journal entry over the bound. No fake payload or limit override.
+    let mut oversized = journal_large_container_record(&fixture, 62);
+    for y in -64..320 {
+        for x in 0..16 {
+            for z in 0..16 {
+                oversized
+                    .blocks
+                    .entry(LocalPos::new(x, y, z).unwrap())
+                    .or_insert(BlockStateId(0));
+            }
+        }
+    }
+    assert_eq!(oversized.blocks.len(), 98_304);
+    assert!(
+        oversized.content_hash().is_ok(),
+        "valid original input under its own bound"
+    );
+    let healthy = ArwChunkDeltaRecord {
+        chunk: other_chunk,
+        save_gen: SaveGen(1),
+        ..fixture.record.clone()
+    };
+    let uuid = Uuid::new_v4();
+    let ops = vec![
+        CoupledSaveOp::Player(player(uuid, 1)),
+        CoupledSaveOp::ArwChunk {
+            world: fixture.world.clone(),
+            record: healthy,
+        },
+        CoupledSaveOp::ArwChunk {
+            world: fixture.world.clone(),
+            record: oversized,
+        },
+    ];
+    let mut worker = fixture.open(&scratch);
+    worker
+        .try_submit(PersistCommand::SaveCoupled {
+            tx_id: 2,
+            ops: ops.clone(),
+        })
+        .unwrap();
+    let Err(PersistError::ShutdownFailed(report)) =
+        worker.shutdown_and_drain(Duration::from_secs(120))
+    else {
+        panic!("oversize epoch must fail before publication");
+    };
+    assert_eq!(report.metrics.written, 0);
+    assert_eq!(report.metrics.unresolved_failed_saves, 3);
+    let [
+        PersistEvent::Failed {
+            command:
+                PersistCommand::SaveCoupled {
+                    tx_id,
+                    ops: retained,
+                },
+            error,
+        },
+    ] = report.events.as_slice()
+    else {
+        panic!("one exact failed epoch, no partial receipt");
+    };
+    assert_eq!(*tx_id, 2);
+    assert_eq!(retained, &ops);
+    let message = error.to_string();
+    assert!(message.contains("ARW chunk (0,0)"), "{message}");
+    assert!(
+        message.contains("coupled WAL entry limit 16777216 bytes"),
+        "{message}"
+    );
+    assert!(message.contains("whole epoch retained"), "{message}");
+    eprintln!(
+        "ARW_JOURNAL_OVERSIZE retained_keys={} error={message}",
+        retained.len()
+    );
+
+    // The file was originally cleared by the legitimate seed checkpoint.
+    // Neither other chunk nor player may be published independently.
+    assert_eq!(
+        fs::metadata(scratch.0.join("coupled.wal")).unwrap().len(),
+        0
+    );
+    assert!(!PersistKey::Player(uuid).path(&scratch.0).exists());
+    let writer = fixture.open_writer(&scratch);
+    assert_eq!(writer.last_seq(), 1);
+    drop(writer);
+    let mut restored = fixture.open(&scratch);
+    let rows = restored
+        .read_arw_region(fixture.world.clone(), fixture.region)
+        .unwrap();
+    assert_eq!(rows.len(), 2);
+    let before = rows.iter().find(|row| row.pos == fixture.chunk).unwrap();
+    let untouched = rows.iter().find(|row| row.pos == other_chunk).unwrap();
+    assert_eq!(before.durability.save_gen, 1);
+    assert_eq!(before.block_entities.len(), 1);
+    assert_eq!(
+        PersistedBlockEntity::from_live(&before.block_entities[&fixture.local]).unwrap(),
+        fixture.be
+    );
+    assert_eq!(untouched.durability.save_gen, 0);
+    assert!(untouched.block_entities.is_empty());
+    restored
+        .shutdown_and_drain(Duration::from_secs(120))
+        .unwrap();
+}

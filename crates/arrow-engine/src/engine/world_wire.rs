@@ -268,6 +268,8 @@ impl WorldWireQueue {
                         "minecraft:chest"
                             | "minecraft:trapped_chest"
                             | "minecraft:barrel"
+                            | "minecraft:dispenser"
+                            | "minecraft:dropper"
                             | "minecraft:furnace"
                             | "minecraft:blast_furnace"
                             | "minecraft:smoker"

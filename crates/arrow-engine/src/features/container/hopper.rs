@@ -139,9 +139,11 @@ fn endpoint<'a>(
 ) -> Result<Option<Endpoint<'a>>, ContainerFeatureError> {
     let (state, name) = block_at(world, official, pos)?;
     let endpoint = match name {
-        "minecraft:chest" | "minecraft:trapped_chest" | "minecraft:barrel" => {
-            Endpoint::Chest(discover_chest(world, official, pos, lookup)?)
-        }
+        "minecraft:chest"
+        | "minecraft:trapped_chest"
+        | "minecraft:barrel"
+        | "minecraft:dispenser"
+        | "minecraft:dropper" => Endpoint::Chest(discover_chest(world, official, pos, lookup)?),
         "minecraft:hopper" => Endpoint::Hopper(bind_storage(
             world,
             official,

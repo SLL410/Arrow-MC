@@ -21,6 +21,8 @@ pub enum ContainerMenuKind {
     Chest27,
     DoubleChest54,
     Barrel27,
+    Dispenser9,
+    Dropper9,
     Furnace3,
     BlastFurnace3,
     Smoker3,
@@ -32,6 +34,7 @@ impl ContainerMenuKind {
         match self {
             Self::Chest27 | Self::Barrel27 => 27,
             Self::DoubleChest54 => 54,
+            Self::Dispenser9 | Self::Dropper9 => 9,
             Self::Furnace3 | Self::BlastFurnace3 | Self::Smoker3 => 3,
             Self::Hopper5 => 5,
         }
@@ -41,6 +44,7 @@ impl ContainerMenuKind {
         match self {
             Self::Chest27 | Self::Barrel27 => "minecraft:generic_9x3",
             Self::DoubleChest54 => "minecraft:generic_9x6",
+            Self::Dispenser9 | Self::Dropper9 => "minecraft:generic_3x3",
             Self::Furnace3 => "minecraft:furnace",
             Self::BlastFurnace3 => "minecraft:blast_furnace",
             Self::Smoker3 => "minecraft:smoker",

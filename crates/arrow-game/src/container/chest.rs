@@ -22,6 +22,18 @@ impl<'a> ChestView<'a> {
         })
     }
 
+    /// Generic 3x3 storage (dispenser/dropper), without chest pairing.
+    pub fn single_3x3(primary: ContainerView<'a>) -> Result<Self, ContainerPlanError> {
+        if !matches!(primary.target, ContainerTarget::Container(_)) {
+            return Err(ContainerPlanError::InvalidTarget);
+        }
+        primary.require_capacity(9)?;
+        Ok(Self {
+            primary,
+            secondary: None,
+        })
+    }
+
     /// Caller supplies the canonical menu ordering of its actual paired halves.
     /// Only distinct, horizontally adjacent, same-height block positions qualify.
     pub fn double(
@@ -58,7 +70,7 @@ impl<'a> ChestView<'a> {
         if self.secondary.is_some() {
             2 * CHEST_CAPACITY
         } else {
-            CHEST_CAPACITY
+            self.primary.slots.capacity()
         }
     }
 
@@ -66,13 +78,14 @@ impl<'a> ChestView<'a> {
         &self,
         logical: usize,
     ) -> Result<(ContainerView<'a>, usize), ContainerPlanError> {
-        if logical < CHEST_CAPACITY {
+        let primary_capacity = self.primary.slots.capacity();
+        if logical < primary_capacity {
             return Ok((self.primary, logical));
         }
         if let Some(secondary) = self.secondary
             && logical < self.capacity()
         {
-            return Ok((secondary, logical - CHEST_CAPACITY));
+            return Ok((secondary, logical - primary_capacity));
         }
         Err(ContainerPlanError::SlotOutOfBounds {
             target: self.primary.target,
@@ -93,7 +106,7 @@ impl<'a> ChestView<'a> {
 pub enum ChestSlot {
     /// InventoryBox coordinates, ordinary storage only (0..36).
     Player(usize),
-    /// Logical chest menu coordinate; first 27 belong to primary.
+    /// Logical storage menu coordinate; the primary slots precede the paired half.
     Chest(usize),
 }
 

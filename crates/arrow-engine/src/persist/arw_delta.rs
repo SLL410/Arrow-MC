@@ -94,6 +94,7 @@ fn capacity_for(store: &ArwV2RegionStore, state: BlockStateId) -> Option<usize> 
         .and_then(|id| store.official.block_name(id))?
     {
         "minecraft:chest" | "minecraft:trapped_chest" | "minecraft:barrel" => Some(27),
+        "minecraft:dispenser" | "minecraft:dropper" => Some(9),
         "minecraft:furnace" | "minecraft:blast_furnace" | "minecraft:smoker" => Some(3),
         "minecraft:hopper" => Some(5),
         _ => None,

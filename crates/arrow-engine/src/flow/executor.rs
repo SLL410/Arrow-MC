@@ -294,6 +294,7 @@ fn n3_container_capacity(official: &OfficialData, state: BlockStateId) -> Option
         .and_then(|id| official.block_name(id))?
     {
         "minecraft:chest" | "minecraft:trapped_chest" | "minecraft:barrel" => Some(27),
+        "minecraft:dispenser" | "minecraft:dropper" => Some(9),
         "minecraft:furnace" | "minecraft:blast_furnace" | "minecraft:smoker" => Some(3),
         "minecraft:hopper" => Some(5),
         _ => None,

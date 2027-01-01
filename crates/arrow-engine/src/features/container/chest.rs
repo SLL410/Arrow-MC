@@ -108,11 +108,16 @@ pub fn discover_chest<'a>(
     pos: BlockPos,
     lookup: &impl Fn(&'a WorldState, BlockPos) -> Option<StoredContainer<'a>>,
 ) -> Result<ChestSelection<'a>, ContainerFeatureError> {
-    // Barrel uses the same single 27-slot transfer layout, but never chest
+    // Standalone storage uses the same transfer order, but never chest
     // properties, pairing, or lid obstruction.
     let (state, name) = block_at(world, official, pos)?;
-    if name == "minecraft:barrel" {
-        let primary = bind_storage(world, official, lookup, pos, state, CHEST_CAPACITY)?;
+    let single_capacity = match name {
+        "minecraft:barrel" => Some(CHEST_CAPACITY),
+        "minecraft:dispenser" | "minecraft:dropper" => Some(9),
+        _ => None,
+    };
+    if let Some(capacity) = single_capacity {
+        let primary = bind_storage(world, official, lookup, pos, state, capacity)?;
         return Ok(ChestSelection {
             primary,
             secondary: None,
@@ -165,6 +170,7 @@ impl ChestSelection<'_> {
     pub fn view(&self) -> Result<ChestView<'_>, ContainerFeatureError> {
         Ok(match &self.secondary {
             Some(other) => ChestView::double(self.primary.view(), other.view())?,
+            None if self.primary.capacity() == 9 => ChestView::single_3x3(self.primary.view())?,
             None => ChestView::single(self.primary.view())?,
         })
     }

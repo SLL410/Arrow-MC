@@ -53,6 +53,8 @@ pub(in crate::engine) fn supported_container(
                 "minecraft:chest"
                     | "minecraft:trapped_chest"
                     | "minecraft:barrel"
+                    | "minecraft:dispenser"
+                    | "minecraft:dropper"
                     | "minecraft:furnace"
                     | "minecraft:blast_furnace"
                     | "minecraft:smoker"
@@ -114,6 +116,8 @@ fn resolve_binding_for(
             (chest.primary_pos(), other, kind)
         }
         "minecraft:barrel" => (target, None, ContainerMenuKind::Barrel27),
+        "minecraft:dispenser" => (target, None, ContainerMenuKind::Dispenser9),
+        "minecraft:dropper" => (target, None, ContainerMenuKind::Dropper9),
         "minecraft:furnace" => (target, None, ContainerMenuKind::Furnace3),
         "minecraft:blast_furnace" => (target, None, ContainerMenuKind::BlastFurnace3),
         "minecraft:smoker" => (target, None, ContainerMenuKind::Smoker3),
@@ -257,6 +261,8 @@ fn title(kind: ContainerMenuKind) -> Result<NetworkNbt, ProtocolError> {
         ContainerMenuKind::Chest27 => "container.chest",
         ContainerMenuKind::DoubleChest54 => "container.chestDouble",
         ContainerMenuKind::Barrel27 => "container.barrel",
+        ContainerMenuKind::Dispenser9 => "container.dispenser",
+        ContainerMenuKind::Dropper9 => "container.dropper",
         ContainerMenuKind::Furnace3 => "container.furnace",
         ContainerMenuKind::BlastFurnace3 => "container.blast_furnace",
         ContainerMenuKind::Smoker3 => "container.smoker",

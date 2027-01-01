@@ -103,6 +103,8 @@ pub(crate) fn validate_staged_removal_fields(
             "minecraft:chest"
                 | "minecraft:trapped_chest"
                 | "minecraft:barrel"
+                | "minecraft:dispenser"
+                | "minecraft:dropper"
                 | "minecraft:furnace"
                 | "minecraft:blast_furnace"
                 | "minecraft:smoker"
@@ -196,6 +198,7 @@ pub(crate) fn container_break_disposition(
     let (capacity, chest) = match name {
         "minecraft:chest" | "minecraft:trapped_chest" => (27, true),
         "minecraft:barrel" => (27, false),
+        "minecraft:dispenser" | "minecraft:dropper" => (9, false),
         "minecraft:hopper" => (5, false),
         _ if furnace.is_some() => (3, false),
         _ => return Ok(None),

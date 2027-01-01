@@ -251,7 +251,9 @@ impl ArrowEngine {
         let plan = match menu.kind {
             ContainerMenuKind::Chest27
             | ContainerMenuKind::DoubleChest54
-            | ContainerMenuKind::Barrel27 => plan_chest_click_tx(
+            | ContainerMenuKind::Barrel27
+            | ContainerMenuKind::Dispenser9
+            | ContainerMenuKind::Dropper9 => plan_chest_click_tx(
                 &self.state.world,
                 &self.official,
                 &self.state.players,

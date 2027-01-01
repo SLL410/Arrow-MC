@@ -50,6 +50,8 @@ mod perf_invariants;
 mod real_telemetry_and_idle_gate;
 #[path = "t2_n3_wiring_suite/slotbox_and_be_contracts.rs"]
 mod slotbox_and_be_contracts;
+#[path = "t2_n3_wiring_suite/small_menu_gate.rs"]
+mod small_menu_gate;
 #[path = "t2_n3_wiring_suite/socket_guard_gate.rs"]
 mod socket_guard_gate;
 #[path = "t2_n3_wiring_suite/startup_area_gate.rs"]

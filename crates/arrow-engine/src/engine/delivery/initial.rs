@@ -285,6 +285,7 @@ impl ConnectionLifecycle {
         let observed = self.retain_publication(report, config.network.critical_cap);
         if observed.closed_connections == 0 && observed.stale_frames == 0 && observed.indeterminate_frames == 0 {
             self.chunk_views.insert((recipient.player, recipient.conn_gen), ChunkView::initial(center, visible));
+            self.all_chunks_idle_proof = None;
         }
         Ok(Some(observed))
     }
@@ -305,6 +306,7 @@ impl ConnectionLifecycle {
                     std::mem::replace(&mut entry.phase, LifecyclePhase::Closing) else { return None };
                 let ready = (session.player, session.generation);
                 entry.phase = LifecyclePhase::Ready(session);
+                self.bump_ready_topology();
                 Some(ready)
             }
             LifecyclePhase::Ready(_) => {

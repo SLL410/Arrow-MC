@@ -13,7 +13,7 @@ use crate::config::EngineConfig;
 use crate::net::{ConnId, DisconnectReason, InboxMetrics, OutboundError};
 use crate::official::OfficialData;
 use crate::publish::{DeliveryStop, OutboundFrame, PendingDelivery, PublishReport, Recipient, RecipientRead};
-use crate::state::player::PlayerRecord;
+use crate::state::player::{PlayerRecord, player_cell as visibility_cell};
 
 use super::super::EngineState;
 use super::super::delivery::{DeliveryObservations, WireError, game_mode_id, wire_pos};
@@ -48,6 +48,7 @@ impl ConnectionLifecycle {
         &mut self, recipient: Recipient, frames: Vec<TaggedPacket>,
         metrics: &mut InboxMetrics, capacity: usize,
     ) -> DeliveryObservations {
+        if frames.is_empty() { return DeliveryObservations::default(); }
         let direct = self.active_by_player.get(&recipient.player).copied().filter(|conn| {
             recipient.protocol_state == ProtocolState::Play
                 && self.entries.get(conn).is_some_and(|entry| {
@@ -63,21 +64,24 @@ impl ConnectionLifecycle {
                 frames.into_iter().map(|frame| OutboundFrame::Critical(frame.into_packet())).collect(),
                 metrics, capacity);
         };
-        let mut report = PublishReport::default();
-        let mut stop = None;
-        for frame in &frames {
-            match io.try_send_critical_tagged(frame.clone(), metrics) {
-                Ok(()) => report.queued_frames += 1,
-                Err(OutboundError::CriticalFull(_)) => { stop = Some(DeliveryStop::Backpressure); break; }
-                Err(OutboundError::Closed) => { stop = Some(DeliveryStop::Closed); break; }
-                Err(_) => { stop = Some(DeliveryStop::InvalidProgress); break; }
-            }
-        }
-        if let Some(reason) = stop {
-            report.pending.push(PendingDelivery { recipient, reason,
-                frames: frames.into_iter().skip(report.queued_frames)
-                    .map(|frame| OutboundFrame::Critical(frame.into_packet())).collect() });
-        }
+        let (accepted, error) = io.try_send_critical_batch(&frames, metrics);
+        let (accepted, reason) = if accepted > frames.len() || error.is_none() != (accepted == frames.len()) {
+            // Contradictory progress proves no prefix. The existing owner
+            // isolates the exact generation; ambiguous bytes are never replayed.
+            (0, DeliveryStop::InvalidProgress)
+        } else if let Some(error) = error {
+            (accepted, match error {
+                OutboundError::CriticalFull(_) => DeliveryStop::Backpressure,
+                OutboundError::Closed => DeliveryStop::Closed,
+                OutboundError::VisualDropped => DeliveryStop::InvalidProgress,
+            })
+        } else {
+            return DeliveryObservations { queued_frames: accepted, ..DeliveryObservations::default() };
+        };
+        let report = PublishReport { queued_frames: accepted, pending: vec![PendingDelivery {
+            recipient, reason, frames: frames.into_iter().skip(accepted)
+                .map(|frame| OutboundFrame::Critical(frame.into_packet())).collect(),
+        }], ..PublishReport::default() };
         self.retain_publication(report, capacity)
     }
 }
@@ -137,9 +141,29 @@ fn visibility_coordinate(value: f64) -> Option<i32> {
     Some(cell as i32)
 }
 
-fn visibility_cell(position: Vec3d) -> Option<(i32, i32)> {
-    if !position.is_finite() { return None; }
-    Some((visibility_coordinate(position.x)?, visibility_coordinate(position.z)?))
+/// Bound all possible points in the occupied 3D cells, not just the
+/// sampled poses. i64 differences are exact for every pair of i32 cells.
+fn all_cells_within_radius(mut cells: impl Iterator<Item = (i32, i32, i32)>) -> bool {
+    let Some(first) = cells.next() else { return false; };
+    let (min, max) = cells.fold((first, first), |(min, max), cell| (
+        (min.0.min(cell.0), min.1.min(cell.1), min.2.min(cell.2)),
+        (max.0.max(cell.0), max.1.max(cell.1), max.2.max(cell.2)),
+    ));
+    let radius = crate::publish::VISIBILITY_RADIUS;
+    // Outer boundaries also have to satisfy the radius-expanded query's
+    // checked horizontal coordinates for every point in the cells.
+    if [f64::from(min.0) * 16.0 - radius, (f64::from(max.0) + 1.0) * 16.0 + radius,
+        f64::from(min.2) * 16.0 - radius, (f64::from(max.2) + 1.0) * 16.0 + radius]
+        .into_iter().any(|value| visibility_coordinate(value).is_none())
+    { return false; }
+    let [Some(dx), Some(dy), Some(dz)] = [(min.0, max.0), (min.1, max.1), (min.2, max.2)]
+        .map(|(lo, hi)| i64::from(hi).checked_sub(i64::from(lo))?.checked_add(1)?.checked_mul(16))
+    else { return false; };
+    // i32 cell bounds keep each i64 width exactly representable in f64.
+    // Check each against the small radius before squaring.
+    let widths = [dx, dy, dz].map(|width| width as f64);
+    widths.iter().all(|&width| width <= radius)
+        && widths.into_iter().map(|width| width * width).sum::<f64>() <= radius * radius
 }
 
 /// A conservative exact proof for the dense cluster: every pair's squared
@@ -381,7 +405,8 @@ impl VisibilityFrameCache {
 pub(in crate::engine) struct PlayerVisibility {
     seen: BTreeMap<(PlayerId, ConnGen), VisiblePlayers>,
     pending_retry: BTreeSet<(PlayerId, ConnGen)>,
-    last_cells: BTreeMap<(PlayerId, ConnGen), (i32, i32)>,
+    last_cells: BTreeMap<(PlayerId, ConnGen), (i32, i32, i32)>,
+    dense_cell_proof: Option<(u64, u64, usize)>,
     last_positions: Vec<(Recipient, Vec3d)>,
     viewers: Vec<(Recipient, Vec3d)>,
     all_pairs_seen: bool,
@@ -480,7 +505,7 @@ impl PlayerVisibility {
     }
 
     /// Rebuild only the accepted pass observation and the complete-pair proof.
-    fn finish_pass(&mut self, connections: &ConnectionLifecycle) {
+    fn finish_pass(&mut self, state: &EngineState, connections: &ConnectionLifecycle) {
         self.retain_live_viewers(connections);
         self.last_cells.clear();
         self.last_positions.clear();
@@ -503,6 +528,18 @@ impl PlayerVisibility {
         self.all_pairs_seen = self.pending_retry.is_empty() && count == self.viewers.len()
             && self.seen.len() == count
             && self.seen.values().all(|peers| peers.len() == count.saturating_sub(1));
+        self.install_dense_cell_proof(state, connections);
+    }
+
+    fn install_dense_cell_proof(&mut self, state: &EngineState, connections: &ConnectionLifecycle) {
+        let count = self.last_positions.len();
+        self.dense_cell_proof = (self.all_pairs_seen && self.pending_retry.is_empty()
+            && count != 0 && self.last_cells.len() == count
+            && count == state.players.len() && connections.ready_topology_valid() && state.players.owner_revisions_valid()
+            && self.last_positions.iter().all(|(recipient, _)| state.players.get(recipient.player)
+                .is_some_and(|record| record.conn_gen() == recipient.conn_gen))
+            && all_cells_within_radius(self.last_cells.values().copied()))
+            .then_some((connections.ready_topology_rev(), state.players.cell_rev(), state.players.len()));
     }
 
     pub(in crate::engine) fn reconcile(
@@ -511,7 +548,16 @@ impl PlayerVisibility {
     ) -> Result<(), WireError> {
         let entity_type = official.entity_by_name("minecraft:player")
             .map(|id| i32::from(id.0)).ok_or(WireError::Unavailable("official player entity type"))?;
-        if self.refresh_and_can_skip(state, connections) { return Ok(()); }
+        if self.pending_retry.is_empty() && connections.ready_topology_valid() && state.players.owner_revisions_valid()
+            && self.dense_cell_proof == Some((connections.ready_topology_rev(), state.players.cell_rev(), state.players.len()))
+        { return Ok(()); }
+        self.dense_cell_proof = None;
+        if self.refresh_and_can_skip(state, connections) {
+            // The old exact scan can re-establish a proof after an unrelated
+            // topology/owner revision changes without changing live peers.
+            self.install_dense_cell_proof(state, connections);
+            return Ok(());
+        }
         let mut all_live = self.dense_membership(state)?;
         // Before retaining live generations, recover one old membership and
         // compute its shared delta once. New/pending or previously incomplete
@@ -585,7 +631,7 @@ impl PlayerVisibility {
             Self::install_accepted_membership(current, wanted, delta, all_live.is_some(), recipient.player);
             self.pending_retry.remove(&key);
         }
-        self.finish_pass(connections);
+        self.finish_pass(state, connections);
         Ok(())
     }
 }
@@ -599,6 +645,7 @@ impl PlayerVisibility {
 #[derive(Default)]
 pub(in crate::engine) struct PlayerStateWire {
     by_viewer: BTreeMap<(PlayerId, ConnGen), PlayerWireState>,
+    idle_proof: Option<(u64, u64, usize)>,
 }
 
 struct PlayerWireState {
@@ -613,23 +660,16 @@ impl PlayerStateWire {
     ) -> Result<(), WireError> {
         use arrow_protocol::packets::play::{GameEvent, GameEventKind};
         use arrow_protocol::packets::play_s2c_combat_effects::{EffectFlags, EffectTail, RemoveMobEffectS2C, UpdateMobEffectS2C};
-        // Exact idle proof: every stored observation corresponds to a real
-        // ready recipient of the same generation, unchanged mode and no
-        // effects, with no extra stale key. This makes both retain and the
-        // subsequent per-player no-op loop redundant, not just the scan.
-        if !state.players.has_active_effects() && self.by_viewer.len() == state.players.len()
-            && state.players.iter().all(|(id, player)|
-                connections.read_directory().recipient(id).is_some_and(|r| r.conn_gen == player.conn_gen())
-                && player.effects().is_empty()
-                && self.by_viewer.get(&(id, player.conn_gen())).is_some_and(|current|
-                    current.mode == player.mode() && current.effects.is_empty()))
-        {
-            return Ok(());
-        }
+        if !state.players.has_active_effects() && connections.ready_topology_valid() && state.players.owner_revisions_valid()
+            && self.idle_proof == Some((connections.ready_topology_rev(), state.players.wire_state_rev(), state.players.len()))
+        { return Ok(()); }
+        self.idle_proof = None;
+        let mut clean = true;
         self.by_viewer.retain(|&(id, generation), _|
             connections.read_directory().recipient(id).is_some_and(|r| r.conn_gen == generation));
         for (id, player) in state.players.iter() {
-            let Some(recipient) = connections.read_directory().recipient(id) else { continue; };
+            let Some(recipient) = connections.read_directory().recipient(id) else { clean = false; continue; };
+            clean &= recipient.conn_gen == player.conn_gen() && player.effects().is_empty();
             let key = (id, player.conn_gen());
             let current = self.by_viewer.entry(key).or_insert_with(|| PlayerWireState {
                 mode: player.mode(), effects: BTreeMap::new(),
@@ -676,13 +716,21 @@ impl PlayerStateWire {
                 }
                 Ok(frames)
             })();
-            let Some(frames) = connections.isolate_publication(recipient, built) else { continue; };
+            let Some(frames) = connections.isolate_publication(recipient, built) else { clean = false; continue; };
             if !frames.is_empty() {
                 let observed = connections.publish_critical_tagged_frames(recipient, frames, metrics, config.network.critical_cap);
-                if observed.indeterminate_frames != 0 || observed.closed_connections != 0 || observed.stale_frames != 0 { continue; }
+                if observed.indeterminate_frames != 0 || observed.closed_connections != 0 || observed.stale_frames != 0 {
+                    clean = false;
+                    continue;
+                }
             }
             current.mode = player.mode();
             current.effects = actual;
+        }
+        if clean && !state.players.has_active_effects() && self.by_viewer.len() == state.players.len()
+            && connections.ready_topology_valid() && state.players.owner_revisions_valid()
+        {
+            self.idle_proof = Some((connections.ready_topology_rev(), state.players.wire_state_rev(), state.players.len()));
         }
         Ok(())
     }

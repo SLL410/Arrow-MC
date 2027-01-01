@@ -7,9 +7,10 @@ pub(super) use play::{return_cursor_before_final_save, CursorReturn, CursorRetur
 
 use std::collections::{BTreeMap, VecDeque};
 use std::net::SocketAddr;
+use std::num::NonZeroU64;
 use std::sync::Arc;
 
-use arrow_game::types::{ConnGen, PlayerId};
+use arrow_game::types::{ConnGen, PlayerId, WorldRev};
 use arrow_protocol::{EncodedPacket, packets::config::ClientInformation};
 use tokio::sync::oneshot;
 use uuid::Uuid;
@@ -69,6 +70,8 @@ pub(super) struct InitialPlayCache {
     pub(super) chunk_batch_start: EncodedPacket,
 }
 
+pub(super) type AllChunksIdleProof = (NonZeroU64, WorldRev, u64, u64, u64, u8, usize);
+
 /// Sole owner of actual connection endpoints, active identity mapping, and
 /// pending disk-load correlation. No gameplay/player fields are duplicated.
 /// ConfigComplete is deliberately not Ready: actual initial wire publication
@@ -83,6 +86,11 @@ pub(super) struct ConnectionLifecycle {
     pub(super) mining_acks: BTreeMap<ConnId, (Recipient, i32)>,
     pub(super) block_corrections: BTreeMap<(PlayerId, ConnGen, arrow_game::types::BlockPos), arrow_game::types::BlockStateId>,
     pub(super) chunk_views: BTreeMap<(PlayerId, ConnGen), super::delivery::ChunkView>,
+    ready_topology_rev: u64,
+    ready_topology_wrapped: bool,
+    pub(super) all_chunks_idle_proof: Option<AllChunksIdleProof>,
+    pub(super) chunk_batch_feedback_rev: u64,
+    chunk_feedback_wrapped: bool,
     pub(super) initial_play_cache: Option<InitialPlayCache>,
     menus: crate::features::inventory::menu::ContainerMenuTracker,
     load_by_uuid: BTreeMap<Uuid, ConnId>,
@@ -111,6 +119,24 @@ struct ClosingSaveContext<'a, H> {
 }
 
 impl ConnectionLifecycle {
+    pub(in crate::engine) fn ready_topology_rev(&self) -> u64 { self.ready_topology_rev }
+    pub(in crate::engine) fn ready_topology_valid(&self) -> bool { !self.ready_topology_wrapped }
+    pub(in crate::engine) fn chunk_fences_valid(&self) -> bool {
+        self.ready_topology_valid() && !self.chunk_feedback_wrapped
+    }
+
+    pub(in crate::engine) fn bump_ready_topology(&mut self) {
+        self.ready_topology_rev = self.ready_topology_rev.wrapping_add(1);
+        self.ready_topology_wrapped |= self.ready_topology_rev == 0;
+        self.all_chunks_idle_proof = None;
+    }
+
+    pub(in crate::engine) fn bump_chunk_feedback(&mut self) {
+        self.chunk_batch_feedback_rev = self.chunk_batch_feedback_rev.wrapping_add(1);
+        self.chunk_feedback_wrapped |= self.chunk_batch_feedback_rev == 0;
+        self.all_chunks_idle_proof = None;
+    }
+
     pub(in crate::engine) fn menus(&self) -> &crate::features::inventory::menu::ContainerMenuTracker {
         &self.menus
     }

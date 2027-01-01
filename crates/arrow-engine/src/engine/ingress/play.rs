@@ -235,17 +235,30 @@ impl ArrowEngine {
             if io.pending_packets() == 0 {
                 continue;
             }
-            if self.inbox.remaining_capacity(conn).is_none() && !self.inbox.register(conn) {
-                faults.push(ActionFault::protocol(conn, "inbox registration inconsistent"));
-                continue;
-            }
-            while self.inbox.remaining_capacity(conn).is_some_and(|remaining| remaining != 0) {
+            let mut remaining = match self.inbox.remaining_capacity(conn) {
+                Some(remaining) => remaining,
+                None => {
+                    if !self.inbox.register(conn) {
+                        faults.push(ActionFault::protocol(conn, "inbox registration inconsistent"));
+                        continue;
+                    }
+                    let Some(remaining) = self.inbox.remaining_capacity(conn) else {
+                        faults.push(ActionFault::protocol(conn, "inbox registration inconsistent"));
+                        continue;
+                    };
+                    remaining
+                }
+            };
+            // Only this owner can enqueue into the scheduler, and no drain
+            // happens until this collection pass finishes.
+            while remaining != 0 {
                 match io.try_recv_packet() {
                     Ok(packet) => {
                         if let Err(error) = self.inbox.enqueue(conn, packet, OverloadAction::DeferToNextTick) {
                             faults.push(ActionFault::protocol(conn, format!("inbox enqueue: {error:?}")));
                             break;
                         }
+                        remaining -= 1;
                     }
                     Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
                 }
@@ -260,6 +273,9 @@ impl ArrowEngine {
         // Still account for any staged FIFO from a previous tick even when
         // the scheduler delivered nothing new.
         self.inputs.extend(drained);
+        // No connection can exceed its staged bound when the entire FIFO
+        // fits within that bound. Keep the exact overflow pass otherwise.
+        if self.inputs.len() <= self.config.network.per_conn_inbox { return Ok(dropped); }
         // A connection may have an exact pending mining correction. Keep its
         // FIFO in the bounded staging queue; one stalled socket cannot grow
         // without limit or block unrelated connections.

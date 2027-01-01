@@ -33,6 +33,11 @@ impl ConnectionLifecycle {
             mining_acks: BTreeMap::new(),
             block_corrections: BTreeMap::new(),
             chunk_views: BTreeMap::new(),
+            ready_topology_rev: 0,
+            ready_topology_wrapped: false,
+            all_chunks_idle_proof: None,
+            chunk_batch_feedback_rev: 0,
+            chunk_feedback_wrapped: false,
             initial_play_cache: None,
             menus: crate::features::inventory::menu::ContainerMenuTracker::new(),
             load_by_uuid: BTreeMap::new(),
@@ -271,6 +276,7 @@ impl ConnectionLifecycle {
         self.mining_acks.remove(&conn);
         self.closed_unsent_frames = self.closed_unsent_frames.saturating_add(unsent);
         let Some(entry) = self.entries.remove(&conn) else { return unsent };
+        self.bump_ready_topology();
         let session = match entry.phase {
             LifecyclePhase::Admitted(session) | LifecyclePhase::LoginComplete(session)
             | LifecyclePhase::ConfigComplete { session, .. } | LifecyclePhase::Ready(session) => session,

@@ -116,6 +116,32 @@ fn valid_pose(pos: Vec3d, rot: Rotation) -> bool {
         && pos.y.abs() <= 20_000_000.0
 }
 
+/// Visibility cell uses the same finite checked floor/divide rule as the
+/// spatial radius owner, with Y included for the complete 3D diameter proof.
+pub(crate) fn player_cell(pos: Vec3d) -> Option<(i32, i32, i32)> {
+    if !pos.is_finite() { return None; }
+    let [x, y, z] = [pos.x, pos.y, pos.z].map(|value| (value / 16.0).floor());
+    if [x, y, z].into_iter().any(|value| !(f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(&value)) {
+        return None;
+    }
+    Some((x as i32, y as i32, z as i32))
+}
+
+fn player_chunk(pos: Vec3d) -> Option<(i32, i32)> {
+    let (x, z) = (pos.x.floor(), pos.z.floor());
+    if !pos.is_finite() || [x, z].into_iter().any(|value|
+        !(f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(&value))
+    { return None; }
+    Some(((x as i32).div_euclid(16), (z as i32).div_euclid(16)))
+}
+
+fn bump_owner_rev(revision: &mut u64, wrapped: &mut bool) {
+    *revision = revision.wrapping_add(1);
+    // Equality is not a proof across a full wrap. Disable cached equality
+    // proofs permanently rather than reusing a potentially observed epoch.
+    *wrapped |= *revision == 0;
+}
+
 #[derive(Default)]
 pub struct PlayerStore {
     players: BTreeMap<PlayerId, PlayerRecord>,
@@ -127,10 +153,25 @@ pub struct PlayerStore {
     active_effect_players: BTreeSet<PlayerId>,
     // Only disconnected identities retain a generation fence.
     retired: BTreeMap<PlayerId, ConnGen>,
+    wire_state_rev: u64,
+    cell_rev: u64,
+    chunk_rev: u64,
+    owner_revisions_wrapped: bool,
 }
 
 impl PlayerStore {
     pub fn new() -> Self { Self::default() }
+    pub fn wire_state_rev(&self) -> u64 { self.wire_state_rev }
+    pub fn cell_rev(&self) -> u64 { self.cell_rev }
+    pub fn chunk_rev(&self) -> u64 { self.chunk_rev }
+    pub(crate) fn owner_revisions_valid(&self) -> bool { !self.owner_revisions_wrapped }
+
+    fn bump_all_owner_revs(&mut self) {
+        bump_owner_rev(&mut self.wire_state_rev, &mut self.owner_revisions_wrapped);
+        bump_owner_rev(&mut self.cell_rev, &mut self.owner_revisions_wrapped);
+        bump_owner_rev(&mut self.chunk_rev, &mut self.owner_revisions_wrapped);
+    }
+
     pub fn get(&self, id: PlayerId) -> Option<&PlayerRecord> { self.players.get(&id) }
 
     pub fn by_uuid(&self, uuid: Uuid) -> Option<(PlayerId, &PlayerRecord)> {
@@ -186,6 +227,7 @@ impl PlayerStore {
         if record.mining.state.target().is_some() { self.active_miners.insert(id); }
         if !record.effects.is_empty() { self.active_effect_players.insert(id); }
         self.players.insert(id, record);
+        self.bump_all_owner_revs();
         Ok(())
     }
 
@@ -272,6 +314,7 @@ impl PlayerStore {
         } else {
             self.active_effect_players.insert(id);
         }
+        self.bump_all_owner_revs();
         Ok(id)
     }
 
@@ -310,6 +353,7 @@ impl PlayerStore {
         self.active_miners.remove(&id);
         self.active_effect_players.remove(&id);
         self.retired.insert(id, expected);
+        self.bump_all_owner_revs();
         Ok(record)
     }
 
@@ -606,7 +650,16 @@ impl PlayerStage<'_> {
             let record = self.owner.players.get_mut(&id).expect("staged player is still present");
             let was_active = record.mining.state.target().is_some();
             let had_effects = !record.effects.is_empty();
+            let wire_changed = record.mode != edit.mode
+                || edit.effects.as_ref().is_some_and(|effects| effects != &record.effects);
+            let old_cell = player_cell(record.pos);
+            let cell_changed = old_cell.is_none() || old_cell != player_cell(edit.pos);
+            let old_chunk = player_chunk(record.pos);
+            let chunk_changed = old_chunk.is_none() || old_chunk != player_chunk(edit.pos);
             edit.install(record);
+            if wire_changed { bump_owner_rev(&mut self.owner.wire_state_rev, &mut self.owner.owner_revisions_wrapped); }
+            if cell_changed { bump_owner_rev(&mut self.owner.cell_rev, &mut self.owner.owner_revisions_wrapped); }
+            if chunk_changed { bump_owner_rev(&mut self.owner.chunk_rev, &mut self.owner.owner_revisions_wrapped); }
             let active = record.mining.state.target().is_some();
             if active != was_active {
                 if active { self.owner.active_miners.insert(id); }

@@ -72,6 +72,7 @@ impl ConnectionLifecycle {
             view.chunks_per_tick = chunks_per_tick.clamp(1.0, MAX_CHUNKS_PER_TICK);
             view.awaiting_batch_ack = false;
             view.waiting_ticks = 0;
+            self.bump_chunk_feedback();
         }
     }
 
@@ -80,14 +81,21 @@ impl ConnectionLifecycle {
         metrics: &mut InboxMetrics, updated: &[ChunkPos],
     ) -> Result<(), WireError> {
         use arrow_protocol::packets::play::ForgetLevelChunk;
+        let world_incarnation = state.world.world_incarnation();
+        let world_revision = state.world.revision();
+        let global_proof = world_incarnation.filter(|_| self.chunk_fences_valid() && state.players.owner_revisions_valid())
+            .map(|incarnation| (incarnation, world_revision, self.ready_topology_rev(), state.players.chunk_rev(),
+                self.chunk_batch_feedback_rev, config.view_distance, state.players.len()));
+        if updated.is_empty() && global_proof.is_some() && self.all_chunks_idle_proof == global_proof { return Ok(()); }
+        self.all_chunks_idle_proof = None;
         let viewers = state.players.iter().filter_map(|(id, record)|
             self.read_directory().recipient(id).filter(|r| r.conn_gen == record.conn_gen())
                 .map(|r| (r, record.position()))).collect::<Vec<_>>();
         // Every accepted bake is a fresh delivery event, not a memoizable
         // set identity. On idle ticks there is no dirty-set allocation.
         let updated = (!updated.is_empty()).then(|| updated.iter().copied().collect::<BTreeSet<_>>());
-        let world_incarnation = state.world.world_incarnation();
-        let world_revision = state.world.revision();
+        let mut all_idle = updated.is_none() && viewers.len() == state.players.len()
+            && self.chunk_views.len() == state.players.len();
         // A full unchanged view can be proved from direct owner lookups.
         // Otherwise share a single lazy catalog, not one scan per viewer.
         let mut loaded = None;
@@ -96,6 +104,7 @@ impl ConnectionLifecycle {
             let center = match chunk_of(pos) {
                 Ok(center) => center,
                 Err(error) => {
+                    all_idle = false;
                     if let Some(&conn) = self.active_by_player.get(&recipient.player) {
                         tracing::warn!(?conn, %error, "current chunk viewer connection fault");
                         self.disconnected(conn);
@@ -104,12 +113,15 @@ impl ConnectionLifecycle {
                 }
             };
             let Some(previous) = self.chunk_views.get_mut(&key) else {
+                all_idle = false;
                 if let Some(&conn) = self.active_by_player.get(&recipient.player) {
                     tracing::warn!(?conn, "ready connection has no actual initial chunk view");
                     self.disconnected(conn);
                 }
                 continue;
             };
+            // Even an otherwise idle view must advance its real ACK timer.
+            all_idle &= !previous.awaiting_batch_ack;
             previous.advance_wait();
             let outer_cap = previous.outer_batch_cap();
             // WorldRev is the existing conservative topology fence: actual
@@ -199,6 +211,7 @@ impl ConnectionLifecycle {
                 previous.idle_proof = proof;
                 continue;
             }
+            all_idle = false; // a publication attempt is not an idle proof
             let built = (|| -> Result<Vec<OutboundFrame>, WireError> {
                 let mut framer = PacketFramer::new();
                 framer.set_compression_threshold(recipient.compression_threshold);
@@ -239,6 +252,7 @@ impl ConnectionLifecycle {
                 self.chunk_views.insert(key, next);
             }
         }
+        if all_idle { self.all_chunks_idle_proof = global_proof; }
         Ok(())
     }
 }

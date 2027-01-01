@@ -1,5 +1,5 @@
 use arrow_protocol::RawPacket;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque, btree_map::Entry};
 use std::time::Instant;
 
 const WAIT_US_WINDOW_CAPACITY: usize = 4_096;
@@ -103,6 +103,10 @@ impl ConnectionInbox {
 pub struct InboxScheduler {
     config: InboxConfig,
     inboxes: BTreeMap<ConnId, ConnectionInbox>,
+    // Exactly the inboxes owning at least one pending packet.
+    non_empty: BTreeSet<ConnId>,
+    // Reused active traversal IDs; capacity grows on registration, not drain.
+    active_ids: Vec<ConnId>,
     // Start strictly after this ID; missing/disconnected cursor IDs are valid.
     cursor: Option<ConnId>,
     // Sorted IDs are maintained only on register/remove. The next starting
@@ -111,6 +115,8 @@ pub struct InboxScheduler {
     next_start: usize,
     waits: Vec<u64>,
     recent_wait_us: VecDeque<u64>,
+    wait_hist: BTreeMap<u64, u32>,
+    cached_wait_p99_us: u64,
     wait_us_samples: u64,
     max_wait_us: u64,
     queued_packets: usize,
@@ -122,9 +128,10 @@ impl InboxScheduler {
         assert!(config.capacity_per_connection > 0 && config.max_per_conn_per_tick > 0 && config.max_global_per_tick > 0,
             "network inbox budgets must be positive");
         Self {
-            config, inboxes: BTreeMap::new(), cursor: None, ids: Vec::new(),
-            next_start: 0, waits: Vec::new(),
+            config, inboxes: BTreeMap::new(), non_empty: BTreeSet::new(), active_ids: Vec::new(),
+            cursor: None, ids: Vec::new(), next_start: 0, waits: Vec::new(),
             recent_wait_us: VecDeque::with_capacity(WAIT_US_WINDOW_CAPACITY),
+            wait_hist: BTreeMap::new(), cached_wait_p99_us: 0,
             wait_us_samples: 0, max_wait_us: 0,
             queued_packets: 0, metrics: InboxMetrics::default(),
         }
@@ -139,12 +146,13 @@ impl InboxScheduler {
 
     /// Registers an empty inbox, without replacing one containing packets.
     pub fn register(&mut self, id: ConnId) -> bool {
-        use std::collections::btree_map::Entry;
         match self.inboxes.entry(id) {
             Entry::Vacant(entry) => {
                 entry.insert(ConnectionInbox::new(self.config.capacity_per_connection));
                 let index = self.ids.partition_point(|&existing| existing < id);
                 self.ids.insert(index, id);
+                self.active_ids.clear();
+                self.active_ids.reserve(self.ids.len());
                 self.refresh_start();
                 true
             }
@@ -156,6 +164,7 @@ impl InboxScheduler {
     pub fn remove(&mut self, id: ConnId) -> Option<ConnectionInbox> {
         let inbox = self.inboxes.remove(&id)?;
         self.queued_packets -= inbox.len();
+        self.non_empty.remove(&id);
         let index = self.ids.binary_search(&id).expect("id from inbox map");
         self.ids.remove(index);
         self.refresh_start();
@@ -175,8 +184,10 @@ impl InboxScheduler {
         let Some(inbox) = self.inboxes.get_mut(&id) else {
             return Err(EnqueueFailure::UnknownConnection(packet));
         };
+        let was_empty = inbox.is_empty();
         match inbox.try_push(packet) {
             Ok(()) => {
+                if was_empty { self.non_empty.insert(id); }
                 self.queued_packets += 1;
                 Ok(())
             }
@@ -205,24 +216,23 @@ impl InboxScheduler {
             return Vec::new();
         }
         let mut drained = Vec::new();
-        let first = self.ids.get(start).copied();
-        let mut last = None;
-        let mut visited = 0;
-        for id in self.ids[start..].iter().chain(&self.ids[..start]).copied() {
+        let start_id = self.ids[start];
+        self.active_ids.clear();
+        self.active_ids.extend(self.non_empty.range(start_id..).copied()
+            .chain(self.non_empty.range(..start_id).copied()));
+        debug_assert!(!self.active_ids.is_empty());
+        let mut last = start_id;
+        for &id in &self.active_ids {
             if drained.len() >= self.config.max_global_per_tick {
                 break;
             }
-            visited += 1;
-            last = Some(id);
+            last = id;
             let inbox = self.inboxes.get_mut(&id).expect("id from inbox map");
             let budget = self.config.max_per_conn_per_tick.min(self.config.max_global_per_tick - drained.len());
             for _ in 0..budget {
                 let Some((packet, enqueued_at)) = inbox.pop_timed() else { break };
                 let wait_us = enqueued_at.elapsed().as_micros().min(u64::MAX as u128) as u64;
-                if self.recent_wait_us.len() == WAIT_US_WINDOW_CAPACITY {
-                    let _ = self.recent_wait_us.pop_front();
-                }
-                self.recent_wait_us.push_back(wait_us);
+                record_wait_us(&mut self.recent_wait_us, &mut self.wait_hist, wait_us);
                 self.wait_us_samples = self.wait_us_samples.saturating_add(1);
                 self.max_wait_us = self.max_wait_us.max(wait_us);
                 let wait = tick.saturating_sub(packet.arrival_tick);
@@ -231,16 +241,33 @@ impl InboxScheduler {
                 self.queued_packets -= 1;
                 drained.push((id, packet));
             }
+            if inbox.is_empty() { self.non_empty.remove(&id); }
         }
-        // A full traversal advances the next starting point by one. A truncated
-        // traversal advances past the last considered connection.
-        self.cursor = if visited == self.ids.len() { first } else { last.or(self.cursor) };
-        self.next_start = (start + if visited == self.ids.len() { 1 } else { visited }) % self.ids.len();
+        self.active_ids.clear();
+        // When the cap is not hit, the original loop traverses EVERY ID,
+        // including trailing empty inboxes. If it is hit, the next iteration
+        // stops before counting another ID. Recover that exact visited length
+        // from the last serviced connection in the full sorted membership.
+        let visited = if drained.len() < self.config.max_global_per_tick {
+            self.ids.len()
+        } else {
+            let Ok(last_index) = self.ids.binary_search(&last) else {
+                unreachable!("active inbox missing from sorted membership");
+            };
+            if last_index >= start { last_index - start + 1 }
+            else { self.ids.len() - start + last_index + 1 }
+        };
+        let full = visited == self.ids.len();
+        self.cursor = Some(if full { start_id } else { last });
+        self.next_start = (start + if full { 1 } else { visited }) % self.ids.len();
+        if !drained.is_empty() {
+            self.cached_wait_p99_us = wait_us_p99(self.recent_wait_us.len(), &self.wait_hist);
+        }
         self.metrics.deferred_count += self.queued_packets as u64;
         // Also measure the age of the oldest outstanding packet in every FIFO.
         if self.queued_packets != 0 {
-            for inbox in self.inboxes.values() {
-                if let Some((oldest, _)) = inbox.packets.front() {
+            for id in &self.non_empty {
+                if let Some((oldest, _)) = self.inboxes[id].packets.front() {
                     self.metrics.max_wait_ticks = self.metrics.max_wait_ticks.max(tick.saturating_sub(oldest.arrival_tick));
                 }
             }
@@ -254,17 +281,10 @@ impl InboxScheduler {
         drained
     }
 
-    /// Read-only summary: selecting the exact nearest rank from a bounded
-    /// snapshot does not reorder the FIFO sample window.
+    /// Exact cached nearest rank of the same bounded FIFO sample window.
+    /// No mutation, sorting, sample copy or allocation on the read path.
     pub fn wait_us_summary(&self) -> WaitUsSummary {
-        let mut samples: Vec<u64> = self.recent_wait_us.iter().copied().collect();
-        let p99_us = if samples.is_empty() {
-            0
-        } else {
-            let rank = (samples.len() * 99).div_ceil(100) - 1;
-            *samples.select_nth_unstable(rank).1
-        };
-        WaitUsSummary { samples: self.wait_us_samples, p99_us, max_us: self.max_wait_us }
+        WaitUsSummary { samples: self.wait_us_samples, p99_us: self.cached_wait_p99_us, max_us: self.max_wait_us }
     }
 
     /// Exact queued packet count in this scheduler, excluding transport and
@@ -279,4 +299,34 @@ impl InboxScheduler {
     pub fn metrics_mut(&mut self) -> &mut InboxMetrics {
         &mut self.metrics
     }
+}
+
+// The FIFO is the eviction owner. The histogram represents exactly its
+// values, including duplicates; it never grows beyond the bounded window.
+fn record_wait_us(recent: &mut VecDeque<u64>, histogram: &mut BTreeMap<u64, u32>, wait: u64) {
+    if recent.len() == WAIT_US_WINDOW_CAPACITY
+        && let Some(evicted) = recent.pop_front()
+    {
+        let Entry::Occupied(mut entry) = histogram.entry(evicted) else {
+            unreachable!("evicted wait sample missing from histogram");
+        };
+        if *entry.get() == 1 { entry.remove(); }
+        else { *entry.get_mut() -= 1; }
+    }
+    recent.push_back(wait);
+    *histogram.entry(wait).or_default() += 1;
+}
+
+// Nearest-rank index from the bottom is ceil(99 * len / 100) - 1.
+// Walk down from the top, counting exact multiplicities: at most 41
+// distinct positive-frequency entries for the 4096-sample window.
+fn wait_us_p99(len: usize, histogram: &BTreeMap<u64, u32>) -> u64 {
+    if len == 0 { return 0; }
+    let mut from_top = len - (len * 99).div_ceil(100);
+    for (&wait, &count) in histogram.iter().rev() {
+        let count = count as usize;
+        if from_top < count { return wait; }
+        from_top -= count;
+    }
+    unreachable!("wait histogram does not cover the FIFO sample rank");
 }

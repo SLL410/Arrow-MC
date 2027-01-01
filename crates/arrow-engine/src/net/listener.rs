@@ -15,7 +15,7 @@ use std::sync::Arc;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
-use tokio::net::{TcpListener, TcpStream, ToSocketAddrs};
+use tokio::net::{TcpListener, TcpSocket, TcpStream, ToSocketAddrs, lookup_host};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 use uuid::Uuid;
@@ -292,6 +292,32 @@ fn connection_channels_with_budget(
     )
 }
 
+// Resolve the same addresses in the same order as Tokio's default bind.
+// The kernel may cap the requested pending-connection backlog.
+async fn bind_listener_with_backlog(
+    addr: impl ToSocketAddrs, backlog: u32,
+) -> io::Result<TcpListener> {
+    let mut last_err = None;
+    for addr in lookup_host(addr).await? {
+        match bind_listener_addr(addr, backlog) {
+            Ok(listener) => return Ok(listener),
+            Err(error) => last_err = Some(error),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidInput, "could not resolve to any address")
+    }))
+}
+
+fn bind_listener_addr(addr: SocketAddr, backlog: u32) -> io::Result<TcpListener> {
+    let socket = if addr.is_ipv4() { TcpSocket::new_v4()? } else { TcpSocket::new_v6()? };
+    // Match Mio's Unix reuse behavior, without relaxing Windows bind policy.
+    #[cfg(unix)]
+    socket.set_reuseaddr(true)?;
+    socket.bind(addr)?;
+    socket.listen(backlog)
+}
+
 pub struct TcpServerListener {
     listener: TcpListener,
     config: Arc<ListenerConfig>,
@@ -322,7 +348,8 @@ impl TcpServerListener {
         }
         let configuration = configuration.prepare(config.compression_threshold)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))?;
-        let listener = TcpListener::bind(addr).await?;
+        let backlog = u32::try_from(config.max_connections.clamp(1024, 4096)).unwrap_or(1024);
+        let listener = bind_listener_with_backlog(addr, backlog).await?;
         let (events, handle) = lifecycle_channel();
         Ok((Self {
             listener,

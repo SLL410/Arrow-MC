@@ -65,6 +65,26 @@ pub(in crate::engine) fn resolve_binding(
     official: &OfficialData,
     target: BlockPos,
 ) -> Result<BoundMenuSession, MenuError> {
+    resolve_binding_for(world, official, target, false)
+}
+
+/// Obstruction is checked before closing any preceding menu or allocating
+/// an action coordinate/viewer. Active menus retain their structural binding:
+/// vanilla Container.stillValid checks BE identity/reach, not obstruction.
+pub(in crate::engine) fn resolve_open_binding(
+    world: &WorldState,
+    official: &OfficialData,
+    target: BlockPos,
+) -> Result<BoundMenuSession, MenuError> {
+    resolve_binding_for(world, official, target, true)
+}
+
+fn resolve_binding_for(
+    world: &WorldState,
+    official: &OfficialData,
+    target: BlockPos,
+    opening: bool,
+) -> Result<BoundMenuSession, MenuError> {
     let incarnation = world.world_incarnation().ok_or(MenuError::InvalidLayout)?;
     let state = world.block_state(target).ok_or(MenuError::InvalidLayout)?;
     let name = official
@@ -75,6 +95,13 @@ pub(in crate::engine) fn resolve_binding(
         "minecraft:chest" | "minecraft:trapped_chest" => {
             let chest = discover_chest(world, official, target, &stored_container_from_world)
                 .map_err(|_| MenuError::InvalidLayout)?;
+            if opening
+                && chest
+                    .blocked_for_open(world, official)
+                    .map_err(|_| MenuError::InvalidLayout)?
+            {
+                return Err(MenuError::InvalidLayout);
+            }
             let other = chest.secondary_pos();
             let kind = if other.is_some() {
                 ContainerMenuKind::DoubleChest54
@@ -557,3 +584,6 @@ pub(in crate::engine) fn publish_active_menu_resync_for_owners(
     }
     Ok(true)
 }
+
+#[cfg(test)]
+mod tests;

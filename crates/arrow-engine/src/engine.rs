@@ -44,6 +44,7 @@ use connections::{PlayerStateWire, PlayerVisibility};
 use delivery::DropVisibility;
 pub use fault::EngineFault;
 use ingress::ConnectionLifecycle;
+pub use persistence::CheckpointStats;
 use persistence::PersistenceQueue;
 use startup::{PreparedRuntime, RestoredStartupWorld, StartupError};
 use world_wire::{InitialChunkFrames, WorldWireQueue};
@@ -294,6 +295,9 @@ pub struct DedicatedRunReport {
     pub tick_thread_name: String,
     pub summary: Option<crate::tick::TickSummaryReport>,
     pub last_tick: Option<crate::tick::TickReport>,
+    /// Saves acknowledged while ticking. Saves completed by the shutdown
+    /// drain are not included; those are in `stop.persistence.events`.
+    pub checkpoints: CheckpointStats,
     pub stop: EngineStopReport,
 }
 
@@ -601,6 +605,7 @@ impl ArrowEngine {
                 m.export_report(),
             )
         });
+        let checkpoints = engine.persistence.checkpoint_stats();
         let report = rt.block_on(engine.shutdown());
         result?;
         network_result?;
@@ -629,6 +634,7 @@ impl ArrowEngine {
             tick_thread_name: name,
             summary: Some(summary),
             last_tick,
+            checkpoints,
             stop: report,
         })
     }

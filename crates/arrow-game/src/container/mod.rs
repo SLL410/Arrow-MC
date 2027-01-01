@@ -1,9 +1,13 @@
 //! Pure container proposals. The engine owns identities, menu generations,
 //! slot preimages, validation, atomic commit and viewer publication.
+mod break_contents;
 mod chest;
 mod furnace;
 mod hopper;
 
+pub use break_contents::{
+    ContainerBreakContents, ContainerContentDrop, plan_container_break_contents,
+};
 pub use chest::*;
 pub use furnace::*;
 pub use hopper::*;

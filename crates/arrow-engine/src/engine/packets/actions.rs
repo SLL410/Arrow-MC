@@ -202,7 +202,9 @@ fn block_break_payload(
         || !plan
             .operations()
             .iter()
-            .any(|op| matches!(op, StateOp::SetBlock { pos, .. } if *pos == target))
+            .any(|op| matches!(op,
+                StateOp::SetBlock { pos, state } | StateOp::RemoveBlockEntity { pos, new_state: state }
+                    if *pos == target && *state == arrow_game::types::BlockStateId::AIR))
     {
         return Err(invalid_facts(target, "mining plan world preimage mismatch"));
     }
@@ -588,6 +590,11 @@ impl ArrowEngine {
                 mining_crack_state(player.mining_session().state),
             )
         };
+        let had_container = self
+            .state
+            .world
+            .block_entity(action.target())
+            .is_some_and(|be| be.container().is_some());
         let dispatch = {
             let mut owners = PacketOwners {
                 state: &mut self.state,
@@ -616,6 +623,15 @@ impl ArrowEngine {
                 Ok(())
             };
         };
+        if had_container
+            && matches!(&dispatch.outcome, crate::flow::FlowOutcome::Applied(_))
+            && self.state.world.block_entity(action.target()).is_none()
+        {
+            // Only a sealed removal invalidates live bindings. The existing
+            // menu owner returns cursors and closes all stale halves before
+            // another gameplay action; failure is disposed, never replayed.
+            self.sweep_active_menus(tick).map_err(engine_action_fault)?;
+        }
         let outcome_fault = match ActionFault::from_flow(&dispatch.outcome, &self.post_commit) {
             Some(
                 fault @ (ActionFault::EntityOrFootprintIsolation { .. }

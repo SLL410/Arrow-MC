@@ -16,6 +16,7 @@ use crate::state::shared::StoreError;
 
 use super::ingress::CursorReturnError;
 
+pub use queue::CheckpointStats;
 pub(super) use queue::PersistenceQueue;
 pub(super) use shutdown::load_startup_drops;
 

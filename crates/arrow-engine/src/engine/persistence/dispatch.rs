@@ -1217,6 +1217,7 @@ impl PersistenceQueue {
                     tx_id: expected,
                     infos,
                     regions,
+                    payload_bytes,
                     ..
                 }) = &self.arw_flight
                 else {
@@ -1225,6 +1226,8 @@ impl PersistenceQueue {
                 if tx_id != expected || generations != infos {
                     return Err(PersistQueueError::FinalSaveFenceMismatch);
                 }
+                self.checkpoint_stats
+                    .record(generations.len(), *payload_bytes);
                 self.arw_dirty_regions.extend(regions.iter().cloned());
                 self.arw_flight = None;
             }

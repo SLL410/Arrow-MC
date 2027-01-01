@@ -18,7 +18,7 @@ use crate::net::{ConnId, DisconnectReason};
 use crate::publish::Recipient;
 
 use super::super::delivery::container::{
-    MenuPublication, logical_slot, menu_content_covered, resolve_binding, valid_binding,
+    MenuPublication, logical_slot, menu_content_covered, resolve_open_binding, valid_binding,
 };
 use super::super::{
     ArrowEngine,
@@ -72,7 +72,7 @@ impl ArrowEngine {
                 "container interaction requires an ordinary valid main-hand hit",
             ));
         }
-        let bound = resolve_binding(&self.state.world, &self.official, packet.target)
+        let bound = resolve_open_binding(&self.state.world, &self.official, packet.target)
             .map_err(|error| ActionFault::input(error.to_string()))?;
         if !valid_binding(
             &self.official,
@@ -103,7 +103,9 @@ impl ArrowEngine {
             &self.connections,
             recipient,
             bound,
-        ) {
+        ) || !resolve_open_binding(&self.state.world, &self.official, packet.target)
+            .is_ok_and(|current| current == bound)
+        {
             return Err(ActionFault::input(
                 "container changed before menu admission",
             ));

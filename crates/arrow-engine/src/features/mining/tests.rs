@@ -975,3 +975,403 @@ fn mining_ingress_start_tick_finish_and_tool_transform() {
         assert_eq!(packet.stage, stage);
     }
 }
+
+// Scoped N3 container-break contract: real owner placement/slot writes and
+// the same mining read + SDK/FlowRunner path, not synthetic receipts.
+fn place_break_container(
+    fx: &mut MiningFixture<'_>,
+    pos: BlockPos,
+    state_name: &str,
+    capacity: usize,
+    stack: ItemStack,
+) -> BlockStateId {
+    let state = fx.official.block_state_by_name(state_name).unwrap();
+    let kind = fx
+        .official
+        .block_entity_type_for_state(state)
+        .and_then(|id| fx.official.block_entity_type_name(id))
+        .unwrap()
+        .to_owned();
+    let mut place = PlannedTxBuilder::new(MutationCause::Command);
+    place.require(arrow_game::change::Precondition::BlockStateIs {
+        pos,
+        expected: BlockStateId::AIR,
+    });
+    let mut nbt = arrow_world::nbt::TypedNbtCompound::new();
+    if state_name.starts_with("minecraft:furnace") {
+        // R566: a used furnace is breakable; N4 owns the XP award.
+        let recipe = fx.official.smelting_recipes().first().unwrap();
+        let mut used = arrow_world::nbt::TypedNbtCompound::new();
+        used.insert(
+            recipe.recipe_id.clone(),
+            arrow_world::nbt::TypedNbtValue::Int(1),
+        );
+        nbt.insert(
+            "RecipesUsed",
+            arrow_world::nbt::TypedNbtValue::Compound(used),
+        );
+    }
+    place
+        .push(StateOp::PlaceBlockEntity {
+            pos,
+            state,
+            kind,
+            container_capacity: Some(capacity),
+            nbt,
+        })
+        .unwrap();
+    assert!(matches!(
+        fx.run(Ok(place.build()), None).outcome,
+        FlowOutcome::Applied(_)
+    ));
+    let be = fx.world.block_entity(pos).unwrap();
+    let mut fill = PlannedTxBuilder::new(MutationCause::Command);
+    fill.require(arrow_game::change::Precondition::BlockEntityGenIs {
+        pos,
+        expected: be.r#gen,
+    })
+    .require(arrow_game::change::Precondition::ContainerRevIs {
+        pos,
+        expected: be.container_rev(),
+    });
+    fill.push(StateOp::SetContainerSlot {
+        pos,
+        slot: 0,
+        item: Some(stack),
+    })
+    .unwrap();
+    assert!(matches!(
+        fx.run(Ok(fill.build()), None).outcome,
+        FlowOutcome::Applied(_)
+    ));
+    state
+}
+
+fn prepared_container_mining_plan(
+    fx: &mut MiningFixture<'_>,
+    data: &MiningData<'_>,
+    target: BlockPos,
+    tool: &str,
+) -> PlannedTx {
+    let held = ItemStack::new(fx.official.item_by_name(tool).unwrap(), 1);
+    fx.setup(&[], Some(held));
+    let facts =
+        super::derive_n2_mining_dig_facts(fx.official, &fx.world, fx.record(), target).unwrap();
+    let start = fx
+        .planning(data, 1)
+        .plan_dig(
+            dig_packet(PlayerActionStatus::StartDestroyBlock, target, 1),
+            facts,
+            DeterministicRng::from_seed(59),
+        )
+        .unwrap();
+    if start.pre_event().is_some() {
+        return start;
+    }
+    assert!(matches!(
+        fx.run(Ok(start), None).outcome,
+        FlowOutcome::Applied(_)
+    ));
+    let facts =
+        super::derive_n2_mining_dig_facts(fx.official, &fx.world, fx.record(), target).unwrap();
+    let finish = fx
+        .planning(data, 1000)
+        .plan_dig(
+            dig_packet(PlayerActionStatus::StopDestroyBlock, target, 2),
+            facts,
+            DeterministicRng::from_seed(61),
+        )
+        .unwrap();
+    assert!(
+        finish
+            .pre_event()
+            .is_some_and(|event| event.name == "BlockBreak")
+    );
+    finish
+}
+
+fn assert_break_drops(
+    fx: &MiningFixture<'_>,
+    target: BlockPos,
+    stack: &ItemStack,
+    name: &str,
+    drop_rule: bool,
+) {
+    let loot = fx.official.item_by_name(name).unwrap();
+    let mut contents = 0_u32;
+    let mut blocks = 0_u32;
+    let mut scatter = None;
+    for drop in fx.entities.iter() {
+        if drop.stack.item == stack.item && drop.stack.components == stack.components {
+            contents += u32::from(drop.stack.count);
+            assert_eq!(drop.pickup_delay_ticks, 0);
+            assert!(drop.stack.count <= 30);
+            assert!(
+                drop.pos.x >= f64::from(target.x) + 0.125
+                    && drop.pos.x < f64::from(target.x) + 0.875
+            );
+            assert!(drop.pos.y >= f64::from(target.y) && drop.pos.y < f64::from(target.y) + 0.75);
+            assert!(
+                drop.pos.z >= f64::from(target.z) + 0.125
+                    && drop.pos.z < f64::from(target.z) + 0.875
+            );
+            assert_eq!(*scatter.get_or_insert(drop.pos), drop.pos);
+            assert!(drop.velocity.x.abs() <= 0.11485000171139836);
+            assert!((drop.velocity.y - 0.2).abs() <= 0.11485000171139836);
+            assert!(drop.velocity.z.abs() <= 0.11485000171139836);
+        } else {
+            assert_eq!(drop.stack, ItemStack::new(loot, 1));
+            blocks += 1;
+        }
+    }
+    assert_eq!(contents, u32::from(stack.count));
+    assert_eq!(blocks, u32::from(drop_rule));
+}
+
+#[test]
+fn mining_container_break_conserves_contents_and_detaches_each_chest_half() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let official = OfficialData::load_from_env_or_root(root).unwrap();
+    let tables = MiningTables::compile(&official).unwrap();
+    let data = tables.read(&official);
+    let mut allocator = WorldIncarnationAllocator::new(NonZeroU64::new(1).unwrap());
+    let target = BlockPos::new(1, 65, 1);
+    let mut stack = ItemStack::new(official.item_by_name("minecraft:stone").unwrap(), 63);
+    stack.components.custom_name =
+        ComponentPatchEntry::Add(arrow_game::item::TextComponent::Plain("preserved".into()));
+    for (state, capacity, tool, name, drop_rule, other) in [
+        (
+            "minecraft:chest[facing=north,type=single]",
+            27,
+            "diamond_axe",
+            "chest",
+            true,
+            None,
+        ),
+        (
+            "minecraft:chest[facing=north,type=single]",
+            27,
+            "diamond_axe",
+            "chest",
+            false,
+            None,
+        ),
+        (
+            "minecraft:trapped_chest[facing=north,type=single]",
+            27,
+            "diamond_axe",
+            "trapped_chest",
+            true,
+            None,
+        ),
+        (
+            "minecraft:furnace[lit=false]",
+            3,
+            "diamond_pickaxe",
+            "furnace",
+            true,
+            None,
+        ),
+        (
+            "minecraft:hopper[facing=east,enabled=true]",
+            5,
+            "diamond_pickaxe",
+            "hopper",
+            true,
+            None,
+        ),
+        (
+            "minecraft:chest[facing=north,type=left]",
+            27,
+            "diamond_axe",
+            "chest",
+            true,
+            Some((
+                BlockPos::new(2, 65, 1),
+                "minecraft:chest[facing=north,type=right]",
+            )),
+        ),
+        (
+            "minecraft:chest[facing=north,type=right]",
+            27,
+            "diamond_axe",
+            "chest",
+            true,
+            Some((
+                BlockPos::new(0, 65, 1),
+                "minecraft:chest[facing=north,type=left]",
+            )),
+        ),
+    ] {
+        let mut fx = MiningFixture::new(&official, &mut allocator, drop_rule, None);
+        place_break_container(&mut fx, target, state, capacity, stack.clone());
+        let other_before = other.map(|(pos, state)| {
+            place_break_container(&mut fx, pos, state, 27, ItemStack::new(stack.item, 13));
+            let be = fx.world.block_entity(pos).unwrap();
+            (
+                pos,
+                be.r#gen,
+                be.container_rev(),
+                be.container().unwrap().snapshot_slots(),
+            )
+        });
+        let plan = prepared_container_mining_plan(&mut fx, &data, target, tool);
+        let event = fx.break_payload(&official, &plan, target);
+        let result = fx.run(Ok(plan), Some(&event));
+        assert!(
+            matches!(result.outcome, FlowOutcome::Applied(_)),
+            "{state}: {:?}",
+            result.outcome
+        );
+        assert_eq!(fx.world.block_state(target), Some(BlockStateId::AIR));
+        assert!(fx.world.block_entity(target).is_none());
+        assert_break_drops(&fx, target, &stack, name, drop_rule);
+        if let Some((pos, generation, rev, slots)) = other_before {
+            let be = fx.world.block_entity(pos).unwrap();
+            assert_eq!((be.r#gen, be.container_rev()), (generation, rev));
+            assert_eq!(be.container().unwrap().snapshot_slots(), slots);
+            let single = official
+                .block_state_by_name("minecraft:chest[facing=north,type=single]")
+                .unwrap();
+            assert_eq!(fx.world.block_state(pos), Some(single));
+            assert!(
+                crate::features::container::discover_chest(
+                    &fx.world,
+                    &official,
+                    pos,
+                    &crate::features::container::stored_container_from_world
+                )
+                .unwrap()
+                .secondary_pos()
+                .is_none()
+            );
+        }
+    }
+}
+
+#[test]
+fn mining_container_break_cannot_substitute_optional_block_loot_for_contents() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let official = OfficialData::load_from_env_or_root(root).unwrap();
+    let tables = MiningTables::compile(&official).unwrap();
+    let data = tables.read(&official);
+    let mut allocator = WorldIncarnationAllocator::new(NonZeroU64::new(1).unwrap());
+    let mut fx = MiningFixture::new(&official, &mut allocator, true, None);
+    let target = BlockPos::new(1, 65, 1);
+    let stack = ItemStack::new(official.item_by_name("chest").unwrap(), 1);
+    let state = place_break_container(&mut fx, target, "chest", 27, stack.clone());
+    let plan = prepared_container_mining_plan(&mut fx, &data, target, "diamond_axe");
+    let index = plan
+        .operations()
+        .iter()
+        .position(|op| {
+            matches!(op,
+        StateOp::SpawnItemDrop { pickup_delay_ticks: 0, item, .. } if item == &stack)
+        })
+        .unwrap();
+    let plan = plan
+        .replace_required_operation(index, Vec::new(), Vec::new())
+        .unwrap();
+    let before = fx.world.revision();
+    let be = fx.world.block_entity(target).unwrap();
+    let before_be = (
+        be.r#gen,
+        be.container_rev(),
+        be.container().unwrap().snapshot_slots(),
+    );
+    let before_session = fx.record().mining_session();
+    let before_inventory = fx.record().inventory().revision();
+    let event = fx.break_payload(&official, &plan, target);
+    let result = fx.run(Ok(plan), Some(&event));
+    assert!(matches!(result.outcome, FlowOutcome::Rejected(_)));
+    assert_eq!(fx.world.revision(), before);
+    assert_eq!(fx.world.block_state(target), Some(state));
+    let be = fx.world.block_entity(target).unwrap();
+    assert_eq!(
+        (
+            be.r#gen,
+            be.container_rev(),
+            be.container().unwrap().snapshot_slots()
+        ),
+        before_be
+    );
+    assert_eq!(fx.record().mining_session(), before_session);
+    assert_eq!(fx.record().inventory().revision(), before_inventory);
+    assert_eq!(
+        fx.world
+            .block_entity(target)
+            .unwrap()
+            .container()
+            .unwrap()
+            .slot(0),
+        Some(&stack)
+    );
+    assert!(fx.entities.is_empty());
+}
+
+#[test]
+fn mining_container_break_rejects_stale_hopper_slot_revision() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let official = OfficialData::load_from_env_or_root(root).unwrap();
+    let tables = MiningTables::compile(&official).unwrap();
+    let data = tables.read(&official);
+    let mut allocator = WorldIncarnationAllocator::new(NonZeroU64::new(1).unwrap());
+    let mut fx = MiningFixture::new(&official, &mut allocator, true, None);
+    let target = BlockPos::new(1, 65, 1);
+    let stack = ItemStack::new(official.item_by_name("stone").unwrap(), 2);
+    let state = place_break_container(&mut fx, target, "hopper", 5, stack.clone());
+    let plan = prepared_container_mining_plan(&mut fx, &data, target, "diamond_pickaxe");
+    let be = fx.world.block_entity(target).unwrap();
+    let mut racing = PlannedTxBuilder::new(MutationCause::Tick);
+    racing
+        .require(arrow_game::change::Precondition::BlockEntityGenIs {
+            pos: target,
+            expected: be.r#gen,
+        })
+        .require(arrow_game::change::Precondition::ContainerRevIs {
+            pos: target,
+            expected: be.container_rev(),
+        });
+    racing
+        .push(StateOp::SetContainerSlot {
+            pos: target,
+            slot: 1,
+            item: Some(stack.clone()),
+        })
+        .unwrap();
+    assert!(matches!(
+        fx.run(Ok(racing.build()), None).outcome,
+        FlowOutcome::Applied(_)
+    ));
+    let before = fx.world.revision();
+    let be = fx.world.block_entity(target).unwrap();
+    let before_be = (
+        be.r#gen,
+        be.container_rev(),
+        be.container().unwrap().snapshot_slots(),
+    );
+    let before_session = fx.record().mining_session();
+    let before_inventory = fx.record().inventory().revision();
+    let event = fx.break_payload(&official, &plan, target);
+    let result = fx.run(Ok(plan), Some(&event));
+    assert!(
+        matches!(result.outcome, FlowOutcome::Rejected(ref reject) if reject.code == RejectCode::StalePrecondition)
+    );
+    assert_eq!(fx.world.revision(), before);
+    assert_eq!(fx.world.block_state(target), Some(state));
+    let be = fx.world.block_entity(target).unwrap();
+    assert_eq!(
+        (
+            be.r#gen,
+            be.container_rev(),
+            be.container().unwrap().snapshot_slots()
+        ),
+        before_be
+    );
+    assert_eq!(fx.record().mining_session(), before_session);
+    assert_eq!(fx.record().inventory().revision(), before_inventory);
+    let slots = fx.world.block_entity(target).unwrap().container().unwrap();
+    assert_eq!(slots.slot(0), Some(&stack));
+    assert_eq!(slots.slot(1), Some(&stack));
+    assert!(fx.entities.is_empty());
+}

@@ -2,7 +2,7 @@
 //! destroy actions; the enclosing hierarchical router retains all others.
 
 use arrow_game::{
-    change::{PlannedTx, Reject, RejectCode, ResyncHint},
+    change::{PlannedTx, Reject, RejectCode, ResyncHint, StateOp},
     item::InventoryRead,
     mining::{
         ClickedFace, DigCancelInput, DigFinishInput, DigStartInput, DigTickInput, MiningActor,
@@ -223,6 +223,7 @@ impl<'a> MiningPlanningRead<'a> {
         plan: PlannedTx,
         state: BlockStateId,
         target: BlockPos,
+        mut rng: DeterministicRng,
     ) -> Result<PlannedTx, Reject> {
         // W4 emits this pre-event only on a real break plan. Starting,
         // clearing, and progress-only plans do not spawn XP.
@@ -237,6 +238,27 @@ impl<'a> MiningPlanningRead<'a> {
                     format!("mining data: {error}"),
                 )
             })?;
+            // Domain-separated from the original block loot/tool stream.
+            let contents_rng =
+                DeterministicRng::from_seed(rng.next_u64() ^ u64::from_le_bytes(*b"BE_BREAK"));
+            if let Some(disposition) = crate::features::container::container_break_disposition(
+                self.view.world,
+                self.data.official(),
+                target,
+                state,
+                contents_rng,
+            )
+            .map_err(|error| reject(target, RejectCode::RuleViolation, error.to_string()))?
+            {
+                let index = plan.operations().iter().position(|op| matches!(op,
+                    StateOp::SetBlock { pos, state } if *pos == target && *state == BlockStateId::AIR
+                )).ok_or_else(|| reject(target, RejectCode::InvalidInput, "container break requires the original block write"))?;
+                return plan.replace_required_operation(
+                    index,
+                    disposition.operations,
+                    disposition.preconditions,
+                );
+            }
         }
         Ok(plan)
     }
@@ -308,7 +330,7 @@ impl<'a> MiningPlanningRead<'a> {
                     ))
                 },
                 self.data,
-                rng,
+                rng.clone(),
             )?;
             let state = observed.ok_or_else(|| {
                 reject(
@@ -317,7 +339,7 @@ impl<'a> MiningPlanningRead<'a> {
                     "metered START completed without its target state",
                 )
             })?;
-            return self.check_break_scope(plan, state, packet.target);
+            return self.check_break_scope(plan, state, packet.target, rng);
         }
         let state = self.state(packet.target)?;
         let (speed, harvest) = self.dig_inputs(record, state, facts)?;
@@ -334,9 +356,9 @@ impl<'a> MiningPlanningRead<'a> {
             session,
             harvest,
             self.data,
-            rng,
+            rng.clone(),
         )?;
-        self.check_break_scope(plan, state, packet.target)
+        self.check_break_scope(plan, state, packet.target, rng)
     }
 
     /// Tick only an active owner session and its authoritative target.
@@ -376,9 +398,9 @@ impl<'a> MiningPlanningRead<'a> {
             session,
             harvest,
             self.data,
-            rng,
+            rng.clone(),
         )?;
-        self.check_break_scope(plan, state, target).map(Some)
+        self.check_break_scope(plan, state, target, rng).map(Some)
     }
 
     /// Actual supported main-hand transforms only; None is not success/ack.

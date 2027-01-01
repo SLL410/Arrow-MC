@@ -27,6 +27,26 @@ use std::{
 };
 use uuid::Uuid;
 
+/// Coupled ARW saves acknowledged as durable. Failed, pending and accepted
+/// but unacknowledged saves are not counted. Sizes describe the whole epoch.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
+pub struct CheckpointStats {
+    pub acknowledged: u64,
+    pub total_keys: u64,
+    pub peak_keys: u64,
+    pub peak_payload_bytes: u64,
+}
+
+impl CheckpointStats {
+    pub(super) fn record(&mut self, keys: usize, payload_bytes: usize) {
+        let keys = keys as u64;
+        self.acknowledged = self.acknowledged.saturating_add(1);
+        self.total_keys = self.total_keys.saturating_add(keys);
+        self.peak_keys = self.peak_keys.max(keys);
+        self.peak_payload_bytes = self.peak_payload_bytes.max(payload_bytes as u64);
+    }
+}
+
 /// Sole orchestration owner of bounded unsent persistence commands and
 /// per-key generation metadata. Authoritative gameplay remains in state/.
 /// The configured persistence capacity bounds both this retained FIFO and
@@ -55,6 +75,7 @@ pub(in crate::engine) struct PersistenceQueue {
     pub(super) latest_tx_id: u64,
     pub(super) arw_final_requested: BTreeMap<PlayerId, ConnGen>,
     pub(super) arw_final_retained: BTreeMap<PlayerId, FinalSaveIntent>,
+    pub(super) checkpoint_stats: CheckpointStats,
 }
 
 impl PersistenceQueue {
@@ -89,7 +110,12 @@ impl PersistenceQueue {
             latest_tx_id: 0,
             arw_final_requested: BTreeMap::new(),
             arw_final_retained: BTreeMap::new(),
+            checkpoint_stats: CheckpointStats::default(),
         }
+    }
+
+    pub(in crate::engine) fn checkpoint_stats(&self) -> CheckpointStats {
+        self.checkpoint_stats
     }
 
     pub fn arw_only(&self) -> bool {

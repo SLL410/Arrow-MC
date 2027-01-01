@@ -744,3 +744,663 @@ fn persist_list_chunk_deltas_returns_all_saved_overlays_deterministically() {
     assert_eq!(clean.list_chunk_deltas().unwrap(), expected);
     clean.shutdown_and_drain(SHUTDOWN_TIMEOUT).unwrap();
 }
+
+fn arw_be_measurement_chest() -> PersistedBlockEntity {
+    use arrow_game::{
+        item::{EnchantmentLevels, TextComponent},
+        types::{BlockEntityGen, EnchantId},
+    };
+    use arrow_world::nbt::{TypedNbtCompound, TypedNbtValue};
+
+    let plain = ItemStack::new(ItemId(17), 2);
+    let mut rich = stack();
+    rich.components.max_damage = ComponentPatchEntry::Add(u32::MAX);
+    rich.components.unbreakable = ComponentPatchEntry::Add(false);
+    rich.components.custom_name = ComponentPatchEntry::Add(TextComponent::Plain("named 🧱".into()));
+    rich.components.enchantments = ComponentPatchEntry::Add(EnchantmentLevels(BTreeMap::from([
+        (EnchantId(1), 3),
+        (EnchantId(u16::MAX), u16::MAX),
+    ])));
+    let mut nested = ItemStack::new(ItemId(42), 1);
+    nested.components.custom_name = ComponentPatchEntry::Add(TextComponent::Json(json!({
+        "text": "outer", "extra": [{"text": "inner", "bold": true}], "color": "gold"
+    })));
+    nested.components.unknown_raw.insert(
+        "minecraft:container".into(),
+        json!([
+            {"slot": 0, "item": {"id": "minecraft:stone", "count": 2,
+                "components": {"minecraft:custom_name": {"text": "inner"}}}},
+            {"slot": 1, "item": {"id": "minecraft:shulker_box", "count": 1,
+                "components": {"minecraft:container": [{"slot": 0, "item": {
+                    "id": "minecraft:diamond", "count": 1}}]}}}
+        ]),
+    );
+    nested.components.unknown_raw.insert(
+        "test:numbers".into(),
+        json!([
+            i64::MIN,
+            u64::MAX,
+            0,
+            -1,
+            1.25,
+            -0.0,
+            0.0,
+            true,
+            false,
+            null,
+            "x",
+            [],
+            {}
+        ]),
+    );
+    nested.components.damage = ComponentPatchEntry::Remove;
+    nested.components.enchantments = ComponentPatchEntry::Remove;
+
+    let mut nbt = TypedNbtCompound::new();
+    nbt.insert("Lock", TypedNbtValue::String("keep".into()));
+    PersistedBlockEntity {
+        kind: "minecraft:chest".into(),
+        generation: BlockEntityGen(1),
+        nbt,
+        container_rev: 3,
+        container: Some(PersistedContainer {
+            capacity: 27,
+            revision: 3,
+            slots: (0..27)
+                .map(|i| (i, (*[&plain, &rich, &nested][i % 3]).clone()))
+                .collect(),
+        }),
+    }
+}
+
+fn arw_be_legacy_fixture() -> (PersistedBlockEntity, Vec<u8>) {
+    let plain = ItemStack::new(ItemId(17), 2);
+    // A frozen v1 one-slot example independent of the new encoder. Empty
+    // typed named NBT is tag 10, u16 zero root name and end (4 bytes).
+    let mut fixture = Vec::new();
+    fixture.extend_from_slice(&15u32.to_le_bytes());
+    fixture.extend_from_slice(b"minecraft:chest");
+    fixture.extend_from_slice(&1u64.to_le_bytes());
+    fixture.extend_from_slice(&0u64.to_le_bytes());
+    fixture.extend_from_slice(&4u32.to_le_bytes());
+    fixture.extend_from_slice(&[10, 0, 0, 0, 1]);
+    fixture.extend_from_slice(&27u16.to_le_bytes());
+    fixture.extend_from_slice(&0u64.to_le_bytes());
+    fixture.extend_from_slice(&1u16.to_le_bytes());
+    fixture.extend_from_slice(&0u16.to_le_bytes());
+    let legacy_item = br#"{"item":17,"count":2,"components":{"damage":"Inherit","max_damage":"Inherit","unbreakable":"Inherit","custom_name":"Inherit","enchantments":"Inherit","unknown_raw":{}}}"#;
+    assert_eq!(legacy_item.len(), 168);
+    fixture.extend_from_slice(&168u32.to_le_bytes());
+    fixture.extend_from_slice(legacy_item);
+    let legacy = PersistedBlockEntity::decode_payload(1, &fixture).unwrap();
+    assert_eq!(legacy.container.as_ref().unwrap().slots[&0], plain);
+    assert_eq!(legacy.encode_payload_version(1).unwrap(), fixture);
+    let plain_v2 = legacy.encode_payload().unwrap();
+    assert_eq!(
+        PersistedBlockEntity::decode_payload(2, &plain_v2).unwrap(),
+        legacy
+    );
+
+    (legacy, plain_v2)
+}
+
+fn check_arw_be_version(chest: &PersistedBlockEntity, version: u16) {
+    use arrow_world::arw::wal::MAX_PAYLOAD;
+    let bytes = chest.encode_payload_version(version).unwrap();
+    let restored = PersistedBlockEntity::decode_payload(version, &bytes).unwrap();
+    assert_eq!(&restored, chest);
+    assert_eq!(restored.encode_payload_version(version).unwrap(), bytes);
+    let numbers = &restored.container.as_ref().unwrap().slots[&2]
+        .components
+        .unknown_raw["test:numbers"];
+    assert_eq!(numbers[5].as_f64().unwrap().to_bits(), (-0.0f64).to_bits());
+    assert_eq!(numbers[6].as_f64().unwrap().to_bits(), 0.0f64.to_bits());
+
+    assert!(PersistedBlockEntity::decode_payload(version, &bytes[..bytes.len() - 1]).is_err());
+    let mut trailing = bytes.clone();
+    trailing.push(0);
+    assert!(PersistedBlockEntity::decode_payload(version, &trailing).is_err());
+    let mut duplicate = bytes.clone();
+    let first = 4
+        + chest.kind.len()
+        + 8
+        + 8
+        + 4
+        + chest.nbt.encode_named("").unwrap().len()
+        + 1
+        + 2
+        + 8
+        + 2;
+    let len = u32::from_le_bytes(duplicate[first + 2..first + 6].try_into().unwrap()) as usize;
+    let second = first + 6 + len;
+    duplicate[second..second + 2].copy_from_slice(&0u16.to_le_bytes());
+    assert!(PersistedBlockEntity::decode_payload(version, &duplicate).is_err());
+    let mut oversized_blob = bytes.clone();
+    oversized_blob[first + 2..first + 6].copy_from_slice(&u32::MAX.to_le_bytes());
+    assert!(PersistedBlockEntity::decode_payload(version, &oversized_blob).is_err());
+    assert!(PersistedBlockEntity::decode_payload(version, &vec![0; MAX_PAYLOAD + 1]).is_err());
+
+    // Measured codec operations on the identical complete 27-slot value;
+    // no timing thresholds and no unrelated I/O in the measured loops.
+    const N: u32 = 256;
+    let began = Instant::now();
+    for _ in 0..N {
+        std::hint::black_box(chest.encode_payload_version(version).unwrap());
+    }
+    let encode = began.elapsed();
+    let began = Instant::now();
+    for _ in 0..N {
+        std::hint::black_box(PersistedBlockEntity::decode_payload(version, &bytes).unwrap());
+    }
+    let decode = began.elapsed();
+    eprintln!(
+        "ARW_BE_CODEC_MEASURE version={version} slots=27 bytes={} iterations={N} encode_ns={} decode_ns={}",
+        bytes.len(),
+        encode.as_nanos(),
+        decode.as_nanos()
+    );
+}
+
+#[test]
+fn arw_be_binary_v2_roundtrip_legacy_malformed_and_measurement() {
+    let chest = arw_be_measurement_chest();
+    let (legacy, plain_v2) = arw_be_legacy_fixture();
+    for version in [1, 2] {
+        check_arw_be_version(&chest, version);
+    }
+    assert!(PersistedBlockEntity::decode_payload(3, &plain_v2).is_err());
+    let mut bad_kind = plain_v2;
+    let first = 4 + legacy.kind.len() + 8 + 8 + 4 + 4 + 1 + 2 + 8 + 2;
+    // v2 id17/count2 are each one-byte canonical varints, then patch kind.
+    bad_kind[first + 6 + 2] = 255;
+    assert!(PersistedBlockEntity::decode_payload(2, &bad_kind).is_err());
+    let mut deep = chest;
+    let mut value = json!(null);
+    for _ in 0..120 {
+        value = json!([value]);
+    }
+    deep.container
+        .as_mut()
+        .unwrap()
+        .slots
+        .get_mut(&0)
+        .unwrap()
+        .components
+        .unknown_raw
+        .insert("test:too_deep".into(), value);
+    assert!(deep.encode_payload_version(1).is_err());
+    assert!(deep.encode_payload().is_err());
+}
+
+// Construct the historical ARWCPW01 fixture bytes directly, not with the
+// new writer. Production recovery validates the exact CRC and tag12 receipt.
+fn legacy_be_intent_frame(payload: &[u8], tx_id: u64) -> Vec<u8> {
+    fn crc32(bytes: &[u8]) -> u32 {
+        let mut crc = !0u32;
+        for &byte in bytes {
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                crc = (crc >> 1) ^ if crc & 1 != 0 { 0xedb88320 } else { 0 };
+            }
+        }
+        !crc
+    }
+    let mut out = b"ARWCPW01".to_vec();
+    out.extend_from_slice(&tx_id.to_le_bytes());
+    out.extend_from_slice(&1u32.to_le_bytes());
+    out.push(b'E');
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&u32::try_from(payload.len()).unwrap().to_le_bytes());
+    out.extend_from_slice(&crc32(payload).to_le_bytes());
+    out.extend_from_slice(payload);
+    let crc = crc32(&out);
+    out.extend_from_slice(b"COMMIT01");
+    out.extend_from_slice(&tx_id.to_le_bytes());
+    out.extend_from_slice(&crc.to_le_bytes());
+    out
+}
+
+struct LegacyBeRecoveryFixture {
+    schema: arrow_world::arw::wal::WalSchemaBinding,
+    store: std::sync::Arc<region_store::ArwV2RegionStore>,
+    world: WorldStorageKey,
+    chunk: ChunkPos,
+    region: arrow_world::arw::wal::RegionCoord,
+    local: LocalPos,
+    later_local: LocalPos,
+    state: BlockStateId,
+    be: PersistedBlockEntity,
+    record: ArwChunkDeltaRecord,
+    bytes: Vec<u8>,
+    hash: [u8; 32],
+    canonical: String,
+    edits: Vec<arrow_world::arw::wal::WalBlockEdit>,
+    changes: Vec<arrow_world::arw::wal::WalBlockEntityChange>,
+    old_op: arrow_world::arw::wal::WalOp,
+    baseline: LegacyBeBaseline,
+}
+
+type LegacyBeBaseline = BTreeMap<
+    (WorldStorageKey, arrow_world::arw::wal::RegionCoord),
+    arrow_world::arw::v2::ArwV2ArchiveInput,
+>;
+
+fn legacy_be_baseline(
+    world: &WorldStorageKey,
+    region: arrow_world::arw::wal::RegionCoord,
+    schema: arrow_world::arw::wal::WalSchemaBinding,
+) -> LegacyBeBaseline {
+    use arrow_world::{
+        arw::v2::{ArwV2ArchiveInput, ArwV2ChunkInput, BucketGrid, CompactSection, GlobalPalettes},
+        types::BIOME_SECTION_VOLUME,
+    };
+    use std::sync::Arc;
+    let air = Arc::new(CompactSection::Uniform(0));
+    BTreeMap::from([(
+        (world.clone(), region),
+        ArwV2ArchiveInput {
+            region,
+            grid: BucketGrid::Grid4x4,
+            data_version: schema.data_version,
+            section_min_y: -4,
+            section_count: 24,
+            palettes: GlobalPalettes {
+                blocks: vec!["minecraft:air".into()],
+                biomes: vec!["minecraft:plains".into()],
+            },
+            chunks: vec![ArwV2ChunkInput {
+                cx: 0,
+                cz: 0,
+                block_sections: vec![air; 24],
+                biome_sections: vec![[0; BIOME_SECTION_VOLUME]; 24],
+                block_entities: Vec::new(),
+                wire_cache: None,
+            }],
+        },
+    )])
+}
+
+fn legacy_be_recovery_fixture() -> LegacyBeRecoveryFixture {
+    use crate::official::OfficialData;
+    use arrow_game::types::{BlockEntityGen, ItemRead};
+    use arrow_world::{
+        arw::{
+            v2::ZlibCompressor,
+            wal::{
+                RegionCoord, WalBlockEdit, WalBlockEntityChange, WalBlockEntityRecord, WalOp,
+                WalSchemaBinding,
+            },
+        },
+        nbt::TypedNbtCompound,
+        types::DATA_VERSION_26_3,
+    };
+    use sha2::{Digest, Sha256};
+    use std::sync::Arc;
+
+    let generated = std::env::var_os("ARROW_OFFICIAL_GENERATED")
+        .map(PathBuf::from)
+        .expect("pinned official data");
+    let official = Arc::new(OfficialData::load(generated).unwrap());
+    let schema = WalSchemaBinding {
+        data_version: u32::try_from(DATA_VERSION_26_3).unwrap(),
+        palette_hash: official.blocks_report_sha256(),
+    };
+    let store = Arc::new(
+        region_store::ArwV2RegionStore::new(
+            Arc::clone(&official),
+            schema,
+            Arc::new(ZlibCompressor::default()),
+        )
+        .unwrap(),
+    );
+    let world = WorldStorageKey::new("minecraft:overworld").unwrap();
+    let chunk = ChunkPos::new(0, 0);
+    let region = RegionCoord::from_chunk(0, 0);
+    let local = LocalPos::new(2, 65, 2).unwrap();
+    let later_local = LocalPos::new(3, 65, 2).unwrap();
+    let state = official.block_state_by_name("minecraft:chest").unwrap();
+    let name = official
+        .block_name(official.block_id(state).unwrap())
+        .unwrap();
+    let props = official.block_state_properties(state).unwrap();
+    let canonical = if props.is_empty() {
+        name.to_owned()
+    } else {
+        format!(
+            "{name}[{}]",
+            props
+                .iter()
+                .map(|(key, value)| format!("{key}={value}"))
+                .collect::<Vec<_>>()
+                .join(",")
+        )
+    };
+    let kind = official
+        .block_entity_type_name(official.block_entity_type_for_state(state).unwrap())
+        .unwrap()
+        .to_owned();
+    let stone = official.item_by_name("minecraft:stone").unwrap();
+    let be = PersistedBlockEntity {
+        kind: kind.clone(),
+        generation: BlockEntityGen(1),
+        nbt: TypedNbtCompound::new(),
+        container: Some(PersistedContainer {
+            capacity: 27,
+            revision: 0,
+            slots: BTreeMap::from([(0, ItemStack::new(stone, 2))]),
+        }),
+        container_rev: 0,
+    };
+    let record = ArwChunkDeltaRecord {
+        schema_version: PERSIST_SCHEMA_VERSION,
+        chunk,
+        save_gen: SaveGen(1),
+        blocks: BTreeMap::from([(local, state)]),
+        block_entities: BTreeMap::from([(local, Some(be.clone()))]),
+    };
+    let bytes = be.encode_payload_version(1).unwrap();
+    // Independently construct the exact old digest for the immutable fixture.
+    let mut digest = Sha256::new();
+    digest.update(b"ARW-CHUNK-INPUT-v1\0");
+    digest.update(PERSIST_SCHEMA_VERSION.to_le_bytes());
+    digest.update(chunk.x.to_le_bytes());
+    digest.update(chunk.z.to_le_bytes());
+    digest.update(1u64.to_le_bytes());
+    digest.update(1u32.to_le_bytes());
+    digest.update([local.x]);
+    digest.update(local.y.to_le_bytes());
+    digest.update([local.z]);
+    digest.update(state.0.to_le_bytes());
+    digest.update(1u32.to_le_bytes());
+    digest.update([local.x]);
+    digest.update(local.y.to_le_bytes());
+    digest.update([local.z]);
+    digest.update([1]);
+    digest.update((bytes.len() as u32).to_le_bytes());
+    digest.update(&bytes);
+    let hash: [u8; 32] = digest.finalize().into();
+    assert_eq!(record.content_hash().unwrap(), hash);
+    let edits = vec![WalBlockEdit {
+        x: local.x,
+        y: local.y,
+        z: local.z,
+        palette_index: 0,
+    }];
+    let changes = vec![WalBlockEntityChange {
+        x: local.x,
+        y: local.y,
+        z: local.z,
+        expected_gen: None,
+        postimage: Some(WalBlockEntityRecord {
+            kind: kind.clone(),
+            generation: 1,
+            payload_version: 1,
+            payload_bytes: bytes.clone(),
+        }),
+    }];
+    let old_op = WalOp::CommitChunkDelta {
+        cx: chunk.x,
+        cz: chunk.z,
+        save_gen: 1,
+        content_hash: hash,
+        block_palette: vec![canonical.clone()],
+        block_edits: edits.clone(),
+        be_changes: changes.clone(),
+    };
+    let baseline = legacy_be_baseline(&world, region, schema);
+    LegacyBeRecoveryFixture {
+        schema,
+        store,
+        world,
+        chunk,
+        region,
+        local,
+        later_local,
+        state,
+        be,
+        record,
+        bytes,
+        hash,
+        canonical,
+        edits,
+        changes,
+        old_op,
+        baseline,
+    }
+}
+
+impl LegacyBeRecoveryFixture {
+    fn open(&self, scratch: &TestStorage) -> PersistHandle {
+        use arrow_world::arw::wal::StdDirectorySync;
+        use std::sync::Arc;
+        PersistHandle::open_or_bootstrap_arw_v2(
+            scratch.0.clone(),
+            16,
+            self.schema,
+            Arc::clone(&self.store),
+            Arc::new(StdDirectorySync),
+            self.baseline.clone(),
+        )
+        .unwrap()
+    }
+
+    fn open_writer(&self, scratch: &TestStorage) -> arrow_world::arw::wal::RegionWalWriter {
+        use arrow_world::arw::wal::{StdDirectorySync, open_region_v2};
+        use std::sync::Arc;
+        let region_dir = scratch
+            .0
+            .join("worlds")
+            .join(self.world.directory_name())
+            .join("region_wal");
+        open_region_v2(
+            &region_dir,
+            self.region,
+            self.schema,
+            self.store.durable_writer_validator(),
+            Arc::new(StdDirectorySync),
+        )
+        .unwrap()
+        .0
+    }
+}
+fn recover_legacy_be_cut(
+    fixture: &LegacyBeRecoveryFixture,
+    scratch: &TestStorage,
+    acknowledged: bool,
+) {
+    use arrow_world::arw::wal::{DirectorySync, StdDirectorySync};
+    use std::io::Write;
+    let LegacyBeRecoveryFixture {
+        schema,
+        world,
+        chunk,
+        region,
+        local,
+        state,
+        be,
+        record,
+        bytes,
+        hash,
+        canonical,
+        edits,
+        changes,
+        old_op,
+        ..
+    } = fixture;
+    let open = || fixture.open(scratch);
+    let open_writer = || fixture.open_writer(scratch);
+    let mut first = open();
+    assert!(
+        first.read_arw_region(world.clone(), *region).unwrap()[0]
+            .block_entities
+            .is_empty()
+    );
+    assert_eq!(
+        first
+            .shutdown_and_drain(SHUTDOWN_TIMEOUT)
+            .unwrap()
+            .metrics
+            .failed,
+        0
+    );
+    let mut writer = open_writer();
+    assert_eq!(writer.last_seq(), 0);
+    let generation = writer.generation();
+
+    let payload = serde_json::to_vec(&json!({
+        "op": {"ArwChunk": {"world": world.as_str(), "record": {
+            "schema_version": PERSIST_SCHEMA_VERSION, "chunk": chunk, "save_gen": 1,
+            "blocks": [[local, state]], "block_entities": [[local, [1, hex::encode(bytes)]]]
+        }}},
+        "wal": {"schema": schema, "generation": generation, "seq": 1},
+        "delta": {"cx": 0, "cz": 0, "save_gen": 1, "content_hash": hash,
+            "block_palette": [canonical], "block_edits": edits, "be_changes": changes}
+    }))
+    .unwrap();
+    let frame = legacy_be_intent_frame(&payload, 1);
+    let journal = scratch.0.join("coupled.wal");
+    let mut file = fs::File::create(&journal).unwrap();
+    file.write_all(&frame).unwrap();
+    file.sync_all().unwrap();
+    StdDirectorySync.sync_dir(&scratch.0).unwrap();
+    drop(file);
+    // Both crash cuts are real disk shapes. The acknowledged case uses
+    // the real validator, writer, fsync and ACK path; no fake receipt.
+    if acknowledged {
+        assert_eq!(writer.append(old_op.clone()).unwrap(), 1);
+    }
+    drop(writer);
+
+    let mut restored = open();
+    assert_eq!(fs::metadata(&journal).unwrap().len(), 0);
+    let chunks = restored.read_arw_region(world.clone(), *region).unwrap();
+    assert_eq!(chunks[0].durability.save_gen, 1);
+    assert_eq!(chunks[0].durability.last_input_sha256, *hash);
+    assert_eq!(
+        PersistedBlockEntity::from_live(&chunks[0].block_entities[local]).unwrap(),
+        *be
+    );
+    restored
+        .try_submit(PersistCommand::SaveCoupled {
+            tx_id: 2,
+            ops: vec![CoupledSaveOp::ArwChunk {
+                world: world.clone(),
+                record: record.clone(),
+            }],
+        })
+        .unwrap();
+    let report = restored.shutdown_and_drain(SHUTDOWN_TIMEOUT).unwrap();
+    assert_eq!(report.metrics.failed, 0);
+    assert!(
+        report
+            .events
+            .iter()
+            .any(|event| matches!(event, PersistEvent::CoupledSaved { tx_id: 2, .. }))
+    );
+    let writer = open_writer();
+    assert_eq!(writer.last_seq(), 1, "same SaveGen replay must not append");
+    assert_eq!(
+        writer.overlay().ordered_records[0].op,
+        *old_op,
+        "old receipt is byte-exact"
+    );
+    drop(writer);
+}
+
+fn advance_legacy_be_generations(fixture: &LegacyBeRecoveryFixture, scratch: &TestStorage) {
+    use arrow_game::types::BlockEntityGen;
+    use arrow_world::arw::wal::WalOp;
+    let LegacyBeRecoveryFixture {
+        world,
+        chunk,
+        region,
+        local,
+        later_local,
+        state,
+        be,
+        record,
+        old_op,
+        ..
+    } = fixture;
+    let open = || fixture.open(scratch);
+    let open_writer = || fixture.open_writer(scratch);
+    let mut unchanged = (*record).clone();
+    unchanged.save_gen = SaveGen(2);
+    let mut new_be = (*be).clone();
+    new_be.generation = BlockEntityGen(2);
+    let later = ArwChunkDeltaRecord {
+        schema_version: PERSIST_SCHEMA_VERSION,
+        chunk: *chunk,
+        save_gen: SaveGen(3),
+        blocks: BTreeMap::from([(*later_local, *state)]),
+        block_entities: BTreeMap::from([(*later_local, Some(new_be.clone()))]),
+    };
+    let mut handle = open();
+    for (tx_id, record) in [(3, unchanged), (4, later.clone())] {
+        handle
+            .try_submit(PersistCommand::SaveCoupled {
+                tx_id,
+                ops: vec![CoupledSaveOp::ArwChunk {
+                    world: world.clone(),
+                    record,
+                }],
+            })
+            .unwrap();
+    }
+    let report = handle.shutdown_and_drain(SHUTDOWN_TIMEOUT).unwrap();
+    assert_eq!(report.metrics.failed, 0);
+    assert_eq!(report.metrics.unresolved_failed_saves, 0);
+    for id in [3, 4] {
+        assert!(
+            report.events.iter().any(
+                |event| matches!(event, PersistEvent::CoupledSaved {tx_id, ..} if *tx_id == id)
+            )
+        );
+    }
+    let writer = open_writer();
+    assert_eq!(writer.last_seq(), 3);
+    let records = &writer.overlay().ordered_records;
+    assert_eq!(records[0].op, *old_op);
+    assert!(
+        matches!(&records[1].op, WalOp::CommitChunkDelta {be_changes, ..} if be_changes.is_empty())
+    );
+    assert!(
+        matches!(&records[2].op, WalOp::CommitChunkDelta {be_changes, ..}
+        if be_changes.len()==1 && be_changes[0].postimage.as_ref().is_some_and(|be| be.payload_version==2))
+    );
+    drop(writer);
+
+    let mut both = open();
+    let chunks = both.read_arw_region(world.clone(), *region).unwrap();
+    assert_eq!(chunks[0].durability.save_gen, 3);
+    assert_eq!(
+        chunks[0].durability.last_input_sha256,
+        later.content_hash().unwrap()
+    );
+    assert_eq!(chunks[0].block_entities.len(), 2);
+    assert_eq!(
+        PersistedBlockEntity::from_live(&chunks[0].block_entities[local]).unwrap(),
+        *be
+    );
+    assert_eq!(
+        PersistedBlockEntity::from_live(&chunks[0].block_entities[later_local]).unwrap(),
+        new_be
+    );
+    assert_eq!(
+        both.shutdown_and_drain(SHUTDOWN_TIMEOUT)
+            .unwrap()
+            .metrics
+            .failed,
+        0
+    );
+}
+
+#[test]
+fn arw_be_v1_intents_recover_replay_and_mixed_versions() {
+    let fixture = legacy_be_recovery_fixture();
+    for acknowledged in [false, true] {
+        let scratch = TestStorage::new();
+        recover_legacy_be_cut(&fixture, &scratch, acknowledged);
+        advance_legacy_be_generations(&fixture, &scratch);
+    }
+}

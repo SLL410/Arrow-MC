@@ -283,7 +283,10 @@ impl MiningTables {
             }
             let table = official
                 .block_loot(block)
-                .and_then(|raw| parse_loot(raw, official))
+                .and_then(|raw| {
+                    parse_loot(raw, official)
+                        .or_else(|| parse_ordinary_container_loot(raw, official, block))
+                })
                 .unwrap_or(MiningLootTable::Unsupported);
             match &table {
                 MiningLootTable::NoDrops => tables.stats.empty_loot += 1,
@@ -453,6 +456,10 @@ impl LootRead for MiningData<'_> {
 }
 
 impl MiningData<'_> {
+    pub(super) fn official(&self) -> &OfficialData {
+        self.official
+    }
+
     /// D-009 rejects XP-bearing breaks using the actual W8 OfficialData
     /// metadata (board560). Its bool getter is false for unknown IDs, so
     /// separately validate the block ID before interpreting the result.
@@ -696,6 +703,48 @@ fn parse_loot(raw: &Value, official: &OfficialData) -> Option<MiningLootTable> {
         .map(|pool| parse_pool(pool, official))
         .collect::<Option<Vec<_>>>()?;
     Some(MiningLootTable::SingleRollPools(programs))
+}
+
+/// The four supported ordinary containers copy only custom_name in their
+/// pinned loot table. Their break ingress rejects BE custom-name/latent-loot
+/// fields, so the exact supported normal-mining projection is a single item.
+/// Validate the complete startup document; no generic silent modifier skip.
+fn parse_ordinary_container_loot(
+    raw: &Value,
+    official: &OfficialData,
+    block: BlockId,
+) -> Option<MiningLootTable> {
+    let name = official.block_name(block)?;
+    if !matches!(
+        name,
+        "minecraft:chest" | "minecraft:trapped_chest" | "minecraft:furnace" | "minecraft:hopper"
+    ) {
+        return None;
+    }
+    let expected = serde_json::json!({
+        "type": "minecraft:block",
+        "pools": [{
+            "condition": {"type": "minecraft:survives_explosion"},
+            "entries": [{
+                "type": "minecraft:item",
+                "modifier": {"type": "minecraft:copy_components", "include": ["minecraft:custom_name"], "source": "block_entity"},
+                "name": name,
+            }],
+            "rolls": 1,
+        }],
+        "random_sequence": format!("minecraft:blocks/{}", name.strip_prefix("minecraft:")?),
+    });
+    if raw != &expected {
+        return None;
+    }
+    Some(MiningLootTable::SingleRollPools(vec![MiningLootPool {
+        condition: MiningLootCondition::Always,
+        entry: MiningLootEntry::Item {
+            item: official.item_by_name(name)?,
+            condition: MiningLootCondition::Always,
+            count: MiningLootCount::Fixed(1),
+        },
+    }]))
 }
 
 fn parse_pool(raw: &Value, official: &OfficialData) -> Option<MiningLootPool> {

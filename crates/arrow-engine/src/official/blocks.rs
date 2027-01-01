@@ -31,6 +31,130 @@ const XP_BLOCK_NAMES: [&str; 18] = [
     "sculk_shrieker",
 ];
 
+// Pinned MC 26.3 BlockBehaviour.Properties constructor defaults to
+// BlockStateBase.isCollisionShapeFullBlock; these are the explicit NEVER and
+// ALWAYS overrides from Blocks.class (including registration helper families).
+// Cached states use the actual pinned Java collision-full flag, not sturdy faces.
+// The only uncached default-predicate states are shulker boxes (animation needs
+// their live BE); the other uncached states belong to explicit NEVER overrides.
+const CONDUCTOR_NEVER: &[&str] = &[
+    "acacia_leaves",
+    "azalea_leaves",
+    "bamboo",
+    "beacon",
+    "birch_leaves",
+    "black_stained_glass",
+    "blue_stained_glass",
+    "brown_stained_glass",
+    "cherry_leaves",
+    "chorus_flower",
+    "copper_bulb",
+    "copper_grate",
+    "cyan_stained_glass",
+    "dark_oak_leaves",
+    "exposed_copper_bulb",
+    "exposed_copper_grate",
+    "flowering_azalea_leaves",
+    "frosted_ice",
+    "glass",
+    "glowstone",
+    "gray_stained_glass",
+    "green_stained_glass",
+    "ice",
+    "jungle_leaves",
+    "light_blue_stained_glass",
+    "light_gray_stained_glass",
+    "lime_stained_glass",
+    "magenta_stained_glass",
+    "mangrove_leaves",
+    "moving_piston",
+    "oak_leaves",
+    "observer",
+    "orange_poplar_leaves",
+    "orange_stained_glass",
+    "oxidized_copper_bulb",
+    "oxidized_copper_grate",
+    "pale_oak_leaves",
+    "pink_stained_glass",
+    "piston",
+    "pointed_dripstone",
+    "powder_snow",
+    "purple_stained_glass",
+    "red_poplar_leaves",
+    "red_stained_glass",
+    "redstone_block",
+    "scaffolding",
+    "sea_lantern",
+    "spruce_leaves",
+    "sticky_piston",
+    "sulfur_spike",
+    "tinted_glass",
+    "tnt",
+    "waxed_copper_bulb",
+    "waxed_copper_grate",
+    "waxed_exposed_copper_bulb",
+    "waxed_exposed_copper_grate",
+    "waxed_oxidized_copper_bulb",
+    "waxed_oxidized_copper_grate",
+    "waxed_weathered_copper_bulb",
+    "waxed_weathered_copper_grate",
+    "weathered_copper_bulb",
+    "weathered_copper_grate",
+    "white_stained_glass",
+    "yellow_poplar_leaves",
+    "yellow_stained_glass",
+];
+const CONDUCTOR_ALWAYS: &[&str] = &["soul_sand", "mud"];
+const CONDUCTOR_SHULKER: &[&str] = &[
+    "black_shulker_box",
+    "blue_shulker_box",
+    "brown_shulker_box",
+    "cyan_shulker_box",
+    "gray_shulker_box",
+    "green_shulker_box",
+    "light_blue_shulker_box",
+    "light_gray_shulker_box",
+    "lime_shulker_box",
+    "magenta_shulker_box",
+    "orange_shulker_box",
+    "pink_shulker_box",
+    "purple_shulker_box",
+    "red_shulker_box",
+    "shulker_box",
+    "white_shulker_box",
+    "yellow_shulker_box",
+];
+
+#[derive(Clone, Copy)]
+enum RedstoneConductor {
+    Static(bool),
+    ShulkerShape,
+}
+
+fn conductor_overrides(
+    registry: &Registry,
+) -> Result<BTreeMap<BlockId, RedstoneConductor>, OfficialError> {
+    let mut result = BTreeMap::new();
+    for (names, predicate) in [
+        (CONDUCTOR_NEVER, RedstoneConductor::Static(false)),
+        (CONDUCTOR_ALWAYS, RedstoneConductor::Static(true)),
+        (CONDUCTOR_SHULKER, RedstoneConductor::ShulkerShape),
+    ] {
+        for name in names {
+            let block = registry
+                .id(name)
+                .map(BlockId)
+                .ok_or_else(|| invalid(format!("missing official conductor block {name}")))?;
+            if result.insert(block, predicate).is_some() {
+                return Err(invalid(format!(
+                    "duplicate official conductor block {name}"
+                )));
+            }
+        }
+    }
+    Ok(result)
+}
+
 #[derive(serde::Deserialize)]
 struct ReportBlock {
     #[serde(default)]
@@ -58,6 +182,7 @@ struct StateEntry {
     properties: Properties,
     hardness: f32,
     requires_correct_tool: bool,
+    redstone_conductor: RedstoneConductor,
 }
 
 pub(super) struct Blocks {
@@ -100,6 +225,7 @@ impl Blocks {
                 .ok_or_else(|| invalid(format!("missing official friction block {name}")))?;
             slipperiness[id as usize] = value;
         }
+        let conductor_overrides = conductor_overrides(&registry)?;
         let mut report: BTreeMap<String, ReportBlock> = parse_json("blocks.json", bytes)?;
         if report.len() != registry.len() {
             return Err(invalid("block report/registry count mismatch"));
@@ -138,6 +264,18 @@ impl Blocks {
                 let physics = official_block_physics_26_3(state.id).ok_or_else(|| {
                     invalid(format!("no official physics for state {}", state.id))
                 })?;
+                let redstone_conductor = match conductor_overrides.get(&block_id) {
+                    Some(&predicate) => predicate,
+                    None if physics.has_cached_support() => {
+                        RedstoneConductor::Static(physics.full_collision_in_empty_context())
+                    }
+                    None => {
+                        return Err(invalid(format!(
+                            "unhandled world-dependent conductor state {}",
+                            state.id
+                        )));
+                    }
+                };
                 if properties_seen
                     .insert(state.properties.clone(), id)
                     .is_some()
@@ -149,6 +287,7 @@ impl Blocks {
                                 properties: state.properties,
                                 hardness: physics.hardness(),
                                 requires_correct_tool: physics.requires_correct_tool(),
+                                redstone_conductor,
                             },
                         )
                         .is_some()
@@ -268,6 +407,24 @@ impl Blocks {
     }
     pub(super) fn state_count(&self) -> usize {
         self.states.len()
+    }
+}
+
+impl super::OfficialData {
+    /// Exact static predicate; shulker without a BE has vanilla's full-block
+    /// fallback. R-570: N3 admits no chest opening under a shulker with unknown
+    /// animation, matching the closed lid. None requests this fail-closed
+    /// admission; actual animated collision shape authority belongs to N4.
+    pub(crate) fn block_redstone_conductor(
+        &self,
+        state: BlockStateId,
+        has_block_entity: bool,
+    ) -> Option<bool> {
+        match self.blocks.states.get(state.0 as usize)?.redstone_conductor {
+            RedstoneConductor::Static(value) => Some(value),
+            RedstoneConductor::ShulkerShape if !has_block_entity => Some(true),
+            RedstoneConductor::ShulkerShape => None,
+        }
     }
 }
 

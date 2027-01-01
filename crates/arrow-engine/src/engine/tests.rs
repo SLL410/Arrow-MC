@@ -40,7 +40,7 @@ use crate::{
     sdk::{EventSubscriptions, SdkSnapshot},
 };
 
-use super::{ArrowEngine, EngineStopReport, packets::EventFreeHooks};
+use super::{ArrowEngine, CheckpointStats, EngineStopReport, packets::EventFreeHooks};
 
 struct TestRoot(PathBuf);
 
@@ -1870,4 +1870,38 @@ async fn n3_arw_player_loads_are_dispatched_together() {
     .await
     .unwrap_or_else(|_| panic!("{} loads were never handed over", waiting.len()));
     assert_mixed_arw_stop(engine.shutdown().await.unwrap(), false);
+}
+
+/// The run report counts a checkpoint once it is durable, not when it is
+/// handed to the worker, and gives the size of the whole epoch.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn n3_arw_checkpoint_stats_count_only_durable_saves() {
+    let root = TestRoot::new();
+    let mut engine = ArrowEngine::boot(mixed_arw_config(&root)).await.unwrap();
+    assert!(engine.persistence_arw_only());
+    for (i, x) in [2, 18, 34].into_iter().enumerate() {
+        commit_mixed_arw_container(&mut engine, BlockPos::new(x - 16, 80, 2), i);
+    }
+    engine.dispatch_receipts().unwrap();
+    assert_eq!(
+        engine.persistence.checkpoint_stats(),
+        CheckpointStats::default()
+    );
+    engine.persist_dispatch(100, false).unwrap();
+    assert_eq!(
+        engine.persistence.checkpoint_stats().acknowledged,
+        0,
+        "handed over is not durable"
+    );
+    wait_ticks(&mut engine, |e| {
+        e.persistence.checkpoint_stats().acknowledged != 0
+    })
+    .await;
+    let stats = engine.persistence.checkpoint_stats();
+    assert_eq!(stats.acknowledged, 1);
+    assert_eq!(stats.total_keys, 3, "three changed chunks, no players");
+    assert_eq!(stats.peak_keys, 3);
+    assert!(stats.peak_payload_bytes > 0);
+    assert_mixed_arw_stop(engine.shutdown().await.unwrap(), true);
 }

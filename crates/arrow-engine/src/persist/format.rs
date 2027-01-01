@@ -203,7 +203,10 @@ impl ArwChunkDeltaRecord {
             digest.update(pos.y.to_le_bytes());
             digest.update([pos.z]);
             if let Some(be) = be {
-                let bytes = be.encode_payload()?;
+                // R565: the durable SaveGen identity is the original v1
+                // canonical input, independent of the current disk codec.
+                let bytes =
+                    be.encode_payload_version(super::arw_be_codec::LEGACY_PAYLOAD_VERSION)?;
                 payload_bytes = payload_bytes
                     .checked_add(bytes.len())
                     .ok_or(invalid("ARW input payload bound"))?;

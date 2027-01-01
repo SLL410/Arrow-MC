@@ -163,6 +163,8 @@ fn payload_matches_plan(plan: &PlannedTx, payload: &HostEvent, view: FlowReadVie
     let write = plan.operations().iter().any(|op| {
         matches!(op, StateOp::SetBlock { pos, state }
             if *pos == target && (break_state.is_none() || *state == BlockStateId::AIR))
+            || matches!(op, StateOp::RemoveBlockEntity { pos, new_state }
+                if *pos == target && break_state.is_some() && *new_state == BlockStateId::AIR)
     });
     actor && preimage && write
 }

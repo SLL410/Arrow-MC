@@ -1,21 +1,24 @@
-//! Deterministic version-1 binary envelope for complete persisted BE data.
-//! NBT uses the exact typed named codec; item components retain their native
-//! serde representation as bounded, canonical length-prefixed slot values.
+//! Deterministic versioned binary envelope for complete persisted BE data.
+//! NBT uses the existing exact typed named codec. V1 slot blobs are canonical
+//! JSON; V2 writes native typed item patches and opaque value trees in binary.
 use super::{PersistError, PersistedBlockEntity, PersistedContainer};
 use crate::state::world::BlockEntityData;
 use arrow_game::{
-    item::{ComponentPatchEntry, ItemStack, TextComponent},
-    types::BlockEntityGen,
+    item::{ComponentPatchEntry, EnchantmentLevels, ItemComponents, ItemStack, TextComponent},
+    types::{BlockEntityGen, EnchantId, ItemId},
 };
 use arrow_world::{
     arw::wal::MAX_PAYLOAD,
     nbt::{MAX_NBT_DEPTH, TypedNbtCompound, TypedNbtList, TypedNbtValue},
 };
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde_json::{Number, Value};
 use std::{collections::BTreeMap, io::Write};
 
-pub const PAYLOAD_VERSION: u16 = 1;
+pub const PAYLOAD_VERSION: u16 = 2;
+pub(super) const LEGACY_PAYLOAD_VERSION: u16 = 1;
 const MAX_KIND: usize = 256;
+const MAX_ITEM_DEPTH: usize = 120;
 fn invalid(reason: &str) -> PersistError {
     PersistError::InvalidRecord(reason.into())
 }
@@ -201,7 +204,7 @@ fn bound_nbt(nbt: &TypedNbtCompound) -> Result<()> {
     NbtBound(3).compound(nbt, 0)
 }
 fn bound_json_depth(value: &serde_json::Value, depth: usize) -> Result<()> {
-    if depth >= 120 {
+    if depth >= MAX_ITEM_DEPTH {
         return Err(invalid("ARW item JSON nesting bound"));
     }
     match value {
@@ -227,6 +230,306 @@ fn bound_item(item: &ItemStack) -> Result<()> {
         bound_json_depth(value, 0)?;
     }
     Ok(())
+}
+
+fn write_var(out: &mut Bytes, mut value: u64) -> Result<()> {
+    while value >= 128 {
+        out.put(&[(value as u8 & 0x7f) | 0x80])?;
+        value >>= 7;
+    }
+    out.put(&[value as u8])
+}
+
+fn read_var(r: &mut Reader<'_>) -> Result<u64> {
+    let mut value = 0;
+    for shift in (0..=63).step_by(7) {
+        let byte = r.u8()?;
+        if shift == 63 && byte > 1 {
+            return Err(invalid("ARW item integer overflow"));
+        }
+        value |= u64::from(byte & 0x7f) << shift;
+        if byte & 0x80 == 0 {
+            if shift != 0 && byte == 0 {
+                return Err(invalid("noncanonical ARW item integer"));
+            }
+            return Ok(value);
+        }
+    }
+    Err(invalid("ARW item integer overflow"))
+}
+
+fn write_count(out: &mut Bytes, count: usize) -> Result<()> {
+    write_var(
+        out,
+        u64::try_from(count).map_err(|_| invalid("ARW item count"))?,
+    )
+}
+
+fn read_count(r: &mut Reader<'_>, min_bytes: usize) -> Result<usize> {
+    let count = usize::try_from(read_var(r)?).map_err(|_| invalid("ARW item count"))?;
+    if count > r.0.len() / min_bytes {
+        return Err(invalid("ARW item count bound"));
+    }
+    Ok(count)
+}
+
+fn write_str(out: &mut Bytes, value: &str) -> Result<()> {
+    write_count(out, value.len())?;
+    out.put(value.as_bytes())
+}
+
+fn read_str<'a>(r: &mut Reader<'a>) -> Result<&'a str> {
+    let len = read_count(r, 1)?;
+    std::str::from_utf8(r.take(len)?).map_err(|_| invalid("ARW item string UTF-8"))
+}
+
+// Value kinds: null, false, true, unsigned, negative magnitude, float,
+// string, array, object. The native opaque component tree stays lossless;
+// there is no textual JSON, protocol projection or inferred item schema.
+fn write_value(out: &mut Bytes, value: &Value, depth: usize) -> Result<()> {
+    if depth >= MAX_ITEM_DEPTH {
+        return Err(invalid("ARW item value nesting bound"));
+    }
+    match value {
+        Value::Null => out.put(&[0]),
+        Value::Bool(false) => out.put(&[1]),
+        Value::Bool(true) => out.put(&[2]),
+        Value::Number(number) => {
+            if let Some(n) = number.as_u64() {
+                out.put(&[3])?;
+                write_var(out, n)
+            } else if let Some(n) = number.as_i64() {
+                out.put(&[4])?;
+                write_var(out, n.unsigned_abs())
+            } else {
+                let n = number.as_f64().ok_or(invalid("ARW item number"))?;
+                if !n.is_finite() {
+                    return Err(invalid("ARW item nonfinite number"));
+                }
+                // R565: preserve exact float bits, including signed zero,
+                // because the v1 canonical input digest remains authoritative.
+                out.put(&[5])?;
+                out.put(&n.to_bits().to_le_bytes())
+            }
+        }
+        Value::String(value) => {
+            out.put(&[6])?;
+            write_str(out, value)
+        }
+        Value::Array(values) => {
+            out.put(&[7])?;
+            write_count(out, values.len())?;
+            for value in values {
+                write_value(out, value, depth + 1)?;
+            }
+            Ok(())
+        }
+        Value::Object(values) => {
+            out.put(&[8])?;
+            write_entries(out, values.len(), values.iter(), depth + 1)
+        }
+    }
+}
+
+fn write_entries<'a>(
+    out: &mut Bytes,
+    count: usize,
+    entries: impl Iterator<Item = (&'a String, &'a Value)>,
+    depth: usize,
+) -> Result<()> {
+    write_count(out, count)?;
+    for (key, value) in entries {
+        write_str(out, key)?;
+        write_value(out, value, depth)?;
+    }
+    Ok(())
+}
+
+fn read_entries(
+    r: &mut Reader<'_>,
+    depth: usize,
+    mut insert: impl FnMut(String, Value),
+) -> Result<()> {
+    let count = read_count(r, 2)?;
+    let mut last = None;
+    for _ in 0..count {
+        let key = read_str(r)?;
+        if last.is_some_and(|prior: &str| prior >= key) {
+            return Err(invalid("ARW item map key order"));
+        }
+        last = Some(key);
+        insert(key.to_owned(), read_value(r, depth)?);
+    }
+    Ok(())
+}
+
+fn read_value(r: &mut Reader<'_>, depth: usize) -> Result<Value> {
+    if depth >= MAX_ITEM_DEPTH {
+        return Err(invalid("ARW item value nesting bound"));
+    }
+    Ok(match r.u8()? {
+        0 => Value::Null,
+        1 => Value::Bool(false),
+        2 => Value::Bool(true),
+        3 => Value::Number(Number::from(read_var(r)?)),
+        4 => {
+            let magnitude = read_var(r)?;
+            let n = if magnitude == (1u64 << 63) {
+                i64::MIN
+            } else {
+                let n = i64::try_from(magnitude).map_err(|_| invalid("ARW item signed number"))?;
+                if n == 0 {
+                    return Err(invalid("noncanonical ARW item negative zero"));
+                }
+                -n
+            };
+            Value::Number(Number::from(n))
+        }
+        5 => Value::Number(
+            Number::from_f64(f64::from_bits(r.u64()?))
+                .ok_or(invalid("ARW item nonfinite number"))?,
+        ),
+        6 => Value::String(read_str(r)?.to_owned()),
+        7 => {
+            let count = read_count(r, 1)?;
+            let mut values = Vec::new();
+            for _ in 0..count {
+                values
+                    .try_reserve(1)
+                    .map_err(|_| invalid("ARW item array allocation"))?;
+                values.push(read_value(r, depth + 1)?);
+            }
+            Value::Array(values)
+        }
+        8 => {
+            let mut map = serde_json::Map::new();
+            read_entries(r, depth + 1, |key, value| {
+                map.insert(key, value);
+            })?;
+            Value::Object(map)
+        }
+        _ => return Err(invalid("ARW item value kind")),
+    })
+}
+
+// Patch tags follow the native three-way algebra; no prototype lookup.
+fn write_patch<T>(
+    out: &mut Bytes,
+    patch: &ComponentPatchEntry<T>,
+    add: impl FnOnce(&mut Bytes, &T) -> Result<()>,
+) -> Result<()> {
+    match patch {
+        ComponentPatchEntry::Inherit => out.put(&[0]),
+        ComponentPatchEntry::Remove => out.put(&[1]),
+        ComponentPatchEntry::Add(value) => {
+            out.put(&[2])?;
+            add(out, value)
+        }
+    }
+}
+
+fn read_patch<'a, T>(
+    r: &mut Reader<'a>,
+    add: impl FnOnce(&mut Reader<'a>) -> Result<T>,
+) -> Result<ComponentPatchEntry<T>> {
+    Ok(match r.u8()? {
+        0 => ComponentPatchEntry::Inherit,
+        1 => ComponentPatchEntry::Remove,
+        2 => ComponentPatchEntry::Add(add(r)?),
+        _ => return Err(invalid("ARW item patch kind")),
+    })
+}
+
+fn write_binary_item(out: &mut Bytes, item: &ItemStack) -> Result<()> {
+    write_var(out, u64::from(item.item.0))?;
+    write_var(out, u64::from(item.count))?;
+    let c = &item.components;
+    let number = |out: &mut Bytes, value: &u32| write_var(out, u64::from(*value));
+    write_patch(out, &c.damage, number)?;
+    write_patch(out, &c.max_damage, number)?;
+    write_patch(out, &c.unbreakable, |out, value| {
+        out.put(&[u8::from(*value)])
+    })?;
+    write_patch(out, &c.custom_name, |out, value| match value {
+        TextComponent::Plain(value) => {
+            out.put(&[0])?;
+            write_str(out, value)
+        }
+        TextComponent::Json(value) => {
+            out.put(&[1])?;
+            write_value(out, value, 0)
+        }
+    })?;
+    write_patch(out, &c.enchantments, |out, value| {
+        write_count(out, value.0.len())?;
+        for (id, level) in &value.0 {
+            write_var(out, u64::from(id.0))?;
+            write_var(out, u64::from(*level))?;
+        }
+        Ok(())
+    })?;
+    write_entries(out, c.unknown_raw.len(), c.unknown_raw.iter(), 0)
+}
+
+fn read_binary_item(bytes: &[u8]) -> Result<ItemStack> {
+    let mut r = Reader(bytes);
+    let item = ItemId(u32::try_from(read_var(&mut r)?).map_err(|_| invalid("ARW item ID"))?);
+    let count = u16::try_from(read_var(&mut r)?).map_err(|_| invalid("ARW item stack count"))?;
+    let number = |r: &mut Reader<'_>| {
+        u32::try_from(read_var(r)?).map_err(|_| invalid("ARW item patch number"))
+    };
+    let damage = read_patch(&mut r, number)?;
+    let max_damage = read_patch(&mut r, number)?;
+    let unbreakable = read_patch(&mut r, |r| match r.u8()? {
+        0 => Ok(false),
+        1 => Ok(true),
+        _ => Err(invalid("ARW item boolean")),
+    })?;
+    let custom_name = read_patch(&mut r, |r| match r.u8()? {
+        0 => Ok(TextComponent::Plain(read_str(r)?.to_owned())),
+        1 => Ok(TextComponent::Json(read_value(r, 0)?)),
+        _ => Err(invalid("ARW item text kind")),
+    })?;
+    let enchantments = read_patch(&mut r, |r| {
+        let count = read_count(r, 2)?;
+        if count > usize::from(u16::MAX) + 1 {
+            return Err(invalid("ARW item enchantment count"));
+        }
+        let mut levels = BTreeMap::new();
+        let mut last = None;
+        for _ in 0..count {
+            let id = EnchantId(
+                u16::try_from(read_var(r)?).map_err(|_| invalid("ARW item enchantment ID"))?,
+            );
+            if last.is_some_and(|prior| prior >= id) {
+                return Err(invalid("ARW item enchantment order"));
+            }
+            last = Some(id);
+            let level =
+                u16::try_from(read_var(r)?).map_err(|_| invalid("ARW item enchantment level"))?;
+            levels.insert(id, level);
+        }
+        Ok(EnchantmentLevels(levels))
+    })?;
+    let mut unknown_raw = BTreeMap::new();
+    read_entries(&mut r, 0, |key, value| {
+        unknown_raw.insert(key, value);
+    })?;
+    if !r.0.is_empty() {
+        return Err(invalid("ARW item trailing bytes"));
+    }
+    Ok(ItemStack {
+        item,
+        count,
+        components: ItemComponents {
+            damage,
+            max_damage,
+            unbreakable,
+            custom_name,
+            enchantments,
+            unknown_raw,
+        },
+    })
 }
 
 impl PersistedBlockEntity {
@@ -272,6 +575,15 @@ impl PersistedBlockEntity {
         Ok(())
     }
     pub fn encode_payload(&self) -> Result<Vec<u8>> {
+        self.encode_payload_version(PAYLOAD_VERSION)
+    }
+
+    // Legacy canonical bytes are retained for exact v1 validation and
+    // versioned input identity, never selected by the current disk writer.
+    pub(super) fn encode_payload_version(&self, version: u16) -> Result<Vec<u8>> {
+        if !matches!(version, LEGACY_PAYLOAD_VERSION | PAYLOAD_VERSION) {
+            return Err(invalid("ARW BE payload version"));
+        }
         self.validate_shape()?;
         let mut out = Bytes::default();
         out.blob(self.kind.as_bytes())?;
@@ -292,7 +604,12 @@ impl PersistedBlockEntity {
                 bound_item(item)?;
                 out.put(&(i as u16).to_le_bytes())?;
                 let mut encoded = Bytes::default();
-                serde_json::to_writer(&mut encoded, item).map_err(|e| invalid(&e.to_string()))?;
+                match version {
+                    LEGACY_PAYLOAD_VERSION => serde_json::to_writer(&mut encoded, item)
+                        .map_err(|e| invalid(&e.to_string()))?,
+                    PAYLOAD_VERSION => write_binary_item(&mut encoded, item)?,
+                    _ => return Err(invalid("ARW BE payload version")),
+                }
                 out.blob(&encoded.0)?;
             }
         } else {
@@ -301,7 +618,9 @@ impl PersistedBlockEntity {
         Ok(out.0)
     }
     pub fn decode_payload(payload_version: u16, bytes: &[u8]) -> Result<Self> {
-        if payload_version != PAYLOAD_VERSION || bytes.len() > MAX_PAYLOAD {
+        if !matches!(payload_version, LEGACY_PAYLOAD_VERSION | PAYLOAD_VERSION)
+            || bytes.len() > MAX_PAYLOAD
+        {
             return Err(invalid("ARW BE payload version or size"));
         }
         let mut r = Reader(bytes);
@@ -332,8 +651,14 @@ impl PersistedBlockEntity {
                         return Err(invalid("ARW BE slot order"));
                     }
                     last = Some(index);
-                    let item: ItemStack = serde_json::from_slice(r.blob(MAX_PAYLOAD)?)
-                        .map_err(|e| invalid(&e.to_string()))?;
+                    let blob = r.blob(MAX_PAYLOAD)?;
+                    let item: ItemStack = match payload_version {
+                        LEGACY_PAYLOAD_VERSION => {
+                            serde_json::from_slice(blob).map_err(|e| invalid(&e.to_string()))?
+                        }
+                        PAYLOAD_VERSION => read_binary_item(blob)?,
+                        _ => return Err(invalid("ARW BE payload version")),
+                    };
                     if item.count == 0 {
                         return Err(invalid("ARW BE zero slot count"));
                     }
@@ -357,9 +682,9 @@ impl PersistedBlockEntity {
             container,
             container_rev,
         };
-        // Exact canonical bytes reject ignored fields, duplicate map keys,
-        // reordered item JSON, noncanonical NBT and every lossy conversion.
-        if out.encode_payload()?.as_slice() != bytes {
+        // Validate against the original format: never re-encode a v1 image
+        // as v2 for its canonicality proof. Both reject lossy conversions.
+        if out.encode_payload_version(payload_version)?.as_slice() != bytes {
             return Err(invalid("noncanonical ARW BE payload"));
         }
         Ok(out)

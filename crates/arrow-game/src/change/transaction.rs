@@ -168,6 +168,51 @@ impl PlannedTx {
         self.data.pre_event.as_ref()
     }
 
+    /// Replace one required operation before approval, retaining the other
+    /// operations' event-override identity and exact declared feature work.
+    /// The consumed plan is rebuilt through the same low-level validation;
+    /// no approval, reservation or receipt is inherited.
+    pub fn replace_required_operation(
+        mut self,
+        index: usize,
+        replacements: Vec<StateOp>,
+        preconditions: Vec<Precondition>,
+    ) -> Result<Self, Reject> {
+        let len = self.data.operations.len();
+        let replacement_len = replacements.len();
+        if index >= len
+            || self.data.overridable_drops.contains(&index)
+            || (len - 1).checked_add(replacement_len).is_none()
+        {
+            return Err(Reject::new(
+                RejectCode::InvalidInput,
+                "cannot replace missing or event-overridable operation",
+                self.data.resync.clone(),
+            ));
+        }
+        self.data.overridable_drops = self
+            .data
+            .overridable_drops
+            .iter()
+            .map(|&old| {
+                if old < index {
+                    old
+                } else {
+                    old - 1 + replacement_len
+                }
+            })
+            .collect();
+        drop(self.data.operations.splice(index..=index, replacements));
+        self.data.preconditions.extend(preconditions);
+        self.data.rebuild().map_err(|mut reject| {
+            if reject.resync.is_none() {
+                reject.resync = self.data.resync.clone();
+            }
+            reject
+        })?;
+        Ok(self)
+    }
+
     /// The caller invokes the declared pre-event once, then consumes this plan.
     /// It cannot invoke it again through a later transaction stage.
     pub fn approve(mut self, decision: PreEventDecision) -> Result<ApprovedTx, Reject> {
@@ -305,6 +350,11 @@ impl PreparedTx {
     }
     pub fn reservations(&self) -> &Reservations {
         &self.reservations
+    }
+
+    /// True only for an actual event-optional drop retained after approval.
+    pub fn is_overridable_drop(&self, index: usize) -> bool {
+        self.data.overridable_drops.contains(&index)
     }
 
     /// The only source of the commit authorization and sealed receipts.

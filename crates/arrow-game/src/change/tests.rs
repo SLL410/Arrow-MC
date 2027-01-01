@@ -701,3 +701,155 @@ fn change_tx_v3_hotbar_cursor_and_drop_timers_footprint_and_preconditions() {
     assert!(rejected.operations().is_empty());
     assert!(rejected.footprint().is_empty());
 }
+
+fn amendment_drop(item: ItemId) -> StateOp {
+    StateOp::SpawnItemDrop {
+        position: Vec3d::new(3.5, 64.0, -0.5),
+        velocity: Vec3d::new(0.0, 0.0, 0.0),
+        item: ItemStack::new(item, 1),
+        pickup_delay_ticks: 0,
+        pickup_owner: None,
+    }
+}
+
+fn amendable_plan() -> PlannedTx {
+    let mut builder = PlannedTxBuilder::new(MutationCause::PlayerAction);
+    builder
+        .resync(ResyncHint::Block(POS))
+        .require(Precondition::BlockStateIs {
+            pos: POS,
+            expected: OLD,
+        })
+        .pre_event(PreEventSpec {
+            name: "before-amendment".into(),
+        })
+        .post_event(PostEventSpec {
+            name: "after-amendment".into(),
+        })
+        .packet_hint(PublishHint::Resync(ResyncHint::Block(POS)));
+    builder.push_drop(amendment_drop(ItemId(1))).unwrap();
+    builder
+        .push(StateOp::SetBlock {
+            pos: POS,
+            state: NEW,
+        })
+        .unwrap();
+    builder.push_drop(amendment_drop(ItemId(2))).unwrap();
+    builder.build()
+}
+
+#[test]
+fn replace_required_operation_preserves_event_override_and_rebuilds_work() {
+    use crate::test_support::MemoryTxRunner;
+    use crate::types::BlockRead;
+    let other = BlockPos::new(33, 64, 1);
+    for keep in [true, false] {
+        let mut runner = MemoryTxRunner::default();
+        runner.world.put_block(POS, OLD);
+        runner.world.put_block(other, OLD);
+        let plan = amendable_plan()
+            .replace_required_operation(
+                1,
+                vec![
+                    StateOp::SetBlock {
+                        pos: POS,
+                        state: NEW,
+                    },
+                    StateOp::SetBlock {
+                        pos: other,
+                        state: NEW,
+                    },
+                    amendment_drop(ItemId(3)),
+                ],
+                vec![Precondition::BlockStateIs {
+                    pos: other,
+                    expected: OLD,
+                }],
+            )
+            .unwrap();
+        assert_eq!(plan.pre_event().unwrap().name, "before-amendment");
+        assert_eq!(plan.preconditions().len(), 2);
+        assert!(plan.footprint().contains_block(other));
+        let validated = plan
+            .approve(PreEventDecision::OverrideDrop(keep))
+            .unwrap()
+            .validate(&runner)
+            .unwrap();
+        assert_eq!(
+            validated.reservation_request(),
+            ReservationRequest {
+                neighbor_slots: 2,
+                drop_slots: if keep { 3 } else { 1 },
+            }
+        );
+        let prepared = validated.prepare_with(&mut runner).unwrap();
+        assert_eq!(
+            prepared
+                .operations()
+                .iter()
+                .enumerate()
+                .filter_map(|(i, _)| prepared.is_overridable_drop(i).then_some(i))
+                .collect::<Vec<_>>(),
+            if keep { vec![0, 4] } else { vec![] },
+        );
+        let CommitOutcome::Applied(receipt) = prepared.commit(&mut runner) else {
+            panic!("real amended plan must commit");
+        };
+        assert_eq!(runner.world.block_state(POS), Some(NEW));
+        assert_eq!(runner.world.block_state(other), Some(NEW));
+        assert_eq!(
+            runner
+                .entities
+                .drops()
+                .map(|drop| drop.item.item)
+                .collect::<Vec<_>>(),
+            if keep {
+                vec![ItemId(1), ItemId(3), ItemId(2)]
+            } else {
+                vec![ItemId(3)]
+            }
+        );
+        let work = receipt.into_post_commit();
+        assert_eq!(
+            work.post_events,
+            vec![PostEventSpec {
+                name: "after-amendment".into()
+            }]
+        );
+        assert!(
+            work.packet_hints
+                .contains(&PublishHint::Resync(ResyncHint::Block(POS)))
+        );
+        assert!(
+            work.packet_hints
+                .contains(&PublishHint::Resync(ResyncHint::Block(other)))
+        );
+        assert_eq!(work.neighbor_updates, vec![POS, other]);
+    }
+}
+
+#[test]
+fn replace_required_operation_rejects_bad_index_or_invalid_replacement() {
+    for index in [0, 2, 3, usize::MAX] {
+        let reject = amendable_plan()
+            .replace_required_operation(index, Vec::new(), Vec::new())
+            .unwrap_err();
+        assert_eq!(reject.code, RejectCode::InvalidInput);
+        assert_eq!(reject.resync, Some(ResyncHint::Block(POS)));
+    }
+    let mut invalid = amendment_drop(ItemId(3));
+    if let StateOp::SpawnItemDrop { item, .. } = &mut invalid {
+        item.count = 0;
+    }
+    let reject = amendable_plan()
+        .replace_required_operation(1, vec![invalid], Vec::new())
+        .unwrap_err();
+    assert_eq!(reject.code, RejectCode::InvalidInput);
+    assert_eq!(reject.resync, Some(ResyncHint::Block(POS)));
+    let amended = amendable_plan()
+        .replace_required_operation(1, Vec::new(), Vec::new())
+        .unwrap();
+    assert_eq!(amended.operations().len(), 2);
+    let cancelled = amended.approve(PreEventDecision::Cancel).unwrap_err();
+    assert_eq!(cancelled.resync, Some(ResyncHint::Block(POS)));
+}

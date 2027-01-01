@@ -385,18 +385,7 @@ impl BlockLifecycle {
                     block_preimages
                         .entry(*pos)
                         .or_insert_with(|| world.block_state(*pos));
-                    // Until an atomic break-disposition contract links the
-                    // actual initial items to their destination, a staged
-                    // clear alone is not proof that the contents survived.
-                    if world
-                        .block_entity(*pos)
-                        .and_then(BlockEntityData::container)
-                        .is_some_and(|slots| slots.iter().next().is_some())
-                    {
-                        return Err(backend_reject(
-                            "nonempty container requires explicit atomic break disposition",
-                        ));
-                    }
+                    crate::features::container::validate_removal_contents(world, tx, *pos)?;
                 }
                 _ => {}
             }
@@ -661,6 +650,13 @@ fn stage_entity_lifecycle(
                     "removal source has invalid kind or unsupported container storage",
                 ));
             }
+            crate::features::container::validate_staged_removal_fields(
+                current,
+                official,
+                current_state,
+                *pos,
+            )
+            .map_err(backend_reject)?;
             require_owner_fence(fences.container(*pos))?;
             if slots.iter().next().is_some() {
                 return Err(backend_reject("cannot remove a nonempty staged container"));

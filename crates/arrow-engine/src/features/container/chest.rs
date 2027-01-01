@@ -166,6 +166,34 @@ impl ChestSelection<'_> {
         self.secondary.as_ref().map(|other| other.storage.pos)
     }
 
+    /// Pinned ChestBlock.isChestBlockedAt and DoubleBlockCombiner: the
+    /// block directly above either half gates new openings only. Sitting
+    /// cats and animated shulker shape authority are deferred to N4.
+    pub(crate) fn blocked_for_open(
+        &self,
+        world: &WorldState,
+        official: &OfficialData,
+    ) -> Result<bool, ContainerFeatureError> {
+        for half in std::iter::once(self.primary_pos()).chain(self.secondary_pos()) {
+            let above = half
+                .offset(0, 1, 0)
+                .ok_or(ContainerFeatureError::InvalidProperties(half))?;
+            // Vanilla reads air outside the world height; horizontal position
+            // is unchanged, so a loaded top-layer chest needs no extra chunk.
+            if above.y == arrow_world::types::MAX_Y_EXCLUSIVE {
+                continue;
+            }
+            let (state, _) = block_at(world, official, above)?;
+            let conductor = official
+                .block_redstone_conductor(state, world.block_entity(above).is_some())
+                .ok_or(ContainerFeatureError::UnsupportedEffect(above))?;
+            if conductor {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     pub(super) fn blocks(&self) -> Vec<&BoundContainer<'_>> {
         std::iter::once(&self.primary)
             .chain(self.secondary.iter())

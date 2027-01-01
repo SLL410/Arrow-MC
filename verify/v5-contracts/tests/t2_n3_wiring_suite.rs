@@ -8,10 +8,14 @@ mod arw_region_store_and_drops_contracts;
 mod arw_v2_and_persist_wal_contracts;
 #[path = "t2_n3_wiring_suite/arw_v2_live_boot_gate.rs"]
 mod arw_v2_live_boot_gate;
+#[path = "t2_n3_wiring_suite/chest_obstruction_gate.rs"]
+mod chest_obstruction_gate;
 #[path = "t2_n3_wiring_suite/chunk_and_arw_contracts.rs"]
 mod chunk_and_arw_contracts;
 #[path = "t2_n3_wiring_suite/common.rs"]
 mod common;
+#[path = "t2_n3_wiring_suite/container_break_gate.rs"]
+mod container_break_gate;
 #[path = "t2_n3_wiring_suite/container_crash_gate.rs"]
 mod container_crash_gate;
 #[path = "t2_n3_wiring_suite/container_menu_and_official_contracts.rs"]

@@ -2,11 +2,15 @@
 //! Commit, menu admission, persistence and publication remain owner actions.
 #![forbid(unsafe_code)]
 
+mod break_contents;
 mod bridge;
 mod chest;
 mod furnace;
 mod hopper;
 
+pub(crate) use break_contents::{
+    container_break_disposition, validate_removal_contents, validate_staged_removal_fields,
+};
 pub use bridge::{OfficialDataFurnaceRules, official_menu_type_id, stored_container_from_world};
 pub use chest::{ChestClick, ChestClickActor, ChestSelection, discover_chest, plan_chest_click_tx};
 pub use furnace::{

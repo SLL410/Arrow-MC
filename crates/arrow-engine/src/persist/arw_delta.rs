@@ -99,15 +99,36 @@ fn capacity_for(store: &ArwV2RegionStore, state: BlockStateId) -> Option<usize> 
         _ => None,
     }
 }
-fn wal_be(be: &PersistedBlockEntity) -> WalResult<WalBlockEntityRecord> {
+fn wal_be_version(be: &PersistedBlockEntity, version: u16) -> WalResult<WalBlockEntityRecord> {
     Ok(WalBlockEntityRecord {
         kind: be.kind.clone(),
         generation: be.generation.0,
-        payload_version: PAYLOAD_VERSION,
+        payload_version: version,
         payload_bytes: be
-            .encode_payload()
+            .encode_payload_version(version)
             .map_err(|_| invalid("durable BE encoding"))?,
     })
+}
+fn wal_be(be: &PersistedBlockEntity) -> WalResult<WalBlockEntityRecord> {
+    wal_be_version(be, PAYLOAD_VERSION)
+}
+
+// R565: compare the exact native content in the version actually owned by
+// the durable record. A representation-only change is not a mutation; the
+// signed-zero distinction belongs to the unchanged v1 identity bytes.
+fn matches_be(
+    prior: Option<&WalBlockEntityRecord>,
+    input: Option<&PersistedBlockEntity>,
+) -> WalResult<bool> {
+    match (prior, input) {
+        (None, None) => Ok(true),
+        (Some(prior), Some(input)) => Ok(*prior == wal_be_version(input, prior.payload_version)?),
+        (Some(prior), None) => {
+            decode_be(prior)?; // reject unknown/corrupt prior before deletion
+            Ok(false)
+        }
+        (None, Some(_)) => Ok(false),
+    }
 }
 fn decode_be(be: &WalBlockEntityRecord) -> WalResult<PersistedBlockEntity> {
     let value = PersistedBlockEntity::decode_payload(be.payload_version, &be.payload_bytes)
@@ -444,12 +465,13 @@ impl WriterValidator {
             for (pos, post) in &record.block_entities {
                 let cell = (pos.x, pos.y, pos.z);
                 let old = prior.be(cell);
-                let candidate = post.as_ref().map(wal_be).transpose()?;
                 let actual = changes.remove(&cell);
-                if old != candidate.as_ref() {
+                if !matches_be(old, post.as_ref())? {
                     let change = actual.ok_or(invalid("durable intent missing BE delta"))?;
+                    // Verify the immutable saved operation against the input
+                    // in its OWN version. Do not replace its postimage or op.
                     if change.expected_gen != old.map(|be| be.generation)
-                        || change.postimage != candidate
+                        || !matches_be(change.postimage.as_ref(), post.as_ref())?
                     {
                         return Err(invalid("durable intent BE delta mismatch"));
                     }
@@ -516,10 +538,10 @@ impl WriterValidator {
                 let cell = (pos.x, pos.y, pos.z);
                 local(cell)?;
                 let previous = prior.be(cell);
-                let postimage = post.as_ref().map(wal_be).transpose()?;
-                if previous == postimage.as_ref() {
+                if matches_be(previous, post.as_ref())? {
                     continue;
                 }
+                let postimage = post.as_ref().map(wal_be).transpose()?;
                 be_changes.push(WalBlockEntityChange {
                     x: pos.x,
                     y: pos.y,

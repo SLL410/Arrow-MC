@@ -199,15 +199,15 @@ impl SetExperienceS2C{
     }
     pub fn decode_body(r:&mut PacketReader<'_>)->ProtocolResult<Self>{
         // Verified against mc263.jar ClientboundSetExperiencePacket:
-        // progress (f32), totalExperience (VarInt), experienceLevel (VarInt).
-        let v=Self{experience_progress:r.read_f32()?,total_experience:r.read_varint()?,experience_level:r.read_varint()?};v.validate()?;Ok(v)
+        // progress (f32), experienceLevel (VarInt), totalExperience (VarInt).
+        let v=Self{experience_progress:r.read_f32()?,experience_level:r.read_varint()?,total_experience:r.read_varint()?};v.validate()?;Ok(v)
     }
 }
 impl ClientboundPacket for SetExperienceS2C{
     const STATE:ProtocolState=ProtocolState::Play;const PACKET_ID:i32=play::clientbound::SET_EXPERIENCE;
     fn encode(&self,buf:&mut BytesMut)->ProtocolResult<()>{
         self.validate()?;let mut w=PacketWriter::new(buf);w.write_f32(self.experience_progress);
-        w.write_varint(self.total_experience);w.write_varint(self.experience_level);Ok(())
+        w.write_varint(self.experience_level);w.write_varint(self.total_experience);Ok(())
     }
 }
 
@@ -353,7 +353,7 @@ mod tests{
         let xp=SetExperienceS2C{experience_progress:0.25,experience_level:7,total_experience:300};
         s2c_rt(xp,SetExperienceS2C::decode_body);
         let mut b=BytesMut::new();xp.encode(&mut b).unwrap();
-        assert_eq!(&b[4..],&[0xac,2,7]);
+        assert_eq!(&b[4..],&[7,0xac,2]);
         assert!(SetHealthS2C::decode_body(&mut PacketReader::new(&b[..3])).is_err());
     }
     #[test]fn command_string_length_and_utf16(){

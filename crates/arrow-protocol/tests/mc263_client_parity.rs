@@ -608,14 +608,14 @@ fn typed_game_event_experience_health_entity_event_26_3_golden() {
     let ge = GameEvent::start_waiting_for_chunks();
     expected_body(&ge, &[13, 0, 0, 0, 0]);
 
-    // 2. SetExperienceS2C: progress (f32), totalExperience (VarInt), experienceLevel (VarInt)
+    // 2. SetExperienceS2C: progress (f32), experienceLevel (VarInt), totalExperience (VarInt)
     let xp = SetExperienceS2C {
         experience_progress: 0.5,
         total_experience: 1234,
         experience_level: 42,
     };
-    expected_body(&xp, &[0x3f, 0, 0, 0, 0xd2, 9, 42]);
-    let decoded_xp = SetExperienceS2C::decode_body(&mut PacketReader::new(&[0x3f, 0, 0, 0, 0xd2, 9, 42])).unwrap();
+    expected_body(&xp, &[0x3f, 0, 0, 0, 42, 0xd2, 9]);
+    let decoded_xp = SetExperienceS2C::decode_body(&mut PacketReader::new(&[0x3f, 0, 0, 0, 42, 0xd2, 9])).unwrap();
     assert_eq!(decoded_xp, xp);
 
     // 3. SetHealthS2C: health (f32), food (VarInt), saturation (f32)

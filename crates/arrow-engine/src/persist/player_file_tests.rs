@@ -314,3 +314,93 @@ fn playerdata_atomic_write_and_sync_failures_and_crash_leftovers_keep_old_image(
     assert_eq!(load(&root.0, &key), new);
     assert!(!temp.exists());
 }
+
+/// The real single-key worker caches an established generation. Keeping that
+/// same worker alive lets the second command reach rename instead of failing
+/// the first-write disk read against a directory (worker.rs:792-801).
+#[cfg(test)]
+#[test]
+fn playerdata_atomic_target_rename_failure_preserves_unacknowledged_owner() {
+    let root = TestRoot::new();
+    let uuid = Uuid::new_v4();
+    let old = record(uuid, ItemId(1), 1, 3);
+    let new = record(uuid, ItemId(1), 2, 11);
+    let key = PersistKey::Player(uuid);
+    let path = key.path(&root.0);
+    let temp = path.with_extension("json.tmp");
+    let backup = path.with_extension("json.prior");
+    let mut handle = PersistHandle::start(&root.0, 4).unwrap();
+    handle
+        .try_submit(PersistCommand::SavePlayer(old.clone()))
+        .unwrap();
+    let start = std::time::Instant::now();
+    let saved = loop {
+        if let Some(event) = handle.poll_event().unwrap() {
+            break event;
+        }
+        assert!(start.elapsed() < WAIT, "actual initial save deadline");
+        std::thread::sleep(Duration::from_millis(1));
+    };
+    assert!(
+        matches!(saved, PersistEvent::Saved { key: actual, generation: SaveGen(1) }
+        if actual == key)
+    );
+    assert_eq!(read_disk(&path), old);
+    assert!(!temp.exists());
+
+    // Only this scratch fixture is altered. Preserve the actual prior image,
+    // then install a nonempty directory at its original target pathname.
+    fs::rename(&path, &backup).unwrap();
+    fs::create_dir(&path).unwrap();
+    let marker = path.join("directory-marker");
+    fs::write(&marker, b"rename target directory").unwrap();
+
+    // The real worker already knows this key; it does not read the directory
+    // first. The atomic writer makes/syncs the complete temp and the kernel
+    // rejects renaming a regular file onto a directory (format.rs:715).
+    handle
+        .try_submit(PersistCommand::SavePlayer(new.clone()))
+        .unwrap();
+    let Err(PersistError::ShutdownFailed(report)) = handle.shutdown_and_drain(WAIT) else {
+        panic!("failed rename must not acknowledge the replacement");
+    };
+    let m = report.metrics;
+    assert_eq!((m.accepted, m.completed, m.written, m.failed), (2, 2, 1, 1));
+    assert_eq!(
+        (
+            m.pending_commands,
+            m.pending_saves,
+            m.unresolved_failed_saves
+        ),
+        (0, 0, 1)
+    );
+    assert!(matches!(report.events.as_slice(),
+        [PersistEvent::Failed {
+            command: PersistCommand::SavePlayer(want),
+            error: PersistError::Io { path: failed, source },
+        }] if want == &new && failed == &path
+            && source.kind() == std::io::ErrorKind::IsADirectory));
+    assert!(fs::symlink_metadata(&temp).unwrap().is_file());
+    assert_eq!(read_disk(&temp), new);
+    assert_eq!(read_disk(&backup), old);
+    assert_eq!(fs::read(&marker).unwrap(), b"rename target directory");
+    assert!(fs::symlink_metadata(&path).unwrap().is_dir());
+    drop(handle);
+
+    fs::remove_file(marker).unwrap();
+    fs::remove_dir(&path).unwrap();
+    fs::rename(&backup, &path).unwrap();
+    assert_eq!(load(&root.0, &key), old);
+    assert_eq!(read_disk(&temp), new);
+    // Actual next save recovers the intended image, replacing the leftover
+    // temp only after success. This is a rename failure, not a process kill.
+    let mut retry = PersistHandle::start(&root.0, 4).unwrap();
+    retry
+        .try_submit(PersistCommand::SavePlayer(new.clone()))
+        .unwrap();
+    let report = retry.shutdown_and_drain(WAIT).unwrap();
+    assert!(matches!(report.events.as_slice(),
+        [PersistEvent::Saved { key: actual, generation: SaveGen(2) }] if actual == &key));
+    assert_eq!(load(&root.0, &key), new);
+    assert!(!temp.exists());
+}

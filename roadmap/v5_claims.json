@@ -128,6 +128,14 @@
       ]
     },
     {
+      "obligation_id": "VAN-PERSISTENCE-CHUNK_SAVE",
+      "tier": "T2",
+      "source": "crates/arrow-engine/src/engine/session_lease_tests.rs",
+      "tests": [
+        "engine::session_lease_tests::arw_chunk_save_rising_generations_and_stale_ack_fenced"
+      ]
+    },
+    {
       "obligation_id": "VAN-PERSISTENCE-MUTABLE_WORLDS",
       "tier": "T2",
       "source": "crates/arrow-engine/src/features/command/tests.rs",
@@ -756,6 +764,30 @@
       ]
     },
     {
+      "obligation_id": "VAN-CONTAINER-CHEST",
+      "tier": "T2",
+      "source": "verify/v5-contracts/tests/t2_n3_wiring_suite/container_break_gate.rs",
+      "tests": [
+        "container_break_gate::t2_live_filled_container_break_and_restart_conservation"
+      ]
+    },
+    {
+      "obligation_id": "VAN-CONTAINER-CHEST",
+      "tier": "T2",
+      "source": "verify/v5-contracts/tests/t2_n3_wiring_suite/chest_obstruction_gate.rs",
+      "tests": [
+        "chest_obstruction_gate::t2_live_chest_obstruction_preserves_inventory_and_reopens"
+      ]
+    },
+    {
+      "obligation_id": "VAN-CONTAINER-CHEST",
+      "tier": "T2",
+      "source": "verify/v5-contracts/tests/t2_n3_wiring_suite/container_family_gate.rs",
+      "tests": [
+        "container_family_gate::t2_live_trapped_chest_isolated_inventory_and_restart"
+      ]
+    },
+    {
       "obligation_id": "VAN-CONTAINER-FURNACE",
       "tier": "T2",
       "source": "verify/v5-contracts/tests/t2_n3_wiring_suite/live_container_gate.rs",
@@ -780,15 +812,6 @@
       ]
     },
     {
-      "obligation_id": "VAN-ENGINE-ARW_COMPACTOR",
-      "tier": "T2",
-      "source": "verify/v5-contracts/tests/t2_n3_wiring_suite/arw_v2_live_boot_gate.rs",
-      "tests": [
-        "arw_v2_live_boot_gate::t2_arw_v2_live_boot_roundtrip_revert_be_no_chunk_json",
-        "arw_v2_live_boot_gate::t2_arw_v2_live_boot_crash_recovery_and_fail_closed"
-      ]
-    },
-    {
       "obligation_id": "VAN-ENGINE-AUTOSAVE",
       "tier": "T2",
       "source": "crates/arrow-engine/src/engine/tests.rs",
@@ -807,6 +830,14 @@
       ]
     },
     {
+      "obligation_id": "VAN-ENGINE-LIGHT_SCHEDULER",
+      "tier": "T2",
+      "source": "crates/arrow-engine/src/engine/derived_data_tests.rs",
+      "tests": [
+        "engine::derived_data_tests::heightmap_wire_tracks_placed_and_removed_top_block"
+      ]
+    },
+    {
       "obligation_id": "VAN-ENGINE-PACKET_GUARD",
       "tier": "T2",
       "source": "verify/v5-contracts/tests/t2_n3_wiring_suite/socket_guard_gate.rs",
@@ -820,6 +851,14 @@
       "source": "verify/v5-contracts/tests/t2_n3_wiring_suite/socket_guard_gate.rs",
       "tests": [
         "socket_guard_gate::t2_chunk_batch_feedback_controls_actual_outer_chunk_counts"
+      ]
+    },
+    {
+      "obligation_id": "VAN-ENGINE-CHUNK_STREAMING",
+      "tier": "T2",
+      "source": "verify/v5-contracts/tests/t2_n3_wiring_suite/chunk_view_gate.rs",
+      "tests": [
+        "chunk_view_gate::t2_live_chunk_view_reentry_streams_out_of_view_edit_once"
       ]
     },
     {
@@ -844,7 +883,8 @@
       "source": "crates/arrow-engine/src/persist/player_file_tests.rs",
       "tests": [
         "persist::player_file_tests::playerdata_atomic_temp_and_dir_sync_fail_without_ack",
-        "persist::player_file_tests::playerdata_atomic_write_and_sync_failures_and_crash_leftovers_keep_old_image"
+        "persist::player_file_tests::playerdata_atomic_write_and_sync_failures_and_crash_leftovers_keep_old_image",
+        "persist::player_file_tests::playerdata_atomic_target_rename_failure_preserves_unacknowledged_owner"
       ]
     },
     {
@@ -881,11 +921,31 @@
       ]
     },
     {
+      "obligation_id": "VAN-BLOCK_ENTITY-BLAST_FURNACE",
+      "tier": "T2",
+      "source": "verify/v5-contracts/tests/t2_n3_wiring_suite/cook_restart_gate.rs",
+      "tests": [
+        "cook_restart_gate::t2_arw_blast_furnace_mid_cook_exact_remaining_ticks",
+        "cook_restart_gate::t2_arw_blast_furnace_legacy_burning_missing_total_and_speed",
+        "cook_restart_gate::t2_live_filled_fast_furnaces_and_barrel_break_restart"
+      ]
+    },
+    {
       "obligation_id": "VAN-BLOCK_ENTITY-SMOKER",
       "tier": "T2",
       "source": "verify/v5-contracts/tests/t2_n3_wiring_suite/container_family_gate.rs",
       "tests": [
         "container_family_gate::t2_live_smoker_menu_recipe_speed_hoppers_restart"
+      ]
+    },
+    {
+      "obligation_id": "VAN-BLOCK_ENTITY-SMOKER",
+      "tier": "T2",
+      "source": "verify/v5-contracts/tests/t2_n3_wiring_suite/cook_restart_gate.rs",
+      "tests": [
+        "cook_restart_gate::t2_arw_smoker_mid_cook_exact_remaining_ticks",
+        "cook_restart_gate::t2_arw_smoker_legacy_burning_missing_total_and_speed",
+        "cook_restart_gate::t2_live_filled_fast_furnaces_and_barrel_break_restart"
       ]
     },
     {
@@ -905,11 +965,31 @@
       ]
     },
     {
+      "obligation_id": "VAN-CONTAINER-BLAST_FURNACE",
+      "tier": "T2",
+      "source": "verify/v5-contracts/tests/t2_n3_wiring_suite/cook_restart_gate.rs",
+      "tests": [
+        "cook_restart_gate::t2_arw_blast_furnace_mid_cook_exact_remaining_ticks",
+        "cook_restart_gate::t2_arw_blast_furnace_legacy_burning_missing_total_and_speed",
+        "cook_restart_gate::t2_live_filled_fast_furnaces_and_barrel_break_restart"
+      ]
+    },
+    {
       "obligation_id": "VAN-CONTAINER-SMOKER",
       "tier": "T2",
       "source": "verify/v5-contracts/tests/t2_n3_wiring_suite/container_family_gate.rs",
       "tests": [
         "container_family_gate::t2_live_smoker_menu_recipe_speed_hoppers_restart"
+      ]
+    },
+    {
+      "obligation_id": "VAN-CONTAINER-SMOKER",
+      "tier": "T2",
+      "source": "verify/v5-contracts/tests/t2_n3_wiring_suite/cook_restart_gate.rs",
+      "tests": [
+        "cook_restart_gate::t2_arw_smoker_mid_cook_exact_remaining_ticks",
+        "cook_restart_gate::t2_arw_smoker_legacy_burning_missing_total_and_speed",
+        "cook_restart_gate::t2_live_filled_fast_furnaces_and_barrel_break_restart"
       ]
     },
     {

@@ -769,6 +769,8 @@ fn read_timers(
     nbt: &TypedNbtCompound,
     pos: BlockPos,
     kind: FurnaceKind,
+    official: &OfficialData,
+    input: Option<&ItemStack>,
 ) -> Result<FurnaceTickState, ContainerFeatureError> {
     let speed_multiplier = match nbt.get(SPEED) {
         None => 1.0,
@@ -784,16 +786,17 @@ fn read_timers(
         fuel_total: timer_value(nbt, pos, LIT_TOTAL)?,
     };
     let cook_total = timer_value(nbt, pos, COOK_TOTAL)?;
-    if timers.burn_ticks_left > timers.fuel_total
-        || (timers.cook_progress != 0 && timers.cook_progress >= cook_total)
-    {
-        return Err(ContainerPlanError::InvalidFurnaceState.into());
-    }
-    Ok(FurnaceTickState {
+    let state = FurnaceTickState {
         timers,
         cook_total,
         speed_multiplier,
-    })
+    };
+    state.validate()?;
+    if state.has_legacy_progress_without_total() {
+        let recipe = official_recipe(official, kind, input)?;
+        state.validate_legacy_progress(recipe.map(|recipe| recipe.cooking_ticks))?;
+    }
+    Ok(state)
 }
 
 /// Actual owner projection for post-commit furnace data packets.
@@ -802,11 +805,17 @@ pub fn read_furnace_timers(
     official: &OfficialData,
     pos: BlockPos,
 ) -> Result<FurnaceTickState, ContainerFeatureError> {
-    furnace_at(world, official, pos, &stored_container_from_world)?;
+    let furnace = furnace_at(world, official, pos, &stored_container_from_world)?;
     let be = world
         .block_entity(pos)
         .ok_or(ContainerFeatureError::InvalidStorage(pos))?;
-    read_timers(&be.nbt, pos, kind_at(world, official, pos)?)
+    read_timers(
+        &be.nbt,
+        pos,
+        kind_at(world, official, pos)?,
+        official,
+        furnace.storage.slots.slot(FURNACE_INPUT),
+    )
 }
 
 fn official_recipe<'a>(
@@ -895,7 +904,7 @@ pub(super) fn reset_furnace_input(
         .block_entity(pos)
         .ok_or(ContainerFeatureError::InvalidStorage(pos))?;
     let kind = kind_at(world, official, pos)?;
-    let old = read_timers(&be.nbt, pos, kind)?;
+    let old = read_timers(&be.nbt, pos, kind, official, before)?;
     let cook_total = match official_recipe(official, kind, after)? {
         Some(recipe) => furnace_cook_total(recipe.cooking_ticks, old.speed_multiplier)?,
         None => 200, // pinned getTotalCookTime no-recipe fallback
@@ -974,8 +983,9 @@ pub fn plan_furnace_tick_tx(
         .block_entity(pos)
         .ok_or(ContainerFeatureError::InvalidStorage(pos))?;
     let kind = kind_at(world, official, pos)?;
-    let old = read_timers(&be.nbt, pos, kind)?;
-    let recipe = official_recipe(official, kind, furnace.storage.slots.slot(FURNACE_INPUT))?;
+    let input = furnace.storage.slots.slot(FURNACE_INPUT);
+    let old = read_timers(&be.nbt, pos, kind, official, input)?;
+    let recipe = official_recipe(official, kind, input)?;
     let proposal = plan_furnace_tick_official(world, pos, official, old)?;
     let completed = proposal
         .plan

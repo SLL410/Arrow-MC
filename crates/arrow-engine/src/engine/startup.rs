@@ -108,8 +108,14 @@ pub(super) async fn prepare_startup_world(
             let plains = official
                 .biome_id("minecraft:plains")
                 .ok_or(StartupError::MissingPlains)?;
-            in_startup_pool(|| world.ensure_courtyard_chunks(official, plains))?
-                .map_err(StartupError::World)?;
+            in_startup_pool(|| {
+                world.ensure_courtyard_chunks_with_radius(
+                    official,
+                    plains,
+                    config.startup_chunk_radius,
+                )
+            })?
+            .map_err(StartupError::World)?;
 
             let mut chunk_save_generations = BTreeMap::new();
             for mut record in persist.list_chunk_deltas()? {

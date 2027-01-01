@@ -12,6 +12,8 @@ mod arw_v2_live_boot_gate;
 mod chest_obstruction_gate;
 #[path = "t2_n3_wiring_suite/chunk_and_arw_contracts.rs"]
 mod chunk_and_arw_contracts;
+#[path = "t2_n3_wiring_suite/chunk_view_gate.rs"]
+mod chunk_view_gate;
 #[path = "t2_n3_wiring_suite/common.rs"]
 mod common;
 #[path = "t2_n3_wiring_suite/container_break_crash_gate.rs"]
@@ -26,6 +28,8 @@ mod container_family_gate;
 mod container_menu_and_official_contracts;
 #[path = "t2_n3_wiring_suite/container_physics_entity_contracts.rs"]
 mod container_physics_entity_contracts;
+#[path = "t2_n3_wiring_suite/cook_restart_gate.rs"]
+mod cook_restart_gate;
 #[path = "t2_n3_wiring_suite/hopper_pickup_gate.rs"]
 mod hopper_pickup_gate;
 #[path = "t2_n3_wiring_suite/hygiene_contracts.rs"]

@@ -4,6 +4,8 @@
 mod connections;
 mod container_tick;
 mod delivery;
+#[cfg(test)]
+mod derived_data_tests;
 mod fault;
 mod ingress;
 mod packets;

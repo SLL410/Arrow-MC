@@ -502,8 +502,23 @@ impl WorldState {
         official: &crate::official::OfficialData,
         biome_registry_id: u32,
     ) -> Result<usize, WorldError> {
+        self.ensure_courtyard_chunks_with_radius(official, biome_registry_id, 1)
+    }
+
+    /// Startup-only fixed catalog. The original three-by-three demo is
+    /// unchanged. Additional chunks reuse immutable compact sections with
+    /// the same official foundation and checkerboard floor at y=64.
+    pub fn ensure_courtyard_chunks_with_radius(
+        &mut self,
+        official: &crate::official::OfficialData,
+        biome_registry_id: u32,
+        radius: u8,
+    ) -> Result<usize, WorldError> {
         if !self.restore_open {
             return Err(WorldError::StartupRestoreClosed);
+        }
+        if !(1..=16).contains(&radius) {
+            return Err(WorldError::InvalidChunkPosition);
         }
         let wire_biome =
             i32::try_from(biome_registry_id).map_err(|_| WorldError::InvalidBiomeRegistryId)?;
@@ -542,6 +557,10 @@ impl WorldState {
             chunk.uniform_biome_registry_id = Some(biome_registry_id);
             pending.push((pos, chunk));
         }
+        if radius > 1 {
+            self.stage_courtyard_extension(official, biome_registry_id, radius, &mut pending)?;
+            pending.sort_unstable_by_key(|(pos, _)| *pos);
+        }
         let count = pending.len();
         let increments = u64::try_from(count).map_err(|_| WorldError::RevisionExhausted)?;
         self.revision
@@ -556,6 +575,74 @@ impl WorldState {
         }
         self.refresh_pending();
         Ok(count)
+    }
+
+    fn stage_courtyard_extension(
+        &self,
+        official: &crate::official::OfficialData,
+        biome_registry_id: u32,
+        radius: u8,
+        pending: &mut Vec<(ChunkPos, Chunk)>,
+    ) -> Result<(), WorldError> {
+        let sections = self.courtyard_extension_sections(official)?;
+        let r = i32::from(radius);
+        for x in -r..=r {
+            for z in -r..=r {
+                if (-1..=1).contains(&x) && (-1..=1).contains(&z) {
+                    continue;
+                }
+                let pos = ChunkPos::new(x, z);
+                if self.chunks.contains_key(&pos) {
+                    continue;
+                }
+                Self::validate_chunk_position(pos)?;
+                let mut chunk = Chunk::new(sections.clone(), BTreeMap::new())?;
+                chunk.uniform_biome_registry_id = Some(biome_registry_id);
+                pending.push((pos, chunk));
+            }
+        }
+        Ok(())
+    }
+
+    fn courtyard_extension_sections(
+        &self,
+        official: &crate::official::OfficialData,
+    ) -> Result<Box<[Arc<ChunkSection>]>, WorldError> {
+        // Same materials, heights and alternating global (x+z) parity as
+        // the unchanged demo foundation in arrow-world/map.rs. Chunk width
+        // is even, so all extension chunks share these exact two sections.
+        let resolve = |name| {
+            official
+                .block_state_by_name(name)
+                .ok_or(WorldError::InvalidFlatLayers)
+        };
+        let deepslate = resolve("minecraft:deepslate_bricks")?;
+        let stone = resolve("minecraft:stone")?;
+        let even = resolve("minecraft:stone_bricks")?;
+        let odd = resolve("minecraft:polished_andesite")?;
+        let layer_index = |x, y, z| {
+            LocalPos::new(x, y, z)
+                .and_then(LocalPos::section_block_index)
+                .ok_or(WorldError::InvalidBlockPosition)
+        };
+        let section_index = |y| {
+            LocalPos::new(0, y, 0)
+                .and_then(LocalPos::section_index)
+                .ok_or(WorldError::InvalidBlockPosition)
+        };
+        let mut foundation = Box::new([BlockStateId::AIR; SECTION_VOLUME]);
+        let mut floor = Box::new([BlockStateId::AIR; SECTION_VOLUME]);
+        for z in 0u8..16 {
+            for x in 0u8..16 {
+                foundation[layer_index(x, 62, z)?] = deepslate;
+                foundation[layer_index(x, 63, z)?] = stone;
+                floor[layer_index(x, 64, z)?] = if (x + z).is_multiple_of(2) { even } else { odd };
+            }
+        }
+        let mut sections = vec![Arc::clone(&self.shared_air_section); SECTION_COUNT];
+        sections[section_index(62)?] = self.compact_section(foundation);
+        sections[section_index(64)?] = self.compact_section(floor);
+        Ok(sections.into_boxed_slice())
     }
 
     fn validate_chunk_position(pos: ChunkPos) -> Result<(), WorldError> {
@@ -696,5 +783,88 @@ impl WorldState {
 impl BlockRead for WorldState {
     fn block_state(&self, pos: BlockPos) -> Option<BlockStateId> {
         self.chunk(pos.chunk_pos())?.block_state(pos.local_pos()?)
+    }
+}
+
+#[cfg(test)]
+mod startup_radius_tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn startup_radius_preserves_courtyard_and_expands_flat_catalog() {
+        let official = crate::official::OfficialData::load_from_env_or_root(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."),
+        )
+        .unwrap();
+        let biome = official.biome_id("minecraft:plains").unwrap();
+        // The unchanged reusable map builder is independent of the newly
+        // expanded WorldState catalog and remains the legacy terrain oracle.
+        let legacy = arrow_world::map::build_demo_courtyard_with_biome(
+            "minecraft:plains",
+            i32::try_from(biome).unwrap(),
+            None,
+        );
+        let base = legacy.collision.chunks();
+        assert_eq!(base.len(), 9);
+        for radius in [1u8, 2, 16] {
+            let mut world = WorldState::new(64);
+            let r = i32::from(radius);
+            let expected = (-r..=r)
+                .flat_map(|x| (-r..=r).map(move |z| ChunkPos::new(x, z)))
+                .collect::<Vec<_>>();
+            assert_eq!(
+                world
+                    .ensure_courtyard_chunks_with_radius(&official, biome, radius)
+                    .unwrap(),
+                expected.len()
+            );
+            assert_eq!(world.loaded_chunk_positions(), expected);
+            for (&(x, z), old) in base {
+                let chunk = world.chunk(ChunkPos::new(x, z)).unwrap();
+                assert_eq!(chunk.uniform_biome_registry_id(), Some(biome));
+                assert!(chunk.block_entities().is_empty());
+                for (i, section) in old.sections.iter().enumerate() {
+                    let actual = chunk.section(i).unwrap();
+                    for cell in 0..SECTION_VOLUME {
+                        assert_eq!(actual.get(cell).0, section.get(cell));
+                    }
+                }
+            }
+            let expected_state = |name| official.block_state_by_name(name).unwrap();
+            for &pos in &expected {
+                if base.contains_key(&(pos.x, pos.z)) {
+                    continue;
+                }
+                let chunk = world.chunk(pos).unwrap();
+                assert_eq!(chunk.uniform_biome_registry_id(), Some(biome));
+                assert!(chunk.block_entities().is_empty());
+                for (local_x, y, name) in [
+                    (0, 61, "minecraft:air"),
+                    (0, 62, "minecraft:deepslate_bricks"),
+                    (0, 63, "minecraft:stone"),
+                    (0, 64, "minecraft:stone_bricks"),
+                    (1, 64, "minecraft:polished_andesite"),
+                    (0, 65, "minecraft:air"),
+                ] {
+                    let p = BlockPos::new(pos.x * 16 + local_x, y, pos.z * 16);
+                    assert_eq!(world.block_state(p), Some(expected_state(name)));
+                }
+            }
+            assert_eq!(
+                world
+                    .ensure_courtyard_chunks_with_radius(&official, biome, radius)
+                    .unwrap(),
+                0
+            );
+            assert_eq!(world.loaded_chunk_positions(), expected);
+        }
+        let mut invalid = WorldState::new(64);
+        assert!(
+            invalid
+                .ensure_courtyard_chunks_with_radius(&official, biome, 17)
+                .is_err()
+        );
+        assert!(invalid.loaded_chunk_positions().is_empty());
     }
 }

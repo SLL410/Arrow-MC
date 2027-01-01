@@ -93,6 +93,58 @@ pub struct FurnaceTickState {
     pub speed_multiplier: f32,
 }
 
+impl FurnaceTickState {
+    /// Timer values are persisted Java Ints. A burning legacy record can
+    /// have a zero/missing total despite nonzero saved progress. Cold
+    /// zero-total progress and completed/overrun positive totals are not
+    /// valid preimages.
+    pub fn validate(self) -> Result<(), ContainerPlanError> {
+        let invalid_progress = if self.cook_total == 0 {
+            self.timers.cook_progress != 0 && self.timers.burn_ticks_left == 0
+        } else {
+            self.timers.cook_progress >= self.cook_total
+        };
+        if [
+            self.timers.burn_ticks_left,
+            self.timers.fuel_total,
+            self.timers.cook_progress,
+            self.cook_total,
+        ]
+        .into_iter()
+        .any(|value| value > i32::MAX as u32)
+            || self.timers.burn_ticks_left > self.timers.fuel_total
+            || invalid_progress
+            || !self.speed_multiplier.is_finite()
+        {
+            return Err(ContainerPlanError::InvalidFurnaceState);
+        }
+        if !matches!(self.speed_multiplier, 1.0 | 2.0) {
+            return Err(ContainerPlanError::UnsupportedFurnaceEffect);
+        }
+        Ok(())
+    }
+
+    pub const fn has_legacy_progress_without_total(self) -> bool {
+        self.cook_total == 0 && self.timers.cook_progress != 0
+    }
+
+    /// Without a stored total, accept only plausible unfinished progress
+    /// against the actual pinned recipe's slowest supported duration.
+    /// This is a fail-closed compatibility boundary, not a rescale.
+    pub fn validate_legacy_progress(
+        self,
+        recipe_ticks: Option<u32>,
+    ) -> Result<(), ContainerPlanError> {
+        if self.has_legacy_progress_without_total() {
+            let ticks = recipe_ticks.ok_or(ContainerPlanError::InvalidFurnaceState)?;
+            if self.timers.cook_progress >= furnace_cook_total(ticks, 1.0)? {
+                return Err(ContainerPlanError::InvalidFurnaceState);
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FurnaceTickPlan {
     pub transfer: ContainerTransferPlan,
@@ -316,15 +368,7 @@ pub fn plan_furnace_tick(
     rules: &(impl FurnaceRuleResolver + ?Sized),
 ) -> Result<FurnaceTickPlan, ContainerPlanError> {
     validate_furnace(furnace)?;
-    if state.timers.burn_ticks_left > state.timers.fuel_total
-        || (state.timers.cook_progress != 0 && state.timers.cook_progress >= state.cook_total)
-        || !state.speed_multiplier.is_finite()
-    {
-        return Err(ContainerPlanError::InvalidFurnaceState);
-    }
-    if !matches!(state.speed_multiplier, 1.0 | 2.0) {
-        return Err(ContainerPlanError::UnsupportedFurnaceEffect);
-    }
+    state.validate()?;
     let mut transfer = ContainerTransferPlan::default();
     transfer.expect(furnace)?;
     let input = furnace.read(FURNACE_INPUT)?;
@@ -332,6 +376,13 @@ pub fn plan_furnace_tick(
     let output = furnace.read(FURNACE_OUTPUT)?;
     for stack in [input, fuel, output].into_iter().flatten() {
         stack_limit(rules, stack)?;
+    }
+    if state.has_legacy_progress_without_total() {
+        let recipe = match input {
+            Some(input) => rules.smelting_recipe(input)?,
+            None => None,
+        };
+        state.validate_legacy_progress(recipe.map(|recipe| recipe.cook_ticks))?;
     }
     state.timers.burn_ticks_left = state.timers.burn_ticks_left.saturating_sub(1);
     let already_lit = state.timers.burn_ticks_left != 0;
@@ -375,9 +426,12 @@ pub fn plan_furnace_tick(
         remap_cook_total(&mut state, recipe.cook_ticks, spec.speed_multiplier)?;
         state.timers.burn_ticks_left = spec.burn_ticks;
         state.timers.fuel_total = spec.burn_ticks;
-    } else if state.cook_total != furnace_cook_total(recipe.cook_ticks, state.speed_multiplier)? {
-        return Err(ContainerPlanError::UnsupportedFurnaceEffect);
     }
+    // Pinned 26.3 serverTick bytecode 323..361: a furnace that is
+    // already lit advances against its SAVED total, even when missing
+    // (load default zero) or different from the current recipe/speed.
+    // Only completion recomputes the next total. No extra fuel is used.
+    let completed_cook_total = furnace_cook_total(recipe.cook_ticks, state.speed_multiplier)?;
     state.timers.cook_progress = state
         .timers
         .cook_progress
@@ -394,6 +448,7 @@ pub fn plan_furnace_tick(
         transfer.write(furnace, FURNACE_INPUT, remaining(input, 1)?)?;
         transfer.write(furnace, FURNACE_OUTPUT, Some(new_output))?;
         state.timers.cook_progress = 0;
+        state.cook_total = completed_cook_total;
     }
     transfer.write(furnace, FURNACE_FUEL, new_fuel)?;
     Ok(tick_plan(transfer, state))

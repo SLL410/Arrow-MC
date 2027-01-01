@@ -32,6 +32,14 @@ impl WorldStorageFormat {
     }
 }
 
+const fn default_startup_chunk_radius() -> u8 {
+    1
+}
+
+fn is_default_startup_chunk_radius(radius: &u8) -> bool {
+    *radius == default_startup_chunk_radius()
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct EngineConfig {
@@ -42,6 +50,14 @@ pub struct EngineConfig {
     pub generated_dir: PathBuf,
     pub tick_rate_hz: u32,
     pub view_distance: u8,
+    /// Chebyshev radius of the immutable startup catalog. Radius 1 retains
+    /// the original courtyard and ARW baseline bytes; larger areas are not
+    /// runtime loading. The canonical ARW baseline binds this world identity.
+    #[serde(
+        default = "default_startup_chunk_radius",
+        skip_serializing_if = "is_default_startup_chunk_radius"
+    )]
+    pub startup_chunk_radius: u8,
     pub max_players: usize,
     pub offline_login: bool,
     /// Operator identities resolved only after authenticated admission.
@@ -68,6 +84,7 @@ impl Default for EngineConfig {
             generated_dir: PathBuf::from("generated"),
             tick_rate_hz: 20,
             view_distance: 10,
+            startup_chunk_radius: default_startup_chunk_radius(),
             max_players: 300,
             offline_login: false,
             operator_uuids: BTreeSet::new(),
@@ -315,6 +332,10 @@ impl EngineConfig {
         override_path("ARROW_OFFICIAL_GENERATED", &mut config.generated_dir);
         override_parsed("ARROW_TICK_RATE_HZ", &mut config.tick_rate_hz)?;
         override_parsed("ARROW_VIEW_DISTANCE", &mut config.view_distance)?;
+        override_parsed(
+            "ARROW_STARTUP_CHUNK_RADIUS",
+            &mut config.startup_chunk_radius,
+        )?;
         override_parsed("ARROW_MAX_PLAYERS", &mut config.max_players)?;
         override_parsed("ARROW_OFFLINE_LOGIN", &mut config.offline_login)?;
         config.validate()?;
@@ -344,6 +365,12 @@ impl EngineConfig {
             return Err(ConfigError::Invalid {
                 field: "view_distance",
                 detail: "configured chunk view distance must be 2 through 32".into(),
+            });
+        }
+        if !(1..=16).contains(&self.startup_chunk_radius) {
+            return Err(ConfigError::Invalid {
+                field: "startup_chunk_radius",
+                detail: "startup chunk radius must be 1 through 16".into(),
             });
         }
         if self.max_players == 0 || i32::try_from(self.max_players).is_err() {
@@ -391,5 +418,45 @@ where
         }
         Err(env::VarError::NotPresent) => Ok(()),
         Err(source) => Err(ConfigError::Environment { key, source }),
+    }
+}
+
+#[cfg(test)]
+mod startup_radius_tests {
+    use super::*;
+
+    #[test]
+    fn startup_radius_defaults_and_bounds() {
+        let legacy: EngineConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(legacy.startup_chunk_radius, 1);
+        assert!(
+            serde_json::to_value(&legacy)
+                .unwrap()
+                .get("startup_chunk_radius")
+                .is_none()
+        );
+        for radius in [1, 2, 16] {
+            let config = EngineConfig {
+                startup_chunk_radius: radius,
+                ..EngineConfig::default()
+            };
+            config.validate().unwrap();
+            let serialized = serde_json::to_vec(&config).unwrap();
+            let restored: EngineConfig = serde_json::from_slice(&serialized).unwrap();
+            assert_eq!(restored.startup_chunk_radius, radius);
+        }
+        for radius in [0, 17, u8::MAX] {
+            let config = EngineConfig {
+                startup_chunk_radius: radius,
+                ..EngineConfig::default()
+            };
+            assert!(matches!(
+                config.validate(),
+                Err(ConfigError::Invalid {
+                    field: "startup_chunk_radius",
+                    ..
+                })
+            ));
+        }
     }
 }

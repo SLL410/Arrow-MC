@@ -721,3 +721,126 @@ async fn session_lease_arw_closing_coupled_save_and_stale_completion_fenced() {
     assert_eq!(load_current(&mut reboot, uuid).await, expected_final);
     arw_lease_stop(reboot).await;
 }
+
+#[cfg(test)]
+#[cfg(unix)]
+fn commit_arw_chunk_block(
+    engine: &mut ArrowEngine,
+    pos: arrow_game::types::BlockPos,
+    before: arrow_game::types::BlockStateId,
+    after: arrow_game::types::BlockStateId,
+) {
+    assert_eq!(engine.world_block_state(pos), Some(before));
+    let mut plan = PlannedTxBuilder::new(MutationCause::PlayerAction);
+    plan.require(Precondition::BlockStateIs {
+        pos,
+        expected: before,
+    });
+    plan.push(StateOp::SetBlock { pos, state: after }).unwrap();
+    let mut hooks = EventFreeHooks::default();
+    let mut executor = CommitExecutor::new_with_official(
+        &mut engine.state.world,
+        &mut engine.state.players,
+        &mut engine.state.entities,
+        &mut engine.state.shared,
+        &mut engine.post_commit,
+        &engine.official,
+    );
+    assert!(matches!(
+        FlowRunner::run(&mut executor, Ok(plan.build()), &mut hooks),
+        FlowOutcome::Applied(_)
+    ));
+    assert!(hooks.into_fault().is_none());
+    drop(executor);
+    assert_eq!(engine.world_block_state(pos), Some(after));
+    engine.dispatch_receipts().unwrap();
+}
+
+#[cfg(test)]
+#[cfg(unix)]
+fn arw_chunk_completion(
+    event: &PersistEvent,
+    expected: arrow_game::types::ChunkPos,
+) -> (u64, arrow_game::types::SaveGen) {
+    let PersistEvent::CoupledSaved { tx_id, generations } = event else {
+        panic!("expected actual durable chunk checkpoint: {event:?}");
+    };
+    let [(PersistKey::Chunk { chunk, .. }, generation)] = generations.as_slice() else {
+        panic!("unexpected coupled epoch owners: {generations:?}");
+    };
+    assert_eq!(*chunk, expected);
+    (*tx_id, *generation)
+}
+
+#[cfg(test)]
+#[cfg(unix)]
+#[tokio::test]
+async fn arw_chunk_save_rising_generations_and_stale_ack_fenced() {
+    use arrow_game::types::{BlockPos, BlockStateId};
+
+    let root = TestRoot::new();
+    let mut engine = ArrowEngine::boot(arw_lease_config(&root)).await.unwrap();
+    assert!(engine.persistence_arw_only());
+    let a = BlockPos::new(8, 100, 8);
+    let b = BlockPos::new(9, 100, 8);
+    let chunk = a.chunk_pos();
+    assert_eq!(b.chunk_pos(), chunk);
+    let stone = engine
+        .official
+        .block_state_by_name("minecraft:stone")
+        .unwrap();
+
+    commit_arw_chunk_block(&mut engine, a, BlockStateId::AIR, stone);
+    assert_eq!(engine.persistence.dirty_key_count(), 1);
+    engine.persist_dispatch(100, false).unwrap();
+    assert_eq!(engine.persistence.metrics().pending_saves, 1);
+    assert_eq!(engine.persistence.checkpoint_stats().acknowledged, 0);
+
+    // Edit the same real chunk during the first still-unobserved epoch.
+    commit_arw_chunk_block(&mut engine, b, BlockStateId::AIR, stone);
+    assert_eq!(engine.persistence.dirty_key_count(), 2);
+    engine.persist_dispatch(200, false).unwrap();
+    assert_eq!(engine.persistence.pending_save_commands(), 0);
+    assert_eq!(engine.persistence.metrics().pending_saves, 1);
+    let first_ack = wait_save(&mut engine).await;
+    let (tx1, gen1) = arw_chunk_completion(&first_ack, chunk);
+    assert_eq!(engine.persistence.checkpoint_stats().acknowledged, 1);
+    assert_eq!(engine.persistence.dirty_key_count(), 1);
+
+    engine.persist_dispatch(200, false).unwrap();
+    assert_eq!(engine.persistence.metrics().pending_saves, 1);
+    // A third live edit explicitly reverts the earlier block while the second
+    // epoch flies. Attack the new actual flight with the observed old ACK.
+    commit_arw_chunk_block(&mut engine, a, stone, BlockStateId::AIR);
+    assert_eq!(engine.persistence.dirty_key_count(), 2);
+    assert!(matches!(
+        engine.persistence.observe_save_completion(&first_ack),
+        Err(super::persistence::PersistQueueError::FinalSaveFenceMismatch)
+    ));
+    assert_eq!(engine.persistence.checkpoint_stats().acknowledged, 1);
+    assert_eq!(engine.persistence.metrics().pending_saves, 1);
+    assert_eq!(engine.persistence.dirty_key_count(), 2);
+
+    let second_ack = wait_save(&mut engine).await;
+    let (tx2, gen2) = arw_chunk_completion(&second_ack, chunk);
+    assert!(tx2 > tx1 && gen2 > gen1);
+    assert_eq!(engine.persistence.checkpoint_stats().acknowledged, 2);
+    assert_eq!(engine.persistence.dirty_key_count(), 1);
+    engine.persist_dispatch(300, false).unwrap();
+    assert_eq!(engine.persistence.metrics().pending_saves, 1);
+    let third_ack = wait_save(&mut engine).await;
+    let (tx3, gen3) = arw_chunk_completion(&third_ack, chunk);
+    assert!(tx3 > tx2 && gen3 > gen2);
+    assert_eq!(engine.persistence.checkpoint_stats().acknowledged, 3);
+    assert_eq!(engine.persistence.checkpoint_stats().total_keys, 3);
+    assert_eq!(engine.persistence.dirty_key_count(), 0);
+    assert_eq!(engine.world_block_state(a), Some(BlockStateId::AIR));
+    assert_eq!(engine.world_block_state(b), Some(stone));
+    arw_lease_stop(engine).await;
+
+    let reboot = ArrowEngine::boot(arw_lease_config(&root)).await.unwrap();
+    assert!(reboot.persistence_arw_only());
+    assert_eq!(reboot.world_block_state(a), Some(BlockStateId::AIR));
+    assert_eq!(reboot.world_block_state(b), Some(stone));
+    arw_lease_stop(reboot).await;
+}

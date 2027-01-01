@@ -275,7 +275,7 @@ fn t2_container_adapters_chest_furnace_hopper_end_to_end() {
             Some(5),
             &[(0, stone(1))],
         );
-        place(unsupported, "minecraft:barrel", None, &[]);
+        place(unsupported, "minecraft:dispenser", None, &[]);
         place(ordinary, "minecraft:stone", None, &[]);
     }
     let shared_air = Arc::new(ChunkSection::filled(air));

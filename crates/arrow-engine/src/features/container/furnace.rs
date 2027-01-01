@@ -20,8 +20,9 @@ use arrow_game::{
     container::{
         ChestSlot, ContainerItemRead, ContainerPlanError, ContainerTarget, ContainerTransferPlan,
         FURNACE_CAPACITY, FURNACE_INPUT, FURNACE_OUTPUT, FurnaceClickSlot, FurnaceFuel,
-        FurnaceRecipe, FurnaceRuleResolver, FurnaceTickDelta, FurnaceTickPlan, FurnaceTickState,
-        SlotWrite, can_place_furnace_item, plan_furnace_slot_click, plan_furnace_tick,
+        FurnaceKind, FurnaceRecipe, FurnaceRuleResolver, FurnaceTickDelta, FurnaceTickPlan,
+        FurnaceTickState, SlotWrite, can_place_furnace_item, furnace_cook_total,
+        plan_furnace_slot_click, plan_furnace_tick,
     },
     item::{InventoryBox, InventoryRead, ItemComponents, ItemStack},
     types::{BlockEntityGen, BlockPos, ConnGen, GameMode, ItemId, ItemRead, PlayerId},
@@ -284,11 +285,19 @@ pub(super) fn furnace_at<'a>(
     lookup: &impl Fn(&'a WorldState, BlockPos) -> Option<StoredContainer<'a>>,
 ) -> Result<BoundContainer<'a>, ContainerFeatureError> {
     let (state, name) = block_at(world, official, pos)?;
-    // These rules are specifically ordinary smelting, not blasting/smoking.
-    if name != "minecraft:furnace" {
+    if FurnaceKind::from_block_name(name).is_none() {
         return Err(ContainerFeatureError::UnsupportedContainer(pos));
     }
     bind_storage(world, official, lookup, pos, state, FURNACE_CAPACITY)
+}
+
+fn kind_at(
+    world: &WorldState,
+    official: &OfficialData,
+    pos: BlockPos,
+) -> Result<FurnaceKind, ContainerFeatureError> {
+    let (_, name) = block_at(world, official, pos)?;
+    FurnaceKind::from_block_name(name).ok_or(ContainerFeatureError::UnsupportedContainer(pos))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -306,6 +315,9 @@ pub fn plan_furnace_click<'a>(
     click: FurnaceClick,
     rules: &OfficialFurnaceRules<'_, '_>,
 ) -> Result<ContainerProposal<ContainerTransferPlan>, ContainerFeatureError> {
+    if kind_at(world, rules.official(), pos)? != FurnaceKind::Furnace {
+        return Err(ContainerFeatureError::UnsupportedContainer(pos));
+    }
     plan_click(world, pos, lookup, player, click, rules.official(), rules)
 }
 
@@ -342,6 +354,9 @@ pub fn plan_furnace_update<'a>(
     timers: FurnaceTickState,
     rules: &OfficialFurnaceRules<'_, '_>,
 ) -> Result<ContainerProposal<FurnaceTickPlan>, ContainerFeatureError> {
+    if kind_at(world, rules.official(), pos)? != FurnaceKind::Furnace {
+        return Err(ContainerFeatureError::UnsupportedContainer(pos));
+    }
     plan_update(world, pos, lookup, timers, rules.official(), rules)
 }
 
@@ -461,6 +476,7 @@ fn furnace_pickup(
     slot: ChestSlot,
     button: i8,
     official: &OfficialData,
+    rules: &impl FurnaceRuleResolver,
 ) -> Result<(ContainerProposal<ContainerTransferPlan>, Option<ItemStack>), ContainerFeatureError> {
     if !matches!(button, 0 | 1) {
         return Err(ContainerPlanError::InvalidCount.into());
@@ -505,7 +521,7 @@ fn furnace_pickup(
     if matches!(target, ContainerTarget::Container(_))
         && let Some(new) = new_slot.as_ref()
         && before.is_none_or(|old| !old.can_stack_with(new) || new.count > old.count)
-        && !can_place_furnace_item(index, new, &OfficialDataFurnaceRules::new(official, false))?
+        && !can_place_furnace_item(index, new, rules)?
     {
         return Err(ContainerPlanError::InvalidPlacement.into());
     }
@@ -556,9 +572,14 @@ fn plan_furnace_action(
             "furnace click actor not permitted",
         ));
     }
-    // furnace_at admits only minecraft:furnace. The verified startup
-    // fast_cooking predicate matches exclusively blast_furnace and smoker.
-    let rules = OfficialDataFurnaceRules::new(official, false);
+    let kind = kind_at(world, official, pos).map_err(|error| {
+        Reject::new(
+            RejectCode::InvalidInput,
+            error.to_string(),
+            Some(resync.clone()),
+        )
+    })?;
+    let rules = OfficialDataFurnaceRules::for_kind(official, kind);
     let inventory = record.inventory();
     let cursor = record.cursor_item();
     let plan = match action {
@@ -574,7 +595,7 @@ fn plan_furnace_action(
         .map(|proposal| (proposal, cursor.cloned())),
         FurnaceAction::Pickup { slot, button } => {
             furnace_at(world, official, pos, &stored_container_from_world).and_then(|furnace| {
-                furnace_pickup(&furnace, inventory, cursor, slot, button, official)
+                furnace_pickup(&furnace, inventory, cursor, slot, button, official, &rules)
             })
         }
     };
@@ -699,7 +720,7 @@ fn plan_furnace_action(
     Ok(tx.build())
 }
 
-/// Resolve an ordinary-speed furnace tick against actual world storage and
+/// Resolve a family furnace tick against actual world storage and
 /// the authoritative recipes/fuels, preserving the supplied owner's timing
 /// preimage. Compatibility pure proposal only; the official tick transaction
 /// builder below additionally reads and fences the authoritative metadata.
@@ -709,9 +730,8 @@ pub fn plan_furnace_tick_official(
     official: &OfficialData,
     timers: FurnaceTickState,
 ) -> Result<ContainerProposal<FurnaceTickPlan>, ContainerFeatureError> {
-    // furnace_at admits only minecraft:furnace. The verified startup
-    // fast_cooking predicate matches exclusively blast_furnace and smoker.
-    let rules = OfficialDataFurnaceRules::new(official, false);
+    let kind = kind_at(world, official, pos)?;
+    let rules = OfficialDataFurnaceRules::for_kind(official, kind);
     plan_update(
         world,
         pos,
@@ -748,11 +768,15 @@ fn timer_value(
 fn read_timers(
     nbt: &TypedNbtCompound,
     pos: BlockPos,
+    kind: FurnaceKind,
 ) -> Result<FurnaceTickState, ContainerFeatureError> {
-    match nbt.get(SPEED) {
-        None => {}
-        Some(TypedNbtValue::FloatBits(bits)) if *bits == 1.0_f32.to_bits() => {}
+    let speed_multiplier = match nbt.get(SPEED) {
+        None => 1.0,
+        Some(TypedNbtValue::FloatBits(bits)) => f32::from_bits(*bits),
         Some(_) => return Err(ContainerFeatureError::InvalidField { pos, key: SPEED }),
+    };
+    if speed_multiplier != 1.0 && !(kind.fast_cooking() && speed_multiplier == 2.0) {
+        return Err(ContainerFeatureError::InvalidField { pos, key: SPEED });
     }
     let timers = FurnaceTickDelta {
         cook_progress: timer_value(nbt, pos, COOK_SPENT)?,
@@ -768,7 +792,7 @@ fn read_timers(
     Ok(FurnaceTickState {
         timers,
         cook_total,
-        speed_multiplier: 1.0,
+        speed_multiplier,
     })
 }
 
@@ -782,11 +806,12 @@ pub fn read_furnace_timers(
     let be = world
         .block_entity(pos)
         .ok_or(ContainerFeatureError::InvalidStorage(pos))?;
-    read_timers(&be.nbt, pos)
+    read_timers(&be.nbt, pos, kind_at(world, official, pos)?)
 }
 
 fn official_recipe<'a>(
     official: &'a OfficialData,
+    kind: FurnaceKind,
     input: Option<&ItemStack>,
 ) -> Result<Option<&'a OfficialSmeltingRecipe>, ContainerFeatureError> {
     let Some(input) = input else {
@@ -795,7 +820,7 @@ fn official_recipe<'a>(
     if input.components != ItemComponents::default() || official.item_name(input.item).is_none() {
         return Err(ContainerPlanError::UnsupportedFurnaceEffect.into());
     }
-    Ok(official.smelting_recipe_for(input.item))
+    Ok(official.cooking_recipe_for(kind, input.item))
 }
 
 fn stage_timers(
@@ -837,6 +862,14 @@ fn stage_timers(
             .map_err(ContainerFeatureError::Transaction)?;
         }
     }
+    if old.speed_multiplier.to_bits() != next.speed_multiplier.to_bits() {
+        tx.push(StateOp::SetBlockEntityField {
+            pos,
+            key: SPEED.to_owned(),
+            value: Some(TypedNbtValue::FloatBits(next.speed_multiplier.to_bits())),
+        })
+        .map_err(ContainerFeatureError::Transaction)?;
+    }
     Ok(())
 }
 
@@ -861,8 +894,12 @@ pub(super) fn reset_furnace_input(
     let be = world
         .block_entity(pos)
         .ok_or(ContainerFeatureError::InvalidStorage(pos))?;
-    let old = read_timers(&be.nbt, pos)?;
-    let cook_total = official_recipe(official, after)?.map_or(200, |recipe| recipe.cooking_ticks);
+    let kind = kind_at(world, official, pos)?;
+    let old = read_timers(&be.nbt, pos, kind)?;
+    let cook_total = match official_recipe(official, kind, after)? {
+        Some(recipe) => furnace_cook_total(recipe.cooking_ticks, old.speed_multiplier)?,
+        None => 200, // pinned getTotalCookTime no-recipe fallback
+    };
     let next = FurnaceTickState {
         timers: FurnaceTickDelta {
             cook_progress: 0,
@@ -879,6 +916,7 @@ fn stage_recipe_use(
     pos: BlockPos,
     nbt: &TypedNbtCompound,
     official: &OfficialData,
+    kind: FurnaceKind,
     recipe: &OfficialSmeltingRecipe,
 ) -> Result<(), ContainerFeatureError> {
     let invalid = || ContainerFeatureError::InvalidField {
@@ -896,7 +934,7 @@ fn stage_recipe_use(
     for (key, value) in used.iter() {
         if !matches!(value, TypedNbtValue::Int(count) if *count > 0)
             || !official
-                .smelting_recipes()
+                .cooking_recipes(kind)
                 .iter()
                 .any(|known| known.recipe_id == key)
         {
@@ -924,7 +962,7 @@ fn stage_recipe_use(
     Ok(())
 }
 
-/// One ordinary-speed tick, including real recipe-use and same-gen LIT
+/// One family furnace tick, including real recipe-use and same-gen LIT
 /// transition. Unsupported speed/remainder and malformed state fail closed.
 pub fn plan_furnace_tick_tx(
     world: &WorldState,
@@ -935,8 +973,9 @@ pub fn plan_furnace_tick_tx(
     let be = world
         .block_entity(pos)
         .ok_or(ContainerFeatureError::InvalidStorage(pos))?;
-    let old = read_timers(&be.nbt, pos)?;
-    let recipe = official_recipe(official, furnace.storage.slots.slot(FURNACE_INPUT))?;
+    let kind = kind_at(world, official, pos)?;
+    let old = read_timers(&be.nbt, pos, kind)?;
+    let recipe = official_recipe(official, kind, furnace.storage.slots.slot(FURNACE_INPUT))?;
     let proposal = plan_furnace_tick_official(world, pos, official, old)?;
     let completed = proposal
         .plan
@@ -944,22 +983,7 @@ pub fn plan_furnace_tick_tx(
         .writes
         .iter()
         .any(|write| write.slot_index == FURNACE_OUTPUT);
-    let delta = proposal.plan.delta;
-    let ignited = old.timers.burn_ticks_left <= 1 && delta.burn_ticks_left > 0;
-    let mut next = FurnaceTickState {
-        timers: delta,
-        ..old
-    };
-    if ignited || completed {
-        let recipe = recipe.ok_or(ContainerPlanError::InvalidFurnaceRule)?;
-        next.cook_total = recipe.cooking_ticks;
-    }
-    if !ignited
-        && (completed || delta.cook_progress > old.timers.cook_progress)
-        && recipe.is_none_or(|recipe| old.cook_total != recipe.cooking_ticks)
-    {
-        return Err(ContainerPlanError::UnsupportedFurnaceEffect.into());
-    }
+    let next = proposal.plan.next_state();
     let mut properties = official
         .block_state_properties(furnace.state)
         .ok_or(ContainerFeatureError::InvalidProperties(pos))?
@@ -969,7 +993,7 @@ pub fn plan_furnace_tick_tx(
         Some("false") => false,
         _ => return Err(ContainerFeatureError::InvalidProperties(pos)),
     };
-    let lit = delta.burn_ticks_left > 0;
+    let lit = next.timers.burn_ticks_left > 0;
     let new_state = if lit != was_lit {
         properties.insert("lit".to_owned(), lit.to_string());
         let block = official
@@ -1006,6 +1030,7 @@ pub fn plan_furnace_tick_tx(
             pos,
             &be.nbt,
             official,
+            kind,
             recipe.ok_or(ContainerPlanError::InvalidFurnaceRule)?,
         )?;
     }

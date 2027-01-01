@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 
 use arrow_game::{
     change::{MutationCause, PlannedTx, Precondition, Reject, RejectCode, StateOp},
+    container::FurnaceKind,
     item::ItemStack,
     types::{BlockEntityGen, BlockPos, BlockRead, BlockStateId, EntityKey},
 };
@@ -275,7 +276,7 @@ fn observe_applied(
             if be.nbt.get(&key) != previous.as_ref() {
                 fields_changed = true;
                 furnace_data_changed |=
-                    be.kind == "minecraft:furnace" && public_furnace_field(&key);
+                    FurnaceKind::from_block_name(&be.kind).is_some() && public_furnace_field(&key);
             }
         }
         let block_state_changed = match preimage.block_state {
@@ -360,7 +361,9 @@ fn run_scheduled(
         // Plan each owner fresh: a preceding hopper may have changed this
         // furnace or its neighbor. R509 allows one hopper action per tick.
         let plan = match be.kind.as_str() {
-            "minecraft:furnace" => plan_furnace_tick_tx(&state.world, official, pos),
+            "minecraft:furnace" | "minecraft:blast_furnace" | "minecraft:smoker" => {
+                plan_furnace_tick_tx(&state.world, official, pos)
+            }
             "minecraft:hopper" => plan_hopper_tick_tx(&state.world, official, pos, &state.entities),
             _ => {
                 tracing::warn!(?pos, ?generation, kind = %be.kind, "unsupported timed BE index member; skipped");
@@ -769,3 +772,7 @@ mod hopper_pickup_tests {
         assert_eq!(conserved_total(&state, source, item), total + 1);
     }
 }
+
+#[cfg(all(test, unix))]
+#[path = "container_tick_family_tests.rs"]
+mod furnace_family_tests;

@@ -20,6 +20,8 @@ mod container_break_crash_gate;
 mod container_break_gate;
 #[path = "t2_n3_wiring_suite/container_crash_gate.rs"]
 mod container_crash_gate;
+#[path = "t2_n3_wiring_suite/container_family_gate.rs"]
+mod container_family_gate;
 #[path = "t2_n3_wiring_suite/container_menu_and_official_contracts.rs"]
 mod container_menu_and_official_contracts;
 #[path = "t2_n3_wiring_suite/container_physics_entity_contracts.rs"]

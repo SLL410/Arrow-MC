@@ -1,7 +1,7 @@
 //! Pinned 26.3 furnace facts, resolved once at startup from JAR and item defaults.
 use std::collections::{BTreeMap, BTreeSet};
 
-use arrow_game::types::ItemId;
+use arrow_game::{container::FurnaceKind, types::ItemId};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::Value;
 
@@ -32,8 +32,8 @@ pub struct OfficialCookingFuel {
 }
 
 pub(super) struct FurnaceData {
-    recipes: Vec<OfficialSmeltingRecipe>,
-    by_input: BTreeMap<ItemId, usize>,
+    recipes: [Vec<OfficialSmeltingRecipe>; 3],
+    by_input: [BTreeMap<ItemId, usize>; 3],
     fuels: BTreeMap<ItemId, OfficialCookingFuel>,
 }
 
@@ -102,8 +102,8 @@ fn load_recipes(
     jar: &Jar<'_>,
     items: &Items,
     tags: &ItemTags,
-) -> Result<Vec<OfficialSmeltingRecipe>, OfficialError> {
-    let mut recipes = Vec::new();
+) -> Result<[Vec<OfficialSmeltingRecipe>; 3], OfficialError> {
+    let mut recipes: [Vec<_>; 3] = std::array::from_fn(|_| Vec::new());
     for path in jar.names() {
         let Some(name) = path
             .strip_prefix("data/minecraft/recipe/")
@@ -112,14 +112,16 @@ fn load_recipes(
             continue;
         };
         let value: Value = parse_json(path, &jar.read(path, 1024 * 1024)?)?;
-        if value
+        let kind = match value
             .get("type")
             .and_then(Value::as_str)
             .ok_or_else(|| invalid(format!("missing recipe type: {path}")))?
-            != "minecraft:smelting"
         {
-            continue;
-        }
+            "minecraft:smelting" => FurnaceKind::Furnace,
+            "minecraft:blasting" => FurnaceKind::BlastFurnace,
+            "minecraft:smoking" => FurnaceKind::Smoker,
+            _ => continue,
+        };
         let raw: Smelting = serde_json::from_value(value)
             .map_err(|e| invalid(format!("invalid smelting recipe {path}: {e}")))?;
         let result = items
@@ -137,7 +139,7 @@ fn load_recipes(
                 "invalid smelting time/experience/output count {path}"
             )));
         }
-        recipes.push(OfficialSmeltingRecipe {
+        recipes[kind.index()].push(OfficialSmeltingRecipe {
             recipe_id: format!("minecraft:{name}"),
             inputs: raw.ingredient.resolve(items, tags)?,
             result,
@@ -146,8 +148,10 @@ fn load_recipes(
             experience: raw.experience,
         });
     }
-    if recipes.len() != 73 {
-        return Err(invalid("official smelting recipe count mismatch"));
+    // Pinned 26.3: 73 smelting, 25 blasting, 9 smoking. The raw recipe
+    // duration is 200 in all three; speed is a separate fuel provider.
+    if recipes.each_ref().map(Vec::len) != [73, 25, 9] {
+        return Err(invalid("official cooking recipe family count mismatch"));
     }
     Ok(recipes)
 }
@@ -382,18 +386,20 @@ impl FurnaceData {
         blocks: &Blocks,
     ) -> Result<Self, OfficialError> {
         let recipes = load_recipes(jar, items, tags)?;
-        let mut by_input = BTreeMap::new();
-        for (index, recipe) in recipes.iter().enumerate() {
-            for &item in &recipe.inputs {
-                if by_input.insert(item, index).is_some() {
-                    return Err(invalid(format!(
-                        "ambiguous official smelting input {item:?}"
-                    )));
+        let mut by_input: [BTreeMap<_, _>; 3] = std::array::from_fn(|_| BTreeMap::new());
+        for (family, recipes) in recipes.iter().enumerate() {
+            for (index, recipe) in recipes.iter().enumerate() {
+                for &item in &recipe.inputs {
+                    if by_input[family].insert(item, index).is_some() {
+                        return Err(invalid(format!(
+                            "ambiguous official cooking family {family} input {item:?}"
+                        )));
+                    }
                 }
             }
         }
-        if by_input.len() != 163 {
-            return Err(invalid("official smelting input count mismatch"));
+        if by_input.each_ref().map(BTreeMap::len) != [163, 62, 9] {
+            return Err(invalid("official cooking family input count mismatch"));
         }
         let fuels = load_fuels(jar, items, blocks)?;
         Ok(Self {
@@ -406,13 +412,23 @@ impl FurnaceData {
 
 impl OfficialData {
     pub fn smelting_recipes(&self) -> &[OfficialSmeltingRecipe] {
-        &self.furnace.recipes
+        self.cooking_recipes(FurnaceKind::Furnace)
     }
 
     pub fn smelting_recipe_for(&self, input: ItemId) -> Option<&OfficialSmeltingRecipe> {
-        self.furnace
-            .recipes
-            .get(*self.furnace.by_input.get(&input)?)
+        self.cooking_recipe_for(FurnaceKind::Furnace, input)
+    }
+
+    pub fn cooking_recipes(&self, kind: FurnaceKind) -> &[OfficialSmeltingRecipe] {
+        &self.furnace.recipes[kind.index()]
+    }
+
+    pub fn cooking_recipe_for(
+        &self,
+        kind: FurnaceKind,
+        input: ItemId,
+    ) -> Option<&OfficialSmeltingRecipe> {
+        self.furnace.recipes[kind.index()].get(*self.furnace.by_input[kind.index()].get(&input)?)
     }
 
     /// Only pinned default item facts; modified stacks need separate resolution.

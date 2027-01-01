@@ -108,6 +108,16 @@ pub fn discover_chest<'a>(
     pos: BlockPos,
     lookup: &impl Fn(&'a WorldState, BlockPos) -> Option<StoredContainer<'a>>,
 ) -> Result<ChestSelection<'a>, ContainerFeatureError> {
+    // Barrel uses the same single 27-slot transfer layout, but never chest
+    // properties, pairing, or lid obstruction.
+    let (state, name) = block_at(world, official, pos)?;
+    if name == "minecraft:barrel" {
+        let primary = bind_storage(world, official, lookup, pos, state, CHEST_CAPACITY)?;
+        return Ok(ChestSelection {
+            primary,
+            secondary: None,
+        });
+    }
     let chest = chest_state(world, official, pos)?;
     let current = bind_storage(world, official, lookup, pos, chest.state, CHEST_CAPACITY)?;
     let result = if chest.half == Half::Single {

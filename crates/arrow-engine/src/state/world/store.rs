@@ -188,7 +188,13 @@ impl WorldState {
     }
 
     pub(super) fn is_timed_block_entity(data: &BlockEntityData) -> bool {
-        matches!(data.kind.as_str(), "minecraft:furnace" | "minecraft:hopper")
+        matches!(
+            data.kind.as_str(),
+            "minecraft:furnace"
+                | "minecraft:blast_furnace"
+                | "minecraft:smoker"
+                | "minecraft:hopper"
+        )
     }
 
     pub(super) fn update_timed_block_entity(&mut self, pos: BlockPos, timed: bool) {

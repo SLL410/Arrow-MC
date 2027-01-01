@@ -8,17 +8,19 @@ use crate::{
 };
 use arrow_game::{
     container::{
-        ContainerItemRead, ContainerPlanError, FurnaceFuel, FurnaceRecipe, FurnaceRuleResolver,
+        ContainerItemRead, ContainerPlanError, FurnaceFuel, FurnaceKind, FurnaceRecipe,
+        FurnaceRuleResolver,
     },
     item::{ItemComponents, ItemStack},
     types::{BlockPos, ItemId},
 };
 
-/// Resolve directly from the startup-verified ordinary smelting and default
-/// cooking-fuel tables. Fast cooking selects the actual provider context;
-/// it does not claim support for blasting/smoking recipes or timer remapping.
+/// Resolve from the startup-verified cooking family and fuel provider tables.
+/// The legacy bool constructor retains ordinary recipe selection for callers
+/// that request provider facts only; actual machine owners select their kind.
 pub struct OfficialDataFurnaceRules<'a> {
     official: &'a OfficialData,
+    kind: FurnaceKind,
     fast_cooking: bool,
 }
 
@@ -26,7 +28,16 @@ impl<'a> OfficialDataFurnaceRules<'a> {
     pub fn new(official: &'a OfficialData, fast_cooking: bool) -> Self {
         Self {
             official,
+            kind: FurnaceKind::Furnace,
             fast_cooking,
+        }
+    }
+
+    pub fn for_kind(official: &'a OfficialData, kind: FurnaceKind) -> Self {
+        Self {
+            official,
+            kind,
+            fast_cooking: kind.fast_cooking(),
         }
     }
 
@@ -63,7 +74,7 @@ impl FurnaceRuleResolver for OfficialDataFurnaceRules<'_> {
         let item = self.prototype(input)?;
         Ok(self
             .official
-            .smelting_recipe_for(item)
+            .cooking_recipe_for(self.kind, item)
             .map(|recipe| FurnaceRecipe {
                 result: ItemStack::new(recipe.result, recipe.result_count),
                 cook_ticks: recipe.cooking_ticks,
@@ -96,7 +107,7 @@ impl FurnaceRuleResolver for OfficialDataFurnaceRules<'_> {
         fuel_slot: Option<&ItemStack>,
     ) -> Result<Option<ItemStack>, ContainerPlanError> {
         let item = self.prototype(input)?;
-        if self.official.smelting_recipe_for(item).is_none() {
+        if self.official.cooking_recipe_for(self.kind, item).is_none() {
             return Err(ContainerPlanError::InvalidFurnaceRule);
         }
         // Pinned 26.3 AbstractFurnaceBlockEntity.burn: wet sponge and a

@@ -863,6 +863,54 @@
         "engine::session_lease_tests::session_lease_closing_pending_save_and_stale_completion_fenced",
         "engine::session_lease_tests::session_lease_arw_closing_coupled_save_and_stale_completion_fenced"
       ]
+    },
+    {
+      "obligation_id": "VAN-BLOCK_ENTITY-BARREL",
+      "tier": "T2",
+      "source": "verify/v5-contracts/tests/t2_n3_wiring_suite/container_family_gate.rs",
+      "tests": [
+        "container_family_gate::t2_live_barrel_menu_transfer_and_restart"
+      ]
+    },
+    {
+      "obligation_id": "VAN-BLOCK_ENTITY-BLAST_FURNACE",
+      "tier": "T2",
+      "source": "verify/v5-contracts/tests/t2_n3_wiring_suite/container_family_gate.rs",
+      "tests": [
+        "container_family_gate::t2_live_blast_furnace_menu_recipe_speed_hoppers_restart"
+      ]
+    },
+    {
+      "obligation_id": "VAN-BLOCK_ENTITY-SMOKER",
+      "tier": "T2",
+      "source": "verify/v5-contracts/tests/t2_n3_wiring_suite/container_family_gate.rs",
+      "tests": [
+        "container_family_gate::t2_live_smoker_menu_recipe_speed_hoppers_restart"
+      ]
+    },
+    {
+      "obligation_id": "VAN-BLOCK_ENTITY-TRAPPED_CHEST",
+      "tier": "T2",
+      "source": "verify/v5-contracts/tests/t2_n3_wiring_suite/container_family_gate.rs",
+      "tests": [
+        "container_family_gate::t2_live_trapped_chest_isolated_inventory_and_restart"
+      ]
+    },
+    {
+      "obligation_id": "VAN-CONTAINER-BLAST_FURNACE",
+      "tier": "T2",
+      "source": "verify/v5-contracts/tests/t2_n3_wiring_suite/container_family_gate.rs",
+      "tests": [
+        "container_family_gate::t2_live_blast_furnace_menu_recipe_speed_hoppers_restart"
+      ]
+    },
+    {
+      "obligation_id": "VAN-CONTAINER-SMOKER",
+      "tier": "T2",
+      "source": "verify/v5-contracts/tests/t2_n3_wiring_suite/container_family_gate.rs",
+      "tests": [
+        "container_family_gate::t2_live_smoker_menu_recipe_speed_hoppers_restart"
+      ]
     }
   ]
 }

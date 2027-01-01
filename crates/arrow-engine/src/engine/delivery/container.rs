@@ -52,7 +52,10 @@ pub(in crate::engine) fn supported_container(
                 name,
                 "minecraft:chest"
                     | "minecraft:trapped_chest"
+                    | "minecraft:barrel"
                     | "minecraft:furnace"
+                    | "minecraft:blast_furnace"
+                    | "minecraft:smoker"
                     | "minecraft:hopper"
             )
         })
@@ -110,7 +113,10 @@ fn resolve_binding_for(
             };
             (chest.primary_pos(), other, kind)
         }
+        "minecraft:barrel" => (target, None, ContainerMenuKind::Barrel27),
         "minecraft:furnace" => (target, None, ContainerMenuKind::Furnace3),
+        "minecraft:blast_furnace" => (target, None, ContainerMenuKind::BlastFurnace3),
+        "minecraft:smoker" => (target, None, ContainerMenuKind::Smoker3),
         "minecraft:hopper" => (target, None, ContainerMenuKind::Hopper5),
         _ => return Err(MenuError::InvalidLayout),
     };
@@ -250,7 +256,10 @@ fn title(kind: ContainerMenuKind) -> Result<NetworkNbt, ProtocolError> {
     let key = match kind {
         ContainerMenuKind::Chest27 => "container.chest",
         ContainerMenuKind::DoubleChest54 => "container.chestDouble",
+        ContainerMenuKind::Barrel27 => "container.barrel",
         ContainerMenuKind::Furnace3 => "container.furnace",
+        ContainerMenuKind::BlastFurnace3 => "container.blast_furnace",
+        ContainerMenuKind::Smoker3 => "container.smoker",
         ContainerMenuKind::Hopper5 => "container.hopper",
     };
     NetworkNbt::from_nbt_tag(&NbtTag::Compound(
@@ -325,7 +334,7 @@ impl MenuDelivery<'_> {
                 build_container_set_content(&menu, slots, record.cursor_item(), self.official)?;
             critical(&framer, &mut frames, &content)?;
         }
-        if menu.kind == ContainerMenuKind::Furnace3 {
+        if menu.kind.is_furnace() {
             let timers = read_furnace_timers(&self.state.world, self.official, menu.primary)
                 .map_err(|_| ContainerDeliveryError::InvalidStorage(menu.primary))?;
             for packet in build_furnace_data_packets(&menu, &timers)? {
@@ -518,8 +527,7 @@ impl ArrowEngine {
                         })?;
                     slots.insert(index);
                 }
-                furnace_data |=
-                    change.furnace_data_changed && bound.kind == ContainerMenuKind::Furnace3;
+                furnace_data |= change.furnace_data_changed && bound.kind.is_furnace();
             }
             // Full authoritative content covers the entire tuple; a partial
             // slot packet cannot certify unrelated unseen inventory changes.

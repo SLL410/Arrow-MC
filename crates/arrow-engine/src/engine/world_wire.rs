@@ -247,7 +247,10 @@ impl WorldWireQueue {
                     Some(
                         "minecraft:chest"
                             | "minecraft:trapped_chest"
+                            | "minecraft:barrel"
                             | "minecraft:furnace"
+                            | "minecraft:blast_furnace"
+                            | "minecraft:smoker"
                             | "minecraft:hopper"
                     )
                 ) {

@@ -41,7 +41,7 @@ fn packet_click(menu: OpenContainerMenu, packet: &ContainerClickC2S) -> Option<C
     };
     match (packet.click_type, packet.button) {
         (ClickType::Pickup, button @ (0 | 1)) => Some(ChestClick::Pickup { slot, button }),
-        (ClickType::QuickMove, 0) if menu.kind != ContainerMenuKind::Furnace3 => {
+        (ClickType::QuickMove, 0) if !menu.kind.is_furnace() => {
             Some(ChestClick::QuickMove { source: slot })
         }
         _ => None,
@@ -249,7 +249,9 @@ impl ArrowEngine {
             secondary: bound.secondary,
         };
         let plan = match menu.kind {
-            ContainerMenuKind::Chest27 | ContainerMenuKind::DoubleChest54 => plan_chest_click_tx(
+            ContainerMenuKind::Chest27
+            | ContainerMenuKind::DoubleChest54
+            | ContainerMenuKind::Barrel27 => plan_chest_click_tx(
                 &self.state.world,
                 &self.official,
                 &self.state.players,
@@ -265,7 +267,9 @@ impl ArrowEngine {
                 actor,
                 click,
             ),
-            ContainerMenuKind::Furnace3 => plan_furnace_click_tx(
+            ContainerMenuKind::Furnace3
+            | ContainerMenuKind::BlastFurnace3
+            | ContainerMenuKind::Smoker3 => plan_furnace_click_tx(
                 &self.state.world,
                 &self.official,
                 &self.state.players,

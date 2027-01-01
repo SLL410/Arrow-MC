@@ -1,4 +1,4 @@
-//! Deterministic furnace slot and ordinary-speed smelt-tick plans.
+//! Deterministic shared furnace-family slot and cook-tick plans.
 //! The caller resolves official recipe/component/fuel facts from a pure read
 //! view. No hardcoded item IDs, guessed burn durations or implicit item loss.
 use crate::item::ItemStack;
@@ -12,6 +12,37 @@ pub const FURNACE_CAPACITY: usize = 3;
 pub const FURNACE_INPUT: usize = 0;
 pub const FURNACE_FUEL: usize = 1;
 pub const FURNACE_OUTPUT: usize = 2;
+
+/// The pinned cooking recipe family, kept separate from the fuel context.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FurnaceKind {
+    Furnace,
+    BlastFurnace,
+    Smoker,
+}
+
+impl FurnaceKind {
+    pub const fn index(self) -> usize {
+        match self {
+            Self::Furnace => 0,
+            Self::BlastFurnace => 1,
+            Self::Smoker => 2,
+        }
+    }
+
+    pub const fn fast_cooking(self) -> bool {
+        !matches!(self, Self::Furnace)
+    }
+
+    pub fn from_block_name(name: &str) -> Option<Self> {
+        match name {
+            "minecraft:furnace" => Some(Self::Furnace),
+            "minecraft:blast_furnace" => Some(Self::BlastFurnace),
+            "minecraft:smoker" => Some(Self::Smoker),
+            _ => None,
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FurnaceRecipe {
@@ -53,9 +84,8 @@ pub struct FurnaceTickDelta {
     pub fuel_total: u32,
 }
 
-/// Read-only owner's current timing context; this planner supports ordinary
-/// unit-speed, recipe-stable timing only. The owner persists its cook_total
-/// and active speed separately and fences this preimage with the slot revision.
+/// Read-only owner's current timing context. The owner persists cook_total
+/// and active speed and fences the exact preimage with the slot revision.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FurnaceTickState {
     pub timers: FurnaceTickDelta,
@@ -67,6 +97,60 @@ pub struct FurnaceTickState {
 pub struct FurnaceTickPlan {
     pub transfer: ContainerTransferPlan,
     pub delta: FurnaceTickDelta,
+    pub cook_total: u32,
+    /// Exact Float NBT bits, preserving Eq for the proposal.
+    pub speed_multiplier_bits: u32,
+}
+
+impl FurnaceTickPlan {
+    pub fn next_state(&self) -> FurnaceTickState {
+        FurnaceTickState {
+            timers: self.delta,
+            cook_total: self.cook_total,
+            speed_multiplier: f32::from_bits(self.speed_multiplier_bits),
+        }
+    }
+}
+
+fn tick_plan(transfer: ContainerTransferPlan, state: FurnaceTickState) -> FurnaceTickPlan {
+    FurnaceTickPlan {
+        transfer,
+        delta: state.timers,
+        cook_total: state.cook_total,
+        speed_multiplier_bits: state.speed_multiplier.to_bits(),
+    }
+}
+
+/// Pinned getTotalCookTime: Java float division followed by Math.ceil.
+/// Official providers resolve only speed 1 or 2 in this version.
+pub fn furnace_cook_total(ticks: u32, speed: f32) -> Result<u32, ContainerPlanError> {
+    if ticks == 0 || ticks > i32::MAX as u32 || !matches!(speed, 1.0 | 2.0) {
+        return Err(ContainerPlanError::UnsupportedFurnaceEffect);
+    }
+    let total = (ticks as f32 / speed).ceil() as u32;
+    if total == 0 || total > i32::MAX as u32 {
+        return Err(ContainerPlanError::InvalidFurnaceRule);
+    }
+    Ok(total)
+}
+
+/// serverTick remaps the fraction already cooked on a fuel-context change.
+/// Compute the ratio and product at Java float precision, then ceil.
+fn remap_cook_total(
+    state: &mut FurnaceTickState,
+    recipe_ticks: u32,
+    speed: f32,
+) -> Result<(), ContainerPlanError> {
+    let total = furnace_cook_total(recipe_ticks, speed)?;
+    if state.cook_total > 0 && state.timers.cook_progress < state.cook_total {
+        let progress = state.timers.cook_progress as f32 / state.cook_total as f32;
+        state.timers.cook_progress = (progress * total as f32).ceil() as u32;
+    }
+    // Zero is the fresh-storage compatibility preimage; initialize it to
+    // the actual matched duration. Normal slot-0 insertion already sets it.
+    state.cook_total = total;
+    state.speed_multiplier = speed;
+    Ok(())
 }
 
 fn validate_furnace(view: ContainerView<'_>) -> Result<(), ContainerPlanError> {
@@ -210,7 +294,7 @@ fn consume_fuel(
     fuel: &ItemStack,
     spec: &FurnaceFuel,
 ) -> Result<Option<ItemStack>, ContainerPlanError> {
-    if spec.speed_multiplier != 1.0 {
+    if !matches!(spec.speed_multiplier, 1.0 | 2.0) {
         return Err(ContainerPlanError::UnsupportedFurnaceEffect);
     }
     if fuel.count > 1 && spec.remainder.is_some() {
@@ -223,24 +307,22 @@ fn consume_fuel(
 }
 
 /// Pinned MC 26.3 AbstractFurnaceBlockEntity.serverTick: decrement remaining
-/// burn first; light only if a matched recipe fits; advance at most one cook
-/// step; reset blocked attempts or cool idle progress by 2. No hidden defaults.
-/// Special speed remapping or remainder requiring a world drop cannot be
-/// represented by the current low-level slot-only delta and fails closed.
+/// burn first; light only if a family recipe fits; remap progress to the
+/// resolved fuel speed on ignition; advance one step; cool idle by 2. Custom
+/// speeds or a remainder requiring an external drop still fail closed.
 pub fn plan_furnace_tick(
     furnace: ContainerView<'_>,
-    state: FurnaceTickState,
+    mut state: FurnaceTickState,
     rules: &(impl FurnaceRuleResolver + ?Sized),
 ) -> Result<FurnaceTickPlan, ContainerPlanError> {
     validate_furnace(furnace)?;
-    let mut delta = state.timers;
-    if delta.burn_ticks_left > delta.fuel_total
-        || (delta.cook_progress != 0 && delta.cook_progress >= state.cook_total)
+    if state.timers.burn_ticks_left > state.timers.fuel_total
+        || (state.timers.cook_progress != 0 && state.timers.cook_progress >= state.cook_total)
         || !state.speed_multiplier.is_finite()
     {
         return Err(ContainerPlanError::InvalidFurnaceState);
     }
-    if delta.burn_ticks_left > 0 && state.speed_multiplier != 1.0 {
+    if !matches!(state.speed_multiplier, 1.0 | 2.0) {
         return Err(ContainerPlanError::UnsupportedFurnaceEffect);
     }
     let mut transfer = ContainerTransferPlan::default();
@@ -251,32 +333,30 @@ pub fn plan_furnace_tick(
     for stack in [input, fuel, output].into_iter().flatten() {
         stack_limit(rules, stack)?;
     }
-    delta.burn_ticks_left = delta.burn_ticks_left.saturating_sub(1);
-    let already_lit = delta.burn_ticks_left != 0;
-    let attempt = already_lit || (fuel.is_some() && input.is_some());
-    if !attempt {
-        delta.cook_progress = delta.cook_progress.saturating_sub(2).min(state.cook_total);
-        return Ok(FurnaceTickPlan { transfer, delta });
+    state.timers.burn_ticks_left = state.timers.burn_ticks_left.saturating_sub(1);
+    let already_lit = state.timers.burn_ticks_left != 0;
+    if !(already_lit || fuel.is_some() && input.is_some()) {
+        state.timers.cook_progress = state
+            .timers
+            .cook_progress
+            .saturating_sub(2)
+            .min(state.cook_total);
+        return Ok(tick_plan(transfer, state));
     }
     let Some(input) = input else {
-        delta.cook_progress = 0;
-        return Ok(FurnaceTickPlan { transfer, delta });
+        state.timers.cook_progress = 0;
+        return Ok(tick_plan(transfer, state));
     };
     let Some(recipe) = rules.smelting_recipe(input)? else {
-        delta.cook_progress = 0;
-        return Ok(FurnaceTickPlan { transfer, delta });
+        state.timers.cook_progress = 0;
+        return Ok(tick_plan(transfer, state));
     };
     if recipe.cook_ticks == 0 {
         return Err(ContainerPlanError::InvalidFurnaceRule);
     }
-    if delta.cook_progress != 0
-        && (state.cook_total != recipe.cook_ticks || state.speed_multiplier != 1.0)
-    {
-        return Err(ContainerPlanError::UnsupportedFurnaceEffect);
-    }
     let Some(new_output) = smelt_output(output, &recipe.result, rules)? else {
-        delta.cook_progress = 0;
-        return Ok(FurnaceTickPlan { transfer, delta });
+        state.timers.cook_progress = 0;
+        return Ok(tick_plan(transfer, state));
     };
     let mut new_fuel = fuel.cloned();
     if !already_lit {
@@ -285,20 +365,25 @@ pub fn plan_furnace_tick(
             None => None,
         };
         let Some(spec) = spec else {
-            delta.cook_progress = 0;
-            delta.fuel_total = 0;
-            return Ok(FurnaceTickPlan { transfer, delta });
+            remap_cook_total(&mut state, recipe.cook_ticks, 1.0)?;
+            state.timers.cook_progress = 0;
+            state.timers.fuel_total = 0;
+            return Ok(tick_plan(transfer, state));
         };
         let fuel = fuel.ok_or(ContainerPlanError::InvalidFurnaceRule)?;
         new_fuel = consume_fuel(fuel, &spec)?;
-        delta.burn_ticks_left = spec.burn_ticks;
-        delta.fuel_total = spec.burn_ticks;
+        remap_cook_total(&mut state, recipe.cook_ticks, spec.speed_multiplier)?;
+        state.timers.burn_ticks_left = spec.burn_ticks;
+        state.timers.fuel_total = spec.burn_ticks;
+    } else if state.cook_total != furnace_cook_total(recipe.cook_ticks, state.speed_multiplier)? {
+        return Err(ContainerPlanError::UnsupportedFurnaceEffect);
     }
-    delta.cook_progress = delta
+    state.timers.cook_progress = state
+        .timers
         .cook_progress
         .checked_add(1)
         .ok_or(ContainerPlanError::InvalidFurnaceState)?;
-    if delta.cook_progress >= recipe.cook_ticks {
+    if state.timers.cook_progress >= state.cook_total {
         if let Some(replacement) = rules.smelt_fuel_replacement(input, new_fuel.as_ref())? {
             if replacement.count != 1 || new_fuel.as_ref().is_none_or(|stack| stack.count != 1) {
                 return Err(ContainerPlanError::UnsupportedFurnaceEffect);
@@ -308,8 +393,8 @@ pub fn plan_furnace_tick(
         }
         transfer.write(furnace, FURNACE_INPUT, remaining(input, 1)?)?;
         transfer.write(furnace, FURNACE_OUTPUT, Some(new_output))?;
-        delta.cook_progress = 0;
+        state.timers.cook_progress = 0;
     }
     transfer.write(furnace, FURNACE_FUEL, new_fuel)?;
-    Ok(FurnaceTickPlan { transfer, delta })
+    Ok(tick_plan(transfer, state))
 }

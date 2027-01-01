@@ -20,27 +20,36 @@ use crate::{official::OfficialData, state::player::PlayerStore};
 pub enum ContainerMenuKind {
     Chest27,
     DoubleChest54,
+    Barrel27,
     Furnace3,
+    BlastFurnace3,
+    Smoker3,
     Hopper5,
 }
 
 impl ContainerMenuKind {
     pub fn slot_count(self) -> usize {
         match self {
-            Self::Chest27 => 27,
+            Self::Chest27 | Self::Barrel27 => 27,
             Self::DoubleChest54 => 54,
-            Self::Furnace3 => 3,
+            Self::Furnace3 | Self::BlastFurnace3 | Self::Smoker3 => 3,
             Self::Hopper5 => 5,
         }
     }
 
     pub fn menu_type_name(self) -> &'static str {
         match self {
-            Self::Chest27 => "minecraft:generic_9x3",
+            Self::Chest27 | Self::Barrel27 => "minecraft:generic_9x3",
             Self::DoubleChest54 => "minecraft:generic_9x6",
             Self::Furnace3 => "minecraft:furnace",
+            Self::BlastFurnace3 => "minecraft:blast_furnace",
+            Self::Smoker3 => "minecraft:smoker",
             Self::Hopper5 => "minecraft:hopper",
         }
+    }
+
+    pub const fn is_furnace(self) -> bool {
+        matches!(self, Self::Furnace3 | Self::BlastFurnace3 | Self::Smoker3)
     }
 
     pub fn total_slots(self) -> usize {
@@ -600,7 +609,7 @@ pub fn build_furnace_data_packets(
     state: &FurnaceTickState,
 ) -> Result<[ContainerSetData; 4], MenuError> {
     menu.validate()?;
-    if menu.kind != ContainerMenuKind::Furnace3 {
+    if !menu.kind.is_furnace() {
         return Err(MenuError::InvalidFurnaceData);
     }
     let raw = [

@@ -19,9 +19,9 @@ use arrow_game::{
     },
     container::{
         ChestSlot, ContainerPlanError, ContainerTarget, ContainerTransferPlan, FURNACE_INPUT,
-        FurnaceRuleResolver, HOPPER_CAPACITY, HOPPER_TRANSFER_COOLDOWN_TICKS, HopperEndpoint,
-        HopperFace, HopperTransferPlan, SlotWrite, hopper_pickup_contact, hopper_pickup_search,
-        plan_hopper_pickup as pure_pickup, plan_hopper_pull as pure_pull,
+        FurnaceKind, FurnaceRuleResolver, HOPPER_CAPACITY, HOPPER_TRANSFER_COOLDOWN_TICKS,
+        HopperEndpoint, HopperFace, HopperTransferPlan, SlotWrite, hopper_pickup_contact,
+        hopper_pickup_search, plan_hopper_pickup as pure_pickup, plan_hopper_pull as pure_pull,
         plan_hopper_push as pure_push,
     },
     item::{InventoryBox, ItemStack},
@@ -139,7 +139,7 @@ fn endpoint<'a>(
 ) -> Result<Option<Endpoint<'a>>, ContainerFeatureError> {
     let (state, name) = block_at(world, official, pos)?;
     let endpoint = match name {
-        "minecraft:chest" | "minecraft:trapped_chest" => {
+        "minecraft:chest" | "minecraft:trapped_chest" | "minecraft:barrel" => {
             Endpoint::Chest(discover_chest(world, official, pos, lookup)?)
         }
         "minecraft:hopper" => Endpoint::Hopper(bind_storage(
@@ -150,7 +150,9 @@ fn endpoint<'a>(
             state,
             HOPPER_CAPACITY,
         )?),
-        "minecraft:furnace" => Endpoint::Furnace(furnace_at(world, official, pos, lookup)?, face),
+        "minecraft:furnace" | "minecraft:blast_furnace" | "minecraft:smoker" => {
+            Endpoint::Furnace(furnace_at(world, official, pos, lookup)?, face)
+        }
         // The pinned exception tag contains beehives (not inventory
         // containers). Permit pickup through these actual known noncontainers.
         "minecraft:beehive" | "minecraft:bee_nest" if face == HopperFace::Bottom => {
@@ -512,7 +514,7 @@ fn hopper_tick(
             {
                 return Err(ContainerFeatureError::UnsupportedEffect(target));
             }
-            if name == "minecraft:furnace" && write.slot_index == FURNACE_INPUT {
+            if FurnaceKind::from_block_name(name).is_some() && write.slot_index == FURNACE_INPUT {
                 reset_furnace_input(
                     &mut tx,
                     world,

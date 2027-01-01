@@ -717,7 +717,13 @@ fn parse_ordinary_container_loot(
     let name = official.block_name(block)?;
     if !matches!(
         name,
-        "minecraft:chest" | "minecraft:trapped_chest" | "minecraft:furnace" | "minecraft:hopper"
+        "minecraft:chest"
+            | "minecraft:trapped_chest"
+            | "minecraft:barrel"
+            | "minecraft:furnace"
+            | "minecraft:blast_furnace"
+            | "minecraft:smoker"
+            | "minecraft:hopper"
     ) {
         return None;
     }

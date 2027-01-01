@@ -998,9 +998,9 @@ fn place_break_container(
         expected: BlockStateId::AIR,
     });
     let mut nbt = arrow_world::nbt::TypedNbtCompound::new();
-    if state_name.starts_with("minecraft:furnace") {
+    if let Some(cooking) = arrow_game::container::FurnaceKind::from_block_name(&kind) {
         // R566: a used furnace is breakable; N4 owns the XP award.
-        let recipe = fx.official.smelting_recipes().first().unwrap();
+        let recipe = fx.official.cooking_recipes(cooking).first().unwrap();
         let mut used = arrow_world::nbt::TypedNbtCompound::new();
         used.insert(
             recipe.recipe_id.clone(),
@@ -1169,6 +1169,30 @@ fn mining_container_break_conserves_contents_and_detaches_each_chest_half() {
             3,
             "diamond_pickaxe",
             "furnace",
+            true,
+            None,
+        ),
+        (
+            "minecraft:blast_furnace[lit=false]",
+            3,
+            "diamond_pickaxe",
+            "blast_furnace",
+            true,
+            None,
+        ),
+        (
+            "minecraft:smoker[lit=true]",
+            3,
+            "diamond_pickaxe",
+            "smoker",
+            true,
+            None,
+        ),
+        (
+            "minecraft:barrel[facing=up,open=false]",
+            27,
+            "diamond_axe",
+            "barrel",
             true,
             None,
         ),

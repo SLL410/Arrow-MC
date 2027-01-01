@@ -12,7 +12,7 @@ use arrow_game::{
     change::{
         MutationCause, PlannedTxBuilder, Precondition, PreparedTx, Reject, RejectCode, StateOp,
     },
-    container::{ContainerItemRead, plan_container_break_contents},
+    container::{ContainerItemRead, FurnaceKind, plan_container_break_contents},
     item::ItemStack,
     types::{BlockPos, BlockRead, BlockStateId, DeterministicRng, ItemRead},
 };
@@ -46,13 +46,17 @@ const UNSUPPORTED_FIELDS: [&str; 9] = [
     "custom_name",
 ];
 
-fn valid_recipes_used(used: Option<&TypedNbtValue>, official: &OfficialData) -> bool {
+fn valid_recipes_used(
+    used: Option<&TypedNbtValue>,
+    official: &OfficialData,
+    kind: FurnaceKind,
+) -> bool {
     match used {
         None => true,
         Some(TypedNbtValue::Compound(used)) => used.iter().all(|(key, value)| {
             matches!(value, TypedNbtValue::Int(count) if *count > 0)
                 && official
-                    .smelting_recipes()
+                    .cooking_recipes(kind)
                     .iter()
                     .any(|recipe| recipe.recipe_id == key)
         }),
@@ -64,7 +68,7 @@ fn validate_removal_fields(
     be: &BlockEntityData,
     official: &OfficialData,
     pos: BlockPos,
-    furnace: bool,
+    furnace: Option<FurnaceKind>,
 ) -> Result<(), ContainerFeatureError> {
     // Ordinary container admission rejects these fields; no fabricated loot
     // roll/name conversion or duplicate Items owner.
@@ -73,7 +77,9 @@ fn validate_removal_fields(
             return Err(ContainerFeatureError::InvalidField { pos, key });
         }
     }
-    if furnace && !valid_recipes_used(be.nbt.get("RecipesUsed"), official) {
+    if let Some(kind) = furnace
+        && !valid_recipes_used(be.nbt.get("RecipesUsed"), official, kind)
+    {
         return Err(ContainerFeatureError::InvalidField {
             pos,
             key: "RecipesUsed",
@@ -96,11 +102,19 @@ pub(crate) fn validate_staged_removal_fields(
         Some(
             "minecraft:chest"
                 | "minecraft:trapped_chest"
+                | "minecraft:barrel"
                 | "minecraft:furnace"
+                | "minecraft:blast_furnace"
+                | "minecraft:smoker"
                 | "minecraft:hopper"
         )
     ) {
-        validate_removal_fields(be, official, pos, name == Some("minecraft:furnace"))?;
+        validate_removal_fields(
+            be,
+            official,
+            pos,
+            name.and_then(FurnaceKind::from_block_name),
+        )?;
     }
     Ok(())
 }
@@ -110,7 +124,7 @@ fn fence_removal_fields(
     world: &WorldState,
     official: &OfficialData,
     pos: BlockPos,
-    furnace: bool,
+    furnace: Option<FurnaceKind>,
 ) -> Result<(), ContainerFeatureError> {
     let be = world
         .block_entity(pos)
@@ -123,7 +137,7 @@ fn fence_removal_fields(
             expected: None,
         });
     }
-    if furnace {
+    if furnace.is_some() {
         // R566 / MC-N4-FURNACE-BREAK-XP: N3 has no XP/recipe award
         // owner. The valid entitlement ends with the removed block; N4
         // must implement its actual award. Malformed entitlement is rejected.
@@ -178,10 +192,12 @@ pub(crate) fn container_break_disposition(
         .block_id(state)
         .and_then(|id| official.block_name(id))
         .ok_or(ContainerFeatureError::UnknownBlock(pos))?;
-    let (capacity, chest, furnace) = match name {
-        "minecraft:chest" | "minecraft:trapped_chest" => (27, true, false),
-        "minecraft:furnace" => (3, false, true),
-        "minecraft:hopper" => (5, false, false),
+    let furnace = FurnaceKind::from_block_name(name);
+    let (capacity, chest) = match name {
+        "minecraft:chest" | "minecraft:trapped_chest" => (27, true),
+        "minecraft:barrel" => (27, false),
+        "minecraft:hopper" => (5, false),
+        _ if furnace.is_some() => (3, false),
         _ => return Ok(None),
     };
     if world.block_state(pos) != Some(state) {

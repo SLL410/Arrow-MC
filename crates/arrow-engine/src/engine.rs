@@ -298,10 +298,16 @@ impl ArrowEngine {
             engine: self, tick, dropped: 0, processed: 0, neighbors: 0, encodes: 0, lighting: 0,
             before_inbox, before_persist, before_snapshot, before_closed_inputs, before_abnormal_disconnects,
             before_completed_reservations, before_spawned_entities,
+            world_substeps: None,
+            failure: None,
         };
         let report = scheduler.run_tick(tick, &mut phases);
+        let failure = phases.failure.take();
         self.scheduler = Some(scheduler);
-        let report = report.map_err(|e| { self.failed_tick = true; EngineFault::InvariantFault(e.to_string()) })?;
+        let report = report.map_err(|error| {
+            self.failed_tick = true;
+            failure.unwrap_or_else(|| EngineFault::InvariantFault(error.to_string()))
+        })?;
         self.next_tick = next;
         Ok(report)
     }

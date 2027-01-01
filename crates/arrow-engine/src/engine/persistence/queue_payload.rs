@@ -119,10 +119,11 @@ fn item_extra_bytes(stack: &ItemStack) -> usize {
 }
 
 pub(super) type RegionKey = (WorldStorageKey, RegionCoord);
-pub(super) const MAX_OPS: usize = 256;
+pub(super) use crate::persist::MAX_OPS;
 
 fn player_bytes(record: &PlayerSaveRecord) -> usize {
     let base = gauge_add(size_of::<PlayerSaveRecord>(), gauge_mul(record.effects.len(), size_of::<SavedEffect>()));
+    let base = gauge_add(base, record.cursor_item.as_deref().map_or(0, |stack| gauge_add(size_of::<ItemStack>(), item_extra_bytes(stack))));
     record.slots.values().fold(base, |bytes, stack| {
         gauge_add(bytes, gauge_add(size_of::<u8>() + size_of::<ItemStack>(), item_extra_bytes(stack)))
     })

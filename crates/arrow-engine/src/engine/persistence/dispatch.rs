@@ -11,7 +11,7 @@ use crate::flow::PostCommitDispatcher;
 use crate::persist::{PersistCommand, PersistError, PersistEvent, PersistKey, SubmitError};
 
 use super::super::{EngineState, connections::AdmissionIds};
-use super::PersistQueueError;
+use super::{CheckpointDelay, PersistQueueError};
 use super::queue::{AUTOSAVE_INTERVAL_TICKS, FinalAccepted, FinalSaveIntent, LoadCommand, PendingCommand, PendingSave, PersistenceQueue, SaveCommand};
 use super::queue::next_generation;
 use super::queue_index::{ArwFailure, ArwFlight, RecoveryPhase};
@@ -105,22 +105,18 @@ impl PersistenceQueue {
             self.drops_dirty |= !state.entities.is_empty();
             self.shutdown_checkpoint |= shutdown;
         }
-        // Only terrain dirty keys trigger an overlay copy, never drop-only
-        // ticks or a periodic checkpoint of moving/ticking ground items.
-        if self.dirty_chunks.iter().any(|&chunk| !dispatcher.is_chunk_isolated(chunk)) {
-            let overlays = state.world.dirty_chunk_deltas();
-            let keys: BTreeSet<_> = overlays.iter().map(|(chunk, _)| *chunk).collect();
-            if let Some(&missing) = self.dirty_chunks.iter().find(|&&chunk|
-                !dispatcher.is_chunk_isolated(chunk) && !keys.contains(&chunk))
-            {
-                return Err(PersistQueueError::MissingChunkOverlay(missing));
-            }
-            for (chunk, blocks) in overlays {
-                if self.dirty_chunks.contains(&chunk) && !dispatcher.is_chunk_isolated(chunk)
-                    && self.queue_chunk_delta(chunk, blocks)?
-                {
-                    self.dirty_chunks.remove(&chunk);
-                }
+        // Validate the entire pending set before issuing any generations.
+        // Retained overlays include old edits that are already durable.
+        let dirty: Vec<_> = self.dirty_chunks.iter().copied()
+            .filter(|chunk| !dispatcher.is_chunk_isolated(*chunk))
+            .map(|chunk| state.world.dirty_chunk_delta(chunk)
+                .filter(|blocks| !blocks.is_empty())
+                .map(|blocks| (chunk, blocks))
+                .ok_or(PersistQueueError::MissingChunkOverlay(chunk)))
+            .collect::<Result<_, _>>()?;
+        for (chunk, blocks) in dirty {
+            if self.queue_chunk_delta(chunk, blocks)? {
+                self.dirty_chunks.remove(&chunk);
             }
         }
         if self.drops_dirty && !dispatcher.has_isolated_entities() {
@@ -403,9 +399,6 @@ fn player_snapshot_fields(players: &PlayerStore, player: PlayerId, generation: C
     if current.conn_gen() != generation {
         return Err(PersistQueueError::Store(StoreError::StaleConnection));
     }
-    if current.cursor_item().is_some() {
-        return Err(PersistQueueError::UnrepresentableCursor(player));
-    }
     let inventory = current.inventory();
     let slots = (0..=40)
         .filter_map(|index| inventory.slot(SlotIndex(index)).map(|item| (index, item.clone())))
@@ -420,7 +413,12 @@ fn player_snapshot_fields(players: &PlayerStore, player: PlayerId, generation: C
         })
         .collect();
     let snapshot = PlayerSaveRecord {
-        schema_version: PERSIST_SCHEMA_VERSION,
+        schema_version: if current.cursor_item().is_some() {
+            PlayerSaveRecord::CURSOR_VERSION
+        } else {
+            PERSIST_SCHEMA_VERSION
+        },
+        cursor_item: current.cursor_item().cloned().map(Box::new),
         uuid: current.uuid(),
         save_gen: current.save_gen(),
         pos: current.position(),
@@ -479,13 +477,13 @@ impl PersistenceQueue {
             self.drops_dirty |= !state.entities.is_empty();
             self.shutdown_checkpoint |= shutdown;
         }
-        // R520: no partial ownership epoch while upstream receipt delivery,
-        // cursor, or an isolated owner can conceal a coupled transfer.
+        // A cursor is part of its player's snapshot. Wait only for owners
+        // whose changes have not yet reached this atomic checkpoint.
         if dispatcher.pending_nonisolated_dirty() != 0 || dispatcher.pending_packet_hints() != 0
             || !dispatcher.isolated_transactions().is_empty() || dispatcher.reservation_faults() != 0
             || self.arw_failed.is_some() || self.arw_compaction_failed.is_some() || self.arw_flight.is_some()
             || self.pending.save_count != 0
-        { return Ok(()); }
+        { return Err(PersistQueueError::Deferred(CheckpointDelay::OutstandingOwners)); }
         self.queue_arw_epoch(state, ids)?;
         self.flush_arw_pending(ids, dispatcher, shutdown)?;
         Ok(())
@@ -496,15 +494,19 @@ impl PersistenceQueue {
         let count = self.dirty_players.len().checked_add(self.dirty_chunks.len())
             .and_then(|count| count.checked_add(usize::from(self.drops_dirty)))
             .ok_or(PersistQueueError::GenerationExhausted)?;
-        if count > MAX_OPS { return Err(arw_error("coupled dirty epoch exceeds 256 operations")); }
-        if count == 0 || self.pending.len() >= self.capacity { return Ok(()); }
+        if count == 0 { return Ok(()); }
+        if count > MAX_OPS {
+            return Err(PersistQueueError::Deferred(CheckpointDelay::EpochTooLarge { count, limit: MAX_OPS }));
+        }
+        if self.pending.len() >= self.capacity {
+            return Err(PersistQueueError::Deferred(CheckpointDelay::QueueFull));
+        }
         let players = self.dirty_players.all();
         for &(player, generation) in &players {
             let current = state.players.get(player).ok_or(PersistQueueError::Store(StoreError::MissingPlayer))?;
             if current.conn_gen() != generation || self.latest_admission.get(&player) != Some(&generation) {
                 return Err(PersistQueueError::FinalSaveFenceMismatch);
             }
-            if current.cursor_item().is_some() { return Ok(()); }
         }
         let token = self.pending.next_token().ok_or(PersistQueueError::GenerationExhausted)?;
         let tx_id = self.latest_tx_id.checked_add(1).ok_or(PersistQueueError::GenerationExhausted)?;
@@ -544,7 +546,7 @@ impl PersistenceQueue {
         let SaveCommand::Coupled { ops, final_intents, .. } = &command else {
             return Err(PersistQueueError::FinalSaveFenceMismatch);
         };
-        // Generation issuance cannot happen for a deferred cursor/capacity
+        // Generation issuance cannot happen for a deferred capacity
         // epoch. On a later invariant failure dirty ownership is retained.
         for (&(player, generation), op) in players.iter().zip(ops) {
             let expected = coupled_info(op).1;

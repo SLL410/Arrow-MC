@@ -17,7 +17,7 @@ use arrow_world::collision::WorldAabb;
 use glam::DVec3;
 use uuid::Uuid;
 
-use crate::persist::{PERSIST_SCHEMA_VERSION, PlayerSaveRecord};
+use crate::persist::PlayerSaveRecord;
 
 use super::shared::{SpatialChange, StoreError};
 use super::world::{SpatialCellGrid, SpatialEntry, SpatialId};
@@ -259,7 +259,7 @@ impl PlayerStore {
         record: &PlayerSaveRecord,
         conn_gen: ConnGen,
     ) -> Result<PlayerId, StoreError> {
-        if record.schema_version != PERSIST_SCHEMA_VERSION || !valid_pose(record.pos, record.rot)
+        if !record.valid_cursor_schema() || !valid_pose(record.pos, record.rot)
             || (record.flying && !record.allow_flight
                 && !matches!(record.gamemode, GameMode::Creative | GameMode::Spectator))
         {
@@ -306,6 +306,7 @@ impl PlayerStore {
         admitted.allow_flight = record.allow_flight;
         admitted.flying = record.flying;
         admitted.inventory = inventory;
+        admitted.cursor_item = record.cursor_item.as_deref().cloned();
         admitted.effects = effects;
         admitted.save_gen = record.save_gen;
         admitted.restore_pending = false;

@@ -58,6 +58,7 @@ fn player(uuid: Uuid, generation: u64) -> PlayerSaveRecord {
         allow_flight: true,
         flying: true,
         held_slot: 3,
+        cursor_item: None,
         slots: BTreeMap::from([(3, stack()), (40, ItemStack::new(ItemId(27), 1))]),
         effects: vec![SavedEffect {
             effect: MobEffectId(2),
@@ -106,6 +107,143 @@ fn player_position_gamemode_inventory_flight_roundtrip_across_restart() {
     assert_eq!(actual.gamemode, GameMode::Creative);
     assert_eq!(actual.slots.get(&3).unwrap().components.unknown_raw.get("test:unrecognized_component"),
         expected.slots.get(&3).unwrap().components.unknown_raw.get("test:unrecognized_component"));
+}
+
+// The coupled WAL requires durable directory sync.
+#[cfg(unix)]
+#[test]
+fn coupled_worker_three_hundred_player_snapshots_roundtrip() {
+    let storage = TestStorage::new();
+    let expected: Vec<_> = (1..=300_u128)
+        .map(|n| {
+            let mut record = player(Uuid::from_u128(n), 1);
+            record.pos.x = n as f64;
+            if n == 1 {
+                record.cursor_item = Some(Box::new(stack()));
+                record.schema_version = PlayerSaveRecord::CURSOR_VERSION;
+            }
+            record
+        })
+        .collect();
+    let generations: Vec<_> = expected.iter()
+        .map(|record| (PersistKey::Player(record.uuid), record.save_gen))
+        .collect();
+    let ops = expected.iter().cloned().map(CoupledSaveOp::Player).collect();
+
+    let mut first = storage.start(4);
+    first.try_submit(PersistCommand::SaveCoupled { tx_id: 1, ops }).unwrap();
+    let report = first.shutdown_and_drain(SHUTDOWN_TIMEOUT).unwrap();
+    assert_eq!(report.metrics.accepted, 1);
+    assert_eq!(report.metrics.completed, 1);
+    assert_eq!(report.metrics.failed, 0);
+    assert_eq!(report.metrics.pending_commands, 0);
+    assert_eq!(report.metrics.pending_saves, 0);
+    assert!(matches!(report.events.as_slice(),
+        [PersistEvent::CoupledSaved { tx_id: 1, generations: actual }]
+            if actual == &generations));
+    drop(first);
+
+    // The command bound is independent of the 300 owners in one epoch.
+    // On restart, load and compare every owner, not merely a receipt count.
+    let mut restarted = storage.start(300);
+    for record in &expected {
+        restarted.try_submit(PersistCommand::Load(PersistKey::Player(record.uuid))).unwrap();
+    }
+    let restored = restarted.shutdown_and_drain(SHUTDOWN_TIMEOUT).unwrap();
+    assert_eq!(restored.metrics.loaded, 300);
+    assert_eq!(restored.metrics.failed, 0);
+    assert_eq!(restored.metrics.pending_commands, 0);
+    assert_eq!(restored.events.len(), expected.len());
+    for (event, wanted) in restored.events.into_iter().zip(expected) {
+        match event {
+            PersistEvent::Loaded { key: PersistKey::Player(uuid),
+                record: Some(PersistRecord::Player(actual)) } => {
+                assert_eq!(uuid, wanted.uuid);
+                assert_eq!(actual, wanted);
+            }
+            other => panic!("missing exact coupled checkpoint owner: {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn cursor_checkpoint_roundtrip_restores_owner_and_fences_stale_generation() {
+    use arrow_game::{item::{InventoryRead, SlotIndex}, types::{ConnGen, PlayerId}};
+    use crate::state::{
+        entity::EntityStore,
+        player::{PlayerRecord, PlayerStore},
+        world::SpatialCellGrid,
+    };
+
+    let storage = TestStorage::new();
+    let uuid = Uuid::from_u128(0xc0ffee);
+    let mut cursor = stack();
+    cursor.item = ItemId(71);
+    cursor.count = 7;
+    let mut expected = player(uuid, 5);
+    expected.schema_version = PlayerSaveRecord::CURSOR_VERSION;
+    expected.cursor_item = Some(Box::new(cursor.clone()));
+
+    // Existing schema records without the new optional property remain readable.
+    let mut legacy = serde_json::to_value(player(uuid, 1)).unwrap();
+    legacy.as_object_mut().unwrap().remove("cursor_item");
+    let legacy: PlayerSaveRecord = serde_json::from_value(legacy).unwrap();
+    assert!(legacy.cursor_item.is_none());
+    let mut malformed = expected.clone();
+    malformed.cursor_item.as_mut().unwrap().count = 0;
+    assert!(malformed.validate().is_err(), "zero-count cursor is not an empty cursor");
+
+    let mut first = storage.start(4);
+    first.try_submit(PersistCommand::SavePlayer(expected.clone())).unwrap();
+    let saved = first.shutdown_and_drain(SHUTDOWN_TIMEOUT).unwrap();
+    assert_eq!(saved.metrics.failed, 0);
+    assert_eq!(saved.metrics.written, 1);
+    assert!(matches!(saved.events.as_slice(),
+        [PersistEvent::Saved { key: PersistKey::Player(id), generation: SaveGen(5) }]
+            if *id == uuid));
+    drop(first);
+
+    let mut stale = player(uuid, 3);
+    stale.slots.clear();
+    let mut restarted = storage.start(4);
+    restarted.try_submit(PersistCommand::SavePlayer(stale)).unwrap();
+    restarted.try_submit(PersistCommand::Load(PersistKey::Player(uuid))).unwrap();
+    let result = restarted.shutdown_and_drain(SHUTDOWN_TIMEOUT).unwrap();
+    assert_eq!(result.metrics.failed, 0);
+    assert_eq!((result.metrics.written, result.metrics.stale, result.metrics.loaded), (0, 1, 1));
+    let [stale_event, loaded_event]: [PersistEvent; 2] = result.events.try_into().unwrap();
+    assert!(matches!(stale_event, PersistEvent::Stale {
+        key: PersistKey::Player(id), generation: SaveGen(3), newest_seen: SaveGen(5)
+    } if id == uuid));
+    let actual = match loaded_event {
+        PersistEvent::Loaded { key: PersistKey::Player(id),
+            record: Some(PersistRecord::Player(record)) } => {
+            assert_eq!(id, uuid);
+            record
+        }
+        other => panic!("expected actual cursor checkpoint: {other:?}"),
+    };
+    assert_eq!(actual, expected);
+
+    // Restore the real loaded record into the actual owner at its saved pose.
+    let player_id = PlayerId(17);
+    let generation = ConnGen(9);
+    let mut players = PlayerStore::new();
+    let mut entities = EntityStore::new(EntityId(1));
+    let mut spatial = SpatialCellGrid::new();
+    let wire = entities.alloc_entity_id().unwrap();
+    let admitted = PlayerRecord::new(uuid, "CursorCheckpoint".into(), wire,
+        actual.pos, actual.rot, generation).unwrap();
+    players.admit_for_restore(player_id, admitted, &mut spatial).unwrap();
+    assert!(players.restore_from_record(&actual, ConnGen(8)).is_err());
+    assert_eq!(players.restore_from_record(&actual, generation).unwrap(), player_id);
+    let restored = players.get(player_id).unwrap();
+    assert_eq!(restored.cursor_item(), Some(&cursor));
+    for index in 0..=40_u8 {
+        assert_eq!(restored.inventory().slot(SlotIndex(index)), actual.slots.get(&index));
+    }
+    assert_eq!(restored.save_gen(), SaveGen(5));
+    assert_eq!(players.next_save_gen(player_id, generation).unwrap(), SaveGen(6));
 }
 
 #[test]

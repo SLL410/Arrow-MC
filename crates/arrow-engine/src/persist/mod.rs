@@ -18,6 +18,7 @@ pub use format::{
     ArwChunkDeltaRecord, PersistedBlockEntity, PersistedContainer, ChunkDeltaRecord, CoupledSaveOp, DropSaveRecord, PERSIST_SCHEMA_VERSION, PersistedDrop, PlayerSaveRecord,
     SavedEffect, WorldDeltaRecord, WorldStorageKey,
 };
+pub(crate) use arw_wal::MAX_OPS;
 pub use arw_wal::PersistWalConfig;
 pub use arw_wal::RegionArchiveCodec;
 pub use region_store::{ArwRestoredChunk,RestoredRegionChunk};

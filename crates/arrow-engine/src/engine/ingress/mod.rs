@@ -77,6 +77,7 @@ pub(super) type AllChunksIdleProof = (NonZeroU64, WorldRev, u64, u64, u64, u8, u
 /// ConfigComplete is deliberately not Ready: actual initial wire publication
 /// must happen before the game ingress can service that connection.
 pub(super) struct ConnectionLifecycle {
+    pub(super) movement_dispatch: crate::tick::MovementDispatch,
     pub(super) entries: BTreeMap<ConnId, ConnectionEntry>,
     /// Exact phase index: ConfigComplete with no installed initial teleport.
     /// Dirty center chunks retain membership until the next delivery attempt.

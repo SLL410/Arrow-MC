@@ -6,9 +6,10 @@ mod schedule;
 
 pub use cpu_clock::{current_thread_cpu_time, ThreadCpuSpan};
 pub use metrics::{
+    MovementDispatch,
     BacklogDepths, DurationStats, MemoryTelemetry, MemoryTrend, PhaseTimingSummary, ThreadTelemetry,
     ThreadThroughput, TickMetrics, TickReport, TickSummaryReport, TickTelemetry, TrafficCounters,
-    WorkCounters, WorkWaitTelemetry, TICK_BUDGET_US,
+    WorkCounters, WorkWaitTelemetry, WorldSubstepTiming, WorldSubstepTimings, TICK_BUDGET_US,
 };
 pub use schedule::{
     TickHooks, TickPhase, TickPhaseCpuTimings, TickPhaseError, TickPhaseHook, TickPhaseTimings,

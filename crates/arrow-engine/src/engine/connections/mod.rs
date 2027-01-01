@@ -13,7 +13,8 @@ use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use arrow_game::types::{ConnGen, PlayerId};
+use arrow_game::types::{ConnGen, PlayerId, Vec3d};
+use crate::publish::VISIBILITY_RADIUS;
 use uuid::Uuid;
 
 use crate::config::EngineConfig;
@@ -141,4 +142,25 @@ pub(super) struct PersistenceObservations {
     pub(super) completions: Vec<ObservedCompletion>,
     pub(super) fatal: Option<EngineFault>,
     pub(super) disconnected: Vec<(ConnId, DisconnectReason, usize)>,
+}
+
+// Match the spatial owner's checked floor/divide including radius-expanded
+// bounds, and the existing visibility pass's finite 3D diagonal proof.
+pub(super) fn valid_radius_position(pos: Vec3d) -> bool {
+    let radius = VISIBILITY_RADIUS;
+    pos.is_finite() && [pos.x, pos.z, pos.x - radius, pos.x + radius, pos.z - radius, pos.z + radius]
+        .into_iter().all(|value| {
+            let cell = (value / 16.0).floor();
+            cell.is_finite() && (f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(&cell)
+        })
+}
+pub(super) fn dense_cluster(first: Vec3d, positions: impl Iterator<Item = Vec3d>) -> bool {
+    if !valid_radius_position(first) { return false; }
+    let (mut min, mut max) = (first, first);
+    for pos in positions {
+        if !valid_radius_position(pos) { return false; }
+        min = Vec3d::new(min.x.min(pos.x), min.y.min(pos.y), min.z.min(pos.z));
+        max = Vec3d::new(max.x.max(pos.x), max.y.max(pos.y), max.z.max(pos.z));
+    }
+    max.distance_sq(min) <= VISIBILITY_RADIUS * VISIBILITY_RADIUS
 }

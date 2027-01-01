@@ -27,6 +27,7 @@ impl ConnectionLifecycle {
     pub(in crate::engine) fn new(ids: AdmissionIds) -> Self {
         Self {
             entries: BTreeMap::new(),
+            movement_dispatch: Default::default(),
             initial_eligible: BTreeSet::new(),
             endpoints: BTreeMap::new(),
             active_by_player: BTreeMap::new(),
@@ -337,6 +338,7 @@ impl ConnectionLifecycle {
                     let fault = ActionFault::indeterminate(ticket.id(), flow.dispatcher);
                     self.closing.push_back(session);
                     match fault {
+                        ActionFault::Fatal(error) => return Err(error),
                         ActionFault::InvariantFault(reason) => return Err(EngineFault::InvariantFault(reason)),
                         other => {
                             self.entity_isolations = self.entity_isolations.saturating_add(1);

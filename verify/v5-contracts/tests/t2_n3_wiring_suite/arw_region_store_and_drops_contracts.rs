@@ -199,6 +199,7 @@ fn t2_arw_v2_region_store_wal_codec_coupled_save_replay_and_compaction() {
         blocks: BTreeMap::from([(a, dirt)]),
     };
     let first_player = PlayerSaveRecord {
+        cursor_item: None,
         schema_version: PERSIST_SCHEMA_VERSION, uuid, save_gen: SaveGen(1),
         pos: Vec3d::new(2.5, 65.0, 2.5), rot: Rotation { yaw: 12.0, pitch: -5.0 },
         gamemode: GameMode::Survival, allow_flight: false, flying: false, held_slot: 0,

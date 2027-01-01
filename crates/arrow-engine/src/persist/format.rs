@@ -74,11 +74,25 @@ pub struct PlayerSaveRecord {
     pub held_slot: u8,
     pub slots: BTreeMap<u8, ItemStack>,
     pub effects: Vec<SavedEffect>,
+    /// Version 2 only. Older readers must reject rather than lose a held stack.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor_item: Option<Box<ItemStack>>,
 }
 
 impl PlayerSaveRecord {
+    pub(crate) const CURSOR_VERSION: u32 = 2;
+
+    pub(crate) fn valid_cursor_schema(&self) -> bool {
+        match &self.cursor_item {
+            None => self.schema_version == PERSIST_SCHEMA_VERSION,
+            Some(stack) => self.schema_version == Self::CURSOR_VERSION && stack.count != 0,
+        }
+    }
+
     pub(super) fn validate(&self) -> Result<(), PersistError> {
-        validate_version(self.schema_version)?;
+        if !self.valid_cursor_schema() {
+            return Err(invalid("player version and cursor item disagree"));
+        }
         if !self.pos.is_finite() || !self.rot.yaw.is_finite() || !self.rot.pitch.is_finite() {
             return Err(invalid("non-finite player position or rotation"));
         }

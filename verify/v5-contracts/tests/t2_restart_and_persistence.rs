@@ -127,6 +127,7 @@ fn saved_player(uuid: Uuid) -> PlayerSaveRecord {
         json!({"restart_contract": [1, {"preserve": true}]}),
     );
     PlayerSaveRecord {
+        cursor_item: None,
         schema_version: PERSIST_SCHEMA_VERSION,
         uuid,
         save_gen: SaveGen(41),
@@ -146,6 +147,7 @@ fn saved_player(uuid: Uuid) -> PlayerSaveRecord {
 fn snapshot_player(live: &PlayerRecord, save_gen: SaveGen) -> PlayerSaveRecord {
     let inventory = live.inventory();
     PlayerSaveRecord {
+        cursor_item: None,
         schema_version: PERSIST_SCHEMA_VERSION,
         uuid: live.uuid(),
         save_gen,

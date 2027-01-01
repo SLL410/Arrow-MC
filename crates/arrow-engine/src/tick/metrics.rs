@@ -115,6 +115,36 @@ pub struct ThreadTelemetry {
     pub interval_elapsed_us: u64,
 }
 
+/// Actual monotonic wall and current-thread CPU time for one completed
+/// synchronous WorldChunkStageAndLight callback. Missing CPU remains None.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct WorldSubstepTiming {
+    pub wall_us: u64,
+    pub cpu_us: Option<u64>,
+}
+
+/// Counts are per dispatch run. A viewer can participate in several runs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct MovementDispatch {
+    pub attempts: usize,
+    pub position_hints: usize,
+    pub fallback_runs: usize,
+    pub sparse_runs: usize,
+    pub batch_viewers: usize,
+    pub pending_viewers: usize,
+    pub capacity_limited_viewers: usize,
+}
+
+/// Four fixed, ordered WorldChunkStageAndLight substeps from the same tick.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct WorldSubstepTimings {
+    pub tick_containers: WorldSubstepTiming,
+    pub advance_world_wire: WorldSubstepTiming,
+    pub reconcile_visibility: WorldSubstepTiming,
+    pub dispatch_receipts: WorldSubstepTiming,
+    pub movement: MovementDispatch,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct TickTelemetry {
     pub completed: WorkCounters,
@@ -123,6 +153,7 @@ pub struct TickTelemetry {
     pub work_wait: Option<WorkWaitTelemetry>,
     pub memory: MemoryTelemetry,
     pub threads: Option<ThreadTelemetry>,
+    pub world_substeps: Option<WorldSubstepTimings>,
 }
 
 /// A monotonic measured tick observation. The scheduler builds these from
@@ -151,6 +182,7 @@ pub struct TickSampleExport {
     pub duration_us: u64,
     pub phase_wall_us: BTreeMap<TickPhase, u64>,
     pub phase_cpu_us: BTreeMap<TickPhase, Option<u64>>,
+    pub world_substeps: Option<WorldSubstepTimings>,
     pub backlog: BacklogDepths,
     pub traffic: TrafficCounters,
     pub completed: WorkCounters,
@@ -163,6 +195,7 @@ impl From<&TickReport> for TickSampleExport {
             duration_us: report.duration_us,
             phase_wall_us: report.phase_timings.iter().map(|(&phase, &us)| (phase, us)).collect(),
             phase_cpu_us: report.phase_cpu_timings.iter().map(|(&phase, &us)| (phase, us)).collect(),
+            world_substeps: report.telemetry.world_substeps,
             backlog: report.telemetry.backlog,
             traffic: report.telemetry.traffic,
             completed: report.telemetry.completed,

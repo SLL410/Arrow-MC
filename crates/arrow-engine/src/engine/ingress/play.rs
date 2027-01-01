@@ -341,7 +341,7 @@ impl ArrowEngine {
             return Err(ActionFault::protocol(conn, "menu close recipient stale"));
         }
         let seed = self.action_sequences.next_seed(self.config.world_seed, tick, recipient.player)
-            .map_err(|EngineFault::InvariantFault(reason)| ActionFault::InvariantFault(reason))?;
+            .map_err(ActionFault::from)?;
         let mut rng = DeterministicRng::from_seed(seed);
         let mut hooks = super::super::packets::EventFreeHooks::default();
         let result = {

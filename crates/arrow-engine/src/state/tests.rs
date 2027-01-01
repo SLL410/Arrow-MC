@@ -179,6 +179,7 @@ fn player_restore_from_record_preserves_state_and_monotonic_save_gen() {
         allow_flight: true,
         flying: true,
         held_slot: 3,
+        cursor_item: None,
         slots: BTreeMap::from([(3, held.clone()), (40, offhand.clone())]),
         effects: vec![SavedEffect { effect: MobEffectId(2), amplifier: 1, remaining_ticks: 240 }],
     };

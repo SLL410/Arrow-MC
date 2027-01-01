@@ -6,7 +6,7 @@ mod queue_index;
 mod queue_payload;
 mod shutdown;
 
-use arrow_game::types::{ChunkPos, DeterministicRng, EntityKey, PlayerId};
+use arrow_game::types::{ChunkPos, DeterministicRng, EntityKey};
 use thiserror::Error;
 
 use crate::flow::PostCommitDispatcher;
@@ -21,6 +21,8 @@ pub(super) use shutdown::load_startup_drops;
 
 #[derive(Debug, Error)]
 pub(super) enum PersistQueueError {
+    #[error("checkpoint delayed: {0:?}")]
+    Deferred(CheckpointDelay),
     #[error(transparent)]
     Persist(#[from] PersistError),
     #[error("state owner save snapshot: {0:?}")]
@@ -33,8 +35,6 @@ pub(super) enum PersistQueueError {
     FinalSaveFenceMismatch,
     #[error("dirty chunk {0:?} has no cumulative block overlay")]
     MissingChunkOverlay(ChunkPos),
-    #[error("player {0:?} has a cursor item not representable by persistence v1")]
-    UnrepresentableCursor(PlayerId),
     #[error("drop {0:?} has an unresolved owner or noncanonical age")]
     UnrepresentableDrop(EntityKey),
 }
@@ -54,4 +54,30 @@ pub(super) struct FinalSaveFlow<'a, H> {
     pub(super) dispatcher: &'a mut PostCommitDispatcher,
     pub(super) rng: &'a mut DeterministicRng,
     pub(super) hooks: &'a mut H,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum CheckpointDelay {
+    OutstandingOwners,
+    QueueFull,
+    EpochTooLarge { count: usize, limit: usize },
+}
+
+#[derive(Debug)]
+pub(super) enum CheckpointFailure {
+    Deferred(CheckpointDelay),
+    Fatal(PersistQueueError),
+}
+
+impl PersistQueueError {
+    // New errors must make an explicit choice here. A deferred checkpoint
+    // has issued no generation and still owns every dirty key.
+    pub(super) fn classify(self) -> CheckpointFailure {
+        match self {
+            Self::Deferred(reason) => CheckpointFailure::Deferred(reason),
+            Self::Persist(_) | Self::Store(_) | Self::Closed | Self::GenerationExhausted
+            | Self::FinalSaveFenceMismatch | Self::MissingChunkOverlay(_)
+            | Self::UnrepresentableDrop(_) => CheckpointFailure::Fatal(self),
+        }
+    }
 }

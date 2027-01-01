@@ -219,8 +219,8 @@ pub(in crate::engine) fn run_mining_action(
     };
     Some(run_mining_plan(&mut executor, plan, sdk, delivery, payload.as_ref()))
 }
-pub(super) fn engine_action_fault(EngineFault::InvariantFault(reason): EngineFault) -> ActionFault {
-    ActionFault::InvariantFault(reason)
+pub(super) fn engine_action_fault(error: EngineFault) -> ActionFault {
+    ActionFault::from(error)
 }
 
 pub(super) fn packet_route_fault(conn: ConnId, error: PacketRouteError) -> ActionFault {
@@ -259,6 +259,7 @@ impl ArrowEngine {
                 }
                 self.connections.entity_isolations = self.connections.entity_isolations.saturating_add(1);
             }
+            ActionFault::Fatal(error) => return Err(error),
             ActionFault::InvariantFault(reason) => return Err(EngineFault::InvariantFault(reason)),
         }
         Ok(())
@@ -331,7 +332,7 @@ impl ArrowEngine {
                 };
                 // Reject, isolated footprint and plugin failure still require
                 // real disposition, including during initial Play teleport.
-                if !matches!(&outcome, Err(ActionFault::ConnectionFault { .. } | ActionFault::InvariantFault(_))) {
+                if !matches!(&outcome, Err(ActionFault::ConnectionFault { .. } | ActionFault::InvariantFault(_) | ActionFault::Fatal(_))) {
                     self.acknowledge_action(conn, recipient, &action)?;
                 }
                 outcome
@@ -375,7 +376,7 @@ impl ArrowEngine {
             return if action.sequence().is_some() { Err(ActionFault::input("no supported transform/action plan")) } else { Ok(()) };
         };
         let outcome_fault = match ActionFault::from_flow(&dispatch.outcome, &self.post_commit) {
-            Some(fault @ (ActionFault::EntityOrFootprintIsolation { .. } | ActionFault::InvariantFault(_))) => {
+            Some(fault @ (ActionFault::EntityOrFootprintIsolation { .. } | ActionFault::InvariantFault(_) | ActionFault::Fatal(_))) => {
                 self.dispose_action_fault(fault).map_err(engine_action_fault)?;
                 None
             }

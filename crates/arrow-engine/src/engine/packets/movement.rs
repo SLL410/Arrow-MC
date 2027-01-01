@@ -79,7 +79,7 @@ impl ArrowEngine {
             self.dispose_action_fault(ActionFault::plugin("event-free command hook", reason)).map_err(engine_action_fault)?;
         }
         let outcome_fault = match ActionFault::from_flow(&run.outcome, &self.post_commit) {
-            Some(fault @ (ActionFault::EntityOrFootprintIsolation { .. } | ActionFault::InvariantFault(_))) => {
+            Some(fault @ (ActionFault::EntityOrFootprintIsolation { .. } | ActionFault::InvariantFault(_) | ActionFault::Fatal(_))) => {
                 self.dispose_action_fault(fault).map_err(engine_action_fault)?;
                 None
             }

@@ -338,7 +338,7 @@ impl PersistenceQueue {
     pub(in crate::engine) fn queue_chunk_delta(
         &mut self,
         chunk: ChunkPos,
-        blocks: BTreeMap<LocalPos, BlockStateId>,
+        blocks: &BTreeMap<LocalPos, BlockStateId>,
     ) -> Result<bool, PersistQueueError> {
         if self.arw_only() { return Err(PersistQueueError::FinalSaveFenceMismatch); }
         let key = PersistKey::Chunk { world: self.world.clone(), chunk };
@@ -353,7 +353,7 @@ impl PersistenceQueue {
                 schema_version: PERSIST_SCHEMA_VERSION,
                 chunk,
                 save_gen: generation,
-                blocks,
+                blocks: blocks.clone(),
             }),
         }))?;
         self.chunk_generations.insert(chunk, generation);

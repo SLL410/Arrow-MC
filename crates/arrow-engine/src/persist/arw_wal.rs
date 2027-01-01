@@ -14,9 +14,9 @@ const BEGIN: &[u8; 8] = b"ARWCPW01";
 const ENTRY: u8 = b'E';
 const COMMIT: &[u8; 8] = b"COMMIT01";
 const COMMIT_LEN: usize = 20;
-pub(super) const MAX_OPS: usize = 256;
+pub(crate) const MAX_OPS: usize = 4096;
 const MAX_ENTRY_BYTES: usize = 16 * 1024 * 1024;
-const MAX_JOURNAL_BYTES: usize = 64 * 1024 * 1024;
+const MAX_JOURNAL_BYTES: usize = 128 * 1024 * 1024;
 
 const fn crc_table() -> [u32; 256] {
     let mut table = [0; 256];
@@ -48,23 +48,33 @@ fn invalid(message: &str) -> PersistError {
     PersistError::InvalidRecord(message.into())
 }
 
+// Preflight exact serialized size, including both header/footer and each
+// entry envelope, before allocating a potentially large frame.
+fn frame_len(payload_lens: impl ExactSizeIterator<Item = usize>) -> Result<usize, PersistError> {
+    if !(1..=MAX_OPS).contains(&payload_lens.len()) {
+        return Err(invalid("coupled WAL entry count"));
+    }
+    let mut size = 20 + COMMIT_LEN;
+    for len in payload_lens {
+        if len == 0 || len > MAX_ENTRY_BYTES {
+            return Err(invalid("coupled WAL size limit"));
+        }
+        size = size.checked_add(13 + len)
+            .filter(|&end| end <= MAX_JOURNAL_BYTES)
+            .ok_or_else(|| invalid("coupled WAL size limit"))?;
+    }
+    Ok(size)
+}
+
 /// Every integer is little-endian. Begin = magic, tx_id:u64, count:u32;
 /// Entry = E, index:u32, length:u32, payload_crc:u32, payload; Commit =
 /// COMMIT01, tx_id:u64, CRC of exact Begin + all complete Entry bytes.
 fn encode_frame(tx_id: u64, entries: &[Vec<u8>]) -> Result<Vec<u8>, PersistError> {
-    if entries.is_empty() || entries.len() > MAX_OPS {
-        return Err(invalid("coupled WAL entry count"));
-    }
-    let mut bytes = Vec::new();
+    let mut bytes = Vec::with_capacity(frame_len(entries.iter().map(Vec::len))?);
     bytes.extend_from_slice(BEGIN);
     bytes.extend_from_slice(&tx_id.to_le_bytes());
     bytes.extend_from_slice(&(entries.len() as u32).to_le_bytes());
     for (index, payload) in entries.iter().enumerate() {
-        if payload.is_empty() || payload.len() > MAX_ENTRY_BYTES
-            || bytes.len().checked_add(13 + payload.len() + COMMIT_LEN).is_none_or(|end| end > MAX_JOURNAL_BYTES)
-        {
-            return Err(invalid("coupled WAL size limit"));
-        }
         bytes.push(ENTRY);
         bytes.extend_from_slice(&(index as u32).to_le_bytes());
         bytes.extend_from_slice(&(payload.len() as u32).to_le_bytes());
@@ -89,15 +99,18 @@ fn take<const N: usize>(remaining: &mut &[u8]) -> Option<[u8; N]> {
     head.try_into().ok()
 }
 
+type ParsedFrame<'a> = (usize, CommittedFrame<'a>, bool);
+
 /// Structurally parse exactly one complete frame. CRC checks are returned
 /// separately so a recognizable committed but corrupted transaction cannot
-/// be mistaken for a harmless incomplete write.
-fn parse_frame(bytes: &[u8]) -> Option<(usize, CommittedFrame<'_>, bool)> {
+/// be mistaken for a harmless incomplete write. A fully read out-of-bounds
+/// count/length is corruption even if another incomplete tail follows it.
+fn parse_frame(bytes: &[u8]) -> Option<Result<ParsedFrame<'_>, PersistError>> {
     let mut tail = bytes;
     if take::<8>(&mut tail)? != *BEGIN { return None; }
     let tx_id = u64::from_le_bytes(take(&mut tail)?);
     let count = u32::from_le_bytes(take(&mut tail)?) as usize;
-    if count == 0 || count > MAX_OPS { return None; }
+    if count == 0 || count > MAX_OPS { return Some(Err(invalid("coupled WAL entry count"))); }
     let mut entries = Vec::with_capacity(count);
     let mut valid = true;
     for index in 0..count {
@@ -105,7 +118,7 @@ fn parse_frame(bytes: &[u8]) -> Option<(usize, CommittedFrame<'_>, bool)> {
         let actual_index = u32::from_le_bytes(take(&mut tail)?) as usize;
         let len = u32::from_le_bytes(take(&mut tail)?) as usize;
         let crc = u32::from_le_bytes(take(&mut tail)?);
-        if len == 0 || len > MAX_ENTRY_BYTES { return None; }
+        if len == 0 || len > MAX_ENTRY_BYTES { return Some(Err(invalid("coupled WAL size limit"))); }
         let (payload, rest) = tail.split_at_checked(len)?;
         tail = rest;
         valid &= tag == ENTRY && actual_index == index && crc == crc32(payload);
@@ -116,7 +129,7 @@ fn parse_frame(bytes: &[u8]) -> Option<(usize, CommittedFrame<'_>, bool)> {
     valid &= take::<8>(&mut tail)? == *COMMIT;
     valid &= u64::from_le_bytes(take(&mut tail)?) == tx_id;
     valid &= u32::from_le_bytes(take(&mut tail)?) == crc32(&bytes[..end]);
-    Some((bytes.len() - tail.len(), CommittedFrame { tx_id, entries }, valid))
+    Some(Ok((bytes.len() - tail.len(), CommittedFrame { tx_id, entries }, valid)))
 }
 
 /// Only complete valid commit frames are eligible for replay. A trailing
@@ -126,12 +139,13 @@ fn scan_frames(mut bytes: &[u8]) -> Result<Vec<CommittedFrame<'_>>, PersistError
     if bytes.len() > MAX_JOURNAL_BYTES { return Err(invalid("coupled WAL size limit")); }
     let mut frames = Vec::new();
     while !bytes.is_empty() {
-        let Some((consumed, frame, valid)) = parse_frame(bytes) else {
+        let Some(parsed) = parse_frame(bytes) else {
             if bytes.len() >= COMMIT_LEN && &bytes[bytes.len() - COMMIT_LEN..bytes.len() - 12] == COMMIT {
                 return Err(invalid("malformed committed coupled WAL"));
             }
             break;
         };
+        let (consumed, frame, valid) = parsed?;
         if !valid { return Err(invalid("coupled WAL committed CRC/identity mismatch")); }
         if frames.len() >= MAX_OPS { return Err(invalid("coupled WAL frame count limit")); }
         frames.push(frame);
@@ -661,5 +675,62 @@ impl WalJournal {
             Ok(_) => Ok(()),
             Err(error) => { self.poisoned = true; Err(error.into()) }
         }
+    }
+}
+
+#[cfg(test)]
+mod coupled_frame_limit_tests {
+    use super::*;
+
+    #[test]
+    fn coupled_frame_roundtrip_above_legacy_op_limit() {
+        for count in [1, 256, 257, 300, 1301, MAX_OPS] {
+            let entries: Vec<_> = (0..count)
+                .map(|index| (index as u32).to_le_bytes().to_vec()).collect();
+            let bytes = encode_frame(17, &entries).expect("actual coupled frame");
+            let frames = scan_frames(&bytes).expect("actual committed frame");
+            assert_eq!(frames.len(), 1);
+            assert_eq!(frames[0].tx_id, 17);
+            assert_eq!(frames[0].entries.len(), count);
+            assert!(frames[0].entries.iter().copied().eq(entries.iter().map(Vec::as_slice)));
+            assert!(scan_frames(&bytes[..bytes.len() - 1]).unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn coupled_frame_count_and_byte_boundaries_fail_closed() {
+        assert_eq!(MAX_OPS, 4096);
+        assert_eq!(MAX_JOURNAL_BYTES, 128 * 1024 * 1024);
+        assert!(encode_frame(19, &[]).is_err());
+        let entries = vec![vec![0x5a]; MAX_OPS + 1];
+        assert!(encode_frame(19, &entries).is_err());
+
+        // Structurally complete, correctly CRC-sealed, but one operation
+        // beyond the accepted cap. Exercise the independent replay guard.
+        let mut bytes = encode_frame(19, &entries[..MAX_OPS]).unwrap();
+        bytes.truncate(bytes.len() - COMMIT_LEN);
+        bytes[16..20].copy_from_slice(&((MAX_OPS + 1) as u32).to_le_bytes());
+        bytes.push(ENTRY);
+        bytes.extend_from_slice(&(MAX_OPS as u32).to_le_bytes());
+        bytes.extend_from_slice(&1_u32.to_le_bytes());
+        bytes.extend_from_slice(&crc32(&entries[MAX_OPS]).to_le_bytes());
+        bytes.extend_from_slice(&entries[MAX_OPS]);
+        let aggregate = crc32(&bytes);
+        bytes.extend_from_slice(COMMIT);
+        bytes.extend_from_slice(&19_u64.to_le_bytes());
+        bytes.extend_from_slice(&aggregate.to_le_bytes());
+        assert!(scan_frames(&bytes).is_err());
+        bytes.extend_from_slice(&BEGIN[..3]);
+        assert!(scan_frames(&bytes).is_err());
+
+        // Exercise the actual encoder's checked size calculation without
+        // allocating hundreds of MiB just for arithmetic edge cases.
+        let mut sizes = [MAX_ENTRY_BYTES; 8];
+        sizes[7] -= 20 + 8 * 13 + COMMIT_LEN;
+        assert_eq!(frame_len(sizes.into_iter()).unwrap(), MAX_JOURNAL_BYTES);
+        sizes[7] += 1;
+        assert!(frame_len(sizes.into_iter()).is_err());
+        assert!(frame_len([MAX_ENTRY_BYTES + 1].into_iter()).is_err());
+        assert!(frame_len([0].into_iter()).is_err());
     }
 }

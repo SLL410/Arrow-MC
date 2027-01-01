@@ -480,7 +480,7 @@ mod persistence_contracts {
     }
 
     fn player(save_gen:u64,item:ItemId,count:u16)->PlayerSaveRecord {
-        PlayerSaveRecord {schema_version:PERSIST_SCHEMA_VERSION,uuid:PLAYER,save_gen:SaveGen(save_gen),
+        PlayerSaveRecord {cursor_item: None,schema_version:PERSIST_SCHEMA_VERSION,uuid:PLAYER,save_gen:SaveGen(save_gen),
             pos:Vec3d::new(0.5,65.0,0.5),rot:Rotation {yaw:0.0,pitch:0.0},gamemode:GameMode::Survival,
             allow_flight:false,flying:false,held_slot:0,slots:BTreeMap::from([(0,ItemStack::new(item,count))]),effects:vec![]}
     }

@@ -312,6 +312,7 @@ fn load(storage: &Scratch, key: PersistKey) -> PersistRecord {
 
 fn player_record(name: &str, pos: Vec3d, rot: Rotation) -> PlayerSaveRecord {
     PlayerSaveRecord {
+        cursor_item: None,
         schema_version: PERSIST_SCHEMA_VERSION, uuid: offline_player_uuid(name), save_gen: SaveGen(41),
         pos, rot, gamemode: GameMode::Survival, allow_flight: false, flying: false,
         held_slot: 3, slots: BTreeMap::new(), effects: Vec::new(),

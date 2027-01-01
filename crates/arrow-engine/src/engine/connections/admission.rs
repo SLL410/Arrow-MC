@@ -133,7 +133,7 @@ pub(in crate::engine) fn admit_loaded_offline(
     }
     let saved = loaded_player(event, uuid)?;
     if let Some(record) = saved {
-        for item in record.slots.values() {
+        for item in record.slots.values().chain(record.cursor_item.as_deref()) {
             if official.item_name(item.item).is_none() {
                 return Err(AdmissionError::UnknownPersistedItem(item.item));
             }
@@ -355,6 +355,7 @@ fn observe_connection_result(
             observations.disconnected.push((conn, reason, unsent));
             Ok(())
         }
+        Err(ActionFault::Fatal(error)) => Err(error),
         Err(ActionFault::InvariantFault(reason)) => Err(EngineFault::InvariantFault(reason)),
         Err(other) => {
             // The action owner already performed its local disposition.
@@ -414,6 +415,13 @@ pub(in crate::engine) fn drain_persistence_completions(
                 let unsent = connections.disconnected(conn);
                 observations.disconnected.push((conn, reason, unsent));
                 observations.completions.push(ObservedCompletion { event, disposition: CompletionDisposition::PlayerLoadHandled });
+            }
+            Err(ActionFault::Fatal(error)) => {
+                observations.completions.push(ObservedCompletion {
+                    event, disposition: CompletionDisposition::FatalDuringDisposition,
+                });
+                observations.fatal = Some(error);
+                break;
             }
             Err(ActionFault::InvariantFault(reason)) => {
                 observations.completions.push(ObservedCompletion {

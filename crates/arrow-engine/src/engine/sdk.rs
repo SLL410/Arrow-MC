@@ -55,6 +55,7 @@ impl SdkOwners<'_> {
                 self.metrics.rejected_count = self.metrics.rejected_count.saturating_add(1);
                 tracing::warn!(%reason, "SDK input rejected");
             }
+            ActionFault::Fatal(error) => return Err(error),
             ActionFault::InvariantFault(reason) => return Err(EngineFault::InvariantFault(reason)),
         }
         Ok(())
@@ -201,7 +202,7 @@ pub(super) fn player_join(
         host.dispatch_player_join(event, &source)
     };
     match dispatch {
-        Ok(dispatch) => execute_dispatch(dispatch, owners).map_err(|EngineFault::InvariantFault(reason)| ActionFault::InvariantFault(reason)),
+        Ok(dispatch) => execute_dispatch(dispatch, owners).map_err(ActionFault::from),
         Err(error) => {
             owners.plugin_fault("PlayerJoin host dispatch", error.to_string());
             Ok(())
@@ -244,7 +245,7 @@ pub(super) fn route_chat(
     match outcome {
         ChatOutcome::RouteCommand(command) => Ok(Some(command)),
         ChatOutcome::Cancelled(sdk) => {
-            execute_dispatch(sdk, owners).map_err(|EngineFault::InvariantFault(reason)| ActionFault::InvariantFault(reason))?;
+            execute_dispatch(sdk, owners).map_err(ActionFault::from)?;
             rejected_chat(conn, recipient, "cancelled by plugin", owners)?;
             Err(ActionFault::input("chat cancelled by plugin"))
         }
@@ -263,7 +264,7 @@ pub(super) fn route_chat(
             };
             // Preserve earlier critical suffixes before executing real
             // callback commands, even when original publication failed.
-            execute_dispatch(sdk, owners).map_err(|EngineFault::InvariantFault(reason)| ActionFault::InvariantFault(reason))?;
+            execute_dispatch(sdk, owners).map_err(ActionFault::from)?;
             if let Some(reason) = failure {
                 rejected_chat(conn, recipient, &reason, owners)?;
                 Err(ActionFault::input(reason))

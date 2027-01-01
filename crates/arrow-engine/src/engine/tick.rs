@@ -53,7 +53,11 @@ pub(super) fn run_drop_phase(
 use arrow_game::change::RejectCode;
 use crate::flow::{FlowOutcome, FlowRunner};
 use crate::publish::PublishReport;
-use crate::tick::{BacklogDepths, MemoryTelemetry, ThreadCpuSpan, ThreadTelemetry, TickHooks, TickPhase, TickPhaseError, TickPhaseHook, TickTelemetry, TrafficCounters, WorkCounters, WorkWaitTelemetry};
+use crate::tick::{
+    BacklogDepths, MemoryTelemetry, ThreadCpuSpan, ThreadTelemetry, TickHooks, TickPhase,
+    TickPhaseError, TickPhaseHook, TickTelemetry, TrafficCounters, WorkCounters,
+    WorkWaitTelemetry, WorldSubstepTiming, WorldSubstepTimings,
+};
 use super::{ArrowEngine, EngineFault};
 
 
@@ -184,8 +188,25 @@ impl ArrowEngine {
 
 impl ArrowEngine {
     pub(super) fn persist_dispatch(&mut self, tick: u64, shutdown: bool) -> Result<(), EngineFault> {
-        self.persistence.flush_periodic(&mut self.state, &self.connections.ids, &self.post_commit, tick, shutdown)
-            .map_err(|error| EngineFault::InvariantFault(error.to_string()))
+        use super::persistence::{CheckpointDelay, CheckpointFailure, PersistQueueError};
+        let Err(error) = self.persistence.flush_periodic(
+            &mut self.state, &self.connections.ids, &self.post_commit, tick, shutdown,
+        ) else { return Ok(()); };
+        match error.classify() {
+            CheckpointFailure::Deferred(reason) => {
+                if let CheckpointDelay::EpochTooLarge { count, limit } = reason {
+                    // Never split an atomic transfer or report a clean shutdown.
+                    if shutdown {
+                        return Err(EngineFault::Persistence(Box::new(PersistQueueError::Deferred(reason))));
+                    }
+                    tracing::error!(count, limit, "checkpoint exceeds journal capacity; dirty owners retained");
+                } else {
+                    tracing::debug!(?reason, "checkpoint pending");
+                }
+                Ok(())
+            }
+            CheckpointFailure::Fatal(source) => Err(EngineFault::Persistence(Box::new(source))),
+        }
     }
 
     fn publication_flush(&mut self) -> Result<(), EngineFault> {
@@ -215,6 +236,24 @@ pub(super) struct RuntimePhases<'a> {
     pub(super) before_abnormal_disconnects: u64,
     pub(super) before_completed_reservations: u64,
     pub(super) before_spawned_entities: u64,
+    pub(super) world_substeps: Option<WorldSubstepTimings>,
+    pub(super) failure: Option<EngineFault>,
+}
+
+/// Nested diagnostic only; the existing scheduler and phase CPU span retain
+/// their complete original scope. The timing wrapper adds no allocation or wait.
+fn measure_world_substep<T, E>(
+    run: impl FnOnce() -> Result<T, E>,
+) -> Result<(T, WorldSubstepTiming), E> {
+    let wall_started = std::time::Instant::now();
+    let cpu_span = ThreadCpuSpan::start();
+    let value = run()?;
+    let cpu_elapsed = cpu_span.elapsed();
+    let wall_elapsed = wall_started.elapsed();
+    let wall_us = u64::try_from(wall_elapsed.as_nanos().div_ceil(1_000)).unwrap_or(u64::MAX);
+    let cpu_us = cpu_elapsed.and_then(|duration|
+        u64::try_from(duration.as_nanos().div_ceil(1_000)).ok());
+    Ok((value, WorldSubstepTiming { wall_us, cpu_us }))
 }
 
 impl TickPhaseHook for RuntimePhases<'_> {
@@ -237,10 +276,17 @@ impl TickPhaseHook for RuntimePhases<'_> {
                 TickPhase::DropTickAndMerge => self.engine.drops()?,
                 TickPhase::EffectTick => self.engine.tick_effects()?,
                 TickPhase::WorldChunkStageAndLight => {
-                    self.engine.tick_containers()?;
-                    (self.encodes, self.lighting) = self.engine.advance_world_wire()?;
-                    self.engine.reconcile_visibility()?;
-                    self.neighbors = self.engine.dispatch_receipts()?;
+                    let (_, tick_containers) = measure_world_substep(|| self.engine.tick_containers())?;
+                    let (wire, advance_world_wire) = measure_world_substep(|| self.engine.advance_world_wire())?;
+                    (self.encodes, self.lighting) = wire;
+                    let (_, reconcile_visibility) = measure_world_substep(|| self.engine.reconcile_visibility())?;
+                    self.engine.connections.movement_dispatch = Default::default();
+                    let (neighbors, dispatch_receipts) = measure_world_substep(|| self.engine.dispatch_receipts())?;
+                    self.neighbors = neighbors;
+                    self.world_substeps = Some(WorldSubstepTimings {
+                        tick_containers, advance_world_wire, reconcile_visibility, dispatch_receipts,
+                        movement: self.engine.connections.movement_dispatch,
+                    });
                     tracing::trace!(discarded_no_rule = self.neighbors, "actual neighbor dispositions");
                 }
                 TickPhase::PersistDispatch => self.engine.persist_dispatch(self.tick, false)?,
@@ -252,7 +298,11 @@ impl TickPhaseHook for RuntimePhases<'_> {
             self.engine.ensure_reservation_ledger()
         })();
         let cpu_us = cpu_span.elapsed().and_then(|duration| u64::try_from(duration.as_nanos().div_ceil(1_000)).ok());
-        result.map_err(|e| TickPhaseError::new(phase, e.to_string()))?;
+        if let Err(error) = result {
+            let phase_error = TickPhaseError::new(phase, error.to_string());
+            self.failure = Some(error);
+            return Err(phase_error);
+        }
         Ok(cpu_us)
     }
 }
@@ -342,6 +392,7 @@ impl TickHooks for RuntimePhases<'_> {
                 abnormal_disconnects: Some(engine.connections.abnormal_disconnects.saturating_sub(self.before_abnormal_disconnects)),
             },
             threads,
+            world_substeps: self.world_substeps,
         }
     }
 }

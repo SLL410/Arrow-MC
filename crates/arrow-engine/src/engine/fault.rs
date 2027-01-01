@@ -14,6 +14,8 @@ pub(super) enum IsolationScope {
 
 #[derive(Debug, Error)]
 pub(super) enum ActionFault {
+    #[error(transparent)]
+    Fatal(#[from] EngineFault),
     #[error("input rejected: {reason}")]
     InputReject { reason: String },
     #[error("connection {conn:?}: {reason:?}")]
@@ -30,6 +32,8 @@ pub(super) enum ActionFault {
 /// Scoped action faults must be disposed by their actual owner first.
 #[derive(Debug, Error)]
 pub enum EngineFault {
+    #[error("fatal persistence failure: {0}")]
+    Persistence(#[source] Box<dyn std::error::Error + Send + Sync>),
     #[error("engine invariant: {0}")]
     InvariantFault(String),
 }

@@ -6,7 +6,7 @@
 
 use arrow_engine::{
     ENGINE_ID,
-    config::{EngineConfig, WorldStorageFormat},
+    config::{EngineConfig, RuntimeLimits, WorldStorageFormat},
     engine::ArrowEngine,
     official::OfficialData,
     persist::{
@@ -15,6 +15,7 @@ use arrow_engine::{
         region_store::ArwV2RegionStore,
     },
     state::world::{BlockEntityData, WorldState},
+    tick::TICK_PHASE_ORDER,
 };
 use arrow_game::{
     item::ItemStack,
@@ -50,6 +51,7 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read, Seek, SeekFrom, Write},
     net::SocketAddr,
+    num::NonZeroUsize,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{Arc, OnceLock},
@@ -66,6 +68,7 @@ const CASE: &str = "n3_container_arw_scale";
 const CHILD: &str = "ARROW_N3_CONTAINER_SCALE_CHILD";
 const CHILD_WORLD: &str = "ARROW_N3_CONTAINER_SCALE_WORLD";
 const FULL: &str = "ARROW_N3_CONTAINER_SCALE_FULL";
+const MODE: &str = "ARROW_N3_CONTAINER_SCALE_MODE";
 const PLAYERS: &str = "ARROW_N3_CONTAINER_SCALE_PLAYERS";
 const WAIT: Duration = Duration::from_secs(30);
 const ORE_COUNT: u16 = 64;
@@ -81,6 +84,11 @@ const MOVE_PERIOD: Duration = Duration::from_secs(1);
 const QUIET_DRAIN: Duration = Duration::from_millis(500);
 // Actual KeepAliveConfig::default at this base: interval 15 s, timeout 30 s.
 const KEEPALIVE_SOAK: Duration = Duration::from_secs(30);
+const LONG_SOAK: Duration = Duration::from_secs(90);
+// Both normal and long comparisons use the same budget. 4096 samples
+// cover 40s join + 25s routing + 90s soak at 20Hz, without truncating a
+// peak. The measured full-history flag is still mandatory.
+const HISTORY_CAPACITY: usize = 4096;
 const STOP_FIELDS: [&str; 8] = [
     "pending_saves",
     "unresolved_failed_saves",
@@ -655,6 +663,7 @@ fn machine_work(seed: &MachineSeed, images: &DurableImage) -> Value {
     let mut hopper_working = 0usize;
     let mut target_working = 0usize;
     let mut source_working = 0usize;
+    let mut sustained_cells = 0usize;
     for cell in &seed.machines {
         let f = &images[&cell.furnace].1;
         let h = &images[&cell.hopper].1;
@@ -690,6 +699,11 @@ fn machine_work(seed: &MachineSeed, images: &DurableImage) -> Value {
         hopper_working += usize::from(taken > 0 && target_count > 0);
         target_working += usize::from(target_count > 0);
         source_working += usize::from(taken > 0);
+        sustained_cells += usize::from(
+            remaining > 0
+                && source_count > 0
+                && matches!(f.nbt.get("lit_time_remaining"), Some(TypedNbtValue::Int(n)) if *n > 0),
+        );
         smelted += u64::from(completed);
         transferred_out += target_count;
         pulled += taken;
@@ -700,6 +714,7 @@ fn machine_work(seed: &MachineSeed, images: &DurableImage) -> Value {
         "source_chests_working": source_working, "target_chests_working": target_working,
         "working_total": furnace_working + hopper_working + target_working + source_working,
         "cell_count": seed.machines.len(), "conserving_cells": conserving,
+        "sustained_cells_with_remaining_input_and_burn": sustained_cells,
         "observed_recipe_completions": smelted, "observed_hopper_pushes": transferred_out,
         "observed_hopper_pulls": pulled, "observed_consumed_fuel_items": consumed_fuel,
         "operation_evidence": "directed net transfers and actual persistent RecipesUsed; no client container mutations"
@@ -764,6 +779,10 @@ async fn child_engine(players: usize) -> bool {
         max_players: players,
         view_distance: 2,
         storage_format: WorldStorageFormat::ArwV2Wal,
+        runtime: RuntimeLimits {
+            tick_history_capacity: NonZeroUsize::new(HISTORY_CAPACITY).unwrap(),
+            ..RuntimeLimits::default()
+        },
         // Preserve the actual default transport caps, tick rate, timing,
         // compression, and persistence limits. No trusted plugins/operators.
         ..EngineConfig::default()
@@ -779,6 +798,11 @@ async fn child_engine(players: usize) -> bool {
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         .expect("register actual child SIGTERM");
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+    let actual_cpu_count = std::thread::available_parallelism()
+        .ok()
+        .map(NonZeroUsize::get);
+    let neighbor_cap = config.runtime.neighbor_cap;
+    let tick_history_capacity = config.runtime.tick_history_capacity.get();
     let dedicated = ArrowEngine::run_dedicated_with_report(config, shutdown_rx);
     tokio::pin!(dedicated);
     let signal = tokio::select! {
@@ -821,6 +845,10 @@ async fn child_engine(players: usize) -> bool {
             "tick_thread_name": report.tick_thread_name,
             "threads": report.last_tick.as_ref().and_then(|tick| tick.telemetry.threads),
             "summary": report.summary,
+            "checkpoints": report.checkpoints,
+            "available_parallelism": actual_cpu_count,
+            "neighbor_cap": neighbor_cap,
+            "configured_history_capacity": tick_history_capacity,
         })
     );
     true
@@ -920,7 +948,12 @@ fn parse_fields(receipt: &str, names: &[&str]) -> Counters {
 }
 
 impl LiveEngine {
-    async fn start(scratch: &Scratch, players: usize, sha: &str) -> (Self, SocketAddr) {
+    async fn start(
+        scratch: &Scratch,
+        players: usize,
+        sha: &str,
+        affinity: Option<&[usize]>,
+    ) -> (Self, SocketAddr) {
         let stdout = scratch.0.join("engine.out");
         let stderr = scratch.0.join("engine.err");
         let create = |path: &Path| {
@@ -930,7 +963,19 @@ impl LiveEngine {
                 .open(path)
                 .unwrap()
         };
-        let mut command = Command::new(std::env::current_exe().expect("exact same-binary child"));
+        let exe = std::env::current_exe().expect("exact same-binary child");
+        let mut command = if let Some(cpus) = affinity {
+            let mut taskset = Command::new("taskset");
+            let cpu_list = cpus
+                .iter()
+                .map(usize::to_string)
+                .collect::<Vec<_>>()
+                .join(",");
+            taskset.args(["-c", &cpu_list]).arg(exe);
+            taskset
+        } else {
+            Command::new(exe)
+        };
         command.args([
             "--exact",
             CASE,
@@ -1274,6 +1319,7 @@ async fn dist_bot(
     index: usize,
     ready_tx: mpsc::Sender<(usize, i32)>,
     start_rx: watch::Receiver<Option<Instant>>,
+    soak: Duration,
 ) -> DistResult {
     let name = format!("Scale{index:03}");
     let began = Instant::now();
@@ -1339,7 +1385,7 @@ async fn dist_bot(
         pos, center,
         "route writes incomplete {name}; never count as placed"
     );
-    let end = start + KEEPALIVE_SOAK;
+    let end = start + soak;
     let finish = end + QUIET_DRAIN;
     let mut next =
         start + Duration::from_millis(u64::try_from(index * 1000 / MAX_PLAYERS).unwrap());
@@ -1373,20 +1419,28 @@ async fn dist_bot(
     }
 }
 
-async fn one_scale(containers: usize, players: usize, full: bool) -> bool {
-    let started = Instant::now();
-    let sha = executable_sha(&std::env::current_exe().unwrap());
-    let scratch = Scratch::new();
-    let world = scratch.world();
-    let seeded = machine_seed(containers);
-    let seed_keys = seed(&world, &seeded.entries);
-    arw_only(&world);
-    let (live, addr) = LiveEngine::start(&scratch, players, &sha).await;
+struct BotObservations {
+    joined: usize,
+    placed: usize,
+    group_counts: [usize; DIST_GROUPS],
+    unexpected: usize,
+    results: Vec<DistResult>,
+    route_and_soak_elapsed: Duration,
+    soak_elapsed: Duration,
+}
+
+async fn run_bots(addr: SocketAddr, players: usize, soak: Duration) -> BotObservations {
     let (ready_tx, mut ready_rx) = mpsc::channel(players);
     let (start_tx, start_rx) = watch::channel(None);
     let mut tasks = JoinSet::new();
     for index in 0..players {
-        tasks.spawn(dist_bot(addr, index, ready_tx.clone(), start_rx.clone()));
+        tasks.spawn(dist_bot(
+            addr,
+            index,
+            ready_tx.clone(),
+            start_rx.clone(),
+            soak,
+        ));
     }
     drop(ready_tx);
     drop(start_rx);
@@ -1408,7 +1462,7 @@ async fn one_scale(containers: usize, players: usize, full: bool) -> bool {
     start_tx.send(Some(route_start)).unwrap();
     let mut results = Vec::with_capacity(players);
     tokio::time::timeout(
-        ROUTE_WINDOW + KEEPALIVE_SOAK + QUIET_DRAIN + Duration::from_secs(15),
+        ROUTE_WINDOW + soak + QUIET_DRAIN + Duration::from_secs(15),
         async {
             while let Some(result) = tasks.join_next().await {
                 results.push(result.expect("actual diagnostic bot survived"));
@@ -1417,11 +1471,8 @@ async fn one_scale(containers: usize, players: usize, full: bool) -> bool {
     )
     .await
     .expect("bounded route and soak");
+    let route_and_soak_elapsed = route_start.elapsed();
     let soak_elapsed = (route_start + ROUTE_WINDOW).elapsed();
-    let mut login = results.iter().map(|r| r.login).collect::<Vec<_>>();
-    let mut ready = results.iter().map(|r| r.ready).collect::<Vec<_>>();
-    login.sort_unstable();
-    ready.sort_unstable();
     let mut observed = BTreeMap::<i32, BTreeSet<usize>>::new();
     for result in &results {
         for (&id, groups) in &result.observed.seen {
@@ -1432,54 +1483,424 @@ async fn one_scale(containers: usize, players: usize, full: bool) -> bool {
         }
     }
     let mut group_counts = [0usize; DIST_GROUPS];
-    let mut placement_ok = 0usize;
+    let mut placed = 0;
     for (&index, &id) in &joined {
         if observed
             .get(&id)
             .is_some_and(|groups| groups.len() == 1 && groups.contains(&(index % DIST_GROUPS)))
         {
             group_counts[index % DIST_GROUPS] += 1;
-            placement_ok += 1;
+            placed += 1;
         }
     }
     let unexpected = observed
         .keys()
         .filter(|id| !joined.values().any(|known| known == *id))
         .count();
-    let (stop, ticks, dedicated, shutdown_checkpoints, stop_elapsed) = live.stop().await;
-    arw_only(&world);
-    let (durable, chunk_save_generations) = durable_postimage(&world, &seeded.entries);
-    let work = machine_work(&seeded, &durable);
-    // Emit the collected result before restart so a subsequent reload failure
-    // cannot suppress the real workload and server measurements.
-    eprintln!(
-        "ARROW_N3_CONTAINER_SCALE_PRE_RESTART {}",
-        json!({
-            "containers": containers, "joined": joined.len(), "placement_observed": placement_ok,
-            "machines": work, "tick_metrics": ticks, "arrow_stop": stop, "dedicated": dedicated,
-            "shutdown_checkpoint_subset": shutdown_checkpoints,
-            "seed_checkpoint_key_count": seed_keys, "runtime_checkpoint_key_counts": Value::Null,
-            "restart_exact_postimages": Value::Null,
-        })
-    );
-    // Typed disk rows are compared in every field against a second real boot,
-    // not just an aggregate count or a reused in-memory fixture.
-    restart_verify(&world, players, &durable).await;
-    arw_only(&world);
+    BotObservations {
+        joined: joined.len(),
+        placed,
+        group_counts,
+        unexpected,
+        results,
+        route_and_soak_elapsed,
+        soak_elapsed,
+    }
+}
 
-    // This beta has no export of regular CoupledSaved generation lists, and
-    // the coupled journal truncates after each acknowledged save. Tick
-    // unsaved depth and chunk save generations are different observables.
-    let checkpoint_keys: Option<Vec<usize>> = None;
-    let peak_checkpoint_keys = checkpoint_keys
-        .as_ref()
-        .and_then(|v| v.iter().copied().max());
+impl BotObservations {
+    fn goals_per_second(&self) -> f64 {
+        assert!(!self.route_and_soak_elapsed.is_zero());
+        self.placed as f64 / self.route_and_soak_elapsed.as_secs_f64()
+    }
+
+    fn export(&self) -> Value {
+        let mut login = self.results.iter().map(|r| r.login).collect::<Vec<_>>();
+        let mut ready = self.results.iter().map(|r| r.ready).collect::<Vec<_>>();
+        login.sort_unstable();
+        ready.sort_unstable();
+        json!({
+            "actual_joined": self.joined, "placement_observed": self.placed,
+            "group_counts": self.group_counts, "unexpected_observed_entities": self.unexpected,
+            "route_writes": self.results.iter().map(|r| r.route_writes).sum::<u64>(),
+            "moves_sent": self.results.iter().map(|r| r.moves_sent).sum::<u64>(),
+            "observer_packets": self.results.iter().map(|r| r.observed.moves).sum::<u64>(),
+            "chunks_received": self.results.iter().map(|r| r.observed.wire.chunks_received).sum::<u64>(),
+            "keepalives_answered": self.results.iter().map(|r| r.observed.wire.keepalives).sum::<u64>(),
+            "login_p99_ms": quantile_ms(&login, 99), "ready_p99_ms": quantile_ms(&ready, 99),
+            "soak_elapsed_ms": self.soak_elapsed.as_millis(),
+            "completed_bot_goals": self.placed,
+            "goals_per_second": self.goals_per_second(),
+            "goal_elapsed_seconds": self.route_and_soak_elapsed.as_secs_f64(),
+            "goal_definition": "one unique actual mover observed at its assigned group during soak; elapsed includes route, soak and final drain",
+        })
+    }
+}
+
+const COMPLETED_FIELDS: &[&str] = &[
+    "completed_bot_goals",
+    "processed_inputs",
+    "completed_neighbor_updates",
+    "completed_reservations",
+    "spawned_entities",
+    "completed_saves",
+    "completed_lighting",
+    "completed_chunk_encodes",
+];
+const BACKLOG_FIELDS: &[&str] = &[
+    "pending_inputs",
+    "neighbor_updates",
+    "reservations",
+    "pending_entity_spawns",
+    "pending_saves",
+    "pending_light_jobs",
+    "pending_chunk_encodes",
+    "pending_snapshot_jobs",
+    "unsaved_changes",
+];
+const TRAFFIC_FIELDS: &[&str] = &[
+    "dropped_inputs",
+    "deferred_inputs",
+    "rejected_inputs",
+    "dropped_visual_frames",
+    "critical_overflows",
+    "abnormal_disconnects",
+    "snapshot_overflows",
+];
+const MEMORY_FIELDS: &[&str] = &[
+    "resident_bytes",
+    "snapshot_bytes",
+    "stale_arc_bytes",
+    "unsaved_bytes",
+];
+const GROWTH_FIELDS: &[&str] = &[
+    "resident_growth_bytes",
+    "snapshot_growth_bytes",
+    "stale_arc_growth_bytes",
+    "unsaved_growth_bytes",
+];
+const DURATION_FIELDS: &[&str] = &["observed_samples", "avg_us", "p99_us", "max_us"];
+const CHECKPOINT_FIELDS: &[&str] = &[
+    "acknowledged",
+    "total_keys",
+    "peak_keys",
+    "peak_payload_bytes",
+];
+const NEIGHBOR_NULL: &str = "completed.completed_neighbor_updates";
+
+fn phase_names() -> Vec<String> {
+    TICK_PHASE_ORDER
+        .iter()
+        .map(|p| {
+            serde_json::to_value(p)
+                .unwrap()
+                .as_str()
+                .unwrap()
+                .to_owned()
+        })
+        .collect()
+}
+
+/// Project just the required load observations. Retain original raw owner
+/// summary separately: its internal bot goal/throughput fields remain null.
+/// External workload evidence replaces those facts only in this evaluation.
+fn required_measurements(dedicated: &Value, bots: &BotObservations) -> Value {
     let summary = &dedicated["summary"];
-    let complete = summary["complete_for_load_evaluation"].as_bool() == Some(true)
-        && checkpoint_keys.is_some();
-    let strict_numeric = ticks
-        .as_ref()
-        .is_some_and(|t| t["tick_p99_us"] < 50_000 && t["overruns"] == 0)
+    let mut completed = summary["completed"].clone();
+    completed["completed_bot_goals"] = json!(bots.placed);
+    json!({
+        "history_capacity": summary["history_capacity"], "window_samples": summary["window_samples"],
+        "history_covers_full_run": summary["history_covers_full_run"], "total_recorded": summary["total_recorded"],
+        "first_tick_index": summary["first_tick_index"], "last_tick_index": summary["last_tick_index"],
+        "tick_duration": summary["tick_duration"], "phase_timings": summary["phase_timings"],
+        "skipped_ticks": summary["skipped_ticks"], "missed_tick_indices": summary["missed_tick_indices"],
+        "non_monotonic_tick_indices": summary["non_monotonic_tick_indices"],
+        "completed": completed, "backlog_latest": summary["backlog_latest"], "backlog_peak": summary["backlog_peak"],
+        "traffic": summary["traffic"], "critical_or_snapshot_overflow": summary["critical_or_snapshot_overflow"],
+        "work_wait": summary["work_wait"], "memory": summary["memory"], "checkpoints": dedicated["checkpoints"],
+        "neighbor_cap": dedicated["neighbor_cap"], "configured_history_capacity": dedicated["configured_history_capacity"],
+        "available_parallelism": dedicated["available_parallelism"],
+        "thread_throughput": {
+            "active_threads": dedicated["threads"]["active_threads"],
+            "last_owner_interval_us": dedicated["threads"]["interval_elapsed_us"],
+            "completed_bot_goals": bots.placed, "elapsed_seconds": bots.route_and_soak_elapsed.as_secs_f64(),
+            "completed_goals_per_second": bots.goals_per_second(),
+        },
+    })
+}
+
+fn collect_nulls(value: &Value, path: &str, nulls: &mut BTreeSet<String>) {
+    match value {
+        Value::Null => {
+            nulls.insert(path.to_owned());
+        }
+        Value::Object(values) => {
+            for (name, child) in values {
+                let path = if path.is_empty() {
+                    name.to_owned()
+                } else {
+                    format!("{path}.{name}")
+                };
+                collect_nulls(child, &path, nulls);
+            }
+        }
+        Value::Array(values) => {
+            for (index, child) in values.iter().enumerate() {
+                collect_nulls(child, &format!("{path}[{index}]"), nulls);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn at<'a>(value: &'a Value, path: &str) -> &'a Value {
+    path.split('.').fold(value, |node, key| &node[key])
+}
+
+fn required_numeric_paths() -> Vec<String> {
+    let mut fields = [
+        "history_capacity",
+        "window_samples",
+        "total_recorded",
+        "first_tick_index",
+        "last_tick_index",
+        "skipped_ticks",
+        "missed_tick_indices",
+        "non_monotonic_tick_indices",
+        "neighbor_cap",
+        "configured_history_capacity",
+        "available_parallelism",
+        "work_wait.samples_since_start",
+        "work_wait.p99_us",
+        "work_wait.max_us",
+        "thread_throughput.active_threads",
+        "thread_throughput.last_owner_interval_us",
+        "thread_throughput.completed_bot_goals",
+        "thread_throughput.elapsed_seconds",
+        "thread_throughput.completed_goals_per_second",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect::<Vec<_>>();
+    for (group, keys) in [
+        ("completed", COMPLETED_FIELDS),
+        ("backlog_latest", BACKLOG_FIELDS),
+        ("backlog_peak", BACKLOG_FIELDS),
+        ("traffic", TRAFFIC_FIELDS),
+        ("tick_duration", DURATION_FIELDS),
+        ("memory.first", MEMORY_FIELDS),
+        ("memory.latest", MEMORY_FIELDS),
+        ("memory.peak", MEMORY_FIELDS),
+        ("memory", GROWTH_FIELDS),
+        ("checkpoints", CHECKPOINT_FIELDS),
+    ] {
+        fields.extend(keys.iter().map(|key| format!("{group}.{key}")));
+    }
+    for phase in phase_names() {
+        for basis in ["wall", "cpu"] {
+            fields.extend(
+                DURATION_FIELDS
+                    .iter()
+                    .map(|key| format!("phase_timings.{phase}.{basis}.{key}")),
+            );
+        }
+    }
+    fields
+}
+
+#[derive(Debug, serde::Serialize)]
+struct MeasurementRule {
+    required_nulls: BTreeSet<String>,
+    unexpected_nulls: BTreeSet<String>,
+    violations: Vec<String>,
+    neighbor_note: Option<&'static str>,
+    complete: bool,
+}
+
+fn neighbor_backlog_valid(m: &Value) -> bool {
+    let (Some(latest), Some(peak), Some(cap)) = (
+        at(m, "backlog_latest.neighbor_updates").as_u64(),
+        at(m, "backlog_peak.neighbor_updates").as_u64(),
+        m["neighbor_cap"].as_u64(),
+    ) else {
+        return false;
+    };
+    cap > 0 && latest == 0 && latest <= peak && peak <= cap
+}
+
+fn duration_valid(v: &Value, samples: u64) -> bool {
+    v["observed_samples"].as_u64() == Some(samples)
+        && v["avg_us"]
+            .as_f64()
+            .is_some_and(|mean| mean.is_finite() && mean >= 0.0)
+        && v["p99_us"]
+            .as_u64()
+            .zip(v["max_us"].as_u64())
+            .is_some_and(|(p99, max)| p99 <= max)
+}
+
+fn checkpoint_valid(m: &Value) -> bool {
+    let c = &m["checkpoints"];
+    let (Some(ack), Some(total), Some(peak), Some(payload)) = (
+        c["acknowledged"].as_u64(),
+        c["total_keys"].as_u64(),
+        c["peak_keys"].as_u64(),
+        c["peak_payload_bytes"].as_u64(),
+    ) else {
+        return false;
+    };
+    ack > 0
+        && peak > 0
+        && payload > 0
+        && total >= ack
+        && total >= peak
+        && u128::from(total) <= u128::from(ack) * u128::from(peak)
+}
+
+fn memory_trend_valid(m: &Value) -> bool {
+    MEMORY_FIELDS
+        .iter()
+        .zip(GROWTH_FIELDS)
+        .all(|(field, growth)| {
+            let (Some(first), Some(latest), Some(peak), Some(delta)) = (
+                m["memory"]["first"][field].as_u64(),
+                m["memory"]["latest"][field].as_u64(),
+                m["memory"]["peak"][field].as_u64(),
+                m["memory"][growth].as_i64(),
+            ) else {
+                return false;
+            };
+            peak >= first
+                && peak >= latest
+                && i128::from(delta) == i128::from(latest) - i128::from(first)
+        })
+}
+
+fn numeric_measurement_valid(path: &str, value: &Value) -> bool {
+    if path.starts_with("memory.") && path.ends_with("_growth_bytes") {
+        value.as_i64().is_some()
+    } else if path.ends_with(".avg_us")
+        || path.ends_with(".elapsed_seconds")
+        || path.ends_with(".completed_goals_per_second")
+    {
+        value.as_f64().is_some_and(|n| n.is_finite() && n >= 0.0)
+    } else {
+        value.as_u64().is_some()
+    }
+}
+
+fn measurement_violations(m: &Value) -> Vec<String> {
+    let mut problems = Vec::new();
+    let samples = m["window_samples"].as_u64().unwrap_or(0);
+    if samples == 0
+        || m["history_covers_full_run"].as_bool() != Some(true)
+        || m["total_recorded"].as_u64() != Some(samples)
+        || m["history_capacity"].as_u64() != m["configured_history_capacity"].as_u64()
+    {
+        problems.push("full, nonempty owner tick history required".into());
+    }
+    if !duration_valid(&m["tick_duration"], samples) {
+        problems.push("incomplete tick duration distribution".into());
+    }
+    for phase in phase_names() {
+        for basis in ["wall", "cpu"] {
+            if !duration_valid(&m["phase_timings"][&phase][basis], samples) {
+                problems.push(format!("incomplete phase distribution {phase}.{basis}"));
+            }
+        }
+    }
+    let wait = &m["work_wait"];
+    if !wait["samples_since_start"].as_u64().is_some_and(|n| n > 0)
+        || !wait["p99_us"]
+            .as_u64()
+            .zip(wait["max_us"].as_u64())
+            .is_some_and(|(p99, max)| p99 <= max)
+    {
+        problems.push("actual nonempty work-wait distribution required".into());
+    }
+    if !memory_trend_valid(m) {
+        problems.push(
+            "actual full-history owner byte endpoints, peaks and signed growth required".into(),
+        );
+    }
+    if !neighbor_backlog_valid(m) {
+        problems.push("N4 exception requires measured neighbor peak within configured cap and final backlog zero".into());
+    }
+    if !checkpoint_valid(m) {
+        problems.push(
+            "actual acknowledged during-play checkpoint count/key/payload stats required".into(),
+        );
+    }
+    let threads = &m["thread_throughput"];
+    let goals = threads["completed_bot_goals"].as_u64();
+    let elapsed = threads["elapsed_seconds"].as_f64();
+    let rate = threads["completed_goals_per_second"].as_f64();
+    if !m["available_parallelism"].as_u64().is_some_and(|n| n > 0)
+        || !threads["active_threads"].as_u64().is_some_and(|n| n > 0)
+        || !threads["last_owner_interval_us"]
+            .as_u64()
+            .is_some_and(|n| n > 0)
+        || goals != m["completed"]["completed_bot_goals"].as_u64()
+        || !goals
+            .zip(elapsed)
+            .zip(rate)
+            .is_some_and(|((goals, sec), rate)| {
+                goals > 0
+                    && sec.is_finite()
+                    && sec > 0.0
+                    && rate.is_finite()
+                    && (rate - goals as f64 / sec).abs() <= f64::EPSILON * rate.abs().max(1.0)
+            })
+    {
+        problems.push("external completed goals/rate and actual thread lanes required".into());
+    }
+    problems
+}
+
+/// Actual production test rule, also exercised by the small JSON unit test.
+/// Walk all leaves in the required projection and explicitly check missing
+/// known keys. Per-tick optional diagnostic rows are deliberately not load
+/// aggregates and are retained unchanged in the raw owner export.
+fn completeness_rule(measurements: &Value) -> MeasurementRule {
+    let mut required_nulls = BTreeSet::new();
+    collect_nulls(measurements, "", &mut required_nulls);
+    let mut violations = measurement_violations(measurements);
+    for path in required_numeric_paths() {
+        let value = at(measurements, &path);
+        if value.is_null() {
+            required_nulls.insert(path);
+        } else if !numeric_measurement_valid(&path, value) {
+            violations.push(format!("invalid numeric required measurement {path}"));
+        }
+    }
+    for path in ["history_covers_full_run", "critical_or_snapshot_overflow"] {
+        let value = at(measurements, path);
+        if value.is_null() {
+            required_nulls.insert(path.to_owned());
+        } else if !value.is_boolean() {
+            violations.push(format!("non-boolean required measurement {path}"));
+        }
+    }
+    let allowed = measurements["completed"]["completed_neighbor_updates"].is_null()
+        && neighbor_backlog_valid(measurements);
+    let unexpected_nulls = required_nulls
+        .iter()
+        .filter(|path| !(allowed && path.as_str() == NEIGHBOR_NULL))
+        .cloned()
+        .collect::<BTreeSet<_>>();
+    let neighbor_note = allowed.then_some("not measurable until N4");
+    let complete = unexpected_nulls.is_empty() && violations.is_empty();
+    MeasurementRule {
+        required_nulls,
+        unexpected_nulls,
+        violations,
+        neighbor_note,
+        complete,
+    }
+}
+
+fn numeric_gates(ticks: Option<&Counters>, summary: &Value) -> bool {
+    ticks.is_some_and(|t| t["tick_p99_us"] < 50_000 && t["overruns"] == 0)
         && summary["skipped_ticks"].as_u64() == Some(0)
         && summary["missed_tick_indices"].as_u64() == Some(0)
         && summary["history_covers_full_run"].as_bool() == Some(true)
@@ -1492,7 +1913,46 @@ async fn one_scale(containers: usize, players: usize, full: bool) -> bool {
         ]
         .iter()
         .all(|name| summary["traffic"][name].as_u64() == Some(0))
-        && summary["critical_or_snapshot_overflow"].as_bool() == Some(false);
+        && summary["critical_or_snapshot_overflow"].as_bool() == Some(false)
+}
+
+struct ScaleOutcome {
+    passed: bool,
+    measurement_complete: bool,
+    numeric_pass: bool,
+    actual_cpus: Option<u64>,
+    lanes: Option<u64>,
+    goals: usize,
+    goals_per_second: f64,
+    tick_p99_us: Option<u64>,
+    unsaved_peak: Option<u64>,
+    sustained: bool,
+}
+
+async fn one_scale(
+    containers: usize,
+    players: usize,
+    full: bool,
+    soak: Duration,
+    affinity: Option<&[usize]>,
+) -> ScaleOutcome {
+    let started = Instant::now();
+    let sha = executable_sha(&std::env::current_exe().unwrap());
+    let scratch = Scratch::new();
+    let world = scratch.world();
+    let seeded = machine_seed(containers);
+    let seed_keys = seed(&world, &seeded.entries);
+    arw_only(&world);
+    let (live, addr) = LiveEngine::start(&scratch, players, &sha, affinity).await;
+    let bots = run_bots(addr, players, soak).await;
+    let (stop, ticks, dedicated, shutdown_checkpoints, stop_elapsed) = live.stop().await;
+    arw_only(&world);
+    let (durable, chunk_save_generations) = durable_postimage(&world, &seeded.entries);
+    let work = machine_work(&seeded, &durable);
+    let measurements = required_measurements(&dedicated, &bots);
+    let rule = completeness_rule(&measurements);
+    let summary = &dedicated["summary"];
+    let numeric_pass = numeric_gates(ticks.as_ref(), summary);
     let clean = STOP_FIELDS.iter().all(|name| {
         if *name == "written" {
             stop[*name] > 0
@@ -1502,43 +1962,50 @@ async fn one_scale(containers: usize, players: usize, full: bool) -> bool {
     });
     let actual_saved = summary["completed"]["completed_saves"]
         .as_u64()
-        .is_some_and(|n| n > 0);
+        .is_some_and(|n| n > 0)
+        && checkpoint_valid(&measurements);
     let working = work["working_total"].as_u64() == Some(u64::try_from(containers).unwrap())
         && work["conserving_cells"].as_u64() == Some(u64::try_from(seeded.machines.len()).unwrap());
-    let movement_ok = placement_ok == players && unexpected == 0 && results.len() == players;
-    let all_known = strict_numeric && clean && actual_saved && working && movement_ok;
-    eprintln!(
-        "ARROW_N3_CONTAINER_SCALE {}",
-        json!({
-            "engine_id": ENGINE_ID, "protocol": PROTOCOL_VERSION, "executable_sha256": sha,
-            "storage": "arw_v2_wal", "diagnostic_only": !full, "containers": containers, "players_requested": players,
-            "actual_joined": joined.len(), "placement_observed": placement_ok, "group_counts": group_counts,
-            "unexpected_observed_entities": unexpected,
-            "route_writes": results.iter().map(|r| r.route_writes).sum::<u64>(),
-            "moves_sent": results.iter().map(|r| r.moves_sent).sum::<u64>(),
-            "observer_packets": results.iter().map(|r| r.observed.moves).sum::<u64>(),
-            "chunks_received": results.iter().map(|r| r.observed.wire.chunks_received).sum::<u64>(),
-            "keepalives_answered": results.iter().map(|r| r.observed.wire.keepalives).sum::<u64>(),
-            "login_p99_ms": quantile_ms(&login, 99), "ready_p99_ms": quantile_ms(&ready, 99),
-            "soak_elapsed_ms": soak_elapsed.as_millis(), "stop_elapsed_ms": stop_elapsed.as_millis(),
-            "total_elapsed_ms": started.elapsed().as_millis(), "machines": work,
-            "restart_exact_postimages": durable.len(), "seed_checkpoint_key_count": seed_keys,
-            "runtime_checkpoint_key_counts": checkpoint_keys, "runtime_peak_checkpoint_keys": peak_checkpoint_keys,
-            "runtime_exceeded_256": peak_checkpoint_keys.map(|n| n > 256),
-            "shutdown_checkpoint_subset": shutdown_checkpoints,
-            "durable_touched_chunk_generations": chunk_save_generations.iter().map(|(c,g)| (c.x,c.z,*g)).collect::<Vec<_>>(),
-            "measurement_gaps": ["all regular checkpoint key lists/peak: not measurable through current public owner",
-                "thread-count variation throughput: not measurable on this one fixed thread topology",
-                "long-duration unsaved growth beyond this bounded sample: not measurable"],
-            "tick_metrics": ticks, "arrow_stop": stop, "dedicated": dedicated,
-            "known_numeric_gates_pass": all_known, "measurement_complete": complete,
-            "full_gate_pass": full && complete && all_known,
-        })
-    );
-    // These are real functional gates even on the reduced invocation.
+    let sustained = work["sustained_cells_with_remaining_input_and_burn"].as_u64()
+        == Some(u64::try_from(seeded.machines.len()).unwrap());
+    let movement_ok =
+        bots.placed == players && bots.unexpected == 0 && bots.results.len() == players;
+    let all_known = numeric_pass && clean && actual_saved && working && movement_ok;
+    let peak_checkpoint_keys = dedicated["checkpoints"]["peak_keys"].as_u64();
+    let mut export = json!({
+        "engine_id": ENGINE_ID, "protocol": PROTOCOL_VERSION, "executable_sha256": sha,
+        "storage": "arw_v2_wal", "diagnostic_only": !full, "containers": containers, "players_requested": players,
+        "requested_soak_seconds": soak.as_secs(), "requested_cpu_affinity": affinity,
+        "stop_elapsed_ms": stop_elapsed.as_millis(), "machines": work,
+        "restart_exact_postimages": Value::Null, "seed_checkpoint_key_count": seed_keys,
+        "runtime_checkpoint_stats": dedicated["checkpoints"],
+        "runtime_peak_checkpoint_keys": peak_checkpoint_keys, "runtime_exceeded_256": peak_checkpoint_keys.map(|n| n > 256),
+        "checkpoint_scope": "actual during-play acknowledged aggregates (count/total/peak), not a per-epoch vector; shutdown subset separate",
+        "checkpoint_payload_byte_scope": "measured estimated retained in-memory payload of acknowledged epoch (size_of + nested heap estimates), not encoded WAL/disk bytes",
+        "unsaved_byte_scope": "actual owner retained-unsaved logical payload estimate including pending/in-flight/failed and dirty owners; not process RSS or encoded WAL bytes",
+        "evaluation_scope": "individual observed scale; full overall comparison also requires thread variation and long-soak gate",
+        "shutdown_checkpoint_subset": shutdown_checkpoints,
+        "durable_touched_chunk_generations": chunk_save_generations.iter().map(|(c,g)| (c.x,c.z,*g)).collect::<Vec<_>>(),
+        "tick_metrics": ticks, "arrow_stop": stop, "dedicated": dedicated,
+        "required_measurements": measurements, "measurement_rule": rule,
+        "known_numeric_gates_pass": all_known, "measurement_complete": rule.complete,
+        "full_gate_pass": Value::Null,
+    });
+    export
+        .as_object_mut()
+        .unwrap()
+        .extend(bots.export().as_object().unwrap().clone());
+    // Log actual observations before reboot: no fabricated restart success.
+    eprintln!("ARROW_N3_CONTAINER_SCALE_PRE_RESTART {export}");
+    restart_verify(&world, players, &durable).await;
+    arw_only(&world);
+    export["restart_exact_postimages"] = json!(durable.len());
+    export["total_elapsed_ms"] = json!(started.elapsed().as_millis());
+    export["full_gate_pass"] = json!(full && rule.complete && all_known);
+    eprintln!("ARROW_N3_CONTAINER_SCALE {export}");
     assert!(
         clean && actual_saved,
-        "actual durable writes and clean drain required"
+        "actual acknowledged during-play durable writes and clean drain required"
     );
     assert!(
         working,
@@ -1548,7 +2015,127 @@ async fn one_scale(containers: usize, players: usize, full: bool) -> bool {
         movement_ok,
         "all actual mover IDs must reach their assigned group"
     );
-    all_known && complete
+    ScaleOutcome {
+        passed: all_known && rule.complete,
+        measurement_complete: rule.complete,
+        numeric_pass,
+        actual_cpus: dedicated["available_parallelism"].as_u64(),
+        lanes: dedicated["threads"]["active_threads"].as_u64(),
+        goals: bots.placed,
+        goals_per_second: bots.goals_per_second(),
+        tick_p99_us: ticks.as_ref().map(|t| t["tick_p99_us"]),
+        unsaved_peak: summary["memory"]["peak"]["unsaved_bytes"].as_u64(),
+        sustained,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn allowed_cpus() -> Vec<usize> {
+    // Linux affinity, not machine-wide processor IDs or guessed contiguous cpus.
+    let status = fs::read_to_string("/proc/self/status").expect("real process CPU affinity");
+    let list = status
+        .lines()
+        .find_map(|l| l.strip_prefix("Cpus_allowed_list:"))
+        .expect("CPU affinity list")
+        .trim();
+    let mut cpus = BTreeSet::new();
+    for entry in list.split(',') {
+        if let Some((first, last)) = entry.split_once('-') {
+            let first = first.parse::<usize>().expect("first allowed CPU");
+            let last = last.parse::<usize>().expect("last allowed CPU");
+            assert!(first <= last);
+            cpus.extend(first..=last);
+        } else {
+            cpus.insert(entry.parse::<usize>().expect("allowed CPU"));
+        }
+    }
+    assert!(
+        cpus.len() >= 4 && std::thread::available_parallelism().unwrap().get() >= 4,
+        "thread variation needs at least four actually available CPUs"
+    );
+    cpus.into_iter().collect()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn allowed_cpus() -> Vec<usize> {
+    panic!("CPU-affinity verification requires Linux taskset");
+}
+
+async fn run_thread_variation(players: usize) -> bool {
+    let cpus = allowed_cpus();
+    let mut lanes = BTreeSet::new();
+    let mut rows = Vec::new();
+    let mut passed = true;
+    for n in [1, 2, 4] {
+        let outcome = one_scale(100, players, true, KEEPALIVE_SOAK, Some(&cpus[..n])).await;
+        let actual_affinity = outcome.actual_cpus == Some(u64::try_from(n).unwrap());
+        let new_lane = outcome
+            .lanes
+            .is_some_and(|lane| lane > 0 && lanes.insert(lane));
+        // Same server, machines, bots and duration. Do not demand a speedup;
+        // still apply the existing per-run numeric and functional gates.
+        passed &= actual_affinity && new_lane && outcome.passed;
+        rows.push(json!({
+            "requested_cpu_count": n, "actual_available_parallelism": outcome.actual_cpus,
+            "actual_lane_count": outcome.lanes, "completed_bot_goals": outcome.goals,
+            "goals_per_second": outcome.goals_per_second, "tick_p99_us": outcome.tick_p99_us,
+            "measurement_complete": outcome.measurement_complete, "numeric_pass": outcome.numeric_pass,
+        }));
+    }
+    passed &= lanes.len() == 3;
+    eprintln!(
+        "ARROW_N3_CONTAINER_THREAD_VARIATION {}",
+        json!({
+            "containers": 100, "players": players, "rows": rows, "distinct_lanes": lanes.len(),
+            "speedup_required": false, "pass": passed,
+        })
+    );
+    passed
+}
+
+async fn run_growth(players: usize) -> bool {
+    assert_eq!(LONG_SOAK, KEEPALIVE_SOAK * 3);
+    let normal = one_scale(100, players, true, KEEPALIVE_SOAK, None).await;
+    let long = one_scale(100, players, true, LONG_SOAK, None).await;
+    // Same initial fixture, same bots and same configured history capacity;
+    // no duration-proportional allowance. The longer run must not have a
+    // greater actual full-history peak of retained unsaved owner bytes.
+    let bound_ok = normal
+        .unsaved_peak
+        .zip(long.unsaved_peak)
+        .is_some_and(|(short, long)| long <= short);
+    let same_topology = normal.lanes.is_some()
+        && normal.lanes == long.lanes
+        && normal.actual_cpus.is_some()
+        && normal.actual_cpus == long.actual_cpus;
+    let passed = normal.passed
+        && long.passed
+        && normal.sustained
+        && long.sustained
+        && same_topology
+        && bound_ok;
+    eprintln!(
+        "ARROW_N3_CONTAINER_UNSAVED_GROWTH {}",
+        json!({
+            "containers": 100, "players": players, "normal_seconds": KEEPALIVE_SOAK.as_secs(),
+            "long_seconds": LONG_SOAK.as_secs(), "normal_peak_unsaved_bytes": normal.unsaved_peak,
+            "long_peak_unsaved_bytes": long.unsaved_peak, "normal_work_sustained": normal.sustained,
+            "long_work_sustained": long.sustained, "same_actual_topology": same_topology,
+            "bound": "long full-history peak <= normal full-history peak; no duration-proportional slack",
+            "pass": passed,
+        })
+    );
+    passed
+}
+
+async fn run_container_scales(players: usize) -> bool {
+    let mut passed = true;
+    for containers in [100, 300, 1000] {
+        passed &= one_scale(containers, players, true, KEEPALIVE_SOAK, None)
+            .await
+            .passed;
+    }
+    passed
 }
 
 fn require_release() {
@@ -1572,11 +2159,31 @@ async fn n3_container_arw_scale() {
     if full {
         require_release();
         assert_eq!(players, MAX_PLAYERS, "full gate requires all 300 players");
-        let mut passed = true;
-        for containers in [100, 300, 1000] {
-            // Evaluate every scale before declaring a performance failure.
-            passed &= one_scale(containers, players, true).await;
-        }
+        let mode = std::env::var(MODE).unwrap_or_else(|err| match err {
+            std::env::VarError::NotPresent => "all".to_owned(),
+            _ => panic!("invalid {MODE}: {err}"),
+        });
+        // Independent fixed-host invocations may select scales, threads or
+        // growth. Default all requires every distinct gate; no short-circuit.
+        let passed = match mode.as_str() {
+            "scales" => run_container_scales(players).await,
+            "threads" => run_thread_variation(players).await,
+            "growth" => run_growth(players).await,
+            "all" => {
+                let scales = run_container_scales(players).await;
+                let threads = run_thread_variation(players).await;
+                let growth = run_growth(players).await;
+                eprintln!(
+                    "ARROW_N3_CONTAINER_FULL_GATE {}",
+                    json!({
+                        "scales": scales, "thread_variation": threads, "unsaved_growth": growth,
+                        "pass": scales && threads && growth,
+                    })
+                );
+                scales && threads && growth
+            }
+            _ => panic!("invalid {MODE}: {mode} (all/scales/threads/growth)"),
+        };
         assert!(
             passed,
             "mixed gate failed or has unmeasurable required evidence"
@@ -1586,6 +2193,62 @@ async fn n3_container_arw_scale() {
             (2..=18).contains(&players),
             "shared-host reduced witness uses 2..=18 players"
         );
-        let _ = one_scale(100, players, false).await;
+        assert!(
+            std::env::var_os(MODE).is_none(),
+            "reduced run is the single normal scale"
+        );
+        let outcome = one_scale(100, players, false, KEEPALIVE_SOAK, None).await;
+        assert!(
+            outcome.measurement_complete,
+            "unexpected missing or invalid reduced-run metrics"
+        );
     }
+}
+
+#[cfg(test)]
+fn sample_measurements() -> Value {
+    // Deliberate synthetic JSON only for the rule unit test, never emitted as
+    // a live observation. Populate exactly the required key paths.
+    let mut m = json!({});
+    for path in required_numeric_paths() {
+        let mut node = &mut m;
+        for part in path.split('.') {
+            node = &mut node[part];
+        }
+        *node = json!(1);
+    }
+    m["history_covers_full_run"] = json!(true);
+    m["critical_or_snapshot_overflow"] = json!(false);
+    m["completed"]["completed_neighbor_updates"] = Value::Null;
+    m["backlog_latest"]["neighbor_updates"] = json!(0);
+    m["backlog_peak"]["neighbor_updates"] = json!(1);
+    for field in GROWTH_FIELDS {
+        m["memory"][field] = json!(0);
+    }
+    m
+}
+
+#[test]
+fn n3_container_measurement_completeness_rule() {
+    let complete = sample_measurements();
+    let rule = completeness_rule(&complete);
+    assert!(rule.complete, "{rule:?}");
+    assert_eq!(
+        rule.required_nulls,
+        BTreeSet::from([NEIGHBOR_NULL.to_owned()])
+    );
+    assert_eq!(rule.neighbor_note, Some("not measurable until N4"));
+    let mut unexpected = complete.clone();
+    unexpected["memory"]["peak"]["unsaved_bytes"] = Value::Null;
+    let rule = completeness_rule(&unexpected);
+    assert!(!rule.complete);
+    assert_eq!(
+        rule.unexpected_nulls,
+        BTreeSet::from(["memory.peak.unsaved_bytes".to_owned()])
+    );
+    let mut nonzero_neighbor = complete;
+    nonzero_neighbor["backlog_latest"]["neighbor_updates"] = json!(1);
+    let rule = completeness_rule(&nonzero_neighbor);
+    assert!(!rule.complete && rule.neighbor_note.is_none());
+    assert!(rule.unexpected_nulls.contains(NEIGHBOR_NULL));
 }

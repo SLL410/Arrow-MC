@@ -26,6 +26,8 @@ mod container_physics_entity_contracts;
 mod hopper_pickup_gate;
 #[path = "t2_n3_wiring_suite/hygiene_contracts.rs"]
 mod hygiene_contracts;
+#[path = "t2_n3_wiring_suite/io_pool_gate.rs"]
+mod io_pool_gate;
 #[path = "t2_n3_wiring_suite/live_container_gate.rs"]
 mod live_container_gate;
 #[path = "t2_n3_wiring_suite/live_drop_motion_gate.rs"]

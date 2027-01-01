@@ -846,6 +846,14 @@
         "persist::player_file_tests::playerdata_atomic_temp_and_dir_sync_fail_without_ack",
         "persist::player_file_tests::playerdata_atomic_write_and_sync_failures_and_crash_leftovers_keep_old_image"
       ]
+    },
+    {
+      "obligation_id": "VAN-ENGINE-TIER3_IO_POOL",
+      "tier": "T2",
+      "source": "verify/v5-contracts/tests/t2_n3_wiring_suite/io_pool_gate.rs",
+      "tests": [
+        "io_pool_gate::t2_bounded_io_pool_refusal_reuse_and_shutdown"
+      ]
     }
   ]
 }

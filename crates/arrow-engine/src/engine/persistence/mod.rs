@@ -2,6 +2,8 @@
 
 mod dispatch;
 mod queue;
+mod queue_index;
+mod queue_payload;
 mod shutdown;
 
 use arrow_game::types::{ChunkPos, DeterministicRng, EntityKey, PlayerId};

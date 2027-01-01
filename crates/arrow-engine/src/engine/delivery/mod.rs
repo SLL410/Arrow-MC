@@ -1,6 +1,7 @@
 //! Single engine delivery surface; ordered outbound, initial Play, chunks, drops and corrections.
 
 mod initial;
+pub(in crate::engine) mod container;
 mod chunks;
 mod drops;
 mod correction;

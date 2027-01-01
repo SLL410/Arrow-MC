@@ -57,6 +57,8 @@ pub struct WorldState {
     pub(super) chunks: BTreeMap<ChunkPos, Chunk>,
     // Latest committed values at changed positions, retained across saves.
     pub(super) dirty_overlay: BTreeMap<ChunkPos, BTreeMap<LocalPos, BlockStateId>>,
+    /// Actual committed BE positions; a missing record in a loaded chunk is a tombstone.
+    dirty_be_positions: BTreeMap<ChunkPos, BTreeSet<LocalPos>>,
     pub(super) spatial: SpatialCellGrid,
     pub(super) metrics: ChunkMetrics,
     pub(super) section_ledger: SectionLedger,
@@ -85,6 +87,7 @@ impl WorldState {
         Self {
             chunks: BTreeMap::new(),
             dirty_overlay: BTreeMap::new(),
+            dirty_be_positions: BTreeMap::new(),
             spatial: SpatialCellGrid::new(),
             metrics: ChunkMetrics::default(),
             section_ledger: SectionLedger::default(),
@@ -186,6 +189,11 @@ impl WorldState {
                 + overlay.len() * (size_of::<LocalPos>() + size_of::<BlockStateId>());
         }
 
+        if let Some(positions) = self.dirty_be_positions.get(&pos) {
+            local_bytes += size_of::<ChunkPos>() + size_of::<BTreeSet<LocalPos>>()
+                + positions.len() * size_of::<LocalPos>();
+        }
+
         let previous = self.resident_accounts.remove(&pos).unwrap_or_default();
         for &id in &previous.sections {
             if !sections.contains_key(&id) {
@@ -238,6 +246,18 @@ impl WorldState {
             .map(|(&pos, blocks)| (pos, blocks.clone())).collect()
     }
 
+    /// Only the actual touched chunk's cumulative values, including explicit reverts.
+    pub fn dirty_chunk_delta(&self, pos: ChunkPos) -> Option<&BTreeMap<LocalPos, BlockStateId>> {
+        self.dirty_overlay.get(&pos)
+    }
+
+    pub fn dirty_be_positions(&self, pos: ChunkPos) -> Option<&BTreeSet<LocalPos>> {
+        self.dirty_be_positions.get(&pos)
+    }
+
+    pub(super) fn mark_committed_be_position(&mut self, chunk: ChunkPos, local: LocalPos) {
+        self.dirty_be_positions.entry(chunk).or_default().insert(local);
+    }
 
     /// Derived-index write access for the state owner after a committed
     /// entity/player lifecycle transition, not an authoritative state map.
@@ -452,6 +472,7 @@ impl WorldState {
 
     pub fn remove_chunk(&mut self, pos: ChunkPos) -> Option<Chunk> {
         let chunk = self.chunks.remove(&pos)?;
+        self.dirty_be_positions.remove(&pos);
         for &local in chunk.block_entities().keys() {
             self.timed_block_entities.remove(&Self::block_entity_position(pos, local));
         }

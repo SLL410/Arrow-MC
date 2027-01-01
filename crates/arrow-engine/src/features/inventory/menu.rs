@@ -1,11 +1,12 @@
 //! Single-owner menu sessions and pure packet construction. The engine must
 //! still authorize block-entity generations, transactions, and publication.
 use std::collections::{BTreeMap, BTreeSet};
+use std::num::NonZeroU64;
 
 use arrow_game::{
     container::FurnaceTickState,
     item::{InventoryBox, InventoryRead, ItemStack, SlotBox, SlotIndex},
-    types::{BlockPos, ConnGen, PlayerId, Vec3d},
+    types::{BlockEntityGen, BlockPos, ConnGen, InventoryRev, PlayerId, Vec3d},
 };
 use arrow_protocol::packets::inventory::{
     ContainerCloseS2C, ContainerSetContent, ContainerSetData, ContainerSetSlot, NetworkNbt, OpenScreen,
@@ -109,11 +110,32 @@ impl OpenContainerMenu {
     }
 }
 
+/// Engine-only identity: no gameplay stacks, copied timers or alternate state owner.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct BoundMenuSession {
+    pub(crate) incarnation: NonZeroU64,
+    pub(crate) primary: (BlockPos, BlockEntityGen),
+    pub(crate) secondary: Option<(BlockPos, BlockEntityGen)>,
+    pub(crate) kind: ContainerMenuKind,
+}
+
+/// Exact post-publication witness, not a second inventory or cursor owner.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct MenuCoverage {
+    pub(crate) window_id: u8,
+    pub(crate) inventory_rev: InventoryRev,
+    pub(crate) cursor_snapshot: Option<ItemStack>,
+    pub(crate) primary_be_rev: u64,
+    pub(crate) secondary_be_rev: Option<u64>,
+}
+
 #[derive(Default)]
 struct ConnectionMenus {
     window_cursor: u8,
     state_cursor: i32,
     active: Option<OpenContainerMenu>,
+    binding: Option<BoundMenuSession>,
+    coverage: Option<MenuCoverage>,
 }
 
 /// Menu identity and allocation cursors belong to one current generation
@@ -174,8 +196,53 @@ impl ContainerMenuTracker {
             window_id: state.window_cursor, primary, secondary, kind, menu_state_id: state.state_cursor,
         };
         state.active = Some(menu);
+        state.binding = None;
+        state.coverage = None;
         index_menu(&mut self.by_pos, player, menu);
         Ok(menu)
+    }
+
+    /// Live admission must explicitly close its prior window before binding.
+    pub(crate) fn open_bound(
+        &mut self, players: &PlayerStore, player: PlayerId, generation: ConnGen,
+        bound: BoundMenuSession,
+    ) -> Result<OpenContainerMenu, MenuError> {
+        if self.active(player, generation).is_some() { return Err(MenuError::StaleMenu); }
+        let menu = self.open(players, player, generation, bound.primary.0,
+            bound.secondary.map(|pair| pair.0), bound.kind)?;
+        let (_, connection) = self.connections.get_mut(&player).ok_or(MenuError::StaleConnection)?;
+        connection.binding = Some(bound);
+        Ok(menu)
+    }
+
+    pub(crate) fn bound(&self, player: PlayerId, generation: ConnGen) -> Option<(OpenContainerMenu, BoundMenuSession)> {
+        let (owner_gen, connection) = self.connections.get(&player)?;
+        if *owner_gen != generation { return None; }
+        Some((connection.active?, connection.binding?))
+    }
+
+    pub(crate) fn coverage(&self, player: PlayerId, generation: ConnGen) -> Option<&MenuCoverage> {
+        let (owner_gen, connection) = self.connections.get(&player)?;
+        if *owner_gen != generation { return None; }
+        connection.coverage.as_ref()
+    }
+
+    pub(crate) fn record_coverage(
+        &mut self, player: PlayerId, generation: ConnGen, coverage: MenuCoverage,
+    ) -> Result<(), MenuError> {
+        let (owner_gen, connection) = self.connections.get_mut(&player).ok_or(MenuError::StaleMenu)?;
+        if *owner_gen != generation || connection.binding.is_none()
+            || connection.active.is_none_or(|menu| menu.window_id != coverage.window_id)
+        {
+            return Err(MenuError::StaleMenu);
+        }
+        connection.coverage = Some(coverage);
+        Ok(())
+    }
+
+    /// Enumerate only active indexed windows, not dormant allocation cursors.
+    pub(crate) fn active_memberships(&self) -> BTreeSet<(PlayerId, ConnGen, u8)> {
+        self.by_pos.keys().flat_map(|&pos| self.viewers_of(pos)).collect()
     }
 
     pub fn active(&self, player: PlayerId, generation: ConnGen) -> Option<&OpenContainerMenu> {
@@ -195,6 +262,8 @@ impl ContainerMenuTracker {
             return Err(MenuError::StaleMenu);
         }
         let menu = connection.active.take().ok_or(MenuError::StaleMenu)?;
+        connection.binding = None;
+        connection.coverage = None;
         unindex_menu(&mut self.by_pos, player, menu);
         Ok(menu)
     }
@@ -205,6 +274,8 @@ impl ContainerMenuTracker {
         let (owner_gen, connection) = self.connections.get_mut(&player)?;
         if *owner_gen != generation { return None; }
         let menu = connection.active.take()?;
+        connection.binding = None;
+        connection.coverage = None;
         unindex_menu(&mut self.by_pos, player, menu);
         Some(menu)
     }
@@ -231,6 +302,8 @@ impl ContainerMenuTracker {
             let Some((generation, connection)) = self.connections.get_mut(&player) else { continue; };
             let Some(menu) = connection.active.filter(|menu| menu.primary == pos || menu.secondary == Some(pos)) else { continue; };
             connection.active = None;
+            connection.binding = None;
+            connection.coverage = None;
             unindex_menu(&mut self.by_pos, player, menu);
             closed.push((player, *generation, menu));
         }

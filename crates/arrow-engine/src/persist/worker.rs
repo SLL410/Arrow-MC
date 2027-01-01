@@ -15,9 +15,9 @@ use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TryRecvError, TrySen
 use thiserror::Error;
 use uuid::Uuid;
 
-use super::arw_wal::{ArwV2Bootstrap, PersistWalConfig, RegionArchiveCodec, WalCodecConfig, WalJournal};
-use super::region_store::{ArwV2RegionStore, RestoredRegionChunk};
-use super::format::{ChunkDeltaRecord, CoupledSaveOp, DropSaveRecord, PlayerSaveRecord, WorldDeltaRecord, WorldStorageKey, allocate_world_incarnation, list_primary_chunk_deltas, read_record, write_json};
+use super::arw_wal::{ArwV2Bootstrap, MAX_OPS, PersistWalConfig, RegionArchiveCodec, WalCodecConfig, WalJournal};
+use super::region_store::{ArwRestoredChunk, ArwV2RegionStore, RestoredRegionChunk};
+use super::format::{ChunkDeltaRecord, CoupledSaveOp, DropSaveRecord, PlayerSaveRecord, WorldDeltaRecord, WorldStorageKey, allocate_world_incarnation, check_regular_or_absent, list_primary_chunk_deltas, read_record, write_json};
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum PersistKey {
@@ -99,6 +99,8 @@ pub enum PersistError {
     InvalidFormat(String),
     #[error(transparent)]
     Wal(#[from] WalError),
+    #[error("region WAL requires compaction before save: {world:?} {region:?}")]
+    RegionCompactionRequired { world: WorldStorageKey, region: RegionCoord },
     #[error("coupled journal outcome uncertain; reopen before further operations")]
     JournalUncertain,
     #[error("persistence queue capacity must be positive")]
@@ -152,10 +154,12 @@ enum StartupRequest {
     AllocateIncarnation(Sender<Result<NonZeroU64, PersistError>>),
     ListChunkDeltas(Sender<Result<Vec<ChunkDeltaRecord>, PersistError>>),
     ReadRegionSections(WorldStorageKey, RegionCoord, Sender<Result<Vec<RestoredRegionChunk>, PersistError>>),
+    ReadArwRegion(WorldStorageKey, RegionCoord, Sender<Result<Vec<ArwRestoredChunk>, PersistError>>),
 }
 
 struct StartupMetadata {
     wal_enabled: bool,
+    arw_only: bool,
     tracked_regions: Vec<(WorldStorageKey,RegionCoord)>,
 }
 
@@ -245,6 +249,7 @@ impl PersistHandle {
 
     /// Actual opened region ownership sealed by the startup worker.
     pub fn wal_enabled(&self) -> bool { self.metadata.wal_enabled }
+    pub fn arw_only(&self) -> bool { self.metadata.arw_only }
     pub fn tracked_regions(&self) -> Vec<(WorldStorageKey,RegionCoord)> { self.metadata.tracked_regions.clone() }
     pub fn initial_region_coords(&self) -> Vec<RegionCoord> {
         self.metadata.tracked_regions.iter().map(|(_,coord)| *coord).collect::<BTreeSet<_>>().into_iter().collect()
@@ -254,6 +259,12 @@ impl PersistHandle {
     /// competing second lease, and return its complete supported block image.
     pub fn read_region_sections(&self, world: &WorldStorageKey, coord: RegionCoord) -> Result<Vec<RestoredRegionChunk>, PersistError> {
         self.startup_request(|reply| StartupRequest::ReadRegionSections(world.clone(),coord,reply))
+    }
+
+    /// Startup-only typed ARW image. The established worker owns the lease
+    /// and recovery; never open a second writer or consult chunk JSON.
+    pub fn read_arw_region(&self, world: WorldStorageKey, region: RegionCoord) -> Result<Vec<ArwRestoredChunk>, PersistError> {
+        self.startup_request(|reply| StartupRequest::ReadArwRegion(world, region, reply))
     }
 
     /// Startup only: allocate the next durable world incarnation before
@@ -425,7 +436,7 @@ fn run_worker(root: PathBuf, config: Option<WalCodecConfig>, commands: Receiver<
         Ok(journal) => journal,
         Err(error) => { let _ = ready.send(Err(error)); return; }
     };
-    if ready.send(Ok(StartupMetadata { wal_enabled: journal.wal_enabled(), tracked_regions: journal.tracked_regions() })).is_err() { return; }
+    if ready.send(Ok(StartupMetadata { wal_enabled: journal.wal_enabled(), arw_only: journal.arw_only(), tracked_regions: journal.tracked_regions() })).is_err() { return; }
     let mut worker = DiskWorker { root, generations: BTreeMap::new(), journal };
     loop {
         select! {
@@ -445,7 +456,16 @@ fn run_worker(root: PathBuf, config: Option<WalCodecConfig>, commands: Receiver<
                     let _ = reply.send(worker.journal.healthy().and_then(|()| allocate_world_incarnation(&worker.root)));
                 }
                 Ok(StartupRequest::ListChunkDeltas(reply)) => {
-                    let _ = reply.send(worker.journal.healthy().and_then(|()| list_primary_chunk_deltas(&worker.root)));
+                    let result = worker.journal.healthy().and_then(|()| {
+                        if worker.journal.arw_only() {
+                            return Err(PersistError::InvalidFormat("ARW-only startup cannot list chunk JSON".into()));
+                        }
+                        list_primary_chunk_deltas(&worker.root)
+                    });
+                    let _ = reply.send(result);
+                }
+                Ok(StartupRequest::ReadArwRegion(world, region, reply)) => {
+                    let _ = reply.send(worker.journal.read_arw_region(&world, region));
                 }
                 Ok(StartupRequest::ReadRegionSections(world,coord,reply)) => {
                     let _ = reply.send(worker.journal.read_region_sections(&world,coord));
@@ -461,6 +481,11 @@ fn run_worker(root: PathBuf, config: Option<WalCodecConfig>, commands: Receiver<
 impl DiskWorker {
     fn execute(&mut self, command: PersistCommand) -> PersistEvent {
         let result = self.journal.healthy().and_then(|()| match &command {
+            PersistCommand::Load(PersistKey::Chunk { .. })
+            | PersistCommand::SaveWorld { delta: WorldDeltaRecord::Chunk(_), .. }
+                if self.journal.arw_only() => Err(PersistError::InvalidFormat(
+                    "ARW-only chunks require the typed coupled persistence path".into(),
+                )),
             PersistCommand::Load(key) => read_record(&self.root, key)
                 .map(|record| PersistEvent::Loaded { key: key.clone(), record }),
             PersistCommand::SavePlayer(_) | PersistCommand::SaveWorld { .. } => self.save(&command),
@@ -520,13 +545,70 @@ impl DiskWorker {
     }
 
     fn save_coupled(&mut self, tx_id: u64, ops: &[CoupledSaveOp]) -> Result<PersistEvent, PersistError> {
-        let generations: Vec<_> = ops.iter().map(CoupledSaveOp::info).collect();
+        if ops.is_empty() || ops.len() > MAX_OPS {
+            return Err(PersistError::InvalidRecord("coupled save count".into()));
+        }
+        let arw_only = self.journal.arw_only();
+        let mut keys = BTreeSet::new();
+        let mut generations = Vec::with_capacity(ops.len());
+        for op in ops {
+            match op {
+                CoupledSaveOp::Chunk { .. } if arw_only => {
+                    return Err(PersistError::InvalidFormat("legacy chunk in ARW-only coupled save".into()));
+                }
+                CoupledSaveOp::ArwChunk { .. } if !arw_only => {
+                    return Err(PersistError::InvalidFormat("typed ARW chunk requires ARW-only storage".into()));
+                }
+                _ => {}
+            }
+            op.validate()?;
+            let (key, generation) = op.info();
+            if !keys.insert(key.clone()) {
+                return Err(PersistError::InvalidRecord("duplicate coupled save key".into()));
+            }
+            generations.push((key, generation));
+        }
+
+        // Discover the real durable fence for keys not yet seen this run.
+        // ARW chunk generations are checked against the sole journal's
+        // validated metadata in plan_arw; never look for chunk JSON here.
+        // No generation is advanced until all members pass these checks.
+        let mut initial = BTreeMap::new();
         for (key, generation) in &generations {
-            if self.generations.get(key).and_then(|state| state.newest_seen).is_some_and(|seen| *generation < seen) {
+            let newest = match self.generations.get(key) {
+                Some(state) => state.newest_seen,
+                None => {
+                    let durable = if arw_only && matches!(key, PersistKey::Chunk { .. }) {
+                        None
+                    } else {
+                        // Preserve the journal's nonregular path rejection
+                        // before reading the existing legacy/player/drop cut.
+                        check_regular_or_absent(&key.path(&self.root))?;
+                        read_record(&self.root, key)?.map(|record| record.generation())
+                    };
+                    initial.insert(key.clone(), durable);
+                    durable
+                }
+            };
+            if newest.is_some_and(|seen| *generation < seen) {
                 return Err(PersistError::InvalidRecord("stale coupled generation fence".into()));
             }
         }
-        self.journal.save(tx_id, ops)?;
+        for (key, generation) in &generations {
+            let state = self.generations.entry(key.clone()).or_insert_with(|| GenerationState {
+                newest_seen: None, durable: initial.remove(key).flatten(),
+            });
+            state.newest_seen = Some(*generation);
+        }
+
+        // The whole accepted group retains its newest-seen fence on failure.
+        // Only real durable success advances each durable generation. A
+        // pre-intent pressure rejection is healthy and can be retried exactly.
+        if let Err(error) = self.journal.save(tx_id, ops) {
+            return Err(if self.journal.healthy().is_err() {
+                PersistError::JournalUncertain
+            } else { error });
+        }
         for (key, generation) in &generations {
             self.generations.insert(key.clone(), GenerationState { newest_seen: Some(*generation), durable: Some(*generation) });
         }

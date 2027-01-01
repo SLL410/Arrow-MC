@@ -231,8 +231,11 @@ impl ReceiptSink<'_> {
             PublishHint::Resync(ResyncHint::PlayerInventory(player)) => {
                 let Some(record) = self.state.players.get(*player) else { return Ok(()); };
                 if generation != Some(record.conn_gen()) { return Ok(()); }
-                let Some(recipient) = self.connections.read_directory().recipient(*player) else { return Ok(()); };
                 let generation = record.conn_gen();
+                if super::delivery::container::publish_active_menu_resync_for_owners(
+                    self.config, self.official, self.state, self.connections, self.metrics, *player, generation,
+                )? { return Ok(()); }
+                let Some(recipient) = self.connections.read_directory().recipient(*player) else { return Ok(()); };
                 let content = inventory_content(record, self.official);
                 let Some(content) = self.connections.isolate_publication(recipient, content) else { return Ok(()); };
                 let report = {
@@ -505,6 +508,7 @@ impl TickPhaseHook for RuntimePhases<'_> {
                 TickPhase::DropTickAndMerge => self.engine.drops()?,
                 TickPhase::EffectTick => self.engine.tick_effects()?,
                 TickPhase::WorldChunkStageAndLight => {
+                    self.engine.tick_containers()?;
                     (self.encodes, self.lighting) = self.engine.advance_world_wire()?;
                     self.engine.reconcile_visibility()?;
                     self.neighbors = self.engine.dispatch_receipts()?;
@@ -533,13 +537,14 @@ impl TickHooks for RuntimePhases<'_> {
         let previous = std::mem::replace(&mut engine.last_telemetry_boundary, now);
         let interval_elapsed_us = now.checked_duration_since(previous)
             .and_then(|elapsed| u64::try_from(elapsed.as_nanos().div_ceil(1_000).max(1)).ok());
-        // Scoped observed/configured lanes: dedicated tick owner, the actual
-        // alive persistence worker, and the explicitly non-overlapping Tokio
-        // runtime. Not busy-thread time, process thread count, or Rayon lanes.
+        // Configured non-overlapping lanes: dedicated tick owner, actual
+        // alive persistence worker, supplied Tokio runtime and actual
+        // dedicated world-wire Rayon pool. Not busy time or process RSS.
         // For legacy/direct callers topology is unproven and remains None.
         let threads = engine.runtime_worker_lanes.and_then(|lanes| {
             let active_threads = lanes.checked_add(1)?
-                .checked_add(u32::from(engine.persistence.is_worker_alive()))?;
+                .checked_add(u32::from(engine.persistence.is_worker_alive()))?
+                .checked_add(engine.world_bakes.worker_thread_count())?;
             Some(ThreadTelemetry { active_threads, interval_elapsed_us: interval_elapsed_us? })
         });
         let inbox = engine.inbox.metrics();

@@ -1,6 +1,11 @@
 //! Tick-side dispatch and completion routing at the existing worker boundary.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use arrow_game::item::{InventoryRead, SlotIndex};
+use arrow_game::types::{ConnGen, PlayerId, SaveGen};
+use crate::persist::{ArwChunkDeltaRecord, CoupledSaveOp, DropSaveRecord, PersistedBlockEntity, PersistedDrop,
+    PlayerSaveRecord, SavedEffect, PERSIST_SCHEMA_VERSION};
+use crate::state::{entity::EntityStore, player::PlayerStore, shared::StoreError};
 
 use crate::flow::PostCommitDispatcher;
 use crate::persist::{PersistCommand, PersistError, PersistEvent, PersistKey, SubmitError};
@@ -8,33 +13,42 @@ use crate::persist::{PersistCommand, PersistError, PersistEvent, PersistKey, Sub
 use super::super::{EngineState, connections::AdmissionIds};
 use super::PersistQueueError;
 use super::queue::{AUTOSAVE_INTERVAL_TICKS, FinalAccepted, FinalSaveIntent, LoadCommand, PendingCommand, PendingSave, PersistenceQueue, SaveCommand};
+use super::queue::next_generation;
+use super::queue_index::{ArwFailure, ArwFlight, RecoveryPhase};
+use super::queue_payload::{coupled_info, MAX_OPS};
 const MAX_SAVE_ATTEMPTS: u8 = 3;
 
 impl PendingCommand {
     /// The existing PersistHandle returns the exact rejected command on Full
     /// or Closed, so this conversion restores that ownership without cloning.
-    /// Final intent belongs only to SavePlayer at this wire boundary.
-    pub(super) fn from_wire(command: PersistCommand, final_save: Option<FinalSaveIntent>, attempts: u8) -> Result<Self, Box<PersistCommand>> {
+    /// Final intents remain local metadata; the wire carries the exact records.
+    pub(super) fn from_wire(command: PersistCommand, final_intents: Vec<FinalSaveIntent>, attempts: u8) -> Self {
         match command {
-            PersistCommand::Load(key) => Ok(Self::Load(LoadCommand(key))),
-            PersistCommand::SavePlayer(record) => Ok(Self::Save(PendingSave {
-                command: SaveCommand::Player { record, final_save }, attempts,
-            })),
-            PersistCommand::SaveWorld { world, delta } => Ok(Self::Save(PendingSave {
+            PersistCommand::Load(key) => Self::Load(LoadCommand(key)),
+            PersistCommand::SavePlayer(record) => Self::Save(PendingSave {
+                command: SaveCommand::Player { record, final_save: final_intents.into_iter().next() }, attempts,
+            }),
+            PersistCommand::SaveWorld { world, delta } => Self::Save(PendingSave {
                 command: SaveCommand::World { world, delta }, attempts,
-            })),
-            unsupported @ (PersistCommand::SaveCoupled { .. } | PersistCommand::CompactRegionWal { .. }) => Err(Box::new(unsupported)),
+            }),
+            PersistCommand::SaveCoupled { tx_id, ops } => Self::Save(PendingSave {
+                command: SaveCommand::Coupled { tx_id, ops, final_intents }, attempts,
+            }),
+            PersistCommand::CompactRegionWal { world, region } => Self::Compact { world, region },
         }
     }
 
-    fn into_wire(self) -> (PersistCommand, Option<FinalSaveIntent>, u8) {
+    fn into_wire(self) -> (PersistCommand, Vec<FinalSaveIntent>, u8) {
         match self {
-            Self::Load(LoadCommand(key)) => (PersistCommand::Load(key), None, 0),
+            Self::Load(LoadCommand(key)) => (PersistCommand::Load(key), Vec::new(), 0),
+            Self::Compact { world, region } => (PersistCommand::CompactRegionWal { world, region }, Vec::new(), 0),
             Self::Save(PendingSave { command, attempts }) => match command {
                 SaveCommand::Player { record, final_save } =>
-                    (PersistCommand::SavePlayer(record), final_save, attempts),
+                    (PersistCommand::SavePlayer(record), final_save.into_iter().collect(), attempts),
                 SaveCommand::World { world, delta } =>
-                    (PersistCommand::SaveWorld { world, delta }, None, attempts),
+                    (PersistCommand::SaveWorld { world, delta }, Vec::new(), attempts),
+                SaveCommand::Coupled { tx_id, ops, final_intents } =>
+                    (PersistCommand::SaveCoupled { tx_id, ops }, final_intents, attempts),
             },
         }
     }
@@ -67,6 +81,7 @@ impl PersistenceQueue {
         &mut self, state: &mut EngineState, ids: &AdmissionIds, dispatcher: &PostCommitDispatcher,
         tick: u64, shutdown: bool,
     ) -> Result<(), PersistQueueError> {
+        if self.arw_only() { return self.flush_arw_periodic(state, ids, dispatcher, tick, shutdown); }
         self.flush_pending(ids, dispatcher)?;
         let mut queued_player = false;
         // Only the actual due dirty bucket is snapshotted. Final shutdown
@@ -130,12 +145,13 @@ impl PersistenceQueue {
     }
 
     pub(in crate::engine) fn observe_save_completion(&mut self, event: &PersistEvent) -> Result<bool, PersistQueueError> {
+        if self.arw_only() { return self.observe_arw_completion(event); }
         let (key, generation, failed_save) = match event {
             PersistEvent::Saved { key, generation } | PersistEvent::Stale { key, generation, .. } =>
                 (key.clone(), *generation, None),
             PersistEvent::Failed { command, error } => {
                 let Some(save) = SaveCommand::clone_failed(command)? else { return Ok(false); };
-                let (key, generation) = save.info();
+                let (key, generation) = save.single_info().ok_or_else(unsupported_persistence)?;
                 (key, generation, Some((save, error)))
             }
             PersistEvent::Loaded { .. } => return Ok(false),
@@ -152,7 +168,7 @@ impl PersistenceQueue {
             let attempts = if retryable { attempts.saturating_add(1) } else { MAX_SAVE_ATTEMPTS };
             self.failed.insert(key, PendingSave { command, attempts });
         } else if self.failed.get(&key).is_some_and(|item|
-            item.command.info().1 <= generation)
+            item.command.single_info().is_some_and(|(_, saved)| saved <= generation))
         {
             self.failed.remove(&key);
         }
@@ -160,7 +176,14 @@ impl PersistenceQueue {
     }
 
     pub(in crate::engine) fn has_nonisolated_work(&self, ids: &AdmissionIds, dispatcher: &PostCommitDispatcher) -> bool {
-        self.pending.iter().any(|item| !key_is_isolated(&item.key(), ids, dispatcher))
+        if self.arw_only() {
+            return self.pending.len() != 0 || self.arw_flight.is_some()
+                || self.arw_failed.as_ref().is_some_and(|failure| !matches!(failure.phase, RecoveryPhase::Permanent))
+                || self.handle.metrics().pending_commands != 0
+                || self.dirty_players.len() != 0 || !self.dirty_chunks.is_empty() || self.drops_dirty
+                || !self.arw_final_requested.is_empty();
+        }
+        self.pending.iter().any(|item| item.keys().iter().any(|key| !key_is_isolated(key, ids, dispatcher)))
             || !self.in_flight.is_empty() || self.handle.metrics().pending_commands != 0
             || self.dirty_players.keys().any(|&player| !dispatcher.is_player_isolated(player))
             || self.dirty_chunks.iter().any(|&chunk| !dispatcher.is_chunk_isolated(chunk))
@@ -175,9 +198,12 @@ impl PersistenceQueue {
         let mut accepted = 0;
         let mut blocked = BTreeSet::new();
         for _ in 0..self.pending.len() {
-            let Some((token, pending)) = self.pending.pop_front() else { break; };
-            let key = pending.key();
-            if self.pending.has_earlier(&key, token) {
+            let Some((token, pending)) = self.pending.pop_front()? else { break; };
+            let Some(key) = pending.keys().into_iter().next() else {
+                self.pending.restore(token, pending, true);
+                return Err(unsupported_persistence());
+            };
+            if self.pending.has_earlier(&pending, token) {
                 self.pending.restore(token, pending, false);
                 continue;
             }
@@ -216,18 +242,18 @@ impl PersistenceQueue {
                     // Only actual try_submit Ok for this exact owned
                     // PlayerSaveRecord may create accepted evidence.
                     // A newer admission invalidates the older generation.
-                    if let Some(intent) = final_save
+                    if let Some(intent) = final_save.first().copied()
                         && self.latest_admission.get(&intent.player) == Some(&intent.generation)
                     {
                         self.final_accepted.insert(intent.player, FinalAccepted(intent));
                     }
                 }
                 Err(SubmitError::Full(command)) => {
-                    self.pending.restore(token, PendingCommand::from_wire(*command, final_save, attempts).map_err(|_| unsupported_persistence())?, true);
+                    self.pending.restore(token, PendingCommand::from_wire(*command, final_save, attempts), true);
                     break;
                 }
                 Err(SubmitError::Closed(command)) => {
-                    self.pending.restore(token, PendingCommand::from_wire(*command, final_save, attempts).map_err(|_| unsupported_persistence())?, true);
+                    self.pending.restore(token, PendingCommand::from_wire(*command, final_save, attempts), true);
                     return Err(PersistQueueError::Closed);
                 }
             }
@@ -245,5 +271,377 @@ fn key_is_isolated(key: &PersistKey, ids: &AdmissionIds, dispatcher: &PostCommit
         PersistKey::Player(uuid) => ids.owner_ids().get(uuid).is_some_and(|&player| dispatcher.is_player_isolated(player)),
         PersistKey::Chunk { chunk, .. } => dispatcher.is_chunk_isolated(*chunk),
         PersistKey::Drops { .. } => dispatcher.has_isolated_entities(),
+    }
+}
+
+/// Snapshot every frozen v1 field from the actual current owner.
+/// Unknown item component bytes are retained via the actual ItemStack clone.
+/// The caller checked bounded queue space before issuing this SaveGen.
+pub(super) fn player_snapshot(
+    players: &mut PlayerStore,
+    player: PlayerId,
+    generation: ConnGen,
+) -> Result<PlayerSaveRecord, PersistQueueError> {
+    let mut snapshot = player_snapshot_fields(players, player, generation)?;
+    snapshot.save_gen = players.next_save_gen(player, generation).map_err(PersistQueueError::Store)?;
+    Ok(snapshot)
+}
+
+fn player_snapshot_fields(players: &PlayerStore, player: PlayerId, generation: ConnGen)
+    -> Result<PlayerSaveRecord, PersistQueueError> {
+    let current = players
+        .get(player)
+        .ok_or(PersistQueueError::Store(StoreError::MissingPlayer))?;
+    if current.conn_gen() != generation {
+        return Err(PersistQueueError::Store(StoreError::StaleConnection));
+    }
+    if current.cursor_item().is_some() {
+        return Err(PersistQueueError::UnrepresentableCursor(player));
+    }
+    let inventory = current.inventory();
+    let slots = (0..=40)
+        .filter_map(|index| inventory.slot(SlotIndex(index)).map(|item| (index, item.clone())))
+        .collect();
+    let effects = current
+        .effects()
+        .iter()
+        .map(|effect| SavedEffect {
+            effect: effect.effect,
+            amplifier: effect.amplifier,
+            remaining_ticks: effect.remaining_ticks,
+        })
+        .collect();
+    let snapshot = PlayerSaveRecord {
+        schema_version: PERSIST_SCHEMA_VERSION,
+        uuid: current.uuid(),
+        save_gen: current.save_gen(),
+        pos: current.position(),
+        rot: current.rotation(),
+        gamemode: current.mode(),
+        allow_flight: current.allow_flight(),
+        flying: current.flying(),
+        held_slot: inventory.held_slot().0,
+        slots,
+        effects,
+    };
+    Ok(snapshot)
+}
+
+pub(super) fn drop_snapshot(entities: &EntityStore, ids: &AdmissionIds, generation: SaveGen) -> Result<DropSaveRecord, PersistQueueError> {
+    let mut drops = Vec::with_capacity(entities.len());
+    for record in entities.iter() {
+        let pickup_owner = record.pickup_owner.map(|player| {
+            ids.uuid_of(player).ok_or(PersistQueueError::UnrepresentableDrop(record.key))
+        }).transpose()?;
+        let (infinite_age, age_ticks) = match record.age_ticks {
+            -32768 => (true, 0),
+            age @ 0..=6000 => (false, u32::try_from(age)
+                .map_err(|_| PersistQueueError::UnrepresentableDrop(record.key))?),
+            _ => return Err(PersistQueueError::UnrepresentableDrop(record.key)),
+        };
+        drops.push(PersistedDrop {
+            entity: record.key,
+            pos: record.pos,
+            velocity: record.velocity,
+            item: record.stack.clone(),
+            age_ticks,
+            infinite_age,
+            pickup_owner,
+            pickup_delay_ticks: u32::from(record.pickup_delay_ticks),
+        });
+    }
+    Ok(DropSaveRecord { schema_version: PERSIST_SCHEMA_VERSION, save_gen: generation, drops })
+}
+
+fn arw_error(reason: &str) -> PersistQueueError {
+    PersistError::InvalidRecord(reason.into()).into()
+}
+
+impl PersistenceQueue {
+    fn flush_arw_periodic(&mut self, state: &mut EngineState, ids: &AdmissionIds,
+        dispatcher: &PostCommitDispatcher, tick: u64, shutdown: bool) -> Result<(), PersistQueueError> {
+        self.flush_arw_pending(ids, dispatcher)?;
+        if self.arw_compaction_failed.is_some() || self.arw_failed.as_ref().is_some_and(|failed| matches!(failed.phase, RecoveryPhase::Permanent)) {
+            return Err(arw_error("ARW checkpoint or compaction failed permanently; retained owner requires reconciliation"));
+        }
+        if !shutdown && self.arw_final_requested.is_empty() && !tick.is_multiple_of(AUTOSAVE_INTERVAL_TICKS) {
+            return Ok(());
+        }
+        if !shutdown || !self.shutdown_checkpoint {
+            self.drops_dirty |= !state.entities.is_empty();
+            self.shutdown_checkpoint |= shutdown;
+        }
+        // R520: no partial ownership epoch while upstream receipt delivery,
+        // cursor, or an isolated owner can conceal a coupled transfer.
+        if dispatcher.pending_nonisolated_dirty() != 0 || dispatcher.pending_packet_hints() != 0
+            || !dispatcher.isolated_transactions().is_empty() || dispatcher.reservation_faults() != 0
+            || self.arw_failed.is_some() || self.arw_compaction_failed.is_some() || self.arw_flight.is_some()
+            || self.pending.save_count != 0
+        { return Ok(()); }
+        self.queue_arw_epoch(state, ids)?;
+        self.flush_arw_pending(ids, dispatcher)?;
+        Ok(())
+    }
+
+    fn queue_arw_epoch(&mut self, state: &mut EngineState, ids: &AdmissionIds)
+        -> Result<(), PersistQueueError> {
+        let count = self.dirty_players.len().checked_add(self.dirty_chunks.len())
+            .and_then(|count| count.checked_add(usize::from(self.drops_dirty)))
+            .ok_or(PersistQueueError::GenerationExhausted)?;
+        if count > MAX_OPS { return Err(arw_error("coupled dirty epoch exceeds 256 operations")); }
+        if count == 0 || self.pending.len() >= self.capacity { return Ok(()); }
+        let players = self.dirty_players.all();
+        for &(player, generation) in &players {
+            let current = state.players.get(player).ok_or(PersistQueueError::Store(StoreError::MissingPlayer))?;
+            if current.conn_gen() != generation || self.latest_admission.get(&player) != Some(&generation) {
+                return Err(PersistQueueError::FinalSaveFenceMismatch);
+            }
+            if current.cursor_item().is_some() { return Ok(()); }
+        }
+        let token = self.pending.next_token().ok_or(PersistQueueError::GenerationExhausted)?;
+        let tx_id = self.latest_tx_id.checked_add(1).ok_or(PersistQueueError::GenerationExhausted)?;
+        let mut ops = Vec::with_capacity(count);
+        let mut final_intents = Vec::new();
+        for &(player, generation) in &players {
+            let mut record = player_snapshot_fields(&state.players, player, generation)?;
+            record.save_gen = next_generation(Some(record.save_gen))?;
+            if self.arw_final_requested.get(&player) == Some(&generation) {
+                final_intents.push(FinalSaveIntent { player, generation, uuid: record.uuid, save_gen: record.save_gen });
+            }
+            ops.push(CoupledSaveOp::Player(record));
+        }
+        for &pos in &self.dirty_chunks {
+            let chunk = state.world.chunk(pos).ok_or(PersistQueueError::MissingChunkOverlay(pos))?;
+            let blocks = state.world.dirty_chunk_delta(pos).cloned().unwrap_or_default();
+            let mut block_entities = BTreeMap::new();
+            if let Some(dirty) = state.world.dirty_be_positions(pos) {
+                for &local in dirty {
+                    let record = chunk.block_entities().get(&local).map(PersistedBlockEntity::from_live).transpose()?;
+                    block_entities.insert(local, record);
+                }
+            }
+            if blocks.is_empty() && block_entities.is_empty() { return Err(PersistQueueError::MissingChunkOverlay(pos)); }
+            let save_gen = next_generation(self.chunk_generations.get(&pos).copied())?;
+            let record = ArwChunkDeltaRecord { schema_version: PERSIST_SCHEMA_VERSION, chunk: pos, save_gen, blocks, block_entities };
+            record.validate()?;
+            ops.push(CoupledSaveOp::ArwChunk { world: self.world.clone(), record });
+        }
+        if self.drops_dirty {
+            let generation = next_generation(self.drop_generation)?;
+            let record = drop_snapshot(&state.entities, ids, generation)?;
+            ops.push(CoupledSaveOp::Drops { world: self.world.clone(), record });
+        }
+        let command = SaveCommand::Coupled { tx_id, ops, final_intents };
+        if !command.valid_coupled() { return Err(PersistQueueError::FinalSaveFenceMismatch); }
+        let SaveCommand::Coupled { ops, final_intents, .. } = &command else {
+            return Err(PersistQueueError::FinalSaveFenceMismatch);
+        };
+        // Generation issuance cannot happen for a deferred cursor/capacity
+        // epoch. On a later invariant failure dirty ownership is retained.
+        for (&(player, generation), op) in players.iter().zip(ops) {
+            let expected = coupled_info(op).1;
+            if state.players.next_save_gen(player, generation).map_err(PersistQueueError::Store)? != expected {
+                return Err(PersistQueueError::FinalSaveFenceMismatch);
+            }
+        }
+        for op in ops {
+            match op {
+                CoupledSaveOp::ArwChunk { record, .. } => { self.chunk_generations.insert(record.chunk, record.save_gen); }
+                CoupledSaveOp::Drops { record, .. } => { self.drop_generation = Some(record.save_gen); }
+                _ => {}
+            }
+        }
+        let retained_intents = final_intents.clone();
+        self.pending.append(token, PendingCommand::Save(PendingSave::new(command)));
+        for intent in retained_intents { self.arw_final_retained.insert(intent.player, intent); }
+        self.latest_tx_id = tx_id;
+        for (player, _) in players { self.dirty_players.remove(player); }
+        self.dirty_chunks.clear();
+        self.drops_dirty = false;
+        Ok(())
+    }
+
+    fn arw_flight_for(&self, pending: &PendingCommand, recovery: bool) -> Result<Option<ArwFlight>, PersistQueueError> {
+        match pending {
+            PendingCommand::Load(_) => Ok(None),
+            PendingCommand::Compact { world, region } => Ok(Some(ArwFlight::Compact { region: (world.clone(), *region), recovery })),
+            PendingCommand::Save(save) => {
+                let SaveCommand::Coupled { tx_id, final_intents, .. } = &save.command else { return Err(unsupported_persistence()); };
+                let infos = save.command.infos();
+                if !save.command.valid_coupled() || final_intents.iter().map(|intent| intent.player).collect::<BTreeSet<_>>().len() != final_intents.len()
+                    || final_intents.iter().any(|intent|
+                    !infos.contains(&(PersistKey::Player(intent.uuid), intent.save_gen))
+                    || self.latest_admission.get(&intent.player).is_none_or(|&latest| latest < intent.generation))
+                { return Err(PersistQueueError::FinalSaveFenceMismatch); }
+                Ok(Some(ArwFlight::Coupled { tx_id: *tx_id, infos, regions: pending.regions(),
+                    final_intents: final_intents.clone(), attempts: save.attempts, payload_bytes: pending.retained_payload_bytes() }))
+            }
+        }
+    }
+
+    fn submit_arw(&mut self, pending: PendingCommand, flight: Option<ArwFlight>)
+        -> Result<(), Box<(PendingCommand, bool)>> {
+        let (command, intents, attempts) = pending.into_wire();
+        match self.handle.try_submit(command) {
+            Ok(()) => {
+                for intent in intents {
+                    if self.latest_admission.get(&intent.player) == Some(&intent.generation) {
+                        self.final_accepted.insert(intent.player, FinalAccepted(intent));
+                    }
+                }
+                self.arw_flight = flight;
+                Ok(())
+            }
+            Err(SubmitError::Full(command)) => Err(Box::new((PendingCommand::from_wire(*command, intents, attempts), false))),
+            Err(SubmitError::Closed(command)) => Err(Box::new((PendingCommand::from_wire(*command, intents, attempts), true))),
+        }
+    }
+
+    fn flush_arw_pending(&mut self, ids: &AdmissionIds, dispatcher: &PostCommitDispatcher) -> Result<(), PersistQueueError> {
+        // One ordered ARW command at a time: no subsequent load/save can
+        // overtake a failed epoch or the compaction barrier that repairs it.
+        if self.arw_flight.is_some() || self.handle.metrics().pending_commands != 0 || self.arw_compaction_failed.is_some() {
+            return Ok(());
+        }
+        if self.arw_failed.is_some() { return self.flush_arw_recovery(ids, dispatcher); }
+        let Some((token, pending)) = self.pending.pop_front()? else { return Ok(()); };
+        if self.pending.has_earlier(&pending, token)
+            || pending.keys().iter().any(|key| key_is_isolated(key, ids, dispatcher)) {
+            self.pending.restore(token, pending, true);
+            return Ok(());
+        }
+        let flight = match self.arw_flight_for(&pending, false) {
+            Ok(flight) => flight,
+            Err(error) => { self.pending.restore(token, pending, true); return Err(error); }
+        };
+        if let Err(error) = self.submit_arw(pending, flight) {
+            let (pending, closed) = *error;
+            self.pending.restore(token, pending, true);
+            if closed { return Err(PersistQueueError::Closed); }
+        }
+        Ok(())
+    }
+
+    fn flush_arw_recovery(&mut self, ids: &AdmissionIds, dispatcher: &PostCommitDispatcher) -> Result<(), PersistQueueError> {
+        let Some(mut failure) = self.arw_failed.take() else { return Ok(()); };
+        let payload_bytes = failure.payload_bytes;
+        if failure.save.command.infos().iter().any(|(key,_)| key_is_isolated(key, ids, dispatcher)) {
+            self.arw_failed = Some(failure);
+            return Ok(());
+        }
+        match &failure.phase {
+            RecoveryPhase::NeedCompact(region) => {
+                // The retained failure is the predecessor of all indexed
+                // pending tokens. This priority barrier cannot be starved by
+                // a full FIFO of later commands.
+                let region = region.clone();
+                let pending = PendingCommand::Compact { world: region.0.clone(), region: region.1 };
+                let flight = Some(ArwFlight::Compact { region: region.clone(), recovery: true });
+                match self.submit_arw(pending, flight) {
+                    Ok(()) => failure.phase = RecoveryPhase::Compacting(region),
+                    Err(error) => {
+                        let (_, closed) = *error;
+                        self.arw_failed = Some(failure);
+                        return if closed { Err(PersistQueueError::Closed) } else { Ok(()) };
+                    }
+                }
+                self.arw_failed = Some(failure);
+            }
+            RecoveryPhase::Retry => {
+                let pending = PendingCommand::Save(failure.save);
+                let flight = match self.arw_flight_for(&pending, true) {
+                    Ok(flight) => flight,
+                    Err(error) => {
+                        if let PendingCommand::Save(save) = pending {
+                            self.arw_failed = Some(ArwFailure { save, phase: RecoveryPhase::Permanent, payload_bytes });
+                        }
+                        return Err(error);
+                    }
+                };
+                if let Err(error) = self.submit_arw(pending, flight) {
+                    let (pending, closed) = *error;
+                    if let PendingCommand::Save(save) = pending {
+                        self.arw_failed = Some(ArwFailure { save, phase: RecoveryPhase::Retry, payload_bytes });
+                    }
+                    if closed { return Err(PersistQueueError::Closed); }
+                }
+            }
+            RecoveryPhase::Compacting(_) | RecoveryPhase::Permanent => { self.arw_failed = Some(failure); }
+        }
+        Ok(())
+    }
+
+    fn observe_arw_completion(&mut self, event: &PersistEvent) -> Result<bool, PersistQueueError> {
+        match event {
+            PersistEvent::Loaded { .. } | PersistEvent::Failed { command: PersistCommand::Load(_), .. } => return Ok(false),
+            PersistEvent::CoupledSaved { tx_id, generations } => {
+                let Some(ArwFlight::Coupled { tx_id: expected, infos, regions, .. }) = &self.arw_flight else {
+                    return Err(PersistQueueError::FinalSaveFenceMismatch);
+                };
+                if tx_id != expected || generations != infos { return Err(PersistQueueError::FinalSaveFenceMismatch); }
+                self.arw_dirty_regions.extend(regions.iter().cloned());
+                self.arw_flight = None;
+            }
+            PersistEvent::RegionWalCompacted { world, region } => {
+                let Some(ArwFlight::Compact { region: expected, recovery }) = &self.arw_flight else {
+                    return Err(PersistQueueError::FinalSaveFenceMismatch);
+                };
+                if expected != &(world.clone(), *region) { return Err(PersistQueueError::FinalSaveFenceMismatch); }
+                if *recovery {
+                    let failure = self.arw_failed.as_mut().ok_or(PersistQueueError::FinalSaveFenceMismatch)?;
+                    if !matches!(&failure.phase, RecoveryPhase::Compacting(region) if region == expected) {
+                        return Err(PersistQueueError::FinalSaveFenceMismatch);
+                    }
+                    failure.phase = RecoveryPhase::Retry;
+                }
+                self.arw_dirty_regions.remove(expected);
+                self.arw_flight = None;
+            }
+            PersistEvent::Failed { command: PersistCommand::SaveCoupled { tx_id, ops }, error } => {
+                let Some(ArwFlight::Coupled { tx_id: expected, infos, regions, final_intents, attempts, payload_bytes }) = &self.arw_flight else {
+                    return Err(PersistQueueError::FinalSaveFenceMismatch);
+                };
+                if tx_id != expected || ops.iter().map(coupled_info).collect::<Vec<_>>() != *infos {
+                    return Err(PersistQueueError::FinalSaveFenceMismatch);
+                }
+                let phase = match error {
+                    PersistError::RegionCompactionRequired { world, region }
+                        if *attempts < MAX_SAVE_ATTEMPTS - 1 && regions.contains(&(world.clone(), *region)) =>
+                    {
+                        self.retryable_failures = self.retryable_failures.saturating_add(1);
+                        RecoveryPhase::NeedCompact((world.clone(), *region))
+                    }
+                    // JournalUncertain and every unproven failure are terminal
+                    // for this in-memory epoch; never blindly replay.
+                    _ => RecoveryPhase::Permanent,
+                };
+                let save = PendingSave { command: SaveCommand::Coupled { tx_id: *tx_id, ops: ops.clone(),
+                    final_intents: final_intents.clone() }, attempts: attempts.saturating_add(1) };
+                self.arw_failed = Some(ArwFailure { save, phase, payload_bytes: *payload_bytes });
+                self.arw_flight = None;
+            }
+            PersistEvent::Failed { command: PersistCommand::CompactRegionWal { world, region }, .. } => {
+                let Some(ArwFlight::Compact { region: expected, recovery }) = &self.arw_flight else {
+                    return Err(PersistQueueError::FinalSaveFenceMismatch);
+                };
+                if expected != &(world.clone(), *region) { return Err(PersistQueueError::FinalSaveFenceMismatch); }
+                if *recovery {
+                    let failure = self.arw_failed.as_mut().ok_or(PersistQueueError::FinalSaveFenceMismatch)?;
+                    failure.phase = RecoveryPhase::Permanent;
+                }
+                self.arw_compaction_failed = Some(expected.clone());
+                self.arw_flight = None;
+            }
+            _ => return Err(unsupported_persistence()),
+        }
+        Ok(true)
+    }
+
+    pub(super) fn queue_shutdown_compaction(&mut self) -> Result<bool, PersistQueueError> {
+        if self.arw_compaction_failed.is_some() || self.arw_failed.is_some() { return Err(arw_error("unresolved ARW checkpoint or compaction failure")); }
+        let Some((world, region)) = self.arw_dirty_regions.first().cloned() else { return Ok(false); };
+        self.enqueue(PersistCommand::CompactRegionWal { world, region })
+            .map_err(|_| arw_error("shutdown compaction barrier could not be retained"))?;
+        Ok(true)
     }
 }

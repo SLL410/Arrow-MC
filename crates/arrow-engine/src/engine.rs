@@ -2,6 +2,7 @@
 //! persistence orchestration; rules remain in the feature and game owners.
 
 mod connections;
+mod container_tick;
 mod delivery;
 mod fault;
 mod ingress;
@@ -19,6 +20,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use arrow_game::types::BlockRead;
 use arrow_sdk::abi::{EncodeError, WorldRef};
 use arrow_sdk::HostCommandBatch;
 use thiserror::Error;
@@ -240,11 +242,23 @@ impl ArrowEngine {
     pub fn world_ref(&self, dimension: &str) -> Result<Option<WorldRef>, EncodeError> {
         self.registry.world_ref(dimension)
     }
+
+    pub fn world_be_gen_high_water(&self) -> u64 { self.state.world.be_gen_high_water() }
+    pub fn world_block_state(&self, pos: arrow_game::types::BlockPos) -> Option<arrow_game::types::BlockStateId> {
+        self.state.world.block_state(pos)
+    }
+    pub fn world_block_entity(&self, pos: arrow_game::types::BlockPos) -> Option<&crate::state::world::BlockEntityData> {
+        self.state.world.block_entity(pos)
+    }
+    pub fn persistence_arw_only(&self) -> bool { self.persistence.arw_only() }
 }
 
 pub type EngineRunError = EngineFault;
+/// The dedicated observer API retains the exact existing run-error authority.
+pub type EngineError = EngineRunError;
 
 /// Actual drain result, not an asserted or synthetic zero-overflow receipt.
+#[derive(Debug)]
 pub struct EngineStopReport {
     pub persistence: crate::persist::ShutdownReport,
     pub critical_overflows: u64,
@@ -252,6 +266,15 @@ pub struct EngineStopReport {
     pub sdk_command_overflows: u64,
     pub sdk_callback_faults: u64,
     pub closed_unsent_frames: usize,
+}
+
+/// Actual observations from the same dedicated tick owner and shutdown.
+#[derive(Debug)]
+pub struct DedicatedRunReport {
+    pub tick_thread_name: String,
+    pub summary: Option<crate::tick::TickSummaryReport>,
+    pub last_tick: Option<crate::tick::TickReport>,
+    pub stop: EngineStopReport,
 }
 
 impl ArrowEngine {
@@ -359,9 +382,14 @@ impl ArrowEngine {
     }
     /// Explicit shutdown receiver for embedders; return the observed tick thread name.
     pub async fn run_dedicated_with_shutdown(config: EngineConfig, shutdown_rx: tokio::sync::oneshot::Receiver<()>) -> Result<String, EngineRunError> {
-        Self::run_dedicated(config, async { shutdown_rx.await.map_err(|e| EngineFault::InvariantFault(format!("tick shutdown sender dropped: {e}"))) }).await
+        Self::run_dedicated_with_report(config, shutdown_rx).await.map(|report| report.tick_thread_name)
     }
-    async fn run_dedicated(config: EngineConfig, shutdown: impl std::future::Future<Output = Result<(), EngineRunError>>) -> Result<String, EngineRunError> {
+
+    pub async fn run_dedicated_with_report(config: EngineConfig, shutdown: tokio::sync::oneshot::Receiver<()>) -> Result<DedicatedRunReport, EngineError> {
+        Self::run_dedicated(config, async { shutdown.await.map_err(|e| EngineFault::InvariantFault(format!("tick shutdown sender dropped: {e}"))) }).await
+    }
+
+    async fn run_dedicated(config: EngineConfig, shutdown: impl std::future::Future<Output = Result<(), EngineRunError>>) -> Result<DedicatedRunReport, EngineRunError> {
         let rt = tokio::runtime::Handle::current();
         // R2 boundary: dedicated tick OS thread coordination; no owner crosses this boundary.
         let (tick_stop_tx, tick_stop_rx) = crossbeam_channel::bounded(1);
@@ -381,7 +409,7 @@ impl ArrowEngine {
             .map_err(|e| EngineFault::InvariantFault(format!("tick thread join failed: {e}")))?
             .map_err(|_| EngineFault::InvariantFault("tick thread panicked".into()))?
     }
-    fn dedicated_tick_thread(rt: &tokio::runtime::Handle, config: EngineConfig, tick_stop_rx: crossbeam_channel::Receiver<Result<(), EngineRunError>>) -> Result<String, EngineRunError> {
+    fn dedicated_tick_thread(rt: &tokio::runtime::Handle, config: EngineConfig, tick_stop_rx: crossbeam_channel::Receiver<Result<(), EngineRunError>>) -> Result<DedicatedRunReport, EngineRunError> {
         // Native SDK instances are !Send: even boot and final shutdown execute here.
         let mut engine = rt.block_on(Self::boot(config)).map_err(|e| EngineFault::InvariantFault(e.to_string()))?;
         // This owner is a separately spawned OS thread, not a Tokio worker.
@@ -400,9 +428,13 @@ impl ArrowEngine {
         let period = Duration::from_millis(50);
         let mut next_tick_at = std::time::Instant::now();
         let mut ready_name = None;
+        let mut last_tick = None;
         let mut network_joined = false;
         let result = loop {
-            if let Err(error) = engine.step_one_tick() { break Err(error); }
+            match engine.step_one_tick() {
+                Ok(report) => last_tick = Some(report),
+                Err(error) => break Err(error),
+            }
             if ready_name.is_none() {
                 if network.is_finished() || !matches!(network_end_rx.try_recv(), Err(crossbeam_channel::TryRecvError::Empty)) {
                     break Err(EngineFault::InvariantFault("listener stopped before readiness".into()));
@@ -433,19 +465,21 @@ impl ArrowEngine {
                 other => Err(EngineFault::InvariantFault(format!("listener shutdown failed: {other:?}"))),
             }
         };
-        let tick_metrics = engine.tick_metrics().map(|m| (m.tick_count(), m.duration_quantiles_us(), m.overrun_count()));
+        let tick_metrics = engine.tick_metrics().map(|m| (
+            m.tick_count(), m.duration_quantiles_us(), m.overrun_count(), m.export_report(),
+        ));
         let report = rt.block_on(engine.shutdown());
         result?;
         network_result?;
         let report = report?;
-        let (tick_count, [p50, p95, p99, max], overruns) = tick_metrics.ok_or_else(|| EngineFault::InvariantFault("tick scheduler unavailable at shutdown".into()))?;
+        let (tick_count, [p50, p95, p99, max], overruns, summary) = tick_metrics.ok_or_else(|| EngineFault::InvariantFault("tick scheduler unavailable at shutdown".into()))?;
         let name = ready_name.ok_or_else(|| EngineFault::InvariantFault("no successful dedicated tick".into()))?;
         println!("ARROW_TICK_METRICS tick_count={tick_count} tick_p50_us={p50} tick_p95_us={p95} tick_p99_us={p99} tick_max_us={max} overruns={overruns}");
         println!("ARROW_STOP pending_saves={} unresolved_failed_saves={} critical_overflows={} sdk_snapshot_overflows={} sdk_command_overflows={} sdk_callback_faults={} closed_unsent_frames={} written={}",
             report.persistence.metrics.pending_saves, report.persistence.metrics.unresolved_failed_saves,
             report.critical_overflows, report.snapshot_overflows, report.sdk_command_overflows, report.sdk_callback_faults, report.closed_unsent_frames,
             report.persistence.metrics.written);
-        Ok(name)
+        Ok(DedicatedRunReport { tick_thread_name: name, summary: Some(summary), last_tick, stop: report })
     }
 }
 async fn shutdown_signal() -> Result<(), EngineRunError> {

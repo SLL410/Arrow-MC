@@ -14,7 +14,7 @@ use thiserror::Error;
 use rayon::{ThreadPool, ThreadPoolBuilder};
 use rayon::prelude::{IntoParallelIterator, ParallelIterator};
 
-use crate::config::{ConfigError, EngineConfig};
+use crate::config::{ConfigError, EngineConfig, WorldStorageFormat};
 use crate::config_packets::build_configuration_packets;
 use crate::features::command::CommandMetadata;
 use crate::features::mining::MiningTables;
@@ -31,6 +31,8 @@ use super::{EngineState, PRIMARY_WORLD, WorldRegistry};
 use super::connections::{inbox_config, listener_config, AdmissionIds, AdmissionError};
 use super::persistence::load_startup_drops;
 use tokio::sync::oneshot;
+
+mod arw;
 
 #[derive(Debug, Error)]
 pub(super) enum StartupError {
@@ -102,52 +104,58 @@ pub(super) async fn prepare_startup_world(
         .create_world(config.runtime.bg_cap)
         .map_err(StartupError::World)?;
     let registry = WorldRegistry::register_primary(&world)?;
-    let plains = official
-        .biome_id("minecraft:plains")
-        .ok_or(StartupError::MissingPlains)?;
-    world
-        .ensure_courtyard_chunks(official, plains)
-        .map_err(StartupError::World)?;
+    let chunk_save_generations = match config.storage_format {
+        WorldStorageFormat::JsonBootstrap => {
+            let plains = official
+                .biome_id("minecraft:plains")
+                .ok_or(StartupError::MissingPlains)?;
+            world
+                .ensure_courtyard_chunks(official, plains)
+                .map_err(StartupError::World)?;
 
-    let mut chunk_save_generations = BTreeMap::new();
-    for mut record in persist.list_chunk_deltas()? {
-        if record.save_gen.0 == u64::MAX {
-            return Err(StartupError::ChunkSaveGenExhausted(record.chunk));
-        }
-        if let Some(&state) = record
-            .blocks
-            .values()
-            .find(|&&state| official.block_id(state).is_none())
-        {
-            return Err(StartupError::UnknownPersistedState {
-                chunk: record.chunk,
-                state,
-            });
-        }
-        if record.blocks.keys().any(|local| local.section_block_index().is_none()) {
-            return Err(StartupError::World(WorldError::InvalidBlockPosition));
-        }
-        // Unknown IDs above are still fatal registry/asset mismatches.
-        // Known states requiring a BE owner are outside N2. Quarantine
-        // only those entries, preserving every other durable overlay.
-        let before = record.blocks.len();
-        record.blocks.retain(|local, state| {
-            let supported = !official.block_requires_block_entity(*state);
-            if !supported {
-                tracing::warn!(chunk = ?record.chunk, ?local, ?state, "quarantined unsupported N2 persisted block entity state");
+            let mut chunk_save_generations = BTreeMap::new();
+            for mut record in persist.list_chunk_deltas()? {
+                if record.save_gen.0 == u64::MAX {
+                    return Err(StartupError::ChunkSaveGenExhausted(record.chunk));
+                }
+                if let Some(&state) = record
+                    .blocks
+                    .values()
+                    .find(|&&state| official.block_id(state).is_none())
+                {
+                    return Err(StartupError::UnknownPersistedState {
+                        chunk: record.chunk,
+                        state,
+                    });
+                }
+                if record.blocks.keys().any(|local| local.section_block_index().is_none()) {
+                    return Err(StartupError::World(WorldError::InvalidBlockPosition));
+                }
+                // Unknown IDs above are still fatal registry/asset mismatches.
+                // Known states requiring a BE owner are outside N2. Quarantine
+                // only those entries, preserving every other durable overlay.
+                let before = record.blocks.len();
+                record.blocks.retain(|local, state| {
+                    let supported = !official.block_requires_block_entity(*state);
+                    if !supported {
+                        tracing::warn!(chunk = ?record.chunk, ?local, ?state, "quarantined unsupported N2 persisted block entity state");
+                    }
+                    supported
+                });
+                let quarantined = before - record.blocks.len();
+                if quarantined != 0 {
+                    tracing::warn!(chunk = ?record.chunk, quarantined, "quarantined persisted block entries");
+                }
+                world
+                    .apply_chunk_delta(&record)
+                    .map_err(StartupError::World)?;
+                chunk_save_generations.insert(record.chunk, record.save_gen);
             }
-            supported
-        });
-        let quarantined = before - record.blocks.len();
-        if quarantined != 0 {
-            tracing::warn!(chunk = ?record.chunk, quarantined, "quarantined persisted block entries");
+            world.finish_startup_restore();
+            chunk_save_generations
         }
-        world
-            .apply_chunk_delta(&record)
-            .map_err(StartupError::World)?;
-        chunk_save_generations.insert(record.chunk, record.save_gen);
-    }
-    world.finish_startup_restore();
+        WorldStorageFormat::ArwV2Wal => arw::restore_chunks(persist, &mut world)?,
+    };
 
     let storage_key = WorldStorageKey::new(PRIMARY_WORLD)?;
     let mut entities = EntityStore::new(EntityId(1));
@@ -196,6 +204,9 @@ pub(super) async fn prepare_startup_world(
     } else {
         None
     };
+    if config.storage_format == WorldStorageFormat::ArwV2Wal {
+        world.finish_startup_restore();
+    }
     Ok(RestoredStartupWorld {
         state: EngineState {
             world,
@@ -353,7 +364,10 @@ pub(super) async fn prepare_runtime(config: EngineConfig) -> Result<PreparedRunt
     let listener_config = listener_config(&config);
     let inbox_config = inbox_config(&config);
     let world_bakes = WorldWireQueue::new(&official)?;
-    let mut persist = PersistHandle::start(&config.world_path, config.runtime.persist_cap)?;
+    let mut persist = match config.storage_format {
+        WorldStorageFormat::JsonBootstrap => PersistHandle::start(&config.world_path, config.runtime.persist_cap)?,
+        WorldStorageFormat::ArwV2Wal => arw::open(&config, &official)?,
+    };
     let deadline = Duration::from_millis(config.runtime.stop_timeout_ms);
     let mut restored = match prepare_startup_world(&config, &official, &mut persist).await {
         Ok(restored) => restored,

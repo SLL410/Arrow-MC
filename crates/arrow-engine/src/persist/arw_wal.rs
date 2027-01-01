@@ -14,7 +14,7 @@ const BEGIN: &[u8; 8] = b"ARWCPW01";
 const ENTRY: u8 = b'E';
 const COMMIT: &[u8; 8] = b"COMMIT01";
 const COMMIT_LEN: usize = 20;
-const MAX_OPS: usize = 256;
+pub(super) const MAX_OPS: usize = 256;
 const MAX_ENTRY_BYTES: usize = 16 * 1024 * 1024;
 const MAX_JOURNAL_BYTES: usize = 64 * 1024 * 1024;
 
@@ -252,6 +252,7 @@ use arw_journal_delta::{MODE,READY,PreparedBootstrap,guard_json,invalid_format,m
 // Exact bounds/charging from the merged ARWWAL02 writer. Preflight aggregate
 // multi-chunk capacity before the coupled commit so normal backpressure can
 // be resolved by explicit compaction without stranding a committed intent.
+const REGION_BUDGET_LIMIT: &str = "region WAL full, compact before coupled save";
 struct RegionBudget { seq: u64, bytes: u64, expanded: u64, records: usize }
 impl RegionBudget {
     fn from_writer(writer:&RegionWalWriter)->Self{
@@ -263,7 +264,7 @@ impl RegionBudget {
         self.expanded=self.expanded.checked_add(op.expanded_cost()).ok_or(invalid("region WAL expansion"))?;
         self.records += 1;
         if self.bytes > 128 * 1024 * 1024 || self.expanded > 256 * 1024 * 1024 || self.records > 262_144 {
-            return Err(PersistError::Wal(WalError::Limit("region WAL full, compact before coupled save")));
+            return Err(PersistError::Wal(WalError::Limit(REGION_BUDGET_LIMIT)));
         }
         self.seq = self.seq.checked_add(1).ok_or_else(|| invalid("region WAL sequence exhausted"))?;
         Ok(self.seq)
@@ -446,7 +447,20 @@ impl WalJournal {
         for op in ops {
             if !keys.insert(op.info().0) { return Err(invalid("duplicate coupled save key")); }
             if let CoupledSaveOp::ArwChunk{world,record}=op{
-                let (wal,delta)=match self.plan_arw(world,record,&mut sequences)?{
+                let coord = RegionCoord::from_chunk(record.chunk.x, record.chunk.z);
+                let planned_delta = self.plan_arw(world, record, &mut sequences).map_err(|error| {
+                    // Match only the aggregate RegionBudget rejection from
+                    // pre-intent planning, not codec bounds or post-intent
+                    // failures. An already empty region cannot gain capacity
+                    // by compaction: leave that permanent limit nonretryable.
+                    if matches!(&error, PersistError::Wal(WalError::Limit(REGION_BUDGET_LIMIT)))
+                        && self.regions.get(&(world.clone(), coord)).is_some_and(|region|
+                            region.writer.overlay().pending_edit_count != 0)
+                    {
+                        PersistError::RegionCompactionRequired { world: world.clone(), region: coord }
+                    } else { error }
+                })?;
+                let (wal,delta)=match planned_delta{
                     Some((wal,delta))=>(Some(wal),Some(delta)),
                     None=>{equal+=1;(None,None)}
                 };

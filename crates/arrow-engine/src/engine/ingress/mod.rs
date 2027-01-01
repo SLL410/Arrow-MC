@@ -84,6 +84,7 @@ pub(super) struct ConnectionLifecycle {
     pub(super) block_corrections: BTreeMap<(PlayerId, ConnGen, arrow_game::types::BlockPos), arrow_game::types::BlockStateId>,
     pub(super) chunk_views: BTreeMap<(PlayerId, ConnGen), super::delivery::ChunkView>,
     pub(super) initial_play_cache: Option<InitialPlayCache>,
+    menus: crate::features::inventory::menu::ContainerMenuTracker,
     load_by_uuid: BTreeMap<Uuid, ConnId>,
     closing: VecDeque<AdmittedSession>,
     closing_scheduled: BTreeMap<(PlayerId, ConnGen), u64>,
@@ -107,4 +108,25 @@ struct ClosingSaveContext<'a, H> {
     action_sequences: &'a mut ActionSequences,
     world_seed: i64,
     tick: u64,
+}
+
+impl ConnectionLifecycle {
+    pub(in crate::engine) fn menus(&self) -> &crate::features::inventory::menu::ContainerMenuTracker {
+        &self.menus
+    }
+
+    /// Exact registered identity even when the socket is no longer usable.
+    pub(in crate::engine) fn menu_owner_conn(&self, player: PlayerId, generation: ConnGen) -> Option<ConnId> {
+        let &conn = self.active_by_player.get(&player)?;
+        let session = self.entries.get(&conn)?.phase.session()?;
+        (session.player == player && session.generation == generation).then_some(conn)
+    }
+
+    pub(in crate::engine) fn fence_scheduled_final_save(&mut self, player: PlayerId, generation: ConnGen, ticket: u64) {
+        self.closing_scheduled.insert((player, generation), ticket);
+    }
+
+    pub(in crate::engine) fn menus_mut(&mut self) -> &mut crate::features::inventory::menu::ContainerMenuTracker {
+        &mut self.menus
+    }
 }

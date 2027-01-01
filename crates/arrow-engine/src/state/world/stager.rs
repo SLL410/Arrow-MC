@@ -332,6 +332,7 @@ impl PreparedWorldAndSpatial<'_> {
                 self.world.seed_be_gen_high_water(generation);
             }
             self.world.update_timed_block_entity(block_pos, timed);
+            self.world.mark_committed_be_position(pos, local);
         }
         for (pos, updates) in self.overlay {
             self.world.dirty_overlay.entry(pos).or_default().extend(updates);

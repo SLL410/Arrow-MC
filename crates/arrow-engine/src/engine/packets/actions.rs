@@ -6,6 +6,7 @@ use arrow_game::change::{PlannedTx, Precondition, Reject, RejectCode, ResyncHint
 use arrow_game::types::{BlockPos, BlockRead, DeterministicRng, GameMode, PlayerId};
 use arrow_protocol::{PacketReader, ProtocolError, RawPacket, ServerboundPacket};
 use arrow_protocol::packets::play::{AcceptTeleportation, ChunkBatchReceived, PlayerAction, UseItemOn};
+use arrow_protocol::packets::inventory::{ContainerClickC2S, ContainerCloseC2S};
 use arrow_sdk::{HostEvent, PlayerRef, abi::WorldRef};
 
 use crate::engine::{
@@ -70,6 +71,8 @@ enum PlayIngressPacket {
     AcceptTeleportation(AcceptTeleportation),
     ChunkBatchReceived(ChunkBatchReceived),
     EventFree(EventFreePacket),
+    ContainerClick(ContainerClickC2S),
+    ContainerClose(ContainerCloseC2S),
     // Chat carries an inline 256-byte signature; keep the hot movement/router enum small.
     Chat(Box<arrow_protocol::packets::chat_commands::ChatMessage>),
     Mining(MiningAction),
@@ -87,7 +90,7 @@ impl PlayIngressPacket {
     fn decode(packet: RawPacket) -> Result<Self, PacketRouteError> {
         use arrow_protocol::packets::{
             play::{MovePlayerPos, MovePlayerPosRot, MovePlayerRot, MovePlayerStatusOnly, ChatCommand},
-            inventory::{SetCarriedItemC2S, ContainerClickC2S, ItemStack as WireItemStack},
+            inventory::{SetCarriedItemC2S, ItemStack as WireItemStack},
             vanilla_play::{PlayerAbilitiesC2S, SetCreativeModeSlotC2S},
             chat_commands::ChatMessage,
             play_c2s_session_chat::ChatCommandSignedC2S,
@@ -105,7 +108,9 @@ impl PlayIngressPacket {
                 Self::EventFree(EventFreePacket::Movement(decode_movement(packet.id, &packet.payload)?.ok_or(PacketRouteError::FeatureRouteMismatch)?)),
             PlayerAbilitiesC2S::PACKET_ID =>
                 Self::EventFree(EventFreePacket::Flight(decode_flight(packet.id, &packet.payload)?.ok_or(PacketRouteError::FeatureRouteMismatch)?)),
-            SetCarriedItemC2S::PACKET_ID | CreativeSlot::PACKET_ID | ContainerClickC2S::PACKET_ID =>
+            ContainerClickC2S::PACKET_ID => Self::ContainerClick(decode_exact(&packet)?),
+            ContainerCloseC2S::PACKET_ID => Self::ContainerClose(decode_exact(&packet)?),
+            SetCarriedItemC2S::PACKET_ID | CreativeSlot::PACKET_ID =>
                 Self::EventFree(EventFreePacket::Inventory(decode_inventory_packet(&packet)?.ok_or(PacketRouteError::FeatureRouteMismatch)?)),
             ChatMessage::PACKET_ID =>
                 Self::Chat(Box::new(decode_chat(packet.id, &packet.payload)?.ok_or(PacketRouteError::FeatureRouteMismatch)?)),
@@ -299,6 +304,10 @@ impl ArrowEngine {
                     Err(ActionFault::input("waiting for teleport acknowledgement"))
                 } else if self.state.world.block_state(action.target()).is_none() {
                     Err(ActionFault::input("mining/use target is unloaded or outside world height"))
+                } else if let MiningAction::Transform(candidate) = &action
+                    && crate::engine::delivery::container::supported_container(&self.state.world, &self.official, candidate.target)
+                {
+                    self.open_container_menu(conn, recipient, *candidate, tick)
                 } else {
                     let action_seed = self.next_action_seed(recipient.player, tick)?;
                     self.mining_action(conn, recipient, &action, tick, action_seed)
@@ -310,6 +319,16 @@ impl ArrowEngine {
                 }
                 outcome
             }
+            PlayIngressPacket::ContainerClick(packet) => {
+                let recipient = self.play_recipient(conn)?;
+                if self.connections.menus().active(recipient.player, recipient.conn_gen).is_none() {
+                    self.event_free_input(conn, recipient,
+                        EventFreePacket::Inventory(crate::features::inventory::InventoryIngress::ContainerClick(packet)), tick)
+                } else {
+                    self.container_click(conn, recipient, &packet, tick)
+                }
+            }
+            PlayIngressPacket::ContainerClose(packet) => self.container_close(conn, self.play_recipient(conn)?, packet, tick),
             PlayIngressPacket::UnsupportedPlayerAction(action) => self.reject_player_action(conn, self.play_recipient(conn)?, action),
             PlayIngressPacket::Chat(message) => self.sdk_chat_input(conn, self.play_recipient(conn)?, *message, tick),
             PlayIngressPacket::EventFree(packet) => self.event_free_input(conn, self.play_recipient(conn)?, packet, tick),
@@ -406,6 +425,7 @@ impl ArrowEngine {
                 self.dispose_action_fault(fault)?;
             }
         }
+        self.sweep_active_menus(tick)?;
         Ok(processed)
     }
 }

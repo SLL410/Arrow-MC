@@ -57,6 +57,9 @@ pub(in crate::engine) enum CursorReturn {
     Returned { spawned_drops: bool },
 }
 
+#[derive(Clone, Copy)]
+enum CursorReturnMode { FinalSave, LiveClose }
+
 struct ReturnPlan {
     plan: PlannedTx,
     spawned_drops: bool,
@@ -70,6 +73,7 @@ fn plan_cursor_return(
     current: &PlayerRecord,
     world: &crate::state::world::WorldState,
     rng: &DeterministicRng,
+    mode: CursorReturnMode,
 ) -> Result<Option<ReturnPlan>, CursorReturnError> {
     if current.conn_gen() != generation {
         return Err(CursorReturnError::StaleGeneration);
@@ -104,7 +108,11 @@ fn plan_cursor_return(
         }
     }
 
-    let mut builder = PlannedTxBuilder::new(MutationCause::Tick);
+    let cause = match mode {
+        CursorReturnMode::FinalSave => MutationCause::Tick,
+        CursorReturnMode::LiveClose => MutationCause::PlayerAction,
+    };
+    let mut builder = PlannedTxBuilder::new(cause);
     builder.require(Precondition::ConnGenIs { player, expected: generation });
     builder.require(Precondition::InventoryRevIs { player, expected: inventory.revision() });
     builder.require(Precondition::PlayerCursorIs { player, expected: Some(cursor.clone()) });
@@ -127,6 +135,7 @@ fn plan_cursor_return(
         let mut position = current.position();
         let chunk = super::super::delivery::chunk_of(position).map_err(|_| CursorReturnError::InvalidDropPose)?;
         if world.chunk(chunk).is_none() {
+            if matches!(mode, CursorReturnMode::LiveClose) { return Err(CursorReturnError::InvalidDropPose); }
             // The cursor must not disappear when a player disconnects after
             // walking beyond the loaded world. Keep the whole atomic return.
             position = Vec3d::new(0.5, 65.0, 0.5);
@@ -172,10 +181,22 @@ pub(in crate::engine) fn return_cursor_before_final_save<H: PreEventHook + PostE
     rng: &mut DeterministicRng,
     hooks: &mut H,
 ) -> Result<CursorReturn, CursorReturnError> {
+    return_cursor(executor, official, player, generation, rng, hooks, CursorReturnMode::FinalSave)
+}
+
+fn return_cursor<H: PreEventHook + PostEventHook>(
+    executor: &mut CommitExecutor<'_>,
+    official: &OfficialData,
+    player: PlayerId,
+    generation: ConnGen,
+    rng: &mut DeterministicRng,
+    hooks: &mut H,
+    mode: CursorReturnMode,
+) -> Result<CursorReturn, CursorReturnError> {
     let planned = {
         let view = executor.read();
         let current = view.players.get(player).ok_or(CursorReturnError::StaleGeneration)?;
-        plan_cursor_return(official, player, generation, current, view.world, rng)?
+        plan_cursor_return(official, player, generation, current, view.world, rng, mode)?
     };
     let Some(planned) = planned else {
         return Ok(CursorReturn::AlreadyEmpty);
@@ -297,5 +318,51 @@ impl ConnectionLifecycle {
 
     pub(in crate::engine) fn has_pending_action_correction(&self, conn: ConnId) -> bool {
         self.mining_acks.contains_key(&conn)
+    }
+}
+
+impl ArrowEngine {
+    /// Return the actual cursor before closing a live nonzero window. The
+    /// final-save owner retains unresolved scheduled/indeterminate work.
+    pub(in crate::engine) fn close_active_menu(
+        &mut self, conn: ConnId, recipient: Recipient, tick: u64,
+    ) -> Result<(), ActionFault> {
+        let Some(menu) = self.connections.menus().active(recipient.player, recipient.conn_gen).copied() else {
+            return Ok(());
+        };
+        if self.connections.play_recipient(conn) != Some(recipient) {
+            return Err(ActionFault::protocol(conn, "menu close recipient stale"));
+        }
+        let seed = self.action_sequences.next_seed(self.config.world_seed, tick, recipient.player)
+            .map_err(|EngineFault::InvariantFault(reason)| ActionFault::InvariantFault(reason))?;
+        let mut rng = DeterministicRng::from_seed(seed);
+        let mut hooks = super::super::packets::EventFreeHooks::default();
+        let result = {
+            let mut executor = CommitExecutor::new_with_official(&mut self.state.world, &mut self.state.players,
+                &mut self.state.entities, &mut self.state.shared, &mut self.post_commit, &self.official);
+            return_cursor(&mut executor, &self.official, recipient.player, recipient.conn_gen, &mut rng,
+                &mut hooks, CursorReturnMode::LiveClose)
+        };
+        if let Some(reason) = hooks.into_fault() {
+            self.connections.fault_disconnect(conn, DisconnectReason::Protocol(reason.clone()));
+            return Err(ActionFault::plugin("live cursor-return hook", reason));
+        }
+        match result {
+            Ok(CursorReturn::AlreadyEmpty | CursorReturn::Returned { .. }) => {}
+            Err(CursorReturnError::Scheduled(ticket)) => {
+                self.connections.fence_scheduled_final_save(recipient.player, recipient.conn_gen, ticket.id());
+                return Err(ActionFault::transport(conn, "cursor return scheduled; final-save owner must not replay"));
+            }
+            Err(CursorReturnError::Indeterminate(ticket)) => {
+                self.connections.fault_disconnect(conn, DisconnectReason::Transport("indeterminate cursor return".into()));
+                return Err(ActionFault::indeterminate(ticket.id(), &self.post_commit));
+            }
+            Err(CursorReturnError::Postcondition) =>
+                return Err(ActionFault::InvariantFault("committed live cursor return postcondition failed; no replay".into())),
+            Err(error) => return Err(ActionFault::input(error.to_string())),
+        }
+        self.connections.menus_mut().close(&self.state.players, recipient.player, recipient.conn_gen, menu.window_id)
+            .map_err(|error| ActionFault::InvariantFault(format!("live close preimage lost after cursor disposition: {error}")))?;
+        self.menu_delivery().close(recipient, menu).map_err(|error| ActionFault::transport(conn, error))
     }
 }

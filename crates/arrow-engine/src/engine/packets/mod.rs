@@ -1,6 +1,7 @@
 //! Packet decoding and feature ingress. Real game/feature owners plan changes.
 
 mod actions;
+mod container;
 mod inventory;
 mod movement;
 

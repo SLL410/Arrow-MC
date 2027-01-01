@@ -34,6 +34,7 @@ impl ConnectionLifecycle {
             block_corrections: BTreeMap::new(),
             chunk_views: BTreeMap::new(),
             initial_play_cache: None,
+            menus: crate::features::inventory::menu::ContainerMenuTracker::new(),
             load_by_uuid: BTreeMap::new(),
             closing: VecDeque::new(),
             closing_scheduled: BTreeMap::new(),
@@ -277,6 +278,7 @@ impl ConnectionLifecycle {
         };
         self.active_by_player.remove(&session.player);
         self.chunk_views.remove(&(session.player, session.generation));
+        let _ = self.menus.evict(session.player, session.generation);
         self.block_corrections.retain(|&(id, generation, _), _| id != session.player || generation != session.generation);
         self.closing.push_back(session);
         // Explicit actual closed-connection suffix disposition, not a visual

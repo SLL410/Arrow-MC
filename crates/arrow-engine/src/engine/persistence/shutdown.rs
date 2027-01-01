@@ -81,6 +81,10 @@ impl ArrowEngine {
                 && self.post_commit.pending_nonisolated_dirty() == 0
                 && self.post_commit.pending_packet_hints() == 0
                 && self.post_commit.pending_neighbors() == 0
+                && (!self.persistence.arw_only() || !self.post_commit.isolated_transactions().is_empty()
+                    || self.post_commit.reservation_faults() != 0
+                    || !self.persistence.queue_shutdown_compaction()
+                        .map_err(|error| EngineRunError::InvariantFault(error.to_string()))?)
             {
                 break;
             }

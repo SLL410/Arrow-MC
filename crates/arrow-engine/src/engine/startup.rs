@@ -25,7 +25,7 @@ use crate::state::world::{WorldError, WorldIncarnationAllocator};
 
 use super::connections::{AdmissionError, AdmissionIds, inbox_config, listener_config};
 use super::persistence::load_startup_drops;
-use super::world_wire::{InitialChunkFrames, WorldWireQueue};
+use super::world_wire::{InitialChunkFrames, WorldWireQueue, in_startup_pool};
 use super::{EngineState, PRIMARY_WORLD, WorldRegistry};
 
 mod arw;
@@ -108,8 +108,7 @@ pub(super) async fn prepare_startup_world(
             let plains = official
                 .biome_id("minecraft:plains")
                 .ok_or(StartupError::MissingPlains)?;
-            world
-                .ensure_courtyard_chunks(official, plains)
+            in_startup_pool(|| world.ensure_courtyard_chunks(official, plains))?
                 .map_err(StartupError::World)?;
 
             let mut chunk_save_generations = BTreeMap::new();

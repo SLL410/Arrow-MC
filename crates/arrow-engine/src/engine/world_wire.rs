@@ -212,6 +212,26 @@ pub(super) struct WorldWireCompletion {
     pub(super) isolated_chunks: Vec<ChunkPos>,
 }
 
+/// Linux threads inherit their creator's name; without an explicit one every
+/// worker would show up as another `arrow-tick`.
+fn bounded_pool(name: &'static str) -> Result<ThreadPool, StartupError> {
+    let threads = std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .min(4);
+    ThreadPoolBuilder::new()
+        .thread_name(move |index| format!("{name}-{index}"))
+        .num_threads(threads)
+        .build()
+        .map_err(|error| StartupError::ChunkWire(format!("bounded chunk worker pool: {error}")))
+}
+
+/// Run one startup job whose lighting uses Rayon. On the tick thread itself
+/// it would start the global pool, one idle thread per core for the whole
+/// run; this pool ends with the job.
+pub(super) fn in_startup_pool<R: Send>(job: impl FnOnce() -> R + Send) -> Result<R, StartupError> {
+    Ok(bounded_pool("arrow-startup")?.install(job))
+}
+
 /// One bounded batch in the common background pool. Each target owns its
 /// actual Lighting ticket and immutable COW neighborhood snapshots.
 pub(super) struct WorldWireQueue {
@@ -263,15 +283,7 @@ impl WorldWireQueue {
                 }
             }
         }
-        let threads = std::thread::available_parallelism()
-            .map_or(1, |n| n.get())
-            .min(4);
-        let pool = ThreadPoolBuilder::new()
-            .num_threads(threads)
-            .build()
-            .map_err(|error| {
-                StartupError::ChunkWire(format!("bounded chunk worker pool: {error}"))
-            })?;
+        let pool = bounded_pool("arrow-compute")?;
         let queue = Self {
             pool,
             biome_registry,

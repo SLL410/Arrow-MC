@@ -30,7 +30,7 @@ use crate::{
     state::world::{Chunk, ChunkSection, WorldError, WorldState},
 };
 
-use super::{PRIMARY_WORLD, StartupError};
+use super::{PRIMARY_WORLD, StartupError, in_startup_pool};
 
 fn invalid(message: &str) -> StartupError {
     PersistError::InvalidFormat(message.into()).into()
@@ -68,8 +68,7 @@ pub(super) fn open(
         // The same real courtyard recipe as JSON bootstrap, but no
         // incarnation or live state: only canonical archive inputs survive.
         let mut baseline = WorldState::new(config.runtime.bg_cap);
-        baseline
-            .ensure_courtyard_chunks(official, plains)
+        in_startup_pool(|| baseline.ensure_courtyard_chunks(official, plains))?
             .map_err(StartupError::World)?;
         build_regions(&baseline, &world_key, plains, &store)?
     };

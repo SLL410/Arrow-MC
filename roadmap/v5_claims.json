@@ -911,6 +911,15 @@
       "tests": [
         "container_family_gate::t2_live_smoker_menu_recipe_speed_hoppers_restart"
       ]
+    },
+    {
+      "obligation_id": "VAN-ENGINE-SINGLE_TICK_DRIVER",
+      "tier": "T2",
+      "source": "verify/v5-contracts/tests/t2_n3_wiring_suite/tick_driver_gate.rs",
+      "tests": [
+        "tick_driver_gate::t2_one_tick_thread_resumes_after_a_stall_without_catch_up",
+        "tick_driver_gate::t2_every_overrun_account_names_the_same_slow_tick"
+      ]
     }
   ]
 }

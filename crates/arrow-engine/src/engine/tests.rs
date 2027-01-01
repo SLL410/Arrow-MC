@@ -463,3 +463,189 @@ async fn p1_7_rejected_sequenced_inputs_always_emit_ack() {
     drop(client);
     h.shutdown().await;
 }
+
+// Observe decoded real TCP packets, not the visibility owner's cached set.
+async fn visible_add(engine: &mut ArrowEngine, wire: &mut Wire, expected: i32) {
+    use arrow_protocol::{ClientboundPacket, packets::display::AddEntity};
+    let packet = drive(engine, wire.play_packet(AddEntity::PACKET_ID)).await;
+    let mut reader = PacketReader::new(&packet.payload);
+    assert_eq!(reader.read_varint().unwrap(), expected);
+}
+
+#[tokio::test]
+async fn dense_membership_removes_disconnected_generation_and_announces_rejoin() {
+    use arrow_protocol::{ClientboundPacket, packets::display::RemoveEntities};
+
+    let mut h = Harness::boot().await;
+    let mut a = h.connect("MemberOne").await;
+    let a_id = player_id(&h.engine, "MemberOne");
+    let a_entity = i32::try_from(h.engine.state.players.get(a_id).unwrap().entity_id().0).unwrap();
+    let mut b = h.connect("MemberTwo").await;
+    let b_id = player_id(&h.engine, "MemberTwo");
+    let b_record = h.engine.state.players.get(b_id).unwrap();
+    let old_gen = b_record.conn_gen();
+    let uuid = b_record.uuid();
+    let b_entity = i32::try_from(b_record.entity_id().0).unwrap();
+    assert_ne!(a_entity, b_entity);
+    visible_add(&mut h.engine, &mut a, b_entity).await;
+    visible_add(&mut h.engine, &mut b, a_entity).await;
+
+    drop(b);
+    wait_ticks(&mut h.engine, |engine| engine.state.players.get(b_id).is_none()).await;
+    let removal = drive(&mut h.engine, a.play_packet(RemoveEntities::PACKET_ID)).await;
+    let mut reader = PacketReader::new(&removal.payload);
+    assert_eq!(reader.read_varint().unwrap(), 1);
+    assert_eq!(reader.read_varint().unwrap(), b_entity);
+    assert!(reader.is_empty());
+    wait_ticks(&mut h.engine, |engine| !engine.persistence.has_unsettled_player_save(uuid)).await;
+
+    let mut b = h.connect("MemberTwo").await;
+    assert_eq!(player_id(&h.engine, "MemberTwo"), b_id);
+    let replacement = h.engine.state.players.get(b_id).unwrap();
+    assert_ne!(replacement.conn_gen(), old_gen);
+    let replacement_entity = i32::try_from(replacement.entity_id().0).unwrap();
+    visible_add(&mut h.engine, &mut a, replacement_entity).await;
+    visible_add(&mut h.engine, &mut b, a_entity).await;
+    drop(a);
+    drop(b);
+    h.shutdown().await;
+}
+
+async fn expect_encoded(wire: &mut Wire, frame: &arrow_protocol::EncodedPacket) {
+    // Harness::boot explicitly disables compression, as does this framer.
+    let mut bytes = BytesMut::from(frame.as_bytes());
+    let expected = PacketFramer::new().try_decode_frame(&mut bytes).unwrap().unwrap();
+    assert!(bytes.is_empty());
+    let actual = tokio::time::timeout(Duration::from_secs(10), wire.play_packet(expected.id))
+        .await.expect("actual accepted frame reached socket");
+    assert_eq!(actual.id, expected.id);
+    assert_eq!(actual.payload, expected.payload);
+}
+
+// Current-thread fixture: no await between actual credit preflight, filling
+// the real slow endpoint and calling the synchronous movement owner. The
+// listener's socket task cannot free those credits during this span.
+async fn dense_pressure_case(older_suffix: bool) {
+    use arrow_protocol::{NbtTag, packets::{display::TeleportEntity, play::{PlayerPositionFlags, SystemChat}}};
+    use crate::publish::OutboundFrame;
+
+    let mut h = Harness::boot().await;
+    let mut a = h.connect("MoverOne").await;
+    let mut b = h.connect("MoverTwo").await;
+    let mut healthy = h.connect("Healthy").await;
+    let mut slow = h.connect("Slow").await;
+    let ids = ["MoverOne", "MoverTwo", "Healthy", "Slow"]
+        .map(|name| player_id(&h.engine, name));
+    let connections = ids.map(|player| h.engine.connections.active_by_player[&player]);
+    let slow_conn = connections[3];
+    let recipient = h.engine.connections.ready_recipient(slow_conn).unwrap();
+    let mut movers = ids[..2].iter().map(|&id| {
+        (id, Some(h.engine.state.players.get(id).unwrap().conn_gen()))
+    }).collect::<Vec<_>>();
+    movers.sort_by_key(|&(id, _)| id);
+    let framer = PacketFramer::new();
+    let expected = movers.iter().map(|&(id, _)| {
+        let record = h.engine.state.players.get(id).unwrap();
+        let p = record.position();
+        let r = record.rotation();
+        let packet = TeleportEntity {
+            entity_id: i32::try_from(record.entity_id().0).unwrap(),
+            position: glam::DVec3::new(p.x, p.y, p.z),
+            delta_movement: glam::DVec3::ZERO,
+            yaw: r.yaw, pitch: r.pitch,
+            flags: PlayerPositionFlags::DELTA_X | PlayerPositionFlags::DELTA_Y | PlayerPositionFlags::DELTA_Z,
+            on_ground: record.on_ground(),
+        };
+        (id, framer.encode_to_encoded(&packet).unwrap())
+    }).collect::<Vec<_>>();
+    let filler = framer.encode_to_encoded(&SystemChat {
+        content: NbtTag::String("already queued".into()), overlay: false,
+    }).unwrap();
+    let older = framer.encode_to_encoded(&SystemChat {
+        content: NbtTag::String("older retained suffix".into()), overlay: false,
+    }).unwrap();
+    let cap = h.engine.config.network.critical_cap;
+    let fill_bytes = cap.checked_mul(filler.len()).unwrap();
+    let movement_bytes = expected.iter().map(|(_, frame)| frame.len()).sum::<usize>();
+    assert!(cap >= 3);
+    assert!(fill_bytes.checked_add(older.len()).unwrap().checked_add(movement_bytes).unwrap()
+        <= h.engine.config.network.max_outbound_bytes, "fixture isolates frame credits from byte exhaustion");
+    wait_ticks(&mut h.engine, |engine| connections.iter().all(|conn| {
+        engine.connections.ready_recipient(*conn).is_some()
+            && engine.connections.pending_frames.get(conn).is_none_or(|q| q.is_empty())
+            && engine.connections.endpoints[conn].can_send_critical_batch(cap, fill_bytes)
+    })).await;
+
+    for _ in 0..cap {
+        h.engine.connections.endpoints.get_mut(&slow_conn).unwrap()
+            .try_send_critical(filler.clone(), h.engine.inbox.metrics_mut()).unwrap();
+    }
+    assert!(!h.engine.connections.endpoints[&slow_conn].can_send_critical_batch(1, filler.len()));
+    assert!(connections[..3].iter().all(|conn|
+        h.engine.connections.endpoints[conn].can_send_critical_batch(2, movement_bytes)));
+    if older_suffix {
+        let prior = h.engine.connections.publish_critical_frames(recipient,
+            vec![OutboundFrame::Critical(older.clone())], h.engine.inbox.metrics_mut(), cap);
+        assert_eq!(prior.queued_frames, 0);
+        assert_eq!(prior.retained_frames, 1);
+        assert_eq!(prior.closed_connections, 0);
+    } else {
+        assert!(h.engine.connections.pending_frames.get(&slow_conn).is_none_or(|q| q.is_empty()));
+    }
+    // Old globally-rejecting dense path returns None in either case. A
+    // successful partial dense path must actually own all new dispositions.
+    let result = h.engine.connections.try_publish_dense_movement(
+        &h.engine.state, &movers, h.engine.inbox.metrics_mut(), cap,
+    ).expect("one pressured observer must not disable healthy dense delivery");
+    let counters = h.engine.connections.movement_dispatch;
+    assert_eq!(counters.fallback_runs, 0);
+    assert_eq!(counters.batch_viewers, 3);
+    assert_eq!(counters.pending_viewers, usize::from(older_suffix));
+    assert_eq!(counters.capacity_limited_viewers, usize::from(!older_suffix));
+    assert_eq!(result.queued_frames, 4); // 1 each to movers, 2 to healthy
+    assert_eq!(result.retained_frames, 2);
+    assert_eq!((result.visual_drops, result.closed_frames, result.stale_frames,
+        result.indeterminate_frames, result.closed_connections), (0, 0, 0, 0, 0));
+    let suffix = h.engine.connections.pending_frames.get(&slow_conn).unwrap();
+    let wanted = older_suffix.then_some(&older).into_iter()
+        .chain(expected.iter().map(|(_, packet)| packet)).collect::<Vec<_>>();
+    assert_eq!(suffix.len(), wanted.len());
+    for (actual, expected) in suffix.iter().zip(&wanted) {
+        assert!(matches!(actual, OutboundFrame::Critical(packet) if packet == *expected));
+    }
+    assert!(connections[..3].iter().all(|conn|
+        h.engine.connections.pending_frames.get(conn).is_none_or(|q| q.is_empty())));
+
+    // Actual healthy sockets observe exactly the expected authoritative pose
+    // frames, in mover order; each mover's own ID is excluded.
+    expect_encoded(&mut a, &expected.iter().find(|(id, _)| *id != ids[0]).unwrap().1).await;
+    expect_encoded(&mut b, &expected.iter().find(|(id, _)| *id != ids[1]).unwrap().1).await;
+    for (_, frame) in &expected { expect_encoded(&mut healthy, frame).await; }
+    for _ in 0..cap { expect_encoded(&mut slow, &filler).await; }
+    // Transfer previously retained charges through the real FIFO owner.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while h.engine.connections.pending_frames.contains_key(&slow_conn) {
+            let flushed = h.engine.connections.flush_publication(h.engine.inbox.metrics_mut());
+            assert_eq!((flushed.closed_connections, flushed.indeterminate_frames), (0, 0));
+            tokio::task::yield_now().await;
+        }
+    }).await.unwrap();
+    if older_suffix { expect_encoded(&mut slow, &older).await; }
+    for (_, frame) in &expected { expect_encoded(&mut slow, frame).await; }
+    assert!(connections.iter().all(|conn| h.engine.connections.ready_recipient(*conn).is_some()));
+    drop(a);
+    drop(b);
+    drop(healthy);
+    drop(slow);
+    h.shutdown().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn dense_movement_one_full_recipient_keeps_healthy_batch_and_fifo() {
+    dense_pressure_case(false).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn dense_movement_older_suffix_precedes_new_movement_for_slow_peer() {
+    dense_pressure_case(true).await;
+}

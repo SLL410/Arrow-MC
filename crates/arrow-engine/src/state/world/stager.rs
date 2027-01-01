@@ -38,7 +38,8 @@ pub struct ChunkTickStager<'a> {
 
 impl<'a> ChunkTickStager<'a> {
     pub(super) fn new(world: &'a mut WorldState) -> Self {
-        Self { world, sections: BTreeMap::new(), entities: BTreeMap::new(), spatial_changes: Vec::new(), failure: None }
+        Self { world, sections: BTreeMap::new(), entities: BTreeMap::new(),
+            spatial_changes: Vec::new(), failure: None }
     }
 
     fn fail<T>(&mut self, error: WorldError) -> Result<T, WorldError> {
@@ -244,6 +245,7 @@ impl<'a> ChunkTickStager<'a> {
             .map_err(WorldError::Spatial)?;
 
         let mut touched = BTreeSet::new();
+        let mut wire_changed = BTreeSet::new();
         let mut change = StagedWorldChange::default();
         let mut sections = BTreeMap::new();
         let mut overlay: BTreeMap<ChunkPos, BTreeMap<LocalPos, BlockStateId>> = BTreeMap::new();
@@ -258,11 +260,21 @@ impl<'a> ChunkTickStager<'a> {
             }
             change.blocks_changed += staged.changed.len();
             touched.insert(chunk_pos);
+            wire_changed.insert(chunk_pos);
             sections.insert((chunk_pos, section), Arc::new(staged.value));
         }
         let mut entities = BTreeMap::new();
         for ((chunk_pos, local), desired) in self.entities {
-            if self.world.chunks[&chunk_pos].block_entities.get(&local) != desired.as_ref() {
+            let current = self.world.chunks[&chunk_pos].block_entities.get(&local);
+            if current != desired.as_ref() {
+                // The wire projection sends an empty tag for containers.
+                // Inventory and timer edits remain durable, while section
+                // changes (including a lit block transition) invalidate above.
+                let same_projection = current.zip(desired.as_ref()).is_some_and(|(before, after)| {
+                    before.kind == after.kind && before.r#gen == after.r#gen
+                        && before.container().is_some() && after.container().is_some()
+                });
+                if !same_projection { wire_changed.insert(chunk_pos); }
                 change.block_entities_changed += 1;
                 change.changed_block_entities.push(WorldState::block_entity_position(chunk_pos, local));
                 touched.insert(chunk_pos);
@@ -281,7 +293,7 @@ impl<'a> ChunkTickStager<'a> {
         let mut revisions = BTreeMap::new();
         for chunk_pos in touched {
             world_revision = world_revision.checked_add(1).ok_or(WorldError::RevisionExhausted)?;
-            revisions.insert(chunk_pos,ChunkRev(world_revision));
+            revisions.insert(chunk_pos, (ChunkRev(world_revision), wire_changed.contains(&chunk_pos)));
         }
         change.chunks_changed = revisions.len();
         Ok(PreparedWorldAndSpatial {
@@ -305,7 +317,7 @@ pub struct PreparedWorldAndSpatial<'a> {
     sections: BTreeMap<(ChunkPos,usize),Arc<ChunkSection>>,
     entities: BTreeMap<(ChunkPos,LocalPos),Option<BlockEntityData>>,
     overlay: BTreeMap<ChunkPos,BTreeMap<LocalPos,BlockStateId>>,
-    revisions: BTreeMap<ChunkPos,ChunkRev>,
+    revisions: BTreeMap<ChunkPos, (ChunkRev, bool)>,
     world_revision: WorldRev,
     spatial: PreparedSpatial,
     change: StagedWorldChange,
@@ -337,9 +349,11 @@ impl PreparedWorldAndSpatial<'_> {
         for (pos, updates) in self.overlay {
             self.world.dirty_overlay.entry(pos).or_default().extend(updates);
         }
-        for (pos, rev) in self.revisions {
-            self.world.chunks.get_mut(&pos).expect("prepared loaded chunk").revision = rev;
-            self.world.refresh_chunk_watchers(pos);
+        for (pos, (rev, wire_changed)) in self.revisions {
+            let chunk = self.world.chunks.get_mut(&pos).expect("prepared loaded chunk");
+            chunk.revision = rev;
+            if wire_changed { chunk.light_wire_revision = rev; }
+            self.world.refresh_chunk_watchers_for(pos, wire_changed);
         }
         self.world.revision = self.world_revision;
         self.spatial.install(&mut self.world.spatial);

@@ -63,6 +63,175 @@ fn spiral_key(center: ChunkPos, pos: ChunkPos) -> (u32, u128, i32, i32) {
     (dx.max(dz), squared, pos.x, pos.z)
 }
 
+/// Immutable owner context shared by one current-chunk pass. The dirty set
+/// is constructed only for an actual updated slice; the loaded catalog is
+/// still acquired lazily after the per-view fast proofs.
+struct CurrentChunkPass<'a> {
+    world: &'a WorldState,
+    cache: &'a InitialChunkFrames,
+    distance: u8,
+    world_incarnation: Option<NonZeroU64>,
+    world_revision: WorldRev,
+    updated_slice: &'a [ChunkPos],
+    updated: Option<&'a BTreeSet<ChunkPos>>,
+}
+
+struct PreparedChunkView {
+    center: ChunkPos,
+    compression: Option<usize>,
+    outer_cap: usize,
+    proof: Option<IdleViewProof>,
+    unchanged_center: bool,
+}
+
+struct CurrentChunkPlan {
+    center: ChunkPos,
+    compression: Option<usize>,
+    desired: BTreeSet<ChunkPos>,
+    visible: BTreeSet<ChunkPos>,
+    additions: Vec<ChunkPos>,
+}
+
+impl ChunkView {
+    /// Advance real feedback wait before testing either per-view idle proof.
+    /// None means no catalog lookup or publication is required this pass.
+    fn prepare_current_pass(
+        &mut self, pass: &CurrentChunkPass<'_>, center: ChunkPos, compression: Option<usize>,
+    ) -> Option<PreparedChunkView> {
+        self.advance_wait();
+        let outer_cap = self.outer_batch_cap();
+        // WorldRev is the existing conservative topology fence: actual
+        // loads/unloads advance it as do committed terrain changes.
+        // Cache adoption supplies every newly current frame in updated;
+        // removal/isolation alone cannot make another frame eligible.
+        let has_visible_update = pass.updated_slice.iter()
+            .any(|&pos| within_view(center, pos, pass.distance)
+                && (!self.visible.contains(&pos) || pass.cache.resend_visible(pos)));
+        let proof = if !has_visible_update {
+            pass.world_incarnation.map(|incarnation| IdleViewProof {
+                incarnation, world_revision: pass.world_revision, center, distance: pass.distance,
+                compression, outer_cap,
+            })
+        } else {
+            None
+        };
+        if proof.is_some() && self.idle_proof == proof { return None; }
+        self.idle_proof = None;
+        let unchanged_center = self.center == center && !has_visible_update;
+        if unchanged_center && self.visible.len() == view_area(pass.distance)
+            && self.visible.iter().all(|&pos| within_view(center, pos, pass.distance)
+                && pass.world.chunk(pos).is_some())
+        {
+            // Every coordinate in the square is already visible and still
+            // loaded; there cannot be any unseen loaded coordinate here.
+            self.idle_proof = proof;
+            return None;
+        }
+        Some(PreparedChunkView { center, compression, outer_cap, proof, unchanged_center })
+    }
+
+    /// Only plan actual membership and current, eligible cached additions.
+    /// The old accepted image stays unchanged until publication disposition.
+    fn plan_current_publication(
+        &mut self, pass: &CurrentChunkPass<'_>, loaded: &[ChunkPos], prepared: PreparedChunkView,
+    ) -> Option<CurrentChunkPlan> {
+        let PreparedChunkView { center, compression, outer_cap, proof, unchanged_center } = prepared;
+        if unchanged_center {
+            // Count actual retained members, not just catalog cardinality.
+            // An unseen loaded chunk without a current bake is not yet an
+            // addition, but a newly available frame must take the slow path.
+            let mut retained = 0;
+            let no_additions = desired_positions(pass.world, loaded, center, pass.distance)
+                .all(|pos| {
+                    if self.visible.contains(&pos) {
+                        retained += 1;
+                        true
+                    } else if outer_cap == 0 && !within_view(center, pos, 1) {
+                        // Intentionally deferred outer member; keep it
+                        // eligible when real feedback or fallback permits.
+                        true
+                    } else {
+                        pass.cache.frame_if_current(pass.world, pos, compression).is_none()
+                    }
+                });
+            if no_additions && retained == self.visible.len() {
+                self.idle_proof = proof;
+                return None;
+            }
+        }
+        let desired = desired_positions(pass.world, loaded, center, pass.distance)
+            .collect::<BTreeSet<_>>();
+        let visible = self.visible.intersection(&desired).copied().collect::<BTreeSet<_>>();
+        let mut additions = desired.iter().filter(|&&pos| {
+            let eligible = if self.visible.contains(&pos) {
+                pass.updated.is_some_and(|dirty| dirty.contains(&pos)) && pass.cache.resend_visible(pos)
+            } else {
+                within_view(center, pos, 1) || outer_cap != 0
+            };
+            eligible && pass.cache.frame_if_current(pass.world, pos, compression).is_some()
+        }).copied().collect::<Vec<_>>();
+        if pass.distance > 1 {
+            // Preserve existing updated-only (x,z) order, then stream
+            // new members by the exact center-out ring/distance order.
+            additions.sort_unstable_by_key(|&pos| {
+                if self.visible.contains(&pos) {
+                    (0, 0, 0, pos.x, pos.z)
+                } else {
+                    let (ring, squared, x, z) = spiral_key(center, pos);
+                    (1, ring, squared, x, z)
+                }
+            });
+            let mut remaining = outer_cap;
+            additions.retain(|pos| {
+                if self.visible.contains(pos) || within_view(center, *pos, 1) {
+                    true
+                } else if remaining != 0 {
+                    remaining -= 1;
+                    true
+                } else {
+                    false
+                }
+            });
+        }
+        if self.center == center && self.visible == visible && additions.is_empty() {
+            self.idle_proof = proof;
+            return None;
+        }
+        Some(CurrentChunkPlan { center, compression, desired, visible, additions })
+    }
+}
+
+impl CurrentChunkPlan {
+    /// Build the complete tagged batch before queue admission. An encoding
+    /// failure only discards this local postimage, never the accepted view.
+    fn encode(
+        &mut self, previous: &ChunkView, pass: &CurrentChunkPass<'_>,
+    ) -> Result<Vec<TaggedPacket>, WireError> {
+        use arrow_protocol::packets::play::ForgetLevelChunk;
+        let mut framer = PacketFramer::new();
+        framer.set_compression_threshold(self.compression);
+        let mut frames = Vec::with_capacity(self.additions.len() + 3);
+        if previous.center != self.center {
+            frames.push(framer.encode_tagged(&SetChunkCacheCenter { chunk_x: self.center.x, chunk_z: self.center.z })?);
+        }
+        for removed in previous.visible.difference(&self.desired) {
+            frames.push(framer.encode_tagged(&ForgetLevelChunk { chunk_x: removed.x, chunk_z: removed.z })?);
+        }
+        if !self.additions.is_empty() {
+            frames.push(framer.encode_tagged(&ChunkBatchStart)?);
+            for pos in &self.additions {
+                frames.push(pass.cache.tagged_frame_if_current(pass.world, *pos, self.compression)
+                    .ok_or(WireError::Unavailable("current view chunk"))?.clone());
+                self.visible.insert(*pos);
+            }
+            frames.push(framer.encode_tagged(&ChunkBatchFinished {
+                batch_size: i32::try_from(self.additions.len()).map_err(|_| WireError::Unavailable("chunk batch count outside i32"))?,
+            })?);
+        }
+        Ok(frames)
+    }
+}
+
 impl ConnectionLifecycle {
     /// Transport feedback for the exact current generation; the caller
     /// also checks the live player owner. A malformed request grants no credit.
@@ -80,7 +249,6 @@ impl ConnectionLifecycle {
         &mut self, config: &EngineConfig, state: &EngineState, cache: &InitialChunkFrames,
         metrics: &mut InboxMetrics, updated: &[ChunkPos],
     ) -> Result<(), WireError> {
-        use arrow_protocol::packets::play::ForgetLevelChunk;
         let world_incarnation = state.world.world_incarnation();
         let world_revision = state.world.revision();
         let global_proof = world_incarnation.filter(|_| self.chunk_fences_valid() && state.players.owner_revisions_valid())
@@ -97,7 +265,10 @@ impl ConnectionLifecycle {
         let updated = (!updated_slice.is_empty()).then(|| updated_slice.iter().copied().collect::<BTreeSet<_>>());
         let mut all_idle = updated.is_none() && viewers.len() == state.players.len()
             && self.chunk_views.len() == state.players.len();
-        // A full unchanged view can be proved from direct owner lookups.
+        let pass = CurrentChunkPass {
+            world: &state.world, cache, distance: config.view_distance, world_incarnation,
+            world_revision, updated_slice, updated: updated.as_ref(),
+        };
         // Otherwise share a single lazy catalog, not one scan per viewer.
         let mut loaded = None;
         for (recipient, pos) in viewers {
@@ -121,124 +292,18 @@ impl ConnectionLifecycle {
                 }
                 continue;
             };
-            // Even an otherwise idle view must advance its real ACK timer.
+            // Capture the pre-advance ACK state for the global proof even
+            // when the per-view helper subsequently proves no wire work.
             all_idle &= !previous.awaiting_batch_ack;
-            previous.advance_wait();
-            let outer_cap = previous.outer_batch_cap();
-            // WorldRev is the existing conservative topology fence: actual
-            // loads/unloads advance it as do committed terrain changes.
-            // Cache adoption supplies every newly current frame in updated;
-            // removal/isolation alone cannot make another frame eligible.
-            // Advance the real ACK timer first, including on every idle pass.
-            let has_visible_update = updated_slice.iter()
-                .any(|&pos| within_view(center, pos, config.view_distance));
-            let proof = if !has_visible_update {
-                world_incarnation.map(|incarnation| IdleViewProof {
-                    incarnation, world_revision, center, distance: config.view_distance,
-                    compression: recipient.compression_threshold, outer_cap,
-                })
-            } else {
-                None
+            let Some(prepared) = previous.prepare_current_pass(&pass, center, recipient.compression_threshold) else {
+                continue;
             };
-            if proof.is_some() && previous.idle_proof == proof { continue; }
-            previous.idle_proof = None;
-            let unchanged_center = previous.center == center && !has_visible_update;
-            if unchanged_center && previous.visible.len() == view_area(config.view_distance)
-                && previous.visible.iter().all(|&pos| within_view(center, pos, config.view_distance)
-                    && state.world.chunk(pos).is_some())
-            {
-                // Every coordinate in the square is already visible and still
-                // loaded; there cannot be any unseen loaded coordinate here.
-                previous.idle_proof = proof;
-                continue;
-            }
             let loaded = loaded.get_or_insert_with(|| state.world.loaded_chunk_positions());
-            if unchanged_center {
-                // Count actual retained members, not just catalog cardinality.
-                // An unseen loaded chunk without a current bake is not yet an
-                // addition, but a newly available frame must take the slow path.
-                let mut retained = 0;
-                let no_additions = desired_positions(&state.world, loaded, center, config.view_distance)
-                    .all(|pos| {
-                        if previous.visible.contains(&pos) {
-                            retained += 1;
-                            true
-                        } else if outer_cap == 0 && !within_view(center, pos, 1) {
-                            // Intentionally deferred outer member; keep it
-                            // eligible when real feedback or fallback permits.
-                            true
-                        } else {
-                            cache.frame_if_current(&state.world, pos, recipient.compression_threshold).is_none()
-                        }
-                    });
-                if no_additions && retained == previous.visible.len() {
-                    previous.idle_proof = proof;
-                    continue;
-                }
-            }
-            let desired = desired_positions(&state.world, loaded, center, config.view_distance)
-                .collect::<BTreeSet<_>>();
-            let mut visible = previous.visible.intersection(&desired).copied().collect::<BTreeSet<_>>();
-            let mut additions = desired.iter().filter(|&&pos| {
-                let eligible = if previous.visible.contains(&pos) {
-                    updated.as_ref().is_some_and(|dirty| dirty.contains(&pos))
-                } else {
-                    within_view(center, pos, 1) || outer_cap != 0
-                };
-                eligible && cache.frame_if_current(&state.world, pos, recipient.compression_threshold).is_some()
-            }).copied().collect::<Vec<_>>();
-            if config.view_distance > 1 {
-                // Preserve existing updated-only (x,z) order, then stream
-                // new members by the exact center-out ring/distance order.
-                additions.sort_unstable_by_key(|&pos| {
-                    if previous.visible.contains(&pos) {
-                        (0, 0, 0, pos.x, pos.z)
-                    } else {
-                        let (ring, squared, x, z) = spiral_key(center, pos);
-                        (1, ring, squared, x, z)
-                    }
-                });
-                let mut remaining = outer_cap;
-                additions.retain(|pos| {
-                    if previous.visible.contains(pos) || within_view(center, *pos, 1) {
-                        true
-                    } else if remaining != 0 {
-                        remaining -= 1;
-                        true
-                    } else {
-                        false
-                    }
-                });
-            }
-            if previous.center == center && previous.visible == visible && additions.is_empty() {
-                previous.idle_proof = proof;
+            let Some(mut plan) = previous.plan_current_publication(&pass, loaded, prepared) else {
                 continue;
-            }
+            };
             all_idle = false; // a publication attempt is not an idle proof
-            let built = (|| -> Result<Vec<TaggedPacket>, WireError> {
-                let mut framer = PacketFramer::new();
-                framer.set_compression_threshold(recipient.compression_threshold);
-                let mut frames = Vec::with_capacity(additions.len() + 3);
-                if previous.center != center {
-                    frames.push(framer.encode_tagged(&SetChunkCacheCenter { chunk_x: center.x, chunk_z: center.z })?);
-                }
-                for removed in previous.visible.difference(&desired) {
-                    frames.push(framer.encode_tagged(&ForgetLevelChunk { chunk_x: removed.x, chunk_z: removed.z })?);
-                }
-                if !additions.is_empty() {
-                    frames.push(framer.encode_tagged(&ChunkBatchStart)?);
-                    for pos in &additions {
-                        frames.push(cache.tagged_frame_if_current(&state.world, *pos, recipient.compression_threshold)
-                            .ok_or(WireError::Unavailable("current view chunk"))?.clone());
-                        visible.insert(*pos);
-                    }
-                    frames.push(framer.encode_tagged(&ChunkBatchFinished {
-                        batch_size: i32::try_from(additions.len()).map_err(|_| WireError::Unavailable("chunk batch count outside i32"))?,
-                    })?);
-                }
-                Ok(frames)
-            })();
-            let mut frames = match built {
+            let mut frames = match plan.encode(previous, &pass) {
                 Ok(frames) => frames,
                 Err(error @ (WireError::Protocol(_) | WireError::Publish(_))) => {
                     let _ = self.isolate_publication::<(), _>(recipient, Err(error));
@@ -248,7 +313,8 @@ impl ConnectionLifecycle {
                 // a transport issue; it still fails closed.
                 Err(error) => return Err(error),
             };
-            let next = previous.after_publication(center, visible, !additions.is_empty());
+            let batch_sent = !plan.additions.is_empty();
+            let next = previous.after_publication(plan.center, plan.visible, batch_sent);
             let observed = self.publish_critical_tagged_slice(recipient, &mut frames, metrics, config.network.critical_cap);
             // retain_publication already closed the exact affected connection.
             if observed.closed_connections == 0 && observed.stale_frames == 0 && observed.indeterminate_frames == 0 {

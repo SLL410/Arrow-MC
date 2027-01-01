@@ -44,6 +44,9 @@ fn official_biomes(official: &OfficialData) -> Result<BTreeMap<String,i32>, Star
 struct CachedChunkFrame {
     stamp: LightRevisionStamp,
     frame: TaggedPacket,
+    // An accepted bake is always an availability event. Only an already
+    // visible chunk may elide a byte-identical neighbor-only refresh.
+    resend_visible: bool,
 }
 
 /// Sole cache for one negotiated compression profile. A changed target or
@@ -129,6 +132,9 @@ impl InitialChunkFrames {
         (world.light_stamp(pos) == Some(cached.stamp)).then_some(&cached.frame)
     }
 
+    pub(super) fn resend_visible(&self, pos: ChunkPos) -> bool {
+        self.frames.get(&pos).is_none_or(|cached| cached.resend_visible)
+    }
 }
 
 enum BakeFailure {
@@ -260,11 +266,13 @@ impl WorldWireQueue {
                 self.dirty.remove(&pos);
                 continue;
             }
-            cache.frames.remove(&pos);
             cache.isolated.remove(&pos);
             if loaded {
+                // Keep at most the last accepted image for comparison. Its
+                // stale stamp prevents every current-frame access until rebake.
                 self.dirty.insert(pos);
             } else {
+                cache.frames.remove(&pos);
                 self.dirty.remove(&pos);
             }
         }
@@ -319,7 +327,7 @@ fn adopt_bake(
     result: BakeResult, completion: &mut WorldWireCompletion,
 ) -> Result<(), StartupError> {
     let pos = job.ticket().chunk();
-    let (frame, light) = match result {
+    let (mut frame, light) = match result {
         Ok(result) => result,
         Err(error) => {
             let stamp = job.ticket().light_stamp();
@@ -345,8 +353,18 @@ fn adopt_bake(
             completion.completed_lighting = completion.completed_lighting.checked_add(1)
                 .ok_or_else(|| StartupError::ChunkWire("accepted lighting count overflow".into()))?;
             if world.light_stamp(pos) == Some(frame.stamp) {
+                // Index 4 is the center in the owner's dz/dx 3x3 stamp.
+                // Its unchanged revision rules out center edits/reloads; it
+                // does NOT prove that neighbor-influenced wire data is equal.
+                frame.resend_visible = !cache.frames.get(&pos).is_some_and(|previous| {
+                    previous.stamp.0[4].0 == pos && frame.stamp.0[4].0 == pos
+                        && previous.stamp.0[4] == frame.stamp.0[4]
+                        && previous.frame.packet().as_bytes() == frame.frame.packet().as_bytes()
+                });
                 cache.isolated.remove(&pos);
                 cache.frames.insert(pos, frame);
+                // Keep every fresh availability event even when no existing
+                // member needs a resend: unseen viewers may now be eligible.
                 completion.updated.push(pos);
             }
         }
@@ -447,5 +465,5 @@ fn bake_job(
     framer.set_compression_threshold(compression);
     let frame = framer.verify_tagged(EncodedPacket(frame))
         .map_err(|error| BakeFailure::Encode(error.to_string()))?;
-    Ok((CachedChunkFrame { stamp, frame }, light))
+    Ok((CachedChunkFrame { stamp, frame, resend_visible: true }, light))
 }

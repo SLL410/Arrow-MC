@@ -511,3 +511,37 @@ fn world_flat_courtyard_seeding_deterministic() {
     first.finish_startup_restore();
     assert_eq!(first.seed_flat_chunk(ChunkPos{x:9,z:9},&layers),Err(WorldError::StartupRestoreClosed));
 }
+
+#[test]
+fn furnace_internal_edits_preserve_neighbor_lighting_jobs() {
+    let mut world = WorldState::new(4);
+    let neighbor = ChunkPos::new(1, 0);
+    for chunk in [origin(), neighbor] {
+        world.insert_chunk(chunk, Chunk::filled(BlockStateId::AIR)).unwrap();
+    }
+    let pos = BlockPos::new(16, 64, 0);
+    let mut furnace = BlockEntityData::with_container("minecraft:furnace".into(), BlockEntityGen(1),
+        Default::default(), arrow_game::item::SlotBox::new(3).unwrap());
+    let install = |world: &mut WorldState, be| {
+        TestWorldCommitBackend::run(world, vec![StateOp::SetBlock {pos, state: BlockStateId(44)}],
+            BTreeMap::from([(pos,Some(be))]), None)
+    };
+    install(&mut world, furnace.clone());
+    let job = lighting_job(&mut world);
+    let stamp = world.light_stamp(origin()).unwrap();
+    let original = world.chunk(neighbor).unwrap().revision();
+    world.take_wire_dirty();
+    for ticks in (1..=200).rev() {
+        furnace.nbt.insert("lit_time_remaining", arrow_world::nbt::TypedNbtValue::Int(ticks));
+        assert_eq!(install(&mut world, furnace.clone()).block_entities_changed, 1);
+        assert_eq!(world.light_stamp(origin()), Some(stamp));
+        assert!(world.take_wire_dirty().is_empty());
+    }
+    assert_ne!(world.chunk(neighbor).unwrap().revision(), original);
+    assert_eq!(world.finish_lighting(*job, lighting_image(1)).unwrap(),
+        BackgroundCompletion::LightAccepted { refresh_required: false });
+    assert_eq!(world.metrics().revision_mismatch_discards, 0);
+    furnace.r#gen = BlockEntityGen(2);
+    install(&mut world, furnace);
+    assert_ne!(world.light_stamp(origin()), Some(stamp));
+}

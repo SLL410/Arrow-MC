@@ -210,22 +210,72 @@ fn all_cells_within_radius(mut cells: impl Iterator<Item = (i32, i32, i32)>) -> 
 /// A conservative exact proof for the dense cluster: every pair's squared
 /// distance is bounded by the diagonal of its finite 3D bounding box.
 fn cluster_in_radius(viewers: &[(Recipient, Vec3d)]) -> bool {
-    let radius = crate::publish::VISIBILITY_RADIUS;
-    let Some(&(_, first)) = viewers.first() else { return true; };
-    let (mut min, mut max) = (first, first);
-    for &(_, pos) in viewers {
-        // Match query_radius validation, including its expanded bucket bounds.
-        if visibility_cell(pos).is_none()
-            || [pos.x - radius, pos.x + radius, pos.z - radius, pos.z + radius]
-                .into_iter().any(|value| visibility_coordinate(value).is_none())
-        {
-            return false;
-        }
-        min = Vec3d::new(min.x.min(pos.x), min.y.min(pos.y), min.z.min(pos.z));
-        max = Vec3d::new(max.x.max(pos.x), max.y.max(pos.y), max.z.max(pos.z));
-    }
-    max.distance_sq(min) <= radius * radius
+    let mut positions = viewers.iter().map(|(_, pos)| *pos);
+    let Some(first) = positions.next() else { return true; };
+    super::dense_cluster(first, positions)
 }
+
+#[cfg(test)]
+mod visibility_radius_regression {
+    use super::*;
+
+    #[test]
+    fn same_cells_do_not_prove_membership_across_radius_boundary() {
+        let radius = crate::publish::VISIBILITY_RADIUS;
+        let recipient = |id| Recipient {
+            player: PlayerId(id), conn_gen: ConnGen(1),
+            compression_threshold: None, protocol_state: ProtocolState::Play,
+        };
+        // Place the far viewer's radius boundary halfway inside its cell.
+        // Small movement crosses the true radius, not the cell boundary.
+        let x = (8.0 - radius.rem_euclid(16.0)).rem_euclid(16.0);
+        let base = Vec3d::new(x, 64.5, 0.5);
+        let inside = Vec3d::new(x + radius - 0.25, 64.5, 0.5);
+        let outside = Vec3d::new(x + radius + 0.25, 64.5, 0.5);
+        let first = visibility_cell(base).unwrap();
+        let second = visibility_cell(inside).unwrap();
+        assert_eq!(visibility_cell(outside), Some(second));
+        assert!(cluster_in_radius(&[(recipient(1), base), (recipient(2), inside)]));
+        assert!(!cluster_in_radius(&[(recipient(1), base), (recipient(2), outside)]));
+        assert!(!all_cells_within_radius([first, second].into_iter()));
+        assert!(!all_cells_within_radius([(i32::MAX, 4, 0)].into_iter()));
+        assert!(!all_cells_within_radius([(i32::MIN, 4, 0)].into_iter()));
+        assert!(!cluster_in_radius(&[(recipient(1), base),
+            (recipient(2), Vec3d::new(x, 64.5 + radius + 0.25, 0.5))]));
+    }
+}
+
+// Bounds include BOTH accepted-baseline and current poses. If an entire
+// pair of groups is inside/outside at both instants, no pair can change.
+#[derive(Clone, Copy)]
+struct MotionBounds { min: Vec3d, max: Vec3d }
+
+impl MotionBounds {
+    fn new(pos: Vec3d) -> Self { Self { min: pos, max: pos } }
+
+    fn include(&mut self, pos: Vec3d) {
+        self.min = Vec3d::new(self.min.x.min(pos.x), self.min.y.min(pos.y), self.min.z.min(pos.z));
+        self.max = Vec3d::new(self.max.x.max(pos.x), self.max.y.max(pos.y), self.max.z.max(pos.z));
+    }
+
+    fn stable_against(self, other: Self, radius_sq: f64) -> bool {
+        let far = |a0: f64, a1: f64, b0: f64, b1: f64| (a0 - b1).abs().max((a1 - b0).abs());
+        let near = |a0: f64, a1: f64, b0: f64, b1: f64| (a0 - b1).max(b0 - a1).max(0.0);
+        let delta = |axis: fn(f64, f64, f64, f64) -> f64| Vec3d::new(
+            axis(self.min.x, self.max.x, other.min.x, other.max.x),
+            axis(self.min.y, self.max.y, other.min.y, other.max.y),
+            axis(self.min.z, self.max.z, other.min.z, other.max.z),
+        );
+        let zero = Vec3d::new(0.0, 0.0, 0.0);
+        // Same squared-distance rule as the spatial owner; equality remains
+        // inside, never outside. Finite component extrema bound each axis.
+        delta(far).distance_sq(zero) <= radius_sq || delta(near).distance_sq(zero) > radius_sq
+    }
+}
+
+struct MotionCell { bounds: MotionBounds, members: Vec<usize> }
+
+type SparseDeltaPlan = (u64, BTreeMap<PlayerId, VisibilityDelta>);
 
 fn critical_tagged<P: ClientboundPacket>(
     framer: &PacketFramer, frames: &mut Vec<TaggedPacket>, packet: &P,
@@ -466,6 +516,9 @@ pub(in crate::engine) struct PlayerVisibility {
     last_cells: BTreeMap<(PlayerId, ConnGen), (i32, i32, i32)>,
     dense_cell_proof: Option<(u64, u64, usize)>,
     last_positions: Vec<(Recipient, Vec3d)>,
+    // Immutable identity witness aligned with the last complete accepted
+    // pass. Cleared before a new pass; never used as a live identity owner.
+    last_identities: Vec<SeenPlayer>,
     viewers: Vec<(Recipient, Vec3d)>,
     all_pairs_seen: bool,
 }
@@ -529,6 +582,83 @@ impl PlayerVisibility {
         Ok(all_live)
     }
 
+    // Try a bounded exact delta plan against the last complete accepted
+    // visibility pass. The stage/index owner guarantees live player poses
+    // and indexed poses agree (the existing dense proof relies on it too).
+    // Only ambiguous pairs need exact distance + accepted membership reads.
+    fn sparse_delta_plan(&self, state: &EngineState, connections: &ConnectionLifecycle)
+        -> Option<SparseDeltaPlan> {
+        let count = self.viewers.len();
+        if count == 0 || !self.pending_retry.is_empty()
+            || !connections.ready_topology_valid() || !state.players.owner_revisions_valid()
+            || count != self.last_positions.len() || count != self.last_identities.len()
+            || count != self.seen.len()
+        { return None; }
+        let radius = crate::publish::VISIBILITY_RADIUS;
+        let radius_sq = radius * radius;
+        if !radius_sq.is_finite() || radius < 0.0 { return None; }
+        let mut cells = BTreeMap::<(i32, i32, i32), MotionCell>::new();
+        let mut observed = Vec::with_capacity(count);
+        for (index, (&(recipient, pos), &(previous, old))) in self.viewers.iter().zip(&self.last_positions).enumerate() {
+            if recipient != previous { return None; }
+            let record = state.players.get(recipient.player)?;
+            let identity = (record.conn_gen(), record.entity_id(), record.uuid());
+            if record.conn_gen() != recipient.conn_gen || identity != self.last_identities[index] {
+                return None;
+            }
+            observed.push(self.seen.get(&(recipient.player, recipient.conn_gen))?.as_ref());
+            for p in [old, pos] {
+                if visibility_cell(p).is_none() || [p.x - radius, p.x + radius, p.z - radius, p.z + radius]
+                    .into_iter().any(|v| visibility_coordinate(v).is_none())
+                { return None; }
+            }
+            let cell = cells.entry(visibility_cell(pos)?).or_insert_with(|| MotionCell {
+                bounds: MotionBounds::new(pos), members: Vec::new(),
+            });
+            cell.bounds.include(old);
+            cell.bounds.include(pos);
+            cell.members.push(index);
+        }
+        let cells: Vec<_> = cells.values().collect();
+        let mut deltas = BTreeMap::<PlayerId, VisibilityDelta>::new();
+        // Limit proof work for many spread-out groups / ambiguous pairs.
+        // Exhaustion changes only optimization selection, not visibility.
+        let mut work_left = count.checked_mul(16)?;
+        for (i, &left) in cells.iter().enumerate() {
+            for (j, &right) in cells.iter().enumerate().skip(i) {
+                work_left = work_left.checked_sub(1)?;
+                if left.bounds.stable_against(right.bounds, radius_sq) { continue; }
+                for (offset, &a) in left.members.iter().enumerate() {
+                    let skip = if i == j { offset + 1 } else { 0 };
+                    for &b in right.members.iter().skip(skip) {
+                        work_left = work_left.checked_sub(1)?;
+                        let old_in = self.last_positions[a].1.distance_sq(self.last_positions[b].1) <= radius_sq;
+                        let now_in = self.viewers[a].1.distance_sq(self.viewers[b].1) <= radius_sq;
+                        for (viewer, peer) in [(a, b), (b, a)] {
+                            let viewer_id = self.viewers[viewer].0.player;
+                            let peer_id = self.viewers[peer].0.player;
+                            let identity = self.last_identities[peer];
+                            if observed[viewer].get(&peer_id).copied() != old_in.then_some(identity) {
+                                return None;
+                            }
+                            if old_in == now_in { continue; }
+                            let delta = deltas.entry(viewer_id).or_insert_with(|| VisibilityDelta {
+                                removed: Vec::new(), added: Vec::new(),
+                            });
+                            if now_in { delta.added.push((peer_id, identity)); }
+                            else { delta.removed.push((peer_id, identity)); }
+                        }
+                    }
+                }
+            }
+        }
+        for delta in deltas.values_mut() {
+            delta.removed.sort_unstable_by_key(|(id, _)| *id);
+            delta.added.sort_unstable_by_key(|(id, _)| *id);
+        }
+        Some((connections.ready_topology_rev(), deltas))
+    }
+
     fn sparse_membership(
         state: &EngineState, connections: &mut ConnectionLifecycle,
         recipient: Recipient, position: Vec3d,
@@ -576,6 +706,14 @@ impl PlayerVisibility {
             && self.seen.len() == count
             && self.seen.iter().all(|(&(viewer, _), peers)|
                 peers.len() - usize::from(peers.contains_key(&viewer)) == count.saturating_sub(1));
+        self.last_identities.clear();
+        if self.pending_retry.is_empty() && count == self.viewers.len() && self.seen.len() == count {
+            self.last_identities.extend(self.last_positions.iter().filter_map(|(recipient, _)| {
+                let record = state.players.get(recipient.player)?;
+                (record.conn_gen() == recipient.conn_gen)
+                    .then_some((record.conn_gen(), record.entity_id(), record.uuid()))
+            }));
+        }
         self.install_dense_cell_proof(state, connections);
     }
 
@@ -606,7 +744,12 @@ impl PlayerVisibility {
             self.install_dense_cell_proof(state, connections);
             return Ok(());
         }
-        let mut all_live = self.dense_membership(state)?;
+        // Prefer the exact incremental plan for stable accepted membership,
+        // even if it now becomes fully dense. This avoids replacing unique
+        // sparse maps with a shared Arc on every outlier boundary crossing.
+        let mut sparse_plan = self.sparse_delta_plan(state, connections);
+        let mut all_live = if sparse_plan.is_some() { None } else { self.dense_membership(state)? };
+        self.last_identities.clear();
         // Before retaining live generations, recover one old membership and
         // compute its shared delta once. New/pending or previously incomplete
         // viewers must compare their own exact wire observations instead.
@@ -619,10 +762,50 @@ impl PlayerVisibility {
         let empty = Arc::default();
         for &(recipient, position) in &self.viewers {
             if connections.read_directory().recipient(recipient.player) != Some(recipient) {
+                sparse_plan = None;
                 prune_dense_target(&mut all_live, &mut shared_delta, &mut all_live_ids, &mut cache, recipient, connections);
                 continue;
             }
             let key = (recipient.player, recipient.conn_gen);
+            // A mid-pass closure/identity change invalidates precomputed
+            // recipients for every later viewer. Re-enter the unchanged
+            // exact spatial query path with already accepted seen state.
+            if sparse_plan.as_ref().is_some_and(|(revision, _)|
+                !connections.ready_topology_valid() || connections.ready_topology_rev() != *revision)
+            { sparse_plan = None; }
+            if let Some((_, planned)) = sparse_plan.as_mut() {
+                let Some(delta) = planned.remove(&recipient.player) else { continue; };
+                if let Some(current) = self.seen.get_mut(&key) {
+                    let scope = VisibilityEncodeScope { all_live: None, all_live_ids: &[], settled: true, block_limits: None };
+                    match cache.encode_delta(state, recipient, &delta, entity_type, scope, &mut frames) {
+                        Ok(()) => {}
+                        Err(error @ (WireError::Protocol(_) | WireError::Publish(_))) => {
+                            let _ = connections.isolate_publication::<(), _>(recipient, Err(error));
+                            self.pending_retry.insert(key);
+                            sparse_plan = None;
+                            continue;
+                        }
+                        Err(error) => return Err(error),
+                    }
+                    let observed = connections.publish_critical_tagged_frames(recipient, &mut frames, None, metrics, config.network.critical_cap);
+                    if observed.indeterminate_frames != 0 || observed.closed_connections != 0 || observed.stale_frames != 0 {
+                        self.pending_retry.insert(key);
+                        sparse_plan = None;
+                        continue;
+                    }
+                    // Same accepted-or-retained boundary as ordinary sparse
+                    // publication; no membership advance on a failed send.
+                    let peers = Arc::make_mut(current);
+                    for (id, _) in delta.removed { peers.remove(&id); }
+                    for (id, identity) in delta.added { peers.insert(id, identity); }
+                    self.pending_retry.remove(&key);
+                    if connections.read_directory().recipient(recipient.player) != Some(recipient) {
+                        sparse_plan = None;
+                    }
+                    continue;
+                }
+                sparse_plan = None;
+            }
             let wanted = if all_live.is_none() {
                 let Some(wanted) = Self::sparse_membership(state, connections, recipient, position)? else {
                     self.pending_retry.insert(key);

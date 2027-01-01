@@ -175,7 +175,7 @@ impl WorldState {
                     x: center.x.checked_add(dx)?,
                     z: center.z.checked_add(dz)?,
                 };
-                stamp[index] = (pos, self.chunks.get(&pos).map_or(ChunkRev(0), Chunk::revision));
+                stamp[index] = (pos, self.chunks.get(&pos).map_or(ChunkRev(0), Chunk::light_wire_revision));
                 index += 1;
             }
         }
@@ -221,19 +221,25 @@ impl WorldState {
     /// each such job's bounded snapshot to preserve the exact stale gauge,
     /// without scanning unrelated in-flight jobs.
     pub(super) fn refresh_chunk_watchers(&mut self, pos: ChunkPos) {
-        // This also follows committed section/BE/overlay installs and unload.
-        // A chunk without any watching jobs still owns its resident payload.
+        self.refresh_chunk_watchers_for(pos, true);
+    }
+
+    /// Internal container changes still invalidate save/encode snapshots,
+    /// but do not alter the block sections or projected container identity.
+    pub(super) fn refresh_chunk_watchers_for(&mut self, pos: ChunkPos, wire_changed: bool) {
+        // Every real persistent edit still changes resident payload.
         self.refresh_resident_chunk(pos);
-        // The changed coordinate itself also records an unload. Every
-        // loaded center whose 3x3 stamp includes it may need new wire.
-        // Record changes even when there are no active snapshot watchers.
-        self.wire_dirty.insert(pos);
-        for dz in -1..=1 {
-            for dx in -1..=1 {
-                if let (Some(x), Some(z)) = (pos.x.checked_add(dx), pos.z.checked_add(dz)) {
-                    let center = ChunkPos { x, z };
-                    if self.chunks.contains_key(&center) {
-                        self.wire_dirty.insert(center);
+        if wire_changed {
+            // The changed coordinate itself also records an unload. Every
+            // loaded center whose 3x3 stamp includes it may need new wire.
+            self.wire_dirty.insert(pos);
+            for dz in -1..=1 {
+                for dx in -1..=1 {
+                    if let (Some(x), Some(z)) = (pos.x.checked_add(dx), pos.z.checked_add(dz)) {
+                        let center = ChunkPos { x, z };
+                        if self.chunks.contains_key(&center) {
+                            self.wire_dirty.insert(center);
+                        }
                     }
                 }
             }
@@ -243,6 +249,9 @@ impl WorldState {
         };
         let chunks = &self.chunks;
         for key in watchers {
+            // No section Arc changed on a proven internal-only edit.
+            // Keep encode/save watchers on the full revision path.
+            if !wire_changed && key.1 == BackgroundKind::Lighting { continue; }
             let job = self.jobs.get_mut(key).expect("registered snapshot watcher");
             let mut stale_allocations = BTreeSet::new();
             let stale_sections = job.snapshot_sections.iter().map(|(pos, old)| {

@@ -387,6 +387,7 @@ impl LightResult {
 #[derive(Debug)]
 pub struct ChunkSnapshot {
     pub(super) revision: ChunkRev,
+    light_wire_revision: ChunkRev,
     pub(super) sections: Box<[Arc<ChunkSection>]>,
     block_entities: BTreeMap<LocalPos, BlockEntityData>,
     uniform_biome_registry_id: Option<u32>,
@@ -394,6 +395,8 @@ pub struct ChunkSnapshot {
 
 impl ChunkSnapshot {
     pub fn revision(&self) -> ChunkRev { self.revision }
+    /// Runtime lighting/wire stamp; the full persistence revision is unchanged.
+    pub fn light_wire_revision(&self) -> ChunkRev { self.light_wire_revision }
     pub fn uniform_biome_registry_id(&self) -> Option<u32> { self.uniform_biome_registry_id }
     pub fn section_count(&self) -> usize { self.sections.len() }
     pub fn section(&self, index: usize) -> Option<&ChunkSection> {
@@ -409,6 +412,7 @@ pub struct Chunk {
     pub(super) sections: Box<[Arc<ChunkSection>]>,
     pub(super) block_entities: BTreeMap<LocalPos, BlockEntityData>,
     pub(super) revision: ChunkRev,
+    pub(super) light_wire_revision: ChunkRev,
     pub(super) sky_light: Vec<LightSection>,
     pub(super) block_light: Vec<LightSection>,
     pub(super) light_stamp: Option<LightRevisionStamp>,
@@ -432,6 +436,7 @@ impl Chunk {
             sections,
             block_entities,
             revision: ChunkRev(0),
+            light_wire_revision: ChunkRev(0),
             sky_light: Vec::new(),
             block_light: Vec::new(),
             light_stamp: None,
@@ -450,6 +455,7 @@ impl Chunk {
         let mut chunk = Self::new(sections, block_entities)?;
         chunk.uniform_biome_registry_id = Some(biome);
         chunk.revision = rev;
+        chunk.light_wire_revision = rev;
         chunk.validate_restored()?;
         Ok(chunk)
     }
@@ -483,6 +489,7 @@ impl Chunk {
             sections,
             block_entities: BTreeMap::new(),
             revision: ChunkRev(0),
+            light_wire_revision: ChunkRev(0),
             sky_light: Vec::new(),
             block_light: Vec::new(),
             light_stamp: None,
@@ -511,6 +518,11 @@ impl Chunk {
         self.revision
     }
 
+    /// Runtime light/wire stamp revision, not a persistence CAS token.
+    pub fn light_wire_revision(&self) -> ChunkRev {
+        self.light_wire_revision
+    }
+
     pub fn uniform_biome_registry_id(&self) -> Option<u32> {
         self.uniform_biome_registry_id
     }
@@ -532,6 +544,7 @@ impl Chunk {
     pub(super) fn snapshot(&self) -> ChunkSnapshot {
         ChunkSnapshot {
             revision: self.revision,
+            light_wire_revision: self.light_wire_revision,
             sections: self.sections.clone(),
             block_entities: self.block_entities.clone(),
             uniform_biome_registry_id: self.uniform_biome_registry_id,

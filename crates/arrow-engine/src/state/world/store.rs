@@ -309,6 +309,7 @@ impl WorldState {
         Self::validate_chunk_position(pos)?;
         self.seed_be_gen_high_water(generation_floor);
         chunk.revision = self.advance_revision();
+        chunk.light_wire_revision = chunk.revision;
         chunk.light_stamp = None;
         self.index_timed_chunk(pos, &chunk);
         self.chunks.insert(pos, chunk);
@@ -333,8 +334,15 @@ impl WorldState {
         chunk.validate_restored()?;
         let generation_floor = chunk.block_entities().values()
             .map(|data| data.r#gen.0).max().unwrap_or(0);
+        // Keep the durable restored revision intact, but allocate a fresh
+        // runtime stamp above every historical/live floor. A remove/restore
+        // during the startup gate must not resurrect an old lighting ticket.
+        let wire_floor = self.revision.0.max(self.be_gen_high_water)
+            .max(be_gen_high_water).max(generation_floor).max(chunk.revision().0);
+        let wire_revision = wire_floor.checked_add(1).ok_or(WorldError::RevisionExhausted)?;
         self.seed_be_gen_high_water(be_gen_high_water.max(generation_floor));
-        self.revision = WorldRev(self.revision.0.max(chunk.revision().0));
+        self.revision = WorldRev(wire_revision);
+        chunk.light_wire_revision = ChunkRev(wire_revision);
         chunk.light_stamp = None;
         self.index_timed_chunk(pos, &chunk);
         self.chunks.insert(pos, chunk);
@@ -432,6 +440,7 @@ impl WorldState {
         self.revision.0.checked_add(increments).ok_or(WorldError::RevisionExhausted)?;
         for (pos, mut chunk) in pending {
             chunk.revision = self.advance_revision();
+            chunk.light_wire_revision = chunk.revision;
             self.chunks.insert(pos, chunk);
             self.refresh_chunk_watchers(pos);
         }
@@ -480,7 +489,10 @@ impl WorldState {
         for (section,value) in replacements {
             chunk.sections[section] = Arc::new(value);
         }
-        if let Some(revision) = revision { chunk.revision = revision; }
+        if let Some(revision) = revision {
+            chunk.revision = revision;
+            chunk.light_wire_revision = revision;
+        }
         self.dirty_overlay.insert(record.chunk, record.blocks.clone());
         if changed {
             self.refresh_chunk_watchers(record.chunk);

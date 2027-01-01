@@ -322,46 +322,6 @@ fn cluster_in_radius(viewers: &[(Recipient, Vec3d)]) -> bool {
     super::dense_cluster(first, positions)
 }
 
-#[cfg(test)]
-mod visibility_radius_regression {
-    use super::*;
-
-    #[test]
-    fn same_cells_do_not_prove_membership_across_radius_boundary() {
-        let radius = crate::publish::VISIBILITY_RADIUS;
-        let recipient = |id| Recipient {
-            player: PlayerId(id),
-            conn_gen: ConnGen(1),
-            compression_threshold: None,
-            protocol_state: ProtocolState::Play,
-        };
-        // Place the far viewer's radius boundary halfway inside its cell.
-        // Small movement crosses the true radius, not the cell boundary.
-        let x = (8.0 - radius.rem_euclid(16.0)).rem_euclid(16.0);
-        let base = Vec3d::new(x, 64.5, 0.5);
-        let inside = Vec3d::new(x + radius - 0.25, 64.5, 0.5);
-        let outside = Vec3d::new(x + radius + 0.25, 64.5, 0.5);
-        let first = visibility_cell(base).unwrap();
-        let second = visibility_cell(inside).unwrap();
-        assert_eq!(visibility_cell(outside), Some(second));
-        assert!(cluster_in_radius(&[
-            (recipient(1), base),
-            (recipient(2), inside)
-        ]));
-        assert!(!cluster_in_radius(&[
-            (recipient(1), base),
-            (recipient(2), outside)
-        ]));
-        assert!(!all_cells_within_radius([first, second].into_iter()));
-        assert!(!all_cells_within_radius([(i32::MAX, 4, 0)].into_iter()));
-        assert!(!all_cells_within_radius([(i32::MIN, 4, 0)].into_iter()));
-        assert!(!cluster_in_radius(&[
-            (recipient(1), base),
-            (recipient(2), Vec3d::new(x, 64.5 + radius + 0.25, 0.5))
-        ]));
-    }
-}
-
 // Bounds include BOTH accepted-baseline and current poses. If an entire
 // pair of groups is inside/outside at both instants, no pair can change.
 #[derive(Clone, Copy)]
@@ -1653,5 +1613,45 @@ impl crate::sdk::ConnDeliveryRead for ConnectionRead<'_> {
             return None;
         }
         entry.delivery.flushed_system_chat_count(player, generation)
+    }
+}
+
+#[cfg(test)]
+mod visibility_radius_regression {
+    use super::*;
+
+    #[test]
+    fn same_cells_do_not_prove_membership_across_radius_boundary() {
+        let radius = crate::publish::VISIBILITY_RADIUS;
+        let recipient = |id| Recipient {
+            player: PlayerId(id),
+            conn_gen: ConnGen(1),
+            compression_threshold: None,
+            protocol_state: ProtocolState::Play,
+        };
+        // Place the far viewer's radius boundary halfway inside its cell.
+        // Small movement crosses the true radius, not the cell boundary.
+        let x = (8.0 - radius.rem_euclid(16.0)).rem_euclid(16.0);
+        let base = Vec3d::new(x, 64.5, 0.5);
+        let inside = Vec3d::new(x + radius - 0.25, 64.5, 0.5);
+        let outside = Vec3d::new(x + radius + 0.25, 64.5, 0.5);
+        let first = visibility_cell(base).unwrap();
+        let second = visibility_cell(inside).unwrap();
+        assert_eq!(visibility_cell(outside), Some(second));
+        assert!(cluster_in_radius(&[
+            (recipient(1), base),
+            (recipient(2), inside)
+        ]));
+        assert!(!cluster_in_radius(&[
+            (recipient(1), base),
+            (recipient(2), outside)
+        ]));
+        assert!(!all_cells_within_radius([first, second].into_iter()));
+        assert!(!all_cells_within_radius([(i32::MAX, 4, 0)].into_iter()));
+        assert!(!all_cells_within_radius([(i32::MIN, 4, 0)].into_iter()));
+        assert!(!cluster_in_radius(&[
+            (recipient(1), base),
+            (recipient(2), Vec3d::new(x, 64.5 + radius + 0.25, 0.5))
+        ]));
     }
 }

@@ -493,3 +493,231 @@ async fn session_lease_closing_pending_save_and_stale_completion_fenced() {
     assert_eq!(report.persistence.metrics.unresolved_failed_saves, 0);
     assert_eq!(report.persistence.metrics.failed, 0);
 }
+
+// ARW final saves are complete coupled epochs; use only the actual login,
+// receipt, checkpoint and completion owners. No direct worker write bypass.
+#[cfg(test)]
+#[cfg(unix)]
+fn arw_lease_config(root: &TestRoot) -> EngineConfig {
+    let mut config = EngineConfig {
+        bind_addr: "127.0.0.1:0".parse().unwrap(),
+        offline_login: true,
+        world_path: root.0.clone(),
+        plugins_dir: root.0.join("plugins"),
+        generated_dir: std::env::var_os("ARROW_OFFICIAL_GENERATED")
+            .map(PathBuf::from)
+            .expect("pinned official generated directory"),
+        max_players: 4,
+        view_distance: 2,
+        storage_format: crate::config::WorldStorageFormat::ArwV2Wal,
+        ..EngineConfig::default()
+    };
+    config.network.compression_threshold = None;
+    config.runtime.stop_timeout_ms = 30_000;
+    config
+}
+
+#[cfg(test)]
+#[cfg(unix)]
+fn arw_player_completion(event: &PersistEvent, uuid: Uuid) -> (u64, arrow_game::types::SaveGen) {
+    let PersistEvent::CoupledSaved { tx_id, generations } = event else {
+        panic!("expected actual coupled player ACK: {event:?}");
+    };
+    let [(PersistKey::Player(id), generation)] = generations.as_slice() else {
+        panic!("unexpected coupled epoch owners: {generations:?}");
+    };
+    assert_eq!(*id, uuid);
+    (*tx_id, *generation)
+}
+
+#[cfg(test)]
+#[cfg(unix)]
+fn assert_arw_lease_flight(engine: &ArrowEngine, uuid: Uuid, acknowledged: u64) {
+    assert_eq!(engine.persistence.pending_save_commands(), 0);
+    assert_eq!(engine.persistence.metrics().pending_saves, 1);
+    assert!(engine.persistence.has_unsettled_player_save(uuid));
+    assert_eq!(
+        engine.persistence.checkpoint_stats().acknowledged,
+        acknowledged
+    );
+}
+
+/// Request the actual final epoch, hand it to the worker, then retire the
+/// closing owner without consuming its completion. The UUID lease is now
+/// held by the accepted coupled save, not by a live or closing player.
+#[cfg(test)]
+#[cfg(unix)]
+fn arw_lease_submit_final(engine: &mut ArrowEngine, uuid: Uuid, acknowledged: u64) {
+    engine.finish_closing().unwrap();
+    assert!(engine.state.players.by_uuid(uuid).is_some());
+    assert_eq!(
+        engine
+            .connections
+            .closing_nonisolated_count(&engine.post_commit),
+        1
+    );
+    engine.dispatch_receipts().unwrap();
+    engine.persist_dispatch(engine.next_tick, false).unwrap();
+    assert_arw_lease_flight(engine, uuid, acknowledged);
+    engine.finish_closing().unwrap();
+    assert!(engine.state.players.by_uuid(uuid).is_none());
+    assert_eq!(
+        engine
+            .connections
+            .closing_nonisolated_count(&engine.post_commit),
+        0
+    );
+    assert_arw_lease_flight(engine, uuid, acknowledged);
+}
+
+#[cfg(test)]
+#[cfg(unix)]
+async fn arw_lease_stop(engine: ArrowEngine) {
+    let report = engine.shutdown().await.unwrap();
+    assert_eq!(report.persistence.metrics.pending_saves, 0);
+    assert_eq!(report.persistence.metrics.unresolved_failed_saves, 0);
+    assert_eq!(report.persistence.metrics.failed, 0);
+}
+
+#[cfg(test)]
+#[cfg(unix)]
+#[tokio::test]
+async fn session_lease_arw_closing_coupled_save_and_stale_completion_fenced() {
+    let root = TestRoot::new();
+    let mut engine = ArrowEngine::boot(arw_lease_config(&root)).await.unwrap();
+    assert!(engine.persistence_arw_only());
+    let listener = engine.listener.take().unwrap();
+    let (stop, receiver) = oneshot::channel();
+    let task = tokio::spawn(listener.run(receiver));
+    let uuid = offline_player_uuid(NAME);
+    let item = engine.official.item_by_name("minecraft:stone").unwrap();
+
+    let mut first = LoginWire::begin(engine.bound_addr().unwrap()).await;
+    let (player, old_gen, initial) = admitted(&mut engine, &mut first, uuid).await;
+    assert!(initial.is_none());
+    write_slot(&mut engine, player, old_gen, item, 3);
+    engine.dispatch_receipts().unwrap();
+    let conn = engine.connections.active_by_player[&player];
+    drop(first);
+    wait_disconnected(&mut engine, conn).await;
+    assert_eq!(
+        engine
+            .connections
+            .closing_nonisolated_count(&engine.post_commit),
+        1
+    );
+    assert!(!engine.persistence.has_unsettled_player_save(uuid));
+    let closing_denied = deny_duplicate(&mut engine, None).await;
+    assert_eq!(
+        engine.state.players.by_uuid(uuid).unwrap().1.conn_gen(),
+        old_gen
+    );
+    assert_eq!(
+        engine
+            .connections
+            .closing_nonisolated_count(&engine.post_commit),
+        1
+    );
+
+    arw_lease_submit_final(&mut engine, uuid, 0);
+    let flight_denied = deny_duplicate(&mut engine, Some(closing_denied)).await;
+    assert_ne!(flight_denied, closing_denied);
+    assert!(engine.state.players.by_uuid(uuid).is_none());
+    assert_arw_lease_flight(&engine, uuid, 0);
+    let old_ack = wait_save(&mut engine).await;
+    let (old_tx, old_save) = arw_player_completion(&old_ack, uuid);
+    assert_eq!(engine.persistence.checkpoint_stats().acknowledged, 1);
+    assert!(!engine.persistence.has_unsettled_player_save(uuid));
+
+    let mut next = LoginWire::begin(engine.bound_addr().unwrap()).await;
+    let (same_player, new_gen, loaded) = admitted(&mut engine, &mut next, uuid).await;
+    assert_eq!(same_player, player);
+    assert!(new_gen > old_gen);
+    let old_image = loaded.expect("real durable coupled player image");
+    assert_eq!(old_image.save_gen, old_save);
+    assert_eq!(old_image.slots[&9], ItemStack::new(item, 3));
+    assert_eq!(
+        engine
+            .state
+            .players
+            .by_uuid(uuid)
+            .unwrap()
+            .1
+            .inventory()
+            .slot(SlotIndex(9)),
+        Some(&ItemStack::new(item, 3))
+    );
+
+    write_slot(&mut engine, player, new_gen, item, 11);
+    engine.dispatch_receipts().unwrap();
+    // The production 100-tick ordinary ARW checkpoint boundary.
+    engine.persist_dispatch(100, false).unwrap();
+    assert_arw_lease_flight(&engine, uuid, 1);
+
+    // A legitimate older ACK cannot still be outstanding: admission required
+    // its earlier flight to settle. Challenge the owner's exact tx/key/gen
+    // check with that genuine already-observed ACK; no fabricated completion
+    // and no forged worker submission. The replacement flight must survive.
+    assert!(matches!(
+        engine.persistence.observe_save_completion(&old_ack),
+        Err(super::persistence::PersistQueueError::FinalSaveFenceMismatch)
+    ));
+    assert_arw_lease_flight(&engine, uuid, 1);
+    assert_eq!(
+        engine.state.players.by_uuid(uuid).unwrap().1.conn_gen(),
+        new_gen
+    );
+    let new_ack = wait_save(&mut engine).await;
+    let (new_tx, new_save) = arw_player_completion(&new_ack, uuid);
+    assert!(new_tx > old_tx);
+    assert!(new_save > old_save);
+    assert_eq!(engine.persistence.checkpoint_stats().acknowledged, 2);
+
+    // Unlike JSON, direct individual player-save commands are forbidden on
+    // ARW. The old actual durable image must be returned unchanged on refusal.
+    let rejected = engine
+        .persistence
+        .enqueue(PersistCommand::SavePlayer(old_image.clone()))
+        .unwrap_err();
+    let PersistCommand::SavePlayer(rejected_image) = *rejected else {
+        panic!("unexpected returned stale command");
+    };
+    assert_eq!(rejected_image, old_image);
+    let new_image = load_current(&mut engine, uuid).await;
+    assert_eq!(new_image.save_gen, new_save);
+    assert_eq!(new_image.slots[&9], ItemStack::new(item, 11));
+    let live = engine.state.players.by_uuid(uuid).unwrap().1;
+    assert_eq!(live.conn_gen(), new_gen);
+    assert_eq!(live.save_gen(), new_save);
+    assert_eq!(
+        live.inventory().slot(SlotIndex(9)),
+        Some(&ItemStack::new(item, 11))
+    );
+    assert!(!engine.persistence.has_unsettled_player_save(uuid));
+
+    let conn = engine.connections.active_by_player[&player];
+    drop(next);
+    wait_disconnected(&mut engine, conn).await;
+    arw_lease_submit_final(&mut engine, uuid, 2);
+    let final_ack = wait_save(&mut engine).await;
+    let (final_tx, final_save) = arw_player_completion(&final_ack, uuid);
+    assert!(final_tx > new_tx);
+    assert!(final_save > new_save);
+    assert_eq!(engine.persistence.checkpoint_stats().acknowledged, 3);
+    assert!(!engine.persistence.has_unsettled_player_save(uuid));
+    let mut expected_final = new_image;
+    expected_final.save_gen = final_save;
+    assert_eq!(load_current(&mut engine, uuid).await, expected_final);
+
+    stop.send(()).unwrap();
+    tokio::time::timeout(WAIT, task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    arw_lease_stop(engine).await;
+    let mut reboot = ArrowEngine::boot(arw_lease_config(&root)).await.unwrap();
+    assert!(reboot.persistence_arw_only());
+    assert_eq!(load_current(&mut reboot, uuid).await, expected_final);
+    arw_lease_stop(reboot).await;
+}

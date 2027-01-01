@@ -854,6 +854,15 @@
       "tests": [
         "io_pool_gate::t2_bounded_io_pool_refusal_reuse_and_shutdown"
       ]
+    },
+    {
+      "obligation_id": "VAN-PERSISTENCE-SESSION_LEASE",
+      "tier": "T2",
+      "source": "crates/arrow-engine/src/engine/session_lease_tests.rs",
+      "tests": [
+        "engine::session_lease_tests::session_lease_closing_pending_save_and_stale_completion_fenced",
+        "engine::session_lease_tests::session_lease_arw_closing_coupled_save_and_stale_completion_fenced"
+      ]
     }
   ]
 }

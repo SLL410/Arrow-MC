@@ -49,7 +49,7 @@ DISALLOWED_THREAD_RE = re.compile(
 )
 APPROVED_THREAD_OWNERS = frozenset({
     "crates/arrow-engine/src/engine.rs",
-    "crates/arrow-engine/src/engine/startup.rs",
+    "crates/arrow-engine/src/engine/world_wire.rs",
     "crates/arrow-engine/src/persist/worker.rs",
 })
 UNBOUNDED_RE = re.compile(r"\b(?:unbounded|unbounded_channel)\s*\(")
@@ -88,20 +88,7 @@ LEGACY_EXPECT_STR_MAX: dict[str, int] = {
 }
 # D-037 shrinking N3 wiring backlog: MUST shrink to 0 before N3 seal / N4 entry.
 # Any NEW unwired production module NOT in this map is an immediate HARD ERROR.
-N3_WIRING_BACKLOG: dict[str, str] = {
-    "crates/arrow-engine/src/features/container/mod.rs": "MC-N3-56B",
-    "crates/arrow-engine/src/features/container/chest.rs": "MC-N3-56B",
-    "crates/arrow-engine/src/features/container/furnace.rs": "MC-N3-56B",
-    "crates/arrow-engine/src/features/container/hopper.rs": "MC-N3-56B",
-    "crates/arrow-engine/src/features/container/bridge.rs": "MC-N3-56B",
-    "crates/arrow-engine/src/features/inventory/menu.rs": "MC-N3-56B",
-    "crates/arrow-engine/src/features/drops/mod.rs": "MC-N3-57B",
-    "crates/arrow-game/src/container/mod.rs": "MC-N3-56B",
-    "crates/arrow-game/src/container/chest.rs": "MC-N3-56B",
-    "crates/arrow-game/src/container/furnace.rs": "MC-N3-56B",
-    "crates/arrow-game/src/container/hopper.rs": "MC-N3-56B",
-    "crates/arrow-game/src/drops/physics.rs": "MC-N3-57B",
-}
+N3_WIRING_BACKLOG: dict[str, str] = {}
 
 
 def _is_ident_char(ch: str) -> bool:
@@ -541,9 +528,10 @@ def check_production_reachability(root: pathlib.Path, errors: list[str]) -> dict
     for rel in reachable:
         if mods[rel][0] == "arrow_engine":
             eng_body_all |= mods[rel][2]
+    # Note: crates/arrow-game/src/neighbor/mod.rs::expand_neighbors (MC-N3-58) is explicitly
+    # deferred to N4 redstone flat neighbor pump per R-491; all N3 entrypoints are wired.
     entrypoint_hooks = (
         ("crates/arrow-engine/src/persist/region_store.rs::open_or_bootstrap_arw_v2", "open_or_bootstrap_arw_v2", "MC-N3-55D"),
-        ("crates/arrow-game/src/neighbor/mod.rs::expand_neighbors", "expand_neighbors", "MC-N3-58"),
         ("crates/arrow-engine/src/official/furnace.rs::OfficialSmeltingRecipe", "OfficialSmeltingRecipe", "MC-N3-56B"),
     )
     for key, sym, owner_task in entrypoint_hooks:

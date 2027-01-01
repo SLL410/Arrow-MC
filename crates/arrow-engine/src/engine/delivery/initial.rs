@@ -21,7 +21,7 @@ use crate::state::player::PlayerRecord;
 use super::{WireError, ChunkView, chunk_of, critical, DeliveryObservations};
 use super::outbound::enqueue_actual_frames;
 use super::super::{EngineState, PRIMARY_WORLD};
-use super::super::startup::InitialChunkFrames;
+use super::super::world_wire::InitialChunkFrames;
 use super::super::ingress::{ConnectionLifecycle, InitialPlayCache, LifecyclePhase};
 
 pub(in crate::engine) fn game_mode_id(mode: GameMode) -> u8 {

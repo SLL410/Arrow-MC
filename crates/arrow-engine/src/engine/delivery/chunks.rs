@@ -9,7 +9,7 @@ use crate::net::InboxMetrics;
 use crate::state::world::WorldState;
 use crate::publish::{OutboundFrame, Recipient, RecipientRead};
 use super::{WireError, critical};
-use super::super::{EngineState, startup::InitialChunkFrames, ingress::ConnectionLifecycle};
+use super::super::{EngineState, world_wire::InitialChunkFrames, ingress::ConnectionLifecycle};
 
 pub(in crate::engine) fn chunk_of(pos: Vec3d) -> Result<ChunkPos, WireError> {
     let x = pos.x.floor();

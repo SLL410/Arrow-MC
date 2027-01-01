@@ -11,6 +11,7 @@ mod persistence;
 mod sdk;
 mod startup;
 mod tick;
+mod world_wire;
 #[cfg(test)] mod tests;
 
 use std::collections::{BTreeMap, VecDeque};
@@ -41,7 +42,8 @@ use crate::tick::TickScheduler;
 pub use fault::EngineFault;
 use ingress::ConnectionLifecycle;
 use persistence::PersistenceQueue;
-use startup::{InitialChunkFrames, PreparedRuntime, RestoredStartupWorld, StartupError, WorldWireQueue};
+use startup::{PreparedRuntime, RestoredStartupWorld, StartupError};
+use world_wire::{InitialChunkFrames, WorldWireQueue};
 use delivery::DropVisibility;
 use connections::{PlayerVisibility, PlayerStateWire};
 

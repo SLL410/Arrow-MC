@@ -428,6 +428,10 @@ struct GenerationState {
 struct DiskWorker {
     root: PathBuf,
     generations: BTreeMap<PersistKey, GenerationState>,
+    // Known-safe write failures may precede generation-state discovery.
+    // Track the whole failed key footprint until an actual durable save
+    // covers its generation; an older record or Stale is not recovery.
+    failed_writes: BTreeMap<PersistKey, SaveGen>,
     journal: WalJournal,
 }
 
@@ -437,7 +441,7 @@ fn run_worker(root: PathBuf, config: Option<WalCodecConfig>, commands: Receiver<
         Err(error) => { let _ = ready.send(Err(error)); return; }
     };
     if ready.send(Ok(StartupMetadata { wal_enabled: journal.wal_enabled(), arw_only: journal.arw_only(), tracked_regions: journal.tracked_regions() })).is_err() { return; }
-    let mut worker = DiskWorker { root, generations: BTreeMap::new(), journal };
+    let mut worker = DiskWorker { root, generations: BTreeMap::new(), failed_writes: BTreeMap::new(), journal };
     loop {
         select! {
             recv(commands) -> command => {
@@ -486,16 +490,54 @@ impl DiskWorker {
                 if self.journal.arw_only() => Err(PersistError::InvalidFormat(
                     "ARW-only chunks require the typed coupled persistence path".into(),
                 )),
-            PersistCommand::Load(key) => read_record(&self.root, key)
-                .map(|record| PersistEvent::Loaded { key: key.clone(), record }),
+            PersistCommand::Load(key) => {
+                if self.failed_writes.contains_key(key) {
+                    return Err(PersistError::InvalidRecord("load blocked by an unresolved failed write".into()));
+                }
+                read_record(&self.root, key).map(|record| PersistEvent::Loaded { key: key.clone(), record })
+            }
             PersistCommand::SavePlayer(_) | PersistCommand::SaveWorld { .. } => self.save(&command),
             PersistCommand::SaveCoupled { tx_id, ops } => self.save_coupled(*tx_id, ops),
             PersistCommand::CompactRegionWal { world, region } => self.journal.compact(world, *region)
                 .map(|()| PersistEvent::RegionWalCompacted { world: world.clone(), region: *region }),
         });
         match result {
-            Ok(event) => event,
-            Err(error) => PersistEvent::Failed { command, error },
+            Ok(event) => {
+                match &event {
+                    PersistEvent::Saved { key, generation } => self.clear_write_failure(key, *generation),
+                    PersistEvent::CoupledSaved { generations, .. } => {
+                        for (key, generation) in generations { self.clear_write_failure(key, *generation); }
+                    }
+                    _ => {}
+                }
+                event
+            }
+            Err(error) => {
+                // An uncertain journal already refuses every operation.
+                // A healthy journal can still have rejected writes before
+                // sealing intent, including a group failing validation.
+                if self.journal.healthy().is_ok() {
+                    match &command {
+                        PersistCommand::SaveCoupled { ops, .. } => {
+                            for op in ops { self.note_write_failure(op.info()); }
+                        }
+                        _ => {
+                            if let Some(info) = command.save_info() { self.note_write_failure(info); }
+                        }
+                    }
+                }
+                PersistEvent::Failed { command, error }
+            }
+        }
+    }
+
+    fn note_write_failure(&mut self, (key, generation): (PersistKey, SaveGen)) {
+        self.failed_writes.entry(key).and_modify(|failed| *failed = (*failed).max(generation)).or_insert(generation);
+    }
+
+    fn clear_write_failure(&mut self, key: &PersistKey, generation: SaveGen) {
+        if self.failed_writes.get(key).is_some_and(|&failed| generation >= failed) {
+            self.failed_writes.remove(key);
         }
     }
 
@@ -503,6 +545,9 @@ impl DiskWorker {
         let (key, generation) = command.save_info().ok_or_else(|| {
             PersistError::InvalidRecord("load command is not a save".into())
         })?;
+        if self.failed_writes.get(&key).is_some_and(|&failed| generation < failed) {
+            return Err(PersistError::InvalidRecord("write generation precedes an unresolved failed write".into()));
+        }
         let state = match self.generations.entry(key.clone()) {
             Entry::Occupied(entry) => entry.into_mut(),
             Entry::Vacant(entry) => {
@@ -515,6 +560,11 @@ impl DiskWorker {
         if let Some(newest) = state.newest_seen.filter(|newest| {
             generation < *newest || state.durable.is_some_and(|durable| generation <= durable)
         }) {
+            if self.failed_writes.contains_key(&key) {
+                // Do not lose the retained retry payload via a Stale event:
+                // no durable write was performed to resolve the failure.
+                return Err(PersistError::InvalidRecord("stale write cannot resolve an unresolved failed write".into()));
+            }
             return Ok(PersistEvent::Stale { key, generation, newest_seen: newest });
         }
         // Mark the newest observed generation even on a failed write; an older
@@ -590,7 +640,8 @@ impl DiskWorker {
                     durable
                 }
             };
-            if newest.is_some_and(|seen| *generation < seen) {
+            if newest.is_some_and(|seen| *generation < seen)
+                || self.failed_writes.get(key).is_some_and(|failed| generation < failed) {
                 return Err(PersistError::InvalidRecord("stale coupled generation fence".into()));
             }
         }

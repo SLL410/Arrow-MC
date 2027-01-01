@@ -17,6 +17,7 @@ use super::queue::next_generation;
 use super::queue_index::{ArwFailure, ArwFlight, RecoveryPhase};
 use super::queue_payload::{coupled_info, MAX_OPS};
 const MAX_SAVE_ATTEMPTS: u8 = 3;
+const MAX_PRIORITIZED_LOADS: u8 = 4;
 
 impl PendingCommand {
     /// The existing PersistHandle returns the exact rejected command on Full
@@ -82,7 +83,7 @@ impl PersistenceQueue {
         tick: u64, shutdown: bool,
     ) -> Result<(), PersistQueueError> {
         if self.arw_only() { return self.flush_arw_periodic(state, ids, dispatcher, tick, shutdown); }
-        self.flush_pending(ids, dispatcher)?;
+        self.flush_pending(ids, dispatcher, shutdown)?;
         let mut queued_player = false;
         // Only the actual due dirty bucket is snapshotted. Final shutdown
         // snapshots already belong to the exact disconnect lifecycle path.
@@ -97,7 +98,7 @@ impl PersistenceQueue {
         }
         // Preserve the original global terrain/drop/failed-write cadence.
         if !shutdown && !tick.is_multiple_of(AUTOSAVE_INTERVAL_TICKS) {
-            if queued_player { self.flush_pending(ids, dispatcher)?; }
+            if queued_player { self.flush_pending(ids, dispatcher, shutdown)?; }
             return Ok(());
         }
         if !shutdown || !self.shutdown_checkpoint {
@@ -126,21 +127,8 @@ impl PersistenceQueue {
             self.queue_drop_save(&state.entities, ids)?;
         }
 
-        // Retry bounded exact owned generations. No sleep/disk access on a
-        // tick, and no requeue of a superseded generation ahead of a newer one.
-        let keys: Vec<_> = self.failed.keys().cloned().collect();
-        for key in keys {
-            if key_is_isolated(&key, ids, dispatcher) || !self.can_queue_save(&key)
-                || self.in_flight.contains_key(&key)
-                || self.pending.contains_key(&key)
-            { continue; }
-            if self.failed.get(&key).is_some_and(|retry| retry.attempts < MAX_SAVE_ATTEMPTS)
-                && let Some(retry) = self.failed.remove(&key)
-            {
-                self.push_save(retry)?;
-            }
-        }
-        self.flush_pending(ids, dispatcher)?;
+        self.retry_failed_saves(ids, dispatcher)?;
+        self.flush_pending(ids, dispatcher, shutdown)?;
         Ok(())
     }
 
@@ -157,7 +145,7 @@ impl PersistenceQueue {
             PersistEvent::Loaded { .. } => return Ok(false),
             PersistEvent::CoupledSaved { .. } | PersistEvent::RegionWalCompacted { .. } => return Err(unsupported_persistence()),
         };
-        let (expected, attempts) = self.in_flight.remove(&key)
+        let (token, expected, attempts) = self.in_flight.remove(&key)
             .ok_or(PersistQueueError::FinalSaveFenceMismatch)?;
         if expected != generation { return Err(PersistQueueError::FinalSaveFenceMismatch); }
         if let Some((command, error)) = failed_save {
@@ -166,9 +154,10 @@ impl PersistenceQueue {
             let retryable = matches!(error, PersistError::Io { .. });
             if retryable { self.retryable_failures = self.retryable_failures.saturating_add(1); }
             let attempts = if retryable { attempts.saturating_add(1) } else { MAX_SAVE_ATTEMPTS };
-            self.failed.insert(key, PendingSave { command, attempts });
-        } else if self.failed.get(&key).is_some_and(|item|
-            item.command.single_info().is_some_and(|(_, saved)| saved <= generation))
+            self.failed.insert(key, token, PendingSave { command, attempts });
+        } else if matches!(event, PersistEvent::Saved { .. })
+            && self.failed.get(&key).is_some_and(|(_, item)|
+                item.command.single_info().is_some_and(|(_, saved)| saved <= generation))
         {
             self.failed.remove(&key);
         }
@@ -188,73 +177,147 @@ impl PersistenceQueue {
             || self.dirty_players.keys().any(|&player| !dispatcher.is_player_isolated(player))
             || self.dirty_chunks.iter().any(|&chunk| !dispatcher.is_chunk_isolated(chunk))
             || (self.drops_dirty && !dispatcher.has_isolated_entities())
-            || self.failed.iter().any(|(key, item)| item.attempts < MAX_SAVE_ATTEMPTS
+            || self.failed.iter().any(|(key, (_, item))| item.attempts < MAX_SAVE_ATTEMPTS
                 && !key_is_isolated(key, ids, dispatcher))
     }
 
-    /// Nonblocking dispatch. The exact first unsent Full or Closed command
-    /// stays at the front; nothing later can overtake it.
-    fn flush_pending(&mut self, ids: &AdmissionIds, dispatcher: &PostCommitDispatcher) -> Result<usize, PersistQueueError> {
-        let mut accepted = 0;
-        let mut blocked = BTreeSet::new();
-        for _ in 0..self.pending.len() {
-            let Some((token, pending)) = self.pending.pop_front()? else { break; };
-            let Some(key) = pending.keys().into_iter().next() else {
-                self.pending.restore(token, pending, true);
-                return Err(unsupported_persistence());
-            };
-            if self.pending.has_earlier(&pending, token) {
-                self.pending.restore(token, pending, false);
+    /// Pending key/region indexes represent every older unsent owner. ARW's
+    /// single accepted/recovery barrier is checked by its outer dispatcher.
+    fn ready(&self, token: u64, pending: &PendingCommand, ids: &AdmissionIds, dispatcher: &PostCommitDispatcher) -> bool {
+        if self.pending.has_earlier(pending, token) { return false; }
+        let load = matches!(pending, PendingCommand::Load(_));
+        let save = matches!(pending, PendingCommand::Save(_));
+        pending.keys().iter().all(|key| {
+            let failed = self.failed.contains_key(key);
+            if key_is_isolated(key, ids, dispatcher) || self.in_flight.contains_key(key)
+                || (load && failed) || (save && !failed && self.failed.len() + self.in_flight.len() >= self.capacity)
+            { return false; }
+            !self.arw_flight.as_ref().is_some_and(|flight| flight.contains_key(key))
+                && !self.arw_failed.as_ref().is_some_and(|failure| failure.contains_key(key))
+        })
+    }
+
+    /// Original tokens order both ready classes. A load may pass a periodic
+    /// checkpoint, never a ready final/compaction barrier. One rejected
+    /// submission remains the exact next eligible owner. ARW never rotates
+    /// writes past each other, even if the first write is blocked.
+    fn select_live(&mut self, ids: &AdmissionIds, dispatcher: &PostCommitDispatcher, arw: bool) -> Option<(u64, bool)> {
+        let ready = |token, pending: &PendingCommand| self.ready(token, pending, ids, dispatcher);
+        let read = self.pending.ready_read(&ready);
+        let write = self.pending.ready_write(arw, &ready);
+        let rejected = self.pending.rejected_ready(&ready);
+        let barrier = self.pending.priority_barrier();
+        if write.is_none() { self.prioritized_loads = 0; }
+        let token = if let Some(rejected) = rejected { rejected } else {
+            match (read, write) {
+                (Some(read), Some(write)) if self.prioritized_loads < MAX_PRIORITIZED_LOADS
+                    && (read < write || barrier.is_none_or(|barrier| read < barrier)) => read,
+                (_, Some(write)) => write,
+                (Some(read), None) if !arw || barrier.is_none_or(|barrier| read < barrier) => read,
+                _ => return None,
+            }
+        };
+        Some((token, self.pending.is_read(token) && write.is_some()))
+    }
+
+    fn account_prioritized_load(&mut self, prioritized: bool) {
+        if prioritized { self.prioritized_loads = self.prioritized_loads.saturating_add(1); }
+    }
+
+    /// A failed single-key snapshot is already charged against retained
+    /// owner capacity and is the causal predecessor of any later key token.
+    /// At the existing cadence restore its original token at the FIFO tail.
+    /// Only a full pending queue with a causally blocked load needs a direct
+    /// retry from the retained owner. Full/Closed returns the exact owner.
+    fn retry_failed_saves(&mut self, ids: &AdmissionIds, dispatcher: &PostCommitDispatcher) -> Result<(), PersistQueueError> {
+        let mut keys: Vec<_> = self.failed.iter().map(|(key, (token, _))| (*token, key.clone())).collect();
+        keys.sort_unstable();
+        for (_, key) in keys {
+            if key_is_isolated(&key, ids, dispatcher) || self.in_flight.contains_key(&key)
+                || (self.pending.contains_key(&key) && !self.pending.first_is_load(&key))
+                || self.failed.get(&key).is_none_or(|(_, retry)| retry.attempts >= MAX_SAVE_ATTEMPTS)
+            { continue; }
+            let full = self.pending.len() >= self.capacity;
+            if full && !self.pending.first_is_load(&key) { continue; }
+            let Some((token, retry)) = self.failed.remove(&key) else { return Err(PersistQueueError::FinalSaveFenceMismatch); };
+            if !full {
+                self.pending.restore(token, PendingCommand::Save(retry), false);
                 continue;
             }
-            let already_owned = self.failed.contains_key(&key);
-            let save_capacity_exhausted = matches!(&pending, PendingCommand::Save(_))
-                && !already_owned && self.failed.len() + self.in_flight.len() >= self.capacity;
-            if blocked.contains(&key) || self.in_flight.contains_key(&key)
-                || save_capacity_exhausted || key_is_isolated(&key, ids, dispatcher)
-            {
-                blocked.insert(key);
-                self.pending.restore(token, pending, false);
-                continue;
+            if let Err(rejected) = self.submit_legacy(token, PendingCommand::Save(retry)) {
+                let (pending, closed) = *rejected;
+                let PendingCommand::Save(retry) = pending else { return Err(unsupported_persistence()); };
+                self.failed.insert(key, token, retry);
+                if closed { return Err(PersistQueueError::Closed); }
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    fn submit_legacy(&mut self, token: u64, pending: PendingCommand)
+        -> Result<(), Box<(PendingCommand, bool)>> {
+        let info = pending.save_info();
+        let payload_bytes = pending.retained_payload_bytes();
+        let (command, final_save, attempts) = pending.into_wire();
+        match self.handle.try_submit(command) {
+            Ok(()) => {
+                if let Some((key, generation)) = info {
+                    self.in_flight.insert(key, (token, generation, attempts), payload_bytes);
+                    self.prioritized_loads = 0;
+                }
+                // Only actual try_submit Ok for this exact owned record
+                // creates final acceptance evidence.
+                if let Some(intent) = final_save.first().copied()
+                    && self.latest_admission.get(&intent.player) == Some(&intent.generation)
+                {
+                    self.final_accepted.insert(intent.player, FinalAccepted(intent));
+                }
+                Ok(())
+            }
+            Err(SubmitError::Full(command)) => Err(Box::new((PendingCommand::from_wire(*command, final_save, attempts), false))),
+            Err(SubmitError::Closed(command)) => Err(Box::new((PendingCommand::from_wire(*command, final_save, attempts), true))),
+        }
+    }
+
+    /// Bounded nonblocking dispatch. Shutdown retains the original physical
+    /// FIFO rotation/drain, with no read priority. Normal dispatch uses the
+    /// ordered lanes without duplicating or re-minting any payload.
+    fn flush_pending(&mut self, ids: &AdmissionIds, dispatcher: &PostCommitDispatcher, shutdown: bool) -> Result<usize, PersistQueueError> {
+        let mut accepted = 0;
+        if shutdown { self.prioritized_loads = 0; }
+        for _ in 0..self.pending.len() {
+            let (token, pending, prioritized) = if shutdown {
+                let Some((token, pending)) = self.pending.pop_front()? else { break; };
+                if !self.ready(token, &pending, ids, dispatcher) {
+                    self.pending.restore(token, pending, false);
+                    continue;
+                }
+                (token, pending, false)
+            } else {
+                let Some((token, prioritized)) = self.select_live(ids, dispatcher, false) else { break; };
+                (token, self.pending.take(token)?, prioritized)
+            };
+            if pending.keys().len() != 1 {
+                self.pending.restore(token, pending, true);
+                return Err(unsupported_persistence());
             }
             if let PendingCommand::Save(PendingSave {
                 command: SaveCommand::Player { record, final_save: Some(intent) }, ..
             }) = &pending
+                && (record.uuid != intent.uuid || record.save_gen != intent.save_gen
+                    || self.latest_admission.get(&intent.player).is_none_or(|&latest| latest < intent.generation))
             {
-                if record.uuid != intent.uuid || record.save_gen != intent.save_gen {
-                    self.pending.restore(token, pending, true);
-                    return Err(PersistQueueError::FinalSaveFenceMismatch);
-                }
-                if self.latest_admission.get(&intent.player).is_none_or(|&latest| latest < intent.generation) {
-                    self.pending.restore(token, pending, true);
-                    return Err(PersistQueueError::FinalSaveFenceMismatch);
-                }
+                self.pending.restore(token, pending, true);
+                return Err(PersistQueueError::FinalSaveFenceMismatch);
             }
-            let info = pending.save_info();
-            let payload_bytes = pending.retained_payload_bytes();
-            let (command, final_save, attempts) = pending.into_wire();
-            match self.handle.try_submit(command) {
-                Ok(()) => {
-                    accepted += 1;
-                    if let Some((key, generation)) = info {
-                        self.in_flight.insert(key, (generation, attempts), payload_bytes);
-                    }
-                    // Only actual try_submit Ok for this exact owned
-                    // PlayerSaveRecord may create accepted evidence.
-                    // A newer admission invalidates the older generation.
-                    if let Some(intent) = final_save.first().copied()
-                        && self.latest_admission.get(&intent.player) == Some(&intent.generation)
-                    {
-                        self.final_accepted.insert(intent.player, FinalAccepted(intent));
-                    }
-                }
-                Err(SubmitError::Full(command)) => {
-                    self.pending.restore(token, PendingCommand::from_wire(*command, final_save, attempts), true);
+            match self.submit_legacy(token, pending) {
+                Ok(()) => { accepted += 1; self.account_prioritized_load(prioritized); }
+                Err(error) => {
+                    let (pending, closed) = *error;
+                    self.pending.restore_rejected(token, pending);
+                    if closed { return Err(PersistQueueError::Closed); }
                     break;
-                }
-                Err(SubmitError::Closed(command)) => {
-                    self.pending.restore(token, PendingCommand::from_wire(*command, final_save, attempts), true);
-                    return Err(PersistQueueError::Closed);
                 }
             }
         }
@@ -360,7 +423,7 @@ fn arw_error(reason: &str) -> PersistQueueError {
 impl PersistenceQueue {
     fn flush_arw_periodic(&mut self, state: &mut EngineState, ids: &AdmissionIds,
         dispatcher: &PostCommitDispatcher, tick: u64, shutdown: bool) -> Result<(), PersistQueueError> {
-        self.flush_arw_pending(ids, dispatcher)?;
+        self.flush_arw_pending(ids, dispatcher, shutdown)?;
         if self.arw_compaction_failed.is_some() || self.arw_failed.as_ref().is_some_and(|failed| matches!(failed.phase, RecoveryPhase::Permanent)) {
             return Err(arw_error("ARW checkpoint or compaction failed permanently; retained owner requires reconciliation"));
         }
@@ -379,7 +442,7 @@ impl PersistenceQueue {
             || self.pending.save_count != 0
         { return Ok(()); }
         self.queue_arw_epoch(state, ids)?;
-        self.flush_arw_pending(ids, dispatcher)?;
+        self.flush_arw_pending(ids, dispatcher, shutdown)?;
         Ok(())
     }
 
@@ -489,6 +552,7 @@ impl PersistenceQueue {
                         self.final_accepted.insert(intent.player, FinalAccepted(intent));
                     }
                 }
+                if flight.is_some() { self.prioritized_loads = 0; }
                 self.arw_flight = flight;
                 Ok(())
             }
@@ -497,27 +561,37 @@ impl PersistenceQueue {
         }
     }
 
-    fn flush_arw_pending(&mut self, ids: &AdmissionIds, dispatcher: &PostCommitDispatcher) -> Result<(), PersistQueueError> {
-        // One ordered ARW command at a time: no subsequent load/save can
-        // overtake a failed epoch or the compaction barrier that repairs it.
+    fn flush_arw_pending(&mut self, ids: &AdmissionIds, dispatcher: &PostCommitDispatcher, shutdown: bool) -> Result<(), PersistQueueError> {
+        // Keep the sole accepted ARW owner and the whole recovery barrier.
+        // Priority is only between unaccepted commands, never during a WAL
+        // write/compaction, uncertain recovery, or shutdown drain.
         if self.arw_flight.is_some() || self.handle.metrics().pending_commands != 0 || self.arw_compaction_failed.is_some() {
             return Ok(());
         }
         if self.arw_failed.is_some() { return self.flush_arw_recovery(ids, dispatcher); }
-        let Some((token, pending)) = self.pending.pop_front()? else { return Ok(()); };
-        if self.pending.has_earlier(&pending, token)
-            || pending.keys().iter().any(|key| key_is_isolated(key, ids, dispatcher)) {
-            self.pending.restore(token, pending, true);
-            return Ok(());
-        }
+        let (token, pending, prioritized) = if shutdown {
+            self.prioritized_loads = 0;
+            let Some((token, pending)) = self.pending.pop_front()? else { return Ok(()); };
+            if !self.ready(token, &pending, ids, dispatcher) {
+                self.pending.restore(token, pending, true);
+                return Ok(());
+            }
+            (token, pending, false)
+        } else {
+            let Some((token, prioritized)) = self.select_live(ids, dispatcher, true) else { return Ok(()); };
+            (token, self.pending.take(token)?, prioritized)
+        };
         let flight = match self.arw_flight_for(&pending, false) {
             Ok(flight) => flight,
             Err(error) => { self.pending.restore(token, pending, true); return Err(error); }
         };
-        if let Err(error) = self.submit_arw(pending, flight) {
-            let (pending, closed) = *error;
-            self.pending.restore(token, pending, true);
-            if closed { return Err(PersistQueueError::Closed); }
+        match self.submit_arw(pending, flight) {
+            Ok(()) => self.account_prioritized_load(prioritized),
+            Err(error) => {
+                let (pending, closed) = *error;
+                self.pending.restore_rejected(token, pending);
+                if closed { return Err(PersistQueueError::Closed); }
+            }
         }
         Ok(())
     }

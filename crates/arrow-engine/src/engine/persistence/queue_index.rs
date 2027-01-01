@@ -2,8 +2,9 @@
 use std::{collections::{BTreeMap, BTreeSet, VecDeque}, ops::Bound::{Excluded, Unbounded}};
 use arrow_game::types::{ConnGen, PlayerId, SaveGen};
 use crate::persist::PersistKey;
+use arrow_world::arw::wal::RegionCoord;
 use super::PersistQueueError;
-use super::queue_payload::{gauge_add, gauge_sub, FinalSaveIntent, PendingCommand, PendingSave, RegionKey};
+use super::queue_payload::{gauge_add, gauge_sub, FinalSaveIntent, PendingCommand, PendingSave, RegionKey, SaveCommand};
 
 pub(super) const AUTOSAVE_INTERVAL_TICKS: u64 = 100;
 const PLAYER_BUCKETS: usize = AUTOSAVE_INTERVAL_TICKS as usize;
@@ -74,6 +75,10 @@ pub(super) struct IndexedPending {
     commands: BTreeMap<u64, PendingCommand>,
     by_key: BTreeMap<PersistKey, BTreeSet<u64>>,
     by_region: BTreeMap<RegionKey, BTreeSet<u64>>,
+    reads: BTreeSet<u64>,
+    writes: BTreeSet<u64>,
+    priority_barriers: BTreeSet<u64>,
+    rejected: Option<u64>,
     pub(super) save_count: usize,
     pub(super) payload_bytes: usize,
 }
@@ -83,6 +88,36 @@ impl IndexedPending {
     pub(super) fn len(&self) -> usize { self.fifo.len() }
     pub(super) fn contains_key(&self, key: &PersistKey) -> bool { self.by_key.contains_key(key) }
     pub(super) fn iter(&self) -> impl Iterator<Item = &PendingCommand> { self.commands.values() }
+
+    pub(super) fn first_is_load(&self, key: &PersistKey) -> bool {
+        self.by_key.get(key).and_then(BTreeSet::first)
+            .is_some_and(|token| self.reads.contains(token))
+    }
+
+    /// Each lane is ordered by the original token, never by physical
+    /// rotation or a new retry token. Readiness is checked against live fences.
+    pub(super) fn ready_read(&self, ready: &impl Fn(u64, &PendingCommand) -> bool) -> Option<u64> {
+        self.reads.iter().copied().find(|token| self.commands.get(token).is_some_and(|cmd| ready(*token, cmd)))
+    }
+
+    pub(super) fn ready_write(&self, strict_fifo: bool, ready: &impl Fn(u64, &PendingCommand) -> bool) -> Option<u64> {
+        let ready = |token: &u64| self.commands.get(token).is_some_and(|cmd| ready(*token, cmd));
+        if strict_fifo { self.writes.first().filter(|token| ready(token)).copied() }
+        else { self.writes.iter().find(|token| ready(token)).copied() }
+    }
+
+    pub(super) fn priority_barrier(&self) -> Option<u64> { self.priority_barriers.first().copied() }
+
+    pub(super) fn rejected_ready(&self, ready: &impl Fn(u64, &PendingCommand) -> bool) -> Option<u64> {
+        self.rejected.filter(|token| self.commands.get(token).is_some_and(|cmd| ready(*token, cmd)))
+    }
+
+    pub(super) fn is_read(&self, token: u64) -> bool { self.reads.contains(&token) }
+
+    pub(super) fn restore_rejected(&mut self, token: u64, command: PendingCommand) {
+        self.restore(token, command, true);
+        self.rejected = Some(token);
+    }
 
     pub(super) fn has_save(&self, key: &PersistKey) -> bool {
         self.by_key.get(key).is_some_and(|tokens| tokens.iter().any(|token|
@@ -102,6 +137,8 @@ impl IndexedPending {
         self.payload_bytes = gauge_sub(self.payload_bytes, prior.retained_payload_bytes());
         self.payload_bytes = gauge_add(self.payload_bytes, save.command.retained_payload_bytes());
         *prior = PendingCommand::Save(save);
+        if priority_barrier(prior) { self.priority_barriers.insert(token); }
+        else { self.priority_barriers.remove(&token); }
         Ok(())
     }
 
@@ -115,8 +152,12 @@ impl IndexedPending {
         self.save_count += usize::from(matches!(command, PendingCommand::Save(_)));
         self.payload_bytes = gauge_add(self.payload_bytes, command.retained_payload_bytes());
         let mut valid = !self.commands.contains_key(&token);
-        for key in command.keys() { valid &= self.by_key.entry(key).or_default().insert(token); }
-        for region in command.regions() { valid &= self.by_region.entry(region).or_default().insert(token); }
+        let keys = command.keys();
+        for region in indexed_regions(&command, &keys) { valid &= self.by_region.entry(region).or_default().insert(token); }
+        for key in keys { valid &= self.by_key.entry(key).or_default().insert(token); }
+        if matches!(&command, PendingCommand::Load(_)) { valid &= self.reads.insert(token); }
+        else { valid &= self.writes.insert(token); }
+        if priority_barrier(&command) { valid &= self.priority_barriers.insert(token); }
         let previous = self.commands.insert(token, command);
         if !valid || previous.is_some() { tracing::error!("persistence restored duplicate pending owner; measurement invalid"); self.payload_bytes = usize::MAX; }
         debug_assert!(valid && previous.is_none());
@@ -125,27 +166,65 @@ impl IndexedPending {
 
     pub(super) fn pop_front(&mut self) -> Result<Option<(u64, PendingCommand)>, PersistQueueError> {
         let Some(&token) = self.fifo.front() else { return Ok(None); };
+        self.take(token).map(|command| Some((token, command)))
+    }
+
+    pub(super) fn take(&mut self, token: u64) -> Result<PendingCommand, PersistQueueError> {
+        let position = self.fifo.iter().position(|&queued| queued == token)
+            .ok_or(PersistQueueError::FinalSaveFenceMismatch)?;
         let command = self.commands.get(&token).ok_or(PersistQueueError::FinalSaveFenceMismatch)?;
-        let keys = command.keys(); let regions = command.regions();
+        let keys = command.keys(); let regions = indexed_regions(command, &keys);
+        let read = matches!(command, PendingCommand::Load(_));
+        let barrier = priority_barrier(command);
         if keys.iter().any(|key| !self.by_key.get(key).is_some_and(|tokens| tokens.contains(&token)))
-            || regions.iter().any(|key| !self.by_region.get(key).is_some_and(|tokens| tokens.contains(&token))) {
+            || regions.iter().any(|key| !self.by_region.get(key).is_some_and(|tokens| tokens.contains(&token)))
+            || self.reads.contains(&token) != read || self.writes.contains(&token) == read
+            || self.priority_barriers.contains(&token) != barrier {
             return Err(PersistQueueError::FinalSaveFenceMismatch);
         }
         let command = self.commands.remove(&token).ok_or(PersistQueueError::FinalSaveFenceMismatch)?;
-        self.fifo.pop_front();
+        self.fifo.remove(position);
+        self.reads.remove(&token);
+        self.writes.remove(&token);
+        self.priority_barriers.remove(&token);
+        if self.rejected == Some(token) { self.rejected = None; }
         for key in keys { remove_token(&mut self.by_key, &key, token); }
         for region in regions { remove_token(&mut self.by_region, &region, token); }
         self.save_count -= usize::from(matches!(command, PendingCommand::Save(_)));
         self.payload_bytes = gauge_sub(self.payload_bytes, command.retained_payload_bytes());
-        Ok(Some((token, command)))
+        Ok(command)
     }
 
     /// Rotating disjoint work cannot bypass a previously indexed key/region.
     pub(super) fn has_earlier(&self, command: &PendingCommand, token: u64) -> bool {
-        command.keys().iter().any(|key| earlier(&self.by_key,key,token))
-            || command.regions().iter().any(|region| earlier(&self.by_region,region,token))
+        let keys = command.keys();
+        keys.iter().any(|key| earlier(&self.by_key,key,token))
+            || indexed_regions(command, &keys).iter().any(|region| earlier(&self.by_region,region,token))
     }
 
+}
+
+// All actual chunk keys carry the same region footprint as the WAL owner,
+// including a legacy Load. ARW-only generic chunk loads remain forbidden.
+fn indexed_regions(command: &PendingCommand, keys: &BTreeSet<PersistKey>) -> BTreeSet<RegionKey> {
+    let mut regions = command.regions();
+    for key in keys {
+        if let PersistKey::Chunk { world, chunk } = key {
+            regions.insert((world.clone(), RegionCoord::from_chunk(chunk.x, chunk.z)));
+        }
+    }
+    regions
+}
+
+// A coupled periodic checkpoint is atomic but has no final intents.
+// Final-save and compaction barriers are not ordinary periodic writes.
+fn priority_barrier(command: &PendingCommand) -> bool {
+    match command {
+        PendingCommand::Compact { .. } => true,
+        PendingCommand::Save(PendingSave { command: SaveCommand::Player { final_save, .. }, .. }) => final_save.is_some(),
+        PendingCommand::Save(PendingSave { command: SaveCommand::Coupled { final_intents, .. }, .. }) => !final_intents.is_empty(),
+        _ => false,
+    }
 }
 
 fn earlier<K: Ord>(map: &BTreeMap<K,BTreeSet<u64>>, key: &K, token: u64) -> bool {
@@ -163,30 +242,29 @@ fn remove_token<K: Ord>(map: &mut BTreeMap<K,BTreeSet<u64>>, key: &K, token: u64
 /// the payload charge through these entrypoints.
 #[derive(Default)]
 pub(super) struct FailedSaves {
-    entries: BTreeMap<PersistKey, PendingSave>,
+    entries: BTreeMap<PersistKey, (u64, PendingSave)>,
     pub(super) payload_bytes: usize,
 }
 
 impl std::ops::Deref for FailedSaves {
-    type Target = BTreeMap<PersistKey, PendingSave>;
+    type Target = BTreeMap<PersistKey, (u64, PendingSave)>;
     fn deref(&self) -> &Self::Target { &self.entries }
 }
 
 impl FailedSaves {
-    pub(super) fn insert(&mut self, key: PersistKey, save: PendingSave) -> Option<PendingSave> {
+    pub(super) fn insert(&mut self, key: PersistKey, token: u64, save: PendingSave) {
         let bytes = save.command.retained_payload_bytes();
-        let previous = self.entries.insert(key, save);
-        if let Some(old) = &previous {
+        let previous = self.entries.insert(key, (token, save));
+        if let Some((_, old)) = previous {
             self.payload_bytes = gauge_sub(self.payload_bytes, old.command.retained_payload_bytes());
         }
         self.payload_bytes = gauge_add(self.payload_bytes, bytes);
-        previous
     }
 
-    pub(super) fn remove(&mut self, key: &PersistKey) -> Option<PendingSave> {
-        let save = self.entries.remove(key)?;
+    pub(super) fn remove(&mut self, key: &PersistKey) -> Option<(u64, PendingSave)> {
+        let (token, save) = self.entries.remove(key)?;
         self.payload_bytes = gauge_sub(self.payload_bytes, save.command.retained_payload_bytes());
-        Some(save)
+        Some((token, save))
     }
 }
 
@@ -195,7 +273,7 @@ impl FailedSaves {
 /// here; there is no duplicate of the worker-owned snapshot.
 #[derive(Default)]
 pub(super) struct FlightSaves {
-    entries: BTreeMap<PersistKey, ((SaveGen, u8), usize)>,
+    entries: BTreeMap<PersistKey, ((u64, SaveGen, u8), usize)>,
     pub(super) payload_bytes: usize,
 }
 
@@ -204,7 +282,7 @@ impl FlightSaves {
     pub(super) fn len(&self) -> usize { self.entries.len() }
     pub(super) fn is_empty(&self) -> bool { self.entries.is_empty() }
 
-    pub(super) fn insert(&mut self, key: PersistKey, info: (SaveGen, u8), payload_bytes: usize) {
+    pub(super) fn insert(&mut self, key: PersistKey, info: (u64, SaveGen, u8), payload_bytes: usize) {
         if self.entries.insert(key, (info, payload_bytes)).is_some() {
             // The dispatcher excludes same-key in-flight saves; replacement
             // could otherwise conceal an outstanding accepted owner.
@@ -215,7 +293,7 @@ impl FlightSaves {
         }
     }
 
-    pub(super) fn remove(&mut self, key: &PersistKey) -> Option<(SaveGen, u8)> {
+    pub(super) fn remove(&mut self, key: &PersistKey) -> Option<(u64, SaveGen, u8)> {
         let (info, bytes) = self.entries.remove(key)?;
         self.payload_bytes = gauge_sub(self.payload_bytes, bytes);
         Some(info)

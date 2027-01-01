@@ -821,6 +821,31 @@
       "tests": [
         "socket_guard_gate::t2_chunk_batch_feedback_controls_actual_outer_chunk_counts"
       ]
+    },
+    {
+      "obligation_id": "VAN-ENGINE-EVENT_DISPATCH",
+      "tier": "T2",
+      "source": "crates/arrow-engine/src/sdk/dispatch_order_tests.rs",
+      "tests": [
+        "sdk::dispatch_order_tests::event_dispatch_priority_cancel_ignore_and_monitor_discard"
+      ]
+    },
+    {
+      "obligation_id": "VAN-ENGINE-TIER2_COMPUTE_POOL",
+      "tier": "T2",
+      "source": "crates/arrow-engine/src/engine/parallel_merge_tests.rs",
+      "tests": [
+        "engine::world_wire::parallel_merge_tests::tier2_world_wire_one_vs_many_workers_identical_order_and_bytes"
+      ]
+    },
+    {
+      "obligation_id": "VAN-PERSISTENCE-PLAYERDATA_ATOMIC",
+      "tier": "T2",
+      "source": "crates/arrow-engine/src/persist/player_file_tests.rs",
+      "tests": [
+        "persist::player_file_tests::playerdata_atomic_temp_and_dir_sync_fail_without_ack",
+        "persist::player_file_tests::playerdata_atomic_write_and_sync_failures_and_crash_leftovers_keep_old_image"
+      ]
     }
   ]
 }

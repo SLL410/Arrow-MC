@@ -685,3 +685,7 @@ fn bake_job(
         light,
     ))
 }
+
+#[cfg(test)]
+#[path = "parallel_merge_tests.rs"]
+mod parallel_merge_tests;

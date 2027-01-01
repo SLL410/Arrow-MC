@@ -28,7 +28,8 @@ use std::{
 use uuid::Uuid;
 
 /// Coupled ARW saves acknowledged as durable. Failed, pending and accepted
-/// but unacknowledged saves are not counted. Sizes describe the whole epoch.
+/// but unacknowledged saves are not counted. Payload bytes are the memory the
+/// queue held for the whole epoch, not the bytes written to disk.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
 pub struct CheckpointStats {
     pub acknowledged: u64,

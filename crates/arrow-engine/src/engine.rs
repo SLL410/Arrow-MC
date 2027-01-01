@@ -9,6 +9,8 @@ mod ingress;
 mod packets;
 mod persistence;
 mod sdk;
+#[cfg(test)]
+mod session_lease_tests;
 mod startup;
 #[cfg(test)]
 mod tests;

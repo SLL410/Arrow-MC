@@ -11,6 +11,8 @@
 mod arw_be_codec;
 mod arw_wal;
 mod format;
+#[cfg(test)]
+mod player_file_tests;
 pub mod region_store;
 mod worker;
 

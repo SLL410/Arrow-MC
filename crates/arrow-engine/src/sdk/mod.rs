@@ -3,6 +3,8 @@
 //! Only the engine's state owner captures live snapshots and executes queued
 //! commands. This module never changes world or player state itself.
 
+#[cfg(test)]
+mod dispatch_order_tests;
 mod events;
 mod host;
 mod snapshot;

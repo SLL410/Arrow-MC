@@ -180,6 +180,21 @@ impl<C: Compressor> PacketFramer<C> {
         })
     }
 
+    /// Verify arbitrary immutable wire bytes, not encoder origin. The full
+    /// standard zlib stream (including checksum and exact input/output size)
+    /// is validated once before a built-in/default-profile proof is minted.
+    /// This is framing validation, not a typed packet-body decoder.
+    pub fn verify_tagged(&self, packet: EncodedPacket) -> ProtocolResult<TaggedPacket> {
+        let packet_id = self.single_frame_packet_id(packet.as_bytes(), verify_compressed_packet_id)?;
+        let meta = (self.trusted_encoder && self.max_uncompressed_len == DEFAULT_MAX_UNCOMPRESSED_LEN)
+            .then_some(PacketMeta {
+                packet_id,
+                compression_threshold: self.compression_threshold,
+                max_frame_bytes: self.max_frame_len,
+            });
+        Ok(TaggedPacket { packet, meta })
+    }
+
     /// Frames a `(packet_id, payload)` pair directly into `out`.
     pub fn encode_raw(
         &self,
@@ -307,6 +322,16 @@ impl<C: Compressor> PacketFramer<C> {
     /// this is not full zlib validation. Use `try_decode_frame` for inbound or
     /// other untrusted bytes.
     pub fn peek_packet_id(&self, frame: &[u8]) -> ProtocolResult<i32> {
+        self.single_frame_packet_id(frame, peek_compressed_packet_id)
+    }
+
+    // Common exact wire envelope checks. Only the compressed-ID reader
+    // differs: the existing trusted-outbound peek is prefix-only, while
+    // verify_tagged uses the full bounded standard-zlib validator.
+    fn single_frame_packet_id(
+        &self, frame: &[u8],
+        compressed_id: impl FnOnce(&[u8], usize) -> ProtocolResult<i32>,
+    ) -> ProtocolResult<i32> {
         let Some((raw_len, header_len)) = peek_varint(frame)? else {
             if frame.len() >= 3 {
                 return Err(ProtocolError::VarIntTooLong);
@@ -361,7 +386,7 @@ impl<C: Compressor> PacketFramer<C> {
                             max: self.max_uncompressed_len,
                         });
                     }
-                    peek_compressed_packet_id(body, data_len)?
+                    compressed_id(body, data_len)?
                 }
             }
         };
@@ -461,6 +486,52 @@ impl<C: Compressor> PacketFramer<C> {
                 }
             }
         }
+    }
+}
+
+/// Verify one complete zlib stream without allocating its declared payload.
+/// The pluggable compressor contract is zlib; validation is independent of
+/// a caller-supplied compressor, which can never mint trusted metadata.
+fn verify_compressed_packet_id(input: &[u8], data_len: usize) -> ProtocolResult<i32> {
+    let mut decoder = Decompress::new(true);
+    let mut scratch = [0u8; 8192];
+    let mut prefix = [0u8; 5];
+    let (mut consumed, mut written) = (0usize, 0usize);
+    loop {
+        // Leave room for one extra byte to detect a declared-length lie,
+        // even after all expected output has already been produced.
+        let limit = (data_len - written).saturating_add(1).min(scratch.len());
+        let status = decoder.decompress(&input[consumed..], &mut scratch[..limit], FlushDecompress::None)
+            .map_err(|error| ProtocolError::Compression(error.to_string()))?;
+        let next_consumed = usize::try_from(decoder.total_in())
+            .map_err(|_| ProtocolError::Compression("compressed input counter overflow".into()))?;
+        let next_written = usize::try_from(decoder.total_out())
+            .map_err(|_| ProtocolError::Compression("decompressed output counter overflow".into()))?;
+        if next_consumed < consumed || next_consumed > input.len()
+            || next_written < written || next_written - written > limit || next_written > data_len
+        {
+            return Err(ProtocolError::Compression("invalid zlib progress or declared output length".into()));
+        }
+        let prefix_start = written.min(prefix.len());
+        let prefix_end = next_written.min(prefix.len());
+        prefix[prefix_start..prefix_end].copy_from_slice(&scratch[..prefix_end - prefix_start]);
+        if status == Status::StreamEnd {
+            // StreamEnd includes zlib's checksum; additionally reject
+            // trailing/concatenated streams and every declared-size mismatch.
+            if next_consumed != input.len() || next_written != data_len {
+                return Err(ProtocolError::Compression(format!(
+                    "zlib size/consumption mismatch: expected {data_len} output and {} input, got {next_written} and {next_consumed}",
+                    input.len(),
+                )));
+            }
+            let mut id_bytes = &prefix[..prefix_end];
+            return read_varint(&mut id_bytes);
+        }
+        if next_consumed == consumed && next_written == written {
+            return Err(ProtocolError::Compression("incomplete zlib stream or no progress".into()));
+        }
+        consumed = next_consumed;
+        written = next_written;
     }
 }
 

@@ -201,9 +201,12 @@ impl PersistenceQueue {
     /// checkpoint, never a ready final/compaction barrier. One rejected
     /// submission remains the exact next eligible owner. ARW never rotates
     /// writes past each other, even if the first write is blocked.
-    fn select_live(&mut self, ids: &AdmissionIds, dispatcher: &PostCommitDispatcher, arw: bool) -> Option<(u64, bool)> {
+    fn select_live(&mut self, ids: &AdmissionIds, dispatcher: &PostCommitDispatcher, arw: bool, loads_only: bool) -> Option<(u64, bool)> {
         let ready = |token, pending: &PendingCommand| self.ready(token, pending, ids, dispatcher);
         let read = self.pending.ready_read(&ready);
+        // Early dispatch has no write work to select when no load is ready.
+        // The read lane still consults every necessary live causal fence.
+        if loads_only && read.is_none() { return None; }
         let write = self.pending.ready_write(arw, &ready);
         let rejected = self.pending.rejected_ready(&ready);
         let barrier = self.pending.priority_barrier();
@@ -217,7 +220,10 @@ impl PersistenceQueue {
                 _ => return None,
             }
         };
-        Some((token, self.pending.is_read(token) && write.is_some()))
+        let load = self.pending.is_read(token);
+        // Do not skip over a rejected/ready write or a fairness barrier.
+        if loads_only && !load { return None; }
+        Some((token, load && write.is_some()))
     }
 
     fn account_prioritized_load(&mut self, prioritized: bool) {
@@ -280,6 +286,45 @@ impl PersistenceQueue {
         }
     }
 
+    /// Early nonblocking admission reads use the same live selector and
+    /// submission owner as the ordinary phase; they never dispatch writes.
+    pub(in crate::engine) fn dispatch_ready_loads(
+        &mut self, ids: &AdmissionIds, dispatcher: &PostCommitDispatcher,
+    ) -> Result<(), PersistQueueError> {
+        let count = self.pending.len();
+        if count == 0 || self.pending.save_count == count { return Ok(()); }
+        let arw = self.arw_only();
+        if arw && (self.arw_dispatch_busy() || self.arw_failed.is_some()) { return Ok(()); }
+        for _ in 0..count {
+            let Some((token, prioritized)) = self.select_live(ids, dispatcher, arw, true) else { break; };
+            let pending = self.pending.take(token)?;
+            if !matches!(&pending, PendingCommand::Load(_)) {
+                self.pending.restore(token, pending, true);
+                return Err(PersistQueueError::FinalSaveFenceMismatch);
+            }
+            let submitted = if arw {
+                let flight = match self.arw_flight_for(&pending, false) {
+                    Ok(flight) => flight,
+                    Err(error) => { self.pending.restore(token, pending, true); return Err(error); }
+                };
+                self.submit_arw(pending, flight)
+            } else { self.submit_legacy(token, pending) };
+            match submitted {
+                Ok(()) => self.account_prioritized_load(prioritized),
+                Err(error) => {
+                    let (pending, closed) = *error;
+                    self.pending.restore_rejected(token, pending);
+                    if closed { return Err(PersistQueueError::Closed); }
+                    break;
+                }
+            }
+            // A successful ARW load still owns the sole accepted command
+            // until its actual completion is observed by the tick owner.
+            if arw { break; }
+        }
+        Ok(())
+    }
+
     /// Bounded nonblocking dispatch. Shutdown retains the original physical
     /// FIFO rotation/drain, with no read priority. Normal dispatch uses the
     /// ordered lanes without duplicating or re-minting any payload.
@@ -295,7 +340,7 @@ impl PersistenceQueue {
                 }
                 (token, pending, false)
             } else {
-                let Some((token, prioritized)) = self.select_live(ids, dispatcher, false) else { break; };
+                let Some((token, prioritized)) = self.select_live(ids, dispatcher, false, false) else { break; };
                 (token, self.pending.take(token)?, prioritized)
             };
             if pending.keys().len() != 1 {
@@ -561,11 +606,15 @@ impl PersistenceQueue {
         }
     }
 
+    fn arw_dispatch_busy(&self) -> bool {
+        self.arw_flight.is_some() || self.handle.metrics().pending_commands != 0 || self.arw_compaction_failed.is_some()
+    }
+
     fn flush_arw_pending(&mut self, ids: &AdmissionIds, dispatcher: &PostCommitDispatcher, shutdown: bool) -> Result<(), PersistQueueError> {
         // Keep the sole accepted ARW owner and the whole recovery barrier.
         // Priority is only between unaccepted commands, never during a WAL
         // write/compaction, uncertain recovery, or shutdown drain.
-        if self.arw_flight.is_some() || self.handle.metrics().pending_commands != 0 || self.arw_compaction_failed.is_some() {
+        if self.arw_dispatch_busy() {
             return Ok(());
         }
         if self.arw_failed.is_some() { return self.flush_arw_recovery(ids, dispatcher); }
@@ -578,7 +627,7 @@ impl PersistenceQueue {
             }
             (token, pending, false)
         } else {
-            let Some((token, prioritized)) = self.select_live(ids, dispatcher, true) else { return Ok(()); };
+            let Some((token, prioritized)) = self.select_live(ids, dispatcher, true, false) else { return Ok(()); };
             (token, self.pending.take(token)?, prioritized)
         };
         let flight = match self.arw_flight_for(&pending, false) {

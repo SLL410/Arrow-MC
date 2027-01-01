@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use arrow_game::types::{BlockStateId, ChunkPos, ItemRead};
-use arrow_protocol::EncodedPacket;
+use arrow_protocol::{EncodedPacket, PacketFramer, TaggedPacket};
 use arrow_world::light::ChunkLightData;
 use arrow_world::nbt::TypedNbtCompound;
 use arrow_world::v5_chunk_wire::{encode_borrowed_world_chunk_with_lighting, encode_world_chunk_with_block_entities_and_light, V5BorrowedChunkSnapshot, V5ChunkSnapshot, V5SectionRead, V5WireBlockEntity};
@@ -43,7 +43,7 @@ fn official_biomes(official: &OfficialData) -> Result<BTreeMap<String,i32>, Star
 /// stamp, including explicit absent-neighbor markers from the world owner.
 struct CachedChunkFrame {
     stamp: LightRevisionStamp,
-    frame: EncodedPacket,
+    frame: TaggedPacket,
 }
 
 /// Sole cache for one negotiated compression profile. A changed target or
@@ -118,6 +118,12 @@ impl InitialChunkFrames {
     pub(super) fn frame_if_current(
         &self, world: &WorldState, pos: ChunkPos, compression: Option<usize>,
     ) -> Option<&EncodedPacket> {
+        self.tagged_frame_if_current(world, pos, compression).map(TaggedPacket::packet)
+    }
+
+    pub(super) fn tagged_frame_if_current(
+        &self, world: &WorldState, pos: ChunkPos, compression: Option<usize>,
+    ) -> Option<&TaggedPacket> {
         if self.compression != compression { return None; }
         let cached = self.frames.get(&pos)?;
         (world.light_stamp(pos) == Some(cached.stamp)).then_some(&cached.frame)
@@ -437,5 +443,9 @@ fn bake_job(
             &input, (target.x, target.z), biome_registry, compression, block_entity_states,
         ).map_err(|error| BakeFailure::Encode(error.to_string()))?
     };
-    Ok((CachedChunkFrame { stamp, frame: EncodedPacket(frame) }, light))
+    let mut framer = PacketFramer::new();
+    framer.set_compression_threshold(compression);
+    let frame = framer.verify_tagged(EncodedPacket(frame))
+        .map_err(|error| BakeFailure::Encode(error.to_string()))?;
+    Ok((CachedChunkFrame { stamp, frame }, light))
 }

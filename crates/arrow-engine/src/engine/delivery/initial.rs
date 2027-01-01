@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 
 use arrow_game::item::{InventoryRead, SlotIndex};
 use arrow_game::types::{ChunkPos, ConnGen, GameMode, PlayerId, Vec3d};
-use arrow_protocol::{Identifier, PacketFramer, ProtocolState};
+use arrow_protocol::{Identifier, PacketFramer, ProtocolState, TaggedPacket};
 use arrow_protocol::packets::{
     inventory::{ContainerSetContent, ItemStack as WireItemStack, SetHeldSlot},
     play::{ChunkBatchFinished, ChunkBatchStart, CommonPlayerSpawnInfo, GameEvent,
@@ -14,12 +14,11 @@ use glam::DVec3;
 use sha2::{Digest, Sha256};
 use crate::config::EngineConfig;
 use crate::features::inventory::{game_to_wire_stack, player_menu_wire_slot};
-use crate::net::{ConnId, InboxMetrics};
+use crate::net::{ConnId, InboxMetrics, OutboundError};
 use crate::official::OfficialData;
-use crate::publish::{OutboundFrame, PendingDelivery, PublishReport, Recipient};
+use crate::publish::{DeliveryStop, OutboundFrame, PendingDelivery, PublishReport, Recipient};
 use crate::state::player::PlayerRecord;
-use super::{WireError, ChunkView, chunk_of, critical, DeliveryObservations};
-use super::outbound::enqueue_actual_frames;
+use super::{WireError, ChunkView, chunk_of, DeliveryObservations};
 use super::super::{EngineState, PRIMARY_WORLD};
 use super::super::world_wire::InitialChunkFrames;
 use super::super::ingress::{ConnectionLifecycle, InitialPlayCache, LifecyclePhase};
@@ -106,13 +105,13 @@ fn cached_initial_frames<'a>(
             .map_err(|_| WireError::Unavailable("seed digest width"))?);
         let mut framer = PacketFramer::new();
         framer.set_compression_threshold(compression);
-        let radius = framer.encode_to_encoded(
+        let radius = framer.encode_tagged(
             &arrow_protocol::packets::play_s2c_world_blocks::SetChunkCacheRadius {
                 radius: i32::from(config.view_distance),
             },
         )?;
-        let game_event = framer.encode_to_encoded(&GameEvent::start_waiting_for_chunks())?;
-        let chunk_batch_start = framer.encode_to_encoded(&ChunkBatchStart)?;
+        let game_event = framer.encode_tagged(&GameEvent::start_waiting_for_chunks())?;
+        let chunk_batch_start = framer.encode_tagged(&ChunkBatchStart)?;
         *cache = Some(InitialPlayCache {
             world_seed: config.world_seed,
             view_distance: config.view_distance,
@@ -133,7 +132,7 @@ fn initial_frames(
     chunks: &InitialChunkFrames,
     current: &PlayerRecord,
     context: InitialFrameContext<'_>,
-) -> Result<(Vec<OutboundFrame>, BTreeSet<ChunkPos>), WireError> {
+) -> Result<(Vec<TaggedPacket>, BTreeSet<ChunkPos>), WireError> {
     let InitialFrameContext { compression, teleport_id, content, cache } = context;
     let dimension = Identifier::parse(PRIMARY_WORLD)?;
     let dimension_type = official.dimension_type_by_name(PRIMARY_WORLD)
@@ -163,20 +162,21 @@ fn initial_frames(
         enforces_secure_chat: false,
     };
     let center = chunk_of(current.position())?;
-    if chunks.frame_if_current(&state.world, center, compression).is_none() {
+    if chunks.tagged_frame_if_current(&state.world, center, compression).is_none() {
         return Err(WireError::Unavailable("initial center chunk"));
     }
     let mut framer = PacketFramer::new();
     framer.set_compression_threshold(compression);
-    let mut frames = Vec::new();
-    critical(&framer, &mut frames, &login)?;
-    critical(&framer, &mut frames, &SetChunkCacheCenter { chunk_x: center.x, chunk_z: center.z })?;
-    frames.push(OutboundFrame::Critical(cached.radius.clone()));
-    critical(&framer, &mut frames, &abilities(current))?;
-    critical(&framer, &mut frames, content)?;
-    critical(&framer, &mut frames, &SetHeldSlot { slot: i32::from(current.inventory().held_slot().0) })?;
-    frames.push(OutboundFrame::Critical(cached.game_event.clone()));
-    frames.push(OutboundFrame::Critical(cached.chunk_batch_start.clone()));
+    let mut frames = vec![
+        framer.encode_tagged(&login)?,
+        framer.encode_tagged(&SetChunkCacheCenter { chunk_x: center.x, chunk_z: center.z })?,
+        cached.radius.clone(),
+        framer.encode_tagged(&abilities(current))?,
+        framer.encode_tagged(content)?,
+        framer.encode_tagged(&SetHeldSlot { slot: i32::from(current.inventory().held_slot().0) })?,
+        cached.game_event.clone(),
+        cached.chunk_batch_start.clone(),
+    ];
     let mut size = 0_i32;
     let mut visible = BTreeSet::new();
     // Send only the immediate feet-centered 3x3 before the teleport.
@@ -186,17 +186,17 @@ fn initial_frames(
     for x in center.x.saturating_sub(initial_radius)..=center.x.saturating_add(initial_radius) {
         for z in center.z.saturating_sub(initial_radius)..=center.z.saturating_add(initial_radius) {
             let pos = ChunkPos { x, z };
-            if let Some(packet) = chunks.frame_if_current(&state.world, pos, compression) {
-                frames.push(OutboundFrame::Critical(packet.clone()));
+            if let Some(packet) = chunks.tagged_frame_if_current(&state.world, pos, compression) {
+                frames.push(packet.clone());
                 size = size.checked_add(1).ok_or(WireError::Unavailable("chunk batch size overflow"))?;
                 visible.insert(pos);
             }
         }
     }
-    critical(&framer, &mut frames, &ChunkBatchFinished { batch_size: size })?;
+    frames.push(framer.encode_tagged(&ChunkBatchFinished { batch_size: size })?);
     // The client cannot acknowledge the actual teleport until it has
     // received all earlier ordered critical initial frames.
-    critical(&framer, &mut frames, &position_packet(current, teleport_id))?;
+    frames.push(framer.encode_tagged(&position_packet(current, teleport_id))?);
     Ok((frames, visible))
 }
 
@@ -238,10 +238,13 @@ impl ConnectionLifecycle {
         chunks: &InitialChunkFrames,
         metrics: &mut InboxMetrics,
     ) -> Result<Option<DeliveryObservations>, WireError> {
-        let entry = self.entries.get_mut(&conn).ok_or(WireError::Unavailable("initial connection"))?;
-        let LifecyclePhase::ConfigComplete { session, initial_teleport, information } = &mut entry.phase else {
+        let entry = self.entries.get(&conn).ok_or(WireError::Unavailable("initial connection"))?;
+        let LifecyclePhase::ConfigComplete { session, initial_teleport: None, information } = &entry.phase else {
             return Err(WireError::Unavailable("initial connection phase"));
         };
+        if self.active_by_player.get(&session.player) != Some(&conn) {
+            return Err(WireError::Unavailable("initial connection generation owner"));
+        }
         if let Some(info) = information { tracing::trace!(client_view_distance = info.view_distance, "initial server view distance remains validated config"); }
         let player = state.players.get(session.player).filter(|p| p.conn_gen() == session.generation)
             .ok_or(WireError::Unavailable("initial player generation"))?;
@@ -254,36 +257,73 @@ impl ConnectionLifecycle {
         }
         // A dirty center delays only this login; valid neighbors and other
         // connections remain serviceable. No teleport ID is reserved yet.
-        if chunks.frame_if_current(&state.world, center, entry.compression).is_none() {
+        if chunks.tagged_frame_if_current(&state.world, center, entry.compression).is_none() {
             return Ok(None);
         }
         // Validate restored inventory before reserving a teleport or sending
         // any frame. A malformed/unsupported armor stack faults only this conn.
         let content = inventory_content(player, official)?;
-        let io = self.endpoints.get_mut(&conn).ok_or(WireError::Unavailable("initial socket"))?;
-        let teleport = io.next_teleport_id().ok_or(WireError::Unavailable("teleport ID exhausted"))?;
-        let (frames, visible) = initial_frames(config, official, state, chunks, player, InitialFrameContext {
-            compression: entry.compression, teleport_id: teleport, content: &content,
-            cache: &mut self.initial_play_cache,
-        })?;
         let recipient = Recipient {
             player: session.player, conn_gen: session.generation,
             compression_threshold: entry.compression, protocol_state: ProtocolState::Play,
         };
-        let progress = enqueue_actual_frames(io, metrics, &frames);
-        *initial_teleport = Some(teleport);
-        let mut report = PublishReport {
-            queued_frames: progress.consumed - progress.visual_dropped,
-            dropped_visual_frames: progress.visual_dropped,
-            ..PublishReport::default()
-        };
-        if let Some(reason) = progress.stop {
-            report.pending.push(PendingDelivery {
-                recipient, frames: frames[progress.consumed..].to_vec(), reason,
-            });
+        let compression = entry.compression;
+        let pending = self.pending_frames.get(&conn).is_some_and(|p| !p.is_empty());
+        let io = self.endpoints.get_mut(&conn).ok_or(WireError::Unavailable("initial socket"))?;
+        if io.compression_threshold() != compression {
+            return Err(WireError::Unavailable("initial socket compression mismatch"));
         }
-        let observed = self.retain_publication(report, config.network.critical_cap);
+        let teleport = io.next_teleport_id().ok_or(WireError::Unavailable("teleport ID exhausted"))?;
+        let (frames, visible) = initial_frames(config, official, state, chunks, player, InitialFrameContext {
+            compression, teleport_id: teleport, content: &content,
+            cache: &mut self.initial_play_cache,
+        })?;
+        let count = frames.len();
+        let (accepted, reason) = if pending {
+            // Same ordered raw suffix owner as ConnectionWrite: an older
+            // retained prefix must not be overtaken by any initial frame.
+            (0, Some(DeliveryStop::Backpressure))
+        } else {
+            let (accepted, error) = io.try_send_critical_batch(&frames, metrics);
+            if accepted > count || error.is_none() != (accepted == count) {
+                (0, Some(DeliveryStop::InvalidProgress))
+            } else {
+                (accepted, error.map(|error| match error {
+                    OutboundError::CriticalFull(_) => DeliveryStop::Backpressure,
+                    OutboundError::Closed => DeliveryStop::Closed,
+                    OutboundError::VisualDropped => DeliveryStop::InvalidProgress,
+                }))
+            }
+        };
+        let observed = if let Some(reason) = reason {
+            self.retain_publication(PublishReport {
+                queued_frames: accepted,
+                pending: vec![PendingDelivery {
+                    recipient, reason, frames: frames.into_iter().skip(accepted)
+                        .map(|frame| OutboundFrame::Critical(frame.into_packet())).collect(),
+                }],
+                ..PublishReport::default()
+            }, config.network.critical_cap)
+        } else {
+            DeliveryObservations { queued_frames: accepted, ..DeliveryObservations::default() }
+        };
         if observed.closed_connections == 0 && observed.stale_frames == 0 && observed.indeterminate_frames == 0 {
+            if observed.queued_frames.checked_add(observed.retained_frames) != Some(count)
+                || observed.visual_drops != 0 || observed.closed_frames != 0
+            {
+                return Err(WireError::Unavailable("initial publication ownership mismatch"));
+            }
+            let entry = self.entries.get_mut(&conn).ok_or(WireError::Unavailable("initial connection retired"))?;
+            let LifecyclePhase::ConfigComplete { session, initial_teleport, .. } = &mut entry.phase else {
+                return Err(WireError::Unavailable("initial connection phase changed"));
+            };
+            if session.player != recipient.player || session.generation != recipient.conn_gen
+                || initial_teleport.is_some() || entry.compression != compression
+                || self.active_by_player.get(&recipient.player) != Some(&conn)
+            {
+                return Err(WireError::Unavailable("initial connection generation changed"));
+            }
+            *initial_teleport = Some(teleport);
             self.chunk_views.insert((recipient.player, recipient.conn_gen), ChunkView::initial(center, visible));
             self.all_chunks_idle_proof = None;
         }

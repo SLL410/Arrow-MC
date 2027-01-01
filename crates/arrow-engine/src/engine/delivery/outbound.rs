@@ -1,6 +1,6 @@
 //! Real socket publication and retained ordered suffix ownership.
 
-use std::{collections::{BTreeMap, VecDeque}, ops::Range};
+use std::{collections::{BTreeMap, VecDeque}, ops::Range, sync::Arc};
 use arrow_game::types::{ConnGen, PlayerId, Vec3d};
 use arrow_protocol::{ClientboundPacket, PacketFramer, ProtocolError, ProtocolState, TaggedPacket};
 use arrow_protocol::packets::{display::TeleportEntity, play::PlayerPositionFlags};
@@ -162,7 +162,7 @@ struct DenseObserver {
 struct DenseMovementBatch {
     observers: Vec<DenseObserver>,
     movers: Vec<PlayerId>,
-    frames: Vec<TaggedPacket>,
+    frames: Arc<[TaggedPacket]>,
 }
 impl DenseMovementBatch {
     fn ranges(&self, player: PlayerId) -> [Range<usize>; 2] {
@@ -284,7 +284,7 @@ impl ConnectionLifecycle {
             let bytes = total.checked_sub(skip.map_or(0, |index| frames[index].len()))?;
             if !self.endpoints.get(&observer.conn)?.can_send_critical_batch(count, bytes) { return None; }
         }
-        Some(DenseMovementBatch { observers, movers: mover_ids, frames })
+        Some(DenseMovementBatch { observers, movers: mover_ids, frames: Arc::from(frames) })
     }
 
     /// All valid moves in this contiguous receipt run are independently
@@ -308,11 +308,11 @@ impl ConnectionLifecycle {
             for range in ranges {
                 if range.is_empty() { continue; }
                 let start = range.start;
-                let frames = &batch.frames[range];
-                let (accepted, error) = io.try_send_critical_batch(frames, metrics);
-                if accepted > frames.len() || error.is_none() != (accepted == frames.len()) {
+                let count = range.len();
+                let (accepted, error) = io.try_send_critical_shared_batch(&batch.frames, range, metrics);
+                if accepted > count || error.is_none() != (accepted == count) {
                     failures.push(DenseFailure { recipient: observer.recipient, first: start,
-                        stop: DeliveryStop::InvalidProgress, ambiguous_end: Some(start + frames.len()) });
+                        stop: DeliveryStop::InvalidProgress, ambiguous_end: Some(start + count) });
                     break;
                 }
                 observed.queued_frames += accepted;

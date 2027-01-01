@@ -235,8 +235,8 @@ impl FrameCredits {
 /// Tick-owned connection endpoint (not Clone, so one ordered outbound producer).
 pub struct ConnectionIo {
     packets: Receiver<InboundPacket>,
-    critical: Sender<ChargedFrame>,
-    visual: Sender<ChargedFrame>,
+    critical: mpsc::Sender<ChargedFrame>,
+    visual: mpsc::Sender<ChargedFrame>,
     critical_credits: Arc<FrameCredits>,
     visual_credits: Arc<FrameCredits>,
     budget: Arc<OutboundBudget>,
@@ -255,8 +255,8 @@ pub struct ConnectionIo {
 
 pub(super) struct SocketQueues {
     pub(super) packets: Sender<InboundPacket>,
-    critical: Receiver<ChargedFrame>,
-    visual: Receiver<ChargedFrame>,
+    critical: mpsc::Receiver<ChargedFrame>,
+    visual: mpsc::Receiver<ChargedFrame>,
     order: mpsc::Receiver<FrameClass>,
     delivery: Arc<ConnDeliveryCounter>,
     budget: Arc<OutboundBudget>,
@@ -272,9 +272,13 @@ fn connection_channels_with_budget(
     config: &ListenerConfig, admission: Arc<OwnedSemaphorePermit>, max_outbound_bytes: usize,
     counters: Arc<BoundaryCounters>,
 ) -> (ConnectionIo, SocketQueues) {
+    // The inbound packet bridge retains its existing crossbeam error API.
     let (packet_tx, packets) = bounded(config.packet_capacity);
-    let (critical, critical_rx) = bounded(config.critical_capacity);
-    let (visual, visual_rx) = bounded(config.visual_capacity);
+    // R2 boundary: bounded block-allocated outbound entry channels avoid
+    // eagerly constructing every configured slot at connection admission.
+    // Exact per-packet FrameCredits remain independent of entry occupancy.
+    let (critical, critical_rx) = mpsc::channel(config.critical_capacity);
+    let (visual, visual_rx) = mpsc::channel(config.visual_capacity);
     let (order, order_rx) = mpsc::channel(config.critical_capacity.saturating_add(config.visual_capacity).max(1));
     let delivery = Arc::new(ConnDeliveryCounter::new());
     let budget = Arc::new(OutboundBudget { limit: max_outbound_bytes, used: AtomicUsize::new(0) });

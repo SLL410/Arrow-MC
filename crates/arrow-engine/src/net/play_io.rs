@@ -120,9 +120,9 @@ impl SocketQueues {
             let mut terminal = None;
             // A single valid large frame is sent directly, never growing the
             // reusable coalescing buffer beyond its fixed byte budget.
-            let direct = first.frame.len() > BATCH_BYTES;
+            let direct = first.packet().len() > BATCH_BYTES;
             if !direct {
-                write_buf.extend_from_slice(first.frame.as_bytes());
+                write_buf.extend_from_slice(first.packet().as_bytes());
                 // If a ready KeepAlive preempted an already staged gameplay
                 // frame, flush it before resuming that frame. No second stage.
                 while pending.is_none() && write_buf.len() < BATCH_BYTES && batch_packets < BATCH_PACKETS {
@@ -146,11 +146,11 @@ impl SocketQueues {
                             break;
                         }
                     };
-                    if next.frame.len() > BATCH_BYTES - write_buf.len() {
+                    if next.packet().len() > BATCH_BYTES - write_buf.len() {
                         pending = Some(next);
                         break;
                     }
-                    write_buf.extend_from_slice(next.frame.as_bytes());
+                    write_buf.extend_from_slice(next.packet().as_bytes());
                     if let Some(charge) = next.charge.take() { batch_charge.absorb(charge); }
                     batch_packets += 1;
                     batch_system_chat += u64::from(next.packet_id == SystemChat::PACKET_ID);
@@ -160,7 +160,7 @@ impl SocketQueues {
             // leave a partial frame, so terminate this socket, never replay it.
             match tokio::time::timeout(write_timeout, async {
                 if direct {
-                    write_frame(writer, &first.frame).await?;
+                    write_frame(writer, first.packet()).await?;
                 } else {
                     writer.write_all(&write_buf).await.map_err(transport_error)?;
                 }

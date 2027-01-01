@@ -11,7 +11,7 @@ use std::num::NonZeroU64;
 use std::sync::Arc;
 
 use arrow_game::types::{ConnGen, PlayerId, WorldRev};
-use arrow_protocol::{EncodedPacket, packets::config::ClientInformation};
+use arrow_protocol::{TaggedPacket, packets::config::ClientInformation};
 use tokio::sync::oneshot;
 use uuid::Uuid;
 
@@ -65,9 +65,9 @@ pub(super) struct InitialPlayCache {
     pub(super) view_distance: u8,
     pub(super) compression: Option<usize>,
     pub(super) hashed_seed: i64,
-    pub(super) radius: EncodedPacket,
-    pub(super) game_event: EncodedPacket,
-    pub(super) chunk_batch_start: EncodedPacket,
+    pub(super) radius: TaggedPacket,
+    pub(super) game_event: TaggedPacket,
+    pub(super) chunk_batch_start: TaggedPacket,
 }
 
 pub(super) type AllChunksIdleProof = (NonZeroU64, WorldRev, u64, u64, u64, u8, usize);

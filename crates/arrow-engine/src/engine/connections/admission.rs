@@ -327,7 +327,7 @@ pub(in crate::engine) fn drain_lifecycle(
                 }
             }
             LifecycleEvent::LoginRequested { conn, username, uuid, respond } => {
-                observe_connection_result(connections, &mut observations, conn, |connections| connections.login_requested(config, persistence, conn, username, uuid, respond))?;
+                observe_connection_result(connections, &mut observations, conn, |connections| connections.login_requested(config, state, persistence, conn, (username, uuid), respond))?;
             }
             LifecycleEvent::LoginComplete { conn, username, uuid, player_id, conn_gen } => {
                 observe_connection_result(connections, &mut observations, conn, |connections| connections.login_complete(state, conn, &username, uuid, player_id, conn_gen))?;

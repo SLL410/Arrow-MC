@@ -77,15 +77,14 @@ impl ConnectionLifecycle {
     pub(in crate::engine) fn login_requested(
         &mut self,
         config: &EngineConfig,
+        state: &EngineState,
         persistence: &mut PersistenceQueue,
         conn: ConnId,
-        username: String,
-        uuid: Uuid,
+        (username, uuid): (String, Uuid),
         respond: oneshot::Sender<LoginDecision>,
     ) -> Result<(), ActionFault> {
-        let duplicate_or_closing = self.active_by_player.values().any(|id| {
-            self.entries.get(id).and_then(|other| other.phase.session()).is_some_and(|session| session.uuid == uuid)
-        }) || self.closing.iter().any(|session| session.uuid == uuid);
+        let duplicate_or_closing = state.players.by_uuid(uuid).is_some()
+            || self.closing.iter().any(|session| session.uuid == uuid);
         let Some(entry) = self.entries.get_mut(&conn) else {
             let _ = respond.send(LoginDecision::Deny { reason: "Connection closed".into() });
             return Err(ActionFault::protocol(conn, "unexpected or stale lifecycle connection"));
@@ -413,6 +412,8 @@ impl ArrowEngine {
             &mut self.connections, &mut self.persistence)?;
         tracing::trace!(events = observed.events, status_responses = observed.status_responses, "lifecycle dispositions");
         let mut dropped = self.observe_disconnected(observed.disconnected);
+        self.persistence.dispatch_ready_loads(&self.connections.ids, &self.post_commit)
+            .map_err(|error| EngineFault::InvariantFault(error.to_string()))?;
         let observed = drain_persistence_completions(&self.config, &self.official, &mut self.state,
             &mut self.connections, &mut self.persistence);
         dropped += self.observe_disconnected(observed.disconnected);

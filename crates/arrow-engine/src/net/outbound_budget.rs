@@ -5,9 +5,8 @@ use super::{ConnectionIo, DisconnectReason, FrameClass, FrameCredits, OutboundBu
 use crate::net::InboxMetrics;
 use arrow_protocol::{ClientboundPacket, EncodedPacket, PacketFramer, PacketMeta, TaggedPacket};
 use arrow_protocol::packets::play::PlayKeepAliveS2C;
-use crossbeam_channel::TrySendError;
-use std::{collections::VecDeque, sync::{Arc, atomic::Ordering}};
-use tokio::sync::watch;
+use std::{ops::Range, sync::{Arc, atomic::Ordering}};
+use tokio::sync::{mpsc::error::TrySendError, watch};
 
 /// A charged frame or batch releases on successful flush, error, cancellation
 /// or queue destruction. Transfer from retained bytes never reserves again.
@@ -50,7 +49,8 @@ impl Drop for SlotCharge {
 
 pub(super) enum ChargedFrame {
     Single { frame: EncodedPacket, verified_meta: Option<PacketMeta>, charge: BudgetCharge, slots: SlotCharge },
-    Batch { packets: VecDeque<TaggedPacket>, shared_meta: Option<PacketMeta>, charge: BudgetCharge, slots: SlotCharge },
+    Batch { packets: Arc<[TaggedPacket]>, cursor: usize, end: usize,
+        shared_meta: Option<PacketMeta>, charge: BudgetCharge, slots: SlotCharge },
 }
 
 fn outbound_invariant(reason: &str) -> DisconnectReason {
@@ -86,18 +86,38 @@ impl ConnectionIo {
 
     /// Return the exact consecutive accepted prefix. The untouched input
     /// suffix remains caller-owned on Full/Closed; no critical drop policy.
-    /// Only immutable tagged packets can take the shared-provenance path.
+    /// Allocate immutable ownership for a legacy slice only on the batch path.
     pub(crate) fn try_send_critical_batch(&mut self, frames: &[TaggedPacket], metrics: &mut InboxMetrics)
         -> (usize, Option<OutboundError>) {
+        self.try_send_critical_batch_from(frames, || (Arc::from(frames), 0..frames.len()), metrics)
+    }
+
+    /// Borrow a validated contiguous range of the actual immutable packets.
+    /// Accepted count is relative to range.start, not an absolute array index.
+    pub(crate) fn try_send_critical_shared_batch(
+        &mut self, frames: &Arc<[TaggedPacket]>, range: Range<usize>, metrics: &mut InboxMetrics,
+    ) -> (usize, Option<OutboundError>) {
+        let Some(slice) = frames.get(range.clone()) else {
+            // Structural InvalidProgress sentinel used by the critical
+            // publication owner. No visual send/drop metric or wire effect.
+            return (0, Some(OutboundError::VisualDropped));
+        };
+        self.try_send_critical_batch_from(slice, || (Arc::clone(frames), range), metrics)
+    }
+
+    fn try_send_critical_batch_from(
+        &mut self, frames: &[TaggedPacket], share: impl FnOnce() -> (Arc<[TaggedPacket]>, Range<usize>),
+        metrics: &mut InboxMetrics,
+    ) -> (usize, Option<OutboundError>) {
         if frames.is_empty() { return (0, None); }
         if self.order.is_none() { return (0, Some(OutboundError::Closed)); }
         if frames.len() > 1
             && let Some(bytes) = frames.iter().try_fold(0usize, |total, frame| total.checked_add(frame.len()))
-            && let Some(result) = self.offer_critical_batch(frames, bytes, metrics)
+            && let Some(result) = self.offer_critical_batch(frames, bytes, share, metrics)
         { return result; }
 
         // The whole batch did not fit. Use the exact old single-frame
-        // reserve, Full/Closed, and byte-overflow policy, in input order.
+        // reserve, Full/Closed and byte-overflow policy, in input order.
         for (index, frame) in frames.iter().enumerate() {
             if let Err(error) = self.try_send_critical_tagged(frame.clone(), metrics) {
                 return (index, Some(error));
@@ -106,8 +126,10 @@ impl ConnectionIo {
         (frames.len(), None)
     }
 
-    fn offer_critical_batch(&mut self, frames: &[TaggedPacket], bytes: usize, metrics: &mut InboxMetrics)
-        -> Option<(usize, Option<OutboundError>)> {
+    fn offer_critical_batch(
+        &mut self, frames: &[TaggedPacket], bytes: usize,
+        share: impl FnOnce() -> (Arc<[TaggedPacket]>, Range<usize>), metrics: &mut InboxMetrics,
+    ) -> Option<(usize, Option<OutboundError>)> {
         let Some(order) = self.order.as_ref() else { return Some((0, Some(OutboundError::Closed))); };
         if !self.budget.reserve(bytes) { return None; }
         let charge = BudgetCharge { budget: Arc::clone(&self.budget), bytes };
@@ -115,7 +137,11 @@ impl ConnectionIo {
         let slots = SlotCharge { credits: Arc::clone(&self.critical_credits), count: frames.len() };
         let shared_meta = frames.first().and_then(TaggedPacket::verified_meta)
             .filter(|meta| frames.iter().all(|frame| frame.verified_meta() == Some(*meta)));
-        let charged = ChargedFrame::Batch { packets: frames.iter().cloned().collect(), shared_meta, charge, slots };
+        // The source creates ownership only after BOTH full reservations.
+        // Dense fanout clones just the existing Arc, never individual tags.
+        let (packets, range) = share();
+        debug_assert!(packets.get(range.clone()).is_some_and(|slice| slice.len() == frames.len()));
+        let charged = ChargedFrame::Batch { packets, cursor: range.start, end: range.end, shared_meta, charge, slots };
         let result = match self.critical.try_send(charged) {
             Ok(()) => {
                 if order.try_send(FrameClass::Critical).is_err() {
@@ -131,7 +157,7 @@ impl ConnectionIo {
                 metrics.critical_overflows += 1;
                 (0, Some(frames.first().map_or(OutboundError::Closed, |frame| OutboundError::CriticalFull(frame.packet().clone()))))
             }
-            Err(TrySendError::Disconnected(_)) => (0, Some(OutboundError::Closed)),
+            Err(TrySendError::Closed(_)) => (0, Some(OutboundError::Closed)),
         };
         Some(result)
     }
@@ -194,9 +220,9 @@ impl ConnectionIo {
         };
         let queue = match class { FrameClass::Critical => &self.critical, FrameClass::Visual => &self.visual };
         // Logical packet capacity is authoritative even if an earlier batch
-        // occupies just one physical crossbeam entry.
+        // occupies just one physical outbound entry.
         let sent = if reserved { queue.try_send(charged) }
-            else if order.is_closed() { Err(TrySendError::Disconnected(charged)) }
+            else if queue.is_closed() || order.is_closed() { Err(TrySendError::Closed(charged)) }
             else { Err(TrySendError::Full(charged)) };
         match sent {
             Ok(()) => {
@@ -229,7 +255,7 @@ impl ConnectionIo {
                     Err(OutboundError::VisualDropped)
                 }
             },
-            Err(TrySendError::Disconnected(charged)) => {
+            Err(TrySendError::Closed(charged)) => {
                 let ChargedFrame::Single { mut charge, .. } = charged else { return Err(OutboundError::Closed); };
                 if retained {
                     self.retained_bytes = self.retained_bytes.checked_add(bytes).expect("restore retained charge");
@@ -252,18 +278,29 @@ impl Drop for ConnectionIo {
 // A staged frame has already been dequeued and checked. Keep its transport
 // origin so a later gameplay frame cannot overtake it and a ready KeepAlive
 // still takes priority over a staged gameplay frame at the next batch.
+enum WriterPayload {
+    Single(EncodedPacket),
+    Shared { packets: Arc<[TaggedPacket]>, index: usize },
+}
 pub(super) struct WriterFrame {
-    pub(super) frame: EncodedPacket,
+    payload: WriterPayload,
     pub(super) packet_id: i32,
     pub(super) keepalive: bool,
     pub(super) charge: Option<BudgetCharge>,
 }
 
 impl WriterFrame {
+    pub(super) fn packet(&self) -> &EncodedPacket {
+        match &self.payload {
+            WriterPayload::Single(frame) => frame,
+            WriterPayload::Shared { packets, index } => packets[*index].packet(),
+        }
+    }
+
     pub(super) fn keepalive(framer: &PacketFramer, id: i64) -> Result<Self, DisconnectReason> {
         let frame = framer.encode_to_encoded(&PlayKeepAliveS2C { id })
             .map_err(|error| DisconnectReason::Protocol(error.to_string()))?;
-        Ok(Self { frame, packet_id: PlayKeepAliveS2C::PACKET_ID, keepalive: true, charge: None })
+        Ok(Self { payload: WriterPayload::Single(frame), packet_id: PlayKeepAliveS2C::PACKET_ID, keepalive: true, charge: None })
     }
 }
 
@@ -271,7 +308,9 @@ impl WriterFrame {
 /// packet credits and unflushed bytes stay owned until each packet is staged
 /// or this exact socket is destroyed. A later order token cannot pass them.
 pub(super) struct PendingBatch {
-    packets: VecDeque<TaggedPacket>,
+    packets: Arc<[TaggedPacket]>,
+    cursor: usize,
+    end: usize,
     packet_id: Option<i32>,
     charge: BudgetCharge,
     slots: SlotCharge,
@@ -279,21 +318,34 @@ pub(super) struct PendingBatch {
 
 impl PendingBatch {
     fn next(&mut self, framer: &PacketFramer) -> Result<WriterFrame, DisconnectReason> {
-        let packet = self.packets.pop_front().ok_or_else(|| outbound_invariant("empty packet batch"))?;
+        let index = self.cursor;
+        if index >= self.end || self.end > self.packets.len() {
+            return Err(outbound_invariant("invalid pending packet range"));
+        }
+        let frame = self.packets[index].packet();
         self.slots.release_one()?;
-        let frame = packet.into_packet();
         let charge = self.charge.split(frame.len())?;
-        if self.packets.is_empty() && (self.slots.count != 0 || self.charge.bytes != 0) {
+        self.cursor += 1;
+        if self.cursor == self.end && (self.slots.count != 0 || self.charge.bytes != 0) {
             return Err(outbound_invariant("batch charge remainder"));
         }
-        // For mixed, raw or mismatched provenance every packet gets its own
-        // real wire inspection; never infer later IDs from the first bytes.
-        let packet_id = match self.packet_id {
-            Some(id) => id,
+        // Use the homogeneous batch ID first, otherwise this packet's own
+        // immutable tag only if it matches the socket profile. Untagged or
+        // profile-mismatched packets still require their own wire inspection.
+        let packet_id = match self.packet_id.or_else(|| {
+            self.packets[index]
+                .verified_meta()
+                .filter(|meta| meta.matches_profile(framer))
+                .map(|meta| meta.packet_id())
+        }) {
+            Some(packet_id) => packet_id,
             None => framer.peek_packet_id(frame.as_bytes())
                 .map_err(|error| DisconnectReason::Protocol(error.to_string()))?,
         };
-        Ok(WriterFrame { frame, packet_id, keepalive: false, charge: Some(charge) })
+        // The staged writer handle borrows the exact immutable packet
+        // through its own Arc; no per-frame Bytes or tag clone is needed.
+        Ok(WriterFrame { payload: WriterPayload::Shared { packets: Arc::clone(&self.packets), index },
+            packet_id, keepalive: false, charge: Some(charge) })
     }
 }
 
@@ -301,14 +353,16 @@ pub(super) fn next_pending_batch(pending: &mut Option<PendingBatch>, framer: &Pa
     -> Result<WriterFrame, DisconnectReason> {
     let batch = pending.as_mut().ok_or_else(|| outbound_invariant("missing packet batch"))?;
     let frame = batch.next(framer)?;
-    if batch.packets.is_empty() { *pending = None; }
+    if batch.cursor == batch.end { *pending = None; }
     Ok(frame)
 }
 
 impl SocketQueues {
-    pub(super) fn ordered_writer_frame(&self, framer: &PacketFramer, class: FrameClass, pending: &mut Option<PendingBatch>)
+    pub(super) fn ordered_writer_frame(&mut self, framer: &PacketFramer, class: FrameClass, pending: &mut Option<PendingBatch>)
         -> Result<WriterFrame, DisconnectReason> {
         if pending.is_some() { return Err(outbound_invariant("order token overtook packet batch")); }
+        // The sole producer sends the data entry fully BEFORE its order
+        // token. A received token therefore names one ready Tokio entry.
         let charged = match class {
             FrameClass::Critical => self.critical.try_recv(),
             FrameClass::Visual => self.visual.try_recv(),
@@ -323,11 +377,11 @@ impl SocketQueues {
                     _ => framer.peek_packet_id(frame.as_bytes())
                         .map_err(|error| DisconnectReason::Protocol(error.to_string()))?,
                 };
-                Ok(WriterFrame { frame, packet_id, keepalive: false, charge: Some(charge) })
+                Ok(WriterFrame { payload: WriterPayload::Single(frame), packet_id, keepalive: false, charge: Some(charge) })
             }
-            ChargedFrame::Batch { packets, shared_meta, charge, slots } => {
+            ChargedFrame::Batch { packets, cursor, end, shared_meta, charge, slots } => {
                 let packet_id = shared_meta.filter(|meta| meta.matches_profile(framer)).map(|meta| meta.packet_id());
-                *pending = Some(PendingBatch { packets, packet_id, charge, slots });
+                *pending = Some(PendingBatch { packets, cursor, end, packet_id, charge, slots });
                 next_pending_batch(pending, framer)
             }
         }

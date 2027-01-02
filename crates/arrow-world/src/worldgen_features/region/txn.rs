@@ -89,18 +89,17 @@ impl DecorationRegion {
         Ok(c.get_block(x, p.y, z))
     }
     pub fn biome_at(&self, p: Pos) -> FeatureResult<&str> {
-        if !self.in_height(p) {
-            return Err(FeatureError::Outside(p));
-        }
+        let y =
+            p.y.clamp(self.build_height.start, self.build_height.end - 1);
         let c = self
             .chunks
             .get(&p.chunk())
             .ok_or(FeatureError::MissingChunk(p.chunk()))?;
         let (x, z) = p.local();
-        let sec = ((p.y >> 4) - MIN_SECTION_Y) as usize;
+        let sec = ((y >> 4) - MIN_SECTION_Y) as usize;
         Ok(c.sections[sec]
             .biomes
-            .get_biome(x >> 2, ((p.y & 15) as usize) >> 2, z >> 2))
+            .get_biome(x >> 2, ((y & 15) as usize) >> 2, z >> 2))
     }
     pub(in crate::worldgen_features) fn contains_entity(&self, p: Pos) -> FeatureResult<bool> {
         let c = self

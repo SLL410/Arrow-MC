@@ -275,6 +275,52 @@ pub(in crate::worldgen_features) fn predicate(
             let state = tx.data.state_spec(get(v, "state")?)?;
             vegetation_survives(tx, p, state)
         }
+        "minecraft:has_sturdy_face" => {
+            let face = match Face::parse(string(get(v, "direction")?)?)? {
+                Face::Down => crate::block_props::SturdyFace263::Down,
+                Face::Up => crate::block_props::SturdyFace263::Up,
+                Face::North => crate::block_props::SturdyFace263::North,
+                Face::South => crate::block_props::SturdyFace263::South,
+                Face::West => crate::block_props::SturdyFace263::West,
+                Face::East => crate::block_props::SturdyFace263::East,
+            };
+            let state_id = tx.read(p)?;
+            let phys = crate::block_props::official_block_physics_26_3(state_id)
+                .ok_or_else(|| invalid("unknown state in has_sturdy_face"))?;
+            match phys.sturdy_face(face, crate::block_props::SturdySupport263::Full) {
+                Some(v) => Ok(v),
+                None => Err(missing(format!(
+                    "uncached sturdy face support for state {state_id}"
+                ))),
+            }
+        }
+        "minecraft:solid" => {
+            let state_id = tx.read(p)?;
+            let phys = crate::block_props::official_block_physics_26_3(state_id)
+                .ok_or_else(|| invalid("unknown state in solid predicate"))?;
+            Ok(phys.blocks_motion())
+        }
+        "minecraft:matching_fluids" => {
+            let state_id = tx.read(p)?;
+            let fluid_id = block_fluid_id(tx.data, state_id)?;
+            let fluids = get(v, "fluids")?;
+            if let Some(s) = fluids.as_str() {
+                if s.starts_with('#') {
+                    return Err(missing("fluid tag in matching_fluids"));
+                }
+                return Ok(s == fluid_id);
+            }
+            for item in array(fluids)? {
+                let s = string(item)?;
+                if s.starts_with('#') {
+                    return Err(missing("fluid tag in matching_fluids"));
+                }
+                if s == fluid_id {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
         ty => Err(missing(format!(
             "block predicate {ty}; requires exact native state semantics"
         ))),
@@ -481,15 +527,113 @@ pub(in crate::worldgen_features) fn vegetation_survives(
     id: u32,
 ) -> FeatureResult<bool> {
     let state = tx.data.state(id)?;
-    if !is_vegetation(&state.name) {
-        return Err(missing(format!("survival rule for {}", state.name)));
+    let name = state.name.as_str();
+    if is_vegetation(name) || matches!(name, "minecraft:bush" | "minecraft:firefly_bush") {
+        let below = tx.read(Face::Down.offset(p)?)?;
+        if is_double_plant(name) && state.properties.get("half").is_some_and(|v| v == "upper") {
+            let b = tx.data.state(below)?;
+            return Ok(
+                b.name == state.name && b.properties.get("half").is_some_and(|v| v == "lower")
+            );
+        }
+        return tx.data.in_tag(below, "minecraft:supports_vegetation");
     }
-    let below = tx.read(Face::Down.offset(p)?)?;
-    if is_double_plant(&state.name) && state.properties.get("half").is_some_and(|v| v == "upper") {
-        let b = tx.data.state(below)?;
-        return Ok(b.name == state.name && b.properties.get("half").is_some_and(|v| v == "lower"));
+    match name {
+        "minecraft:dead_bush" | "minecraft:short_dry_grass" | "minecraft:tall_dry_grass" => {
+            let below = tx.read(Face::Down.offset(p)?)?;
+            tx.data.in_tag(below, "minecraft:supports_dry_vegetation")
+        }
+        "minecraft:azalea" | "minecraft:flowering_azalea" => {
+            let below = tx.read(Face::Down.offset(p)?)?;
+            tx.data.in_tag(below, "minecraft:supports_azalea")
+        }
+        "minecraft:moss_carpet" => {
+            let below = tx.read(Face::Down.offset(p)?)?;
+            Ok(!tx.data.air(below)?)
+        }
+        "minecraft:leaf_litter" => {
+            let below = tx.read(Face::Down.offset(p)?)?;
+            let phys = crate::block_props::official_block_physics_26_3(below)
+                .ok_or_else(|| invalid("unknown state below leaf_litter"))?;
+            match phys.sturdy_face(
+                crate::block_props::SturdyFace263::Up,
+                crate::block_props::SturdySupport263::Full,
+            ) {
+                Some(v) => Ok(v),
+                None => Err(missing(format!(
+                    "uncached sturdy face below leaf_litter ({below})"
+                ))),
+            }
+        }
+        "minecraft:spore_blossom" => {
+            let cur = tx.read(p)?;
+            let cur_phys = crate::block_props::official_block_physics_26_3(cur)
+                .ok_or_else(|| invalid("unknown state at spore_blossom"))?;
+            if cur_phys.has_water() {
+                return Ok(false);
+            }
+            let above_pos = Face::Up.offset(p)?;
+            if !tx.region.in_height(above_pos) {
+                return Ok(false);
+            }
+            let above = tx.read(above_pos)?;
+            let phys = crate::block_props::official_block_physics_26_3(above)
+                .ok_or_else(|| invalid("unknown state above spore_blossom"))?;
+            match phys.sturdy_face(
+                crate::block_props::SturdyFace263::Down,
+                crate::block_props::SturdySupport263::Full,
+            ) {
+                Some(v) => Ok(v),
+                None => Err(missing(format!(
+                    "uncached sturdy face above spore_blossom ({above})"
+                ))),
+            }
+        }
+        "minecraft:sugar_cane" => {
+            let below_pos = Face::Down.offset(p)?;
+            let below = tx.read(below_pos)?;
+            if tx.data.state(below)?.name == "minecraft:sugar_cane" {
+                return Ok(true);
+            }
+            if !tx.data.in_tag(below, "minecraft:supports_sugar_cane")? {
+                return Ok(false);
+            }
+            for face in [Face::North, Face::South, Face::East, Face::West] {
+                let adj_pos = face.offset(below_pos)?;
+                let adj = tx.read(adj_pos)?;
+                let phys = crate::block_props::official_block_physics_26_3(adj)
+                    .ok_or_else(|| invalid("unknown state adjacent to sugar_cane"))?;
+                if phys.has_water()
+                    || tx
+                        .data
+                        .in_tag(adj, "minecraft:supports_sugar_cane_adjacently")?
+                {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+        "minecraft:cactus" => {
+            for face in [Face::North, Face::South, Face::East, Face::West] {
+                let adj = tx.read(face.offset(p)?)?;
+                let phys = crate::block_props::official_block_physics_26_3(adj)
+                    .ok_or_else(|| invalid("unknown state adjacent to cactus"))?;
+                if phys.blocks_motion() || phys.has_lava() {
+                    return Ok(false);
+                }
+            }
+            let below = tx.read(Face::Down.offset(p)?)?;
+            let below_ok = tx.data.state(below)?.name == "minecraft:cactus"
+                || tx.data.in_tag(below, "minecraft:supports_cactus")?;
+            if !below_ok {
+                return Ok(false);
+            }
+            let cur_phys = crate::block_props::official_block_physics_26_3(tx.read(p)?)
+                .ok_or_else(|| invalid("unknown state at cactus"))?;
+            Ok(!cur_phys.is_liquid())
+        }
+        _ => Err(missing(format!("survival rule for {}", state.name))),
     }
-    tx.data.in_tag(below, "minecraft:supports_vegetation")
 }
 pub(in crate::worldgen_features) fn simple_block(
     tx: &mut FeatureTxn<'_, '_>,
@@ -543,5 +687,42 @@ pub(in crate::worldgen_features) fn simple_block(
     } else {
         tx.write(p, id)?;
         Ok(true)
+    }
+}
+
+fn block_fluid_id(data: &OfficialFeatureData, state_id: u32) -> FeatureResult<&'static str> {
+    let phys = crate::block_props::official_block_physics_26_3(state_id)
+        .ok_or_else(|| invalid("unknown state in matching_fluids"))?;
+    if !phys.has_fluid() {
+        return Ok("minecraft:empty");
+    }
+    let state = data.state(state_id)?;
+    match state.name.as_str() {
+        "minecraft:water" => {
+            let level = state
+                .properties
+                .get("level")
+                .and_then(|v| v.parse::<u8>().ok())
+                .ok_or_else(|| invalid("water level"))?;
+            Ok(if level == 0 {
+                "minecraft:water"
+            } else {
+                "minecraft:flowing_water"
+            })
+        }
+        "minecraft:lava" => {
+            let level = state
+                .properties
+                .get("level")
+                .and_then(|v| v.parse::<u8>().ok())
+                .ok_or_else(|| invalid("lava level"))?;
+            Ok(if level == 0 {
+                "minecraft:lava"
+            } else {
+                "minecraft:flowing_lava"
+            })
+        }
+        _ if phys.has_water() => Ok("minecraft:water"),
+        name => Err(missing(format!("exact fluid state for {name}"))),
     }
 }

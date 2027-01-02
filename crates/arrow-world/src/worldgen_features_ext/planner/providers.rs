@@ -570,10 +570,10 @@ impl Builder<'_> {
         if depth > MAX_RECURSION {
             return Err(ExtFeatureError::Capacity);
         }
-        if !self.input.inside(origin) {
+        let t = text(field(config, "type")?)?;
+        if !self.input.inside(origin) && t != "minecraft:ore" {
             return Err(missing(format!("outside feature origin {origin:?}")));
         }
-        let t = text(field(config, "type")?)?;
         let v = config;
         let result = match t {
             "minecraft:ore" => self.ore(v, origin, false)?,

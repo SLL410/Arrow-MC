@@ -136,10 +136,11 @@ pub(super) fn configured_attempt(
         return Err(FeatureError::Capacity("configured feature recursion"));
     }
     budget.consume()?;
-    if !tx.region.in_height(p) {
+    let feat_ty = string(get(v, "type")?)?;
+    if !tx.region.in_height(p) && feat_ty != "minecraft:ore" {
         return Ok(false);
     }
-    match string(get(v, "type")?)? {
+    match feat_ty {
         "minecraft:tree" => tree_feature(tx, r, v, p),
         "minecraft:simple_block" => simple_block(tx, r, v, p),
         "minecraft:disk" => disk(tx, r, v, p),

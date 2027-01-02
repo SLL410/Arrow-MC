@@ -267,7 +267,7 @@ impl Builder<'_> {
                     if boundary {
                         if at[1] >= self.input.min_y() && !self.solid(add(at, [0, -1, 0])?)? {
                             self.write(at, air, 2)?;
-                        } else if self.facts(s)?.solid && self.name(s)? != "minecraft:chest" {
+                        } else if self.solid_state(s)? && self.name(s)? != "minecraft:chest" {
                             let state = if y == -1 && self.random.bounded(4)? != 0 {
                                 mossy
                             } else {
@@ -334,6 +334,7 @@ pub(crate) struct StagedFeaturePlan {
     pub(crate) completed: bool,
     pub(crate) writes: Vec<ExtBlockWrite>,
     pub(crate) postprocess: BTreeSet<Pos>,
+    pub(crate) effects: Vec<DecorationEffect>,
 }
 /// A complete decoded local region carries its caller-supplied build
 /// bounds. The legacy standard-chunk test caller remains supported without
@@ -354,12 +355,17 @@ impl<'a> From<&'a BTreeMap<(i32, i32), DecodedChunk>> for LocalDecorationSource<
 }
 impl<'a> LocalDecorationSource<'a> {
     fn input(self, staged: &'a BTreeMap<DecorationPos, u32>) -> FeatureInput<'a> {
-        let (chunks, bounds) = match self {
-            Self::Region(region) => (region.chunks(), region.build_bounds()),
-            Self::Standard(chunks) => (chunks, MIN_Y..MAX_Y_EXCLUSIVE),
+        let (chunks, heights, bounds) = match self {
+            Self::Region(region) => (
+                region.chunks(),
+                Some(region.worldgen_heights()),
+                region.build_bounds(),
+            ),
+            Self::Standard(chunks) => (chunks, None, MIN_Y..MAX_Y_EXCLUSIVE),
         };
         FeatureInput::Decoration {
             chunks,
+            heights,
             staged,
             min_y: bounds.start,
             max_y: bounds.end,
@@ -427,27 +433,26 @@ pub(in crate::worldgen_features_ext) fn finish_staged(
             "nested placement continuation requires the owning placement chain",
         ));
     };
-    // Existing FeatureTxn can stage block/postprocess results only. Reject a
-    // complete plan that would need an unbound native block-entity or tick
-    // disposition. End gateway creates a BE even with no explicit exit.
+    // Gateways and templates have no decoration effect yet. An end gateway
+    // creates a block entity even with no explicit exit.
     if completed
-        && (matches!(
-            feature_type,
-            "minecraft:end_gateway" | "minecraft:monster_room"
-        ) || !chest.is_empty()
-            || !spawner.is_empty()
-            || !templates.is_empty()
-            || !gateway.is_empty()
-            || !ticks.is_empty())
+        && (feature_type == "minecraft:end_gateway" || !templates.is_empty() || !gateway.is_empty())
     {
         return Err(missing(format!(
-            "native BE/tick/template ownership for {feature_type}"
+            "native BE/template ownership for {feature_type}"
         )));
     }
+    let effects = chest
+        .into_iter()
+        .map(DecorationEffect::Chest)
+        .chain(spawner.into_iter().map(DecorationEffect::Spawner))
+        .chain(ticks.into_iter().map(DecorationEffect::Tick))
+        .collect();
     Ok(StagedFeaturePlan {
         completed,
         writes: writes.into_values().collect(),
         postprocess: post,
+        effects,
     })
 }
 

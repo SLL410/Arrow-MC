@@ -296,6 +296,15 @@ pub struct TickIntent {
     pub fluid: bool,
     pub delay: i32,
 }
+/// What a placed feature needs beyond its blocks. The owner of the chunk turns
+/// these into block entities and scheduled ticks. A later feature may replace
+/// the block, so apply one only if its block is still there.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum DecorationEffect {
+    Chest(ChestLootIntent),
+    Spawner(SpawnerIntent),
+    Tick(TickIntent),
+}
 #[derive(Clone, Debug)]
 pub struct TemplateIntent {
     pub template_id: String,

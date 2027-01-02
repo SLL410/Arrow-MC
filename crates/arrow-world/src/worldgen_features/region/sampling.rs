@@ -125,7 +125,26 @@ pub(in crate::worldgen_features) fn sample_int(
             let b = span - a;
             Ok(lo + r.next_int(b + 1)? + r.next_int(a + 1)?)
         }
+        "minecraft:clamped_normal" => {
+            let lo = int(get(v, "min_inclusive")?)?;
+            let hi = int(get(v, "max_inclusive")?)?;
+            if lo > hi {
+                return Err(invalid("clamped normal interval"));
+            }
+            let mean = finite_f64(get(v, "mean")?)? as f32;
+            let deviation = finite_f64(get(v, "deviation")?)? as f32;
+            let value = mean + r.next_gaussian() as f32 * deviation;
+            Ok(value.clamp(lo as f32, hi as f32) as i32)
+        }
         ty => Err(missing(format!("integer provider {ty}"))),
+    }
+}
+/// `Mth.nextInt`: an empty range returns `lo` without drawing.
+fn mth_next_int(r: &mut FeatureRandom, lo: i32, hi: i32) -> FeatureResult<i32> {
+    if lo >= hi {
+        Ok(lo)
+    } else {
+        inclusive(r, lo, hi)
     }
 }
 pub(in crate::worldgen_features) fn sample_height(
@@ -193,6 +212,20 @@ pub(in crate::worldgen_features) fn sample_height(
                 let a = (span - plateau) / 2;
                 let b = span - a;
                 Ok(lo + r.next_int(b + 1)? + r.next_int(a + 1)?)
+            }
+            "minecraft:very_biased_to_bottom" => {
+                let lo = anchor(get(v, "min_inclusive")?, region)?;
+                let hi = anchor(get(v, "max_inclusive")?, region)?;
+                let inner = int_field(v, "inner", 1)?;
+                if inner < 1 {
+                    return Err(invalid("height inner"));
+                }
+                if hi - lo - inner < 0 {
+                    return Ok(lo);
+                }
+                let top = mth_next_int(r, lo + inner, hi)?;
+                let top = mth_next_int(r, lo, top - 1)?;
+                mth_next_int(r, lo, top - 1 + inner)
             }
             ty => Err(missing(format!("height provider {ty}"))),
         }
@@ -519,6 +552,9 @@ pub(in crate::worldgen_features) fn is_vegetation(name: &str) -> bool {
                 | "minecraft:orange_tulip"
                 | "minecraft:white_tulip"
                 | "minecraft:pink_tulip"
+                | "minecraft:lily_of_the_valley"
+                | "minecraft:wildflowers"
+                | "minecraft:sweet_berry_bush"
         )
 }
 pub(in crate::worldgen_features) fn vegetation_survives(
@@ -539,6 +575,14 @@ pub(in crate::worldgen_features) fn vegetation_survives(
         return tx.data.in_tag(below, "minecraft:supports_vegetation");
     }
     match name {
+        "minecraft:pumpkin" => Ok(true),
+        // MushroomBlock also accepts a solid block in light below 13. Chunks
+        // have no light data while features run, and vanilla then reads 15.
+        "minecraft:brown_mushroom" | "minecraft:red_mushroom" => {
+            let below = tx.read(Face::Down.offset(p)?)?;
+            tx.data
+                .in_tag(below, "minecraft:overrides_mushroom_light_requirement")
+        }
         "minecraft:dead_bush" | "minecraft:short_dry_grass" | "minecraft:tall_dry_grass" => {
             let below = tx.read(Face::Down.offset(p)?)?;
             tx.data.in_tag(below, "minecraft:supports_dry_vegetation")
@@ -669,15 +713,17 @@ pub(in crate::worldgen_features) fn simple_block(
     }
     if is_double_plant(&state.name) {
         // Java SimpleBlockFeature checks upper cell before DoublePlantBlock
-        // places both halves. Ordinary dry plants have no matching non-air
-        // fluid exception supported here, so only air is accepted above.
+        // places both halves: air, or a replaceable block with the same fluid.
+        // These plants are dry, so that means a replaceable block without one.
         let above = Face::Up.offset(p)?;
         if !tx.region.in_height(above) {
             return Ok(false);
         }
         let upper_old = tx.read(above)?;
-        if !tx.data.air(upper_old)? {
-            return Err(missing("double plant non-air upper replacement semantics"));
+        let upper_phys = crate::block_props::official_block_physics_26_3(upper_old)
+            .ok_or_else(|| invalid("unknown state above double plant"))?;
+        if !upper_phys.is_air() && (upper_phys.has_fluid() || !upper_phys.is_replaceable()) {
+            return Ok(false);
         }
         let lower = tx.data.property(id, "half", "lower")?;
         let upper = tx.data.property(id, "half", "upper")?;

@@ -5,7 +5,7 @@ use crate::anvil::DecodedChunk;
 use crate::block_props::{
     SturdyFace263, SturdySupport263, is_face_sturdy, official_block_physics_26_3,
 };
-use crate::heightmap::HeightmapKind;
+use crate::heightmap::{HeightmapKind, WorldgenHeights};
 use crate::resolve_block_state_id;
 use crate::worldgen::WorldgenAssets;
 use crate::worldgen_features::Pos as DecorationPos;
@@ -18,6 +18,7 @@ pub(in crate::worldgen_features_ext) enum FeatureInput<'a> {
     Witnessed(&'a ExtRegion<'a>),
     Decoration {
         chunks: &'a BTreeMap<(i32, i32), DecodedChunk>,
+        heights: Option<&'a BTreeMap<(i32, i32), WorldgenHeights>>,
         staged: &'a BTreeMap<DecorationPos, u32>,
         min_y: i32,
         max_y: i32,
@@ -81,7 +82,7 @@ impl FeatureInput<'_> {
                 .get(&s)
                 .ok_or_else(|| missing(format!("native state facts {s}"))),
             Self::Decoration { .. } => Err(missing(format!(
-                "BlockState.isSolid/legacySolid is not present in pinned LUT ({s})"
+                "witnessed state facts in decoration mode ({s})"
             ))),
         }
     }
@@ -161,7 +162,13 @@ impl<'a> Builder<'a> {
         self.input.facts(s)
     }
     pub(super) fn solid(&self, p: Pos) -> R<bool> {
-        Ok(self.facts(self.state(p)?)?.solid)
+        self.solid_state(self.state(p)?)
+    }
+    pub(super) fn solid_state(&self, s: u32) -> R<bool> {
+        if let FeatureInput::Witnessed(_) = self.input {
+            return Ok(self.facts(s)?.solid);
+        }
+        crate::block_props::is_solid(s).ok_or_else(|| invalid("solid state"))
     }
     pub(super) fn solid_render(&self, p: Pos) -> R<bool> {
         let s = self.state(p)?;
@@ -261,10 +268,23 @@ impl<'a> Builder<'a> {
                     .ok_or_else(|| missing(format!("OCEAN_FLOOR_WG ({x},{z})")));
             }
             FeatureInput::Decoration {
+                heights: Some(heights),
+                min_y,
+                ..
+            } => {
+                let at = (x.div_euclid(16), z.div_euclid(16));
+                return heights
+                    .get(&at)
+                    .map(|h| h.ocean_floor(x.rem_euclid(16) as usize, z.rem_euclid(16) as usize))
+                    .map(|y| y.max(min_y))
+                    .ok_or_else(|| missing(format!("missing chunk {at:?}")));
+            }
+            FeatureInput::Decoration {
                 chunks,
                 staged,
                 min_y,
                 max_y,
+                ..
             } if self.writes.is_empty() && staged.is_empty() => {
                 let cx = x.div_euclid(16);
                 let cz = z.div_euclid(16);

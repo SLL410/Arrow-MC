@@ -420,6 +420,15 @@ pub(in crate::worldgen_features) fn modifier_positions(
                 vec![]
             })
         }
+        "minecraft:surface_water_depth_filter" => {
+            let floor = height_at(tx, p, "OCEAN_FLOOR")?;
+            let surface = height_at(tx, p, "WORLD_SURFACE")?;
+            Ok(if surface - floor <= int(get(v, "max_water_depth")?)? {
+                vec![p]
+            } else {
+                vec![]
+            })
+        }
         "minecraft:surface_relative_threshold_filter" => {
             let surface = height_at(tx, p, string(get(v, "heightmap")?)?)?;
             let lo = int_field(v, "min_inclusive", i32::MIN)?;

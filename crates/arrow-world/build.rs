@@ -18,6 +18,7 @@ const HEADER_LEN: usize = 10;
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=data/block_light_26_3.bin");
+    println!("cargo:rerun-if-changed=data/block_solid_26_3.bin");
     println!("cargo:rerun-if-env-changed=ARROW_REPORTS_DIR");
 
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
@@ -41,6 +42,9 @@ fn main() {
     });
 
     check_sha(&raw, LIGHT_SHA, "official block light table");
+    let solid = fs::read(manifest_dir.join("data/block_solid_26_3.bin"))
+        .expect("read pinned MC 26.3 block solid table");
+    check_sha(&solid, SOLID_SHA, "official block solid table");
     assert!(
         raw.len() >= HEADER_LEN,
         "pinned block_light_26_3.bin too short: {} bytes",
@@ -197,6 +201,9 @@ const STATE_COUNT: usize = 35723;
 const MATERIAL_COUNT: usize = 71;
 const REPORT_SHA: &str = "7a0de8aaf7b04d00c40b8ffdc4cfe75184cff2e821d336a020573201867105a4";
 const LIGHT_SHA: &str = "6dfb1f4ffc4ba6cefeb591d4f3993be8db14391d9c782c3b0c347508e2d00db8";
+/// One bit per state id (low bit first): `BlockState.isSolid()` of the pinned
+/// 26.3 server after `Bootstrap.bootStrap()`, 31,141 of 35,723 states set.
+const SOLID_SHA: &str = "787b6fff39fbf52ef7477915a3dc0dec25f48eafda3b642d0fc345cdb3ec4a10";
 const PHYSICS_SHA: &str = "b2e517af230d21102b8dcdf37133853abaf00aecf8785bdad6c157641737f119";
 const STATE_DICTIONARY: [u32; 146] = [
     0x00000000, 0x00000220, 0x00000400, 0x00000410, 0x00000411, 0x000004c0, 0x000004c4, 0x000004d0,

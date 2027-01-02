@@ -61,6 +61,61 @@ impl HeightmapKind {
     }
 }
 
+/// `WORLD_SURFACE_WG` and `OCEAN_FLOOR_WG` of one chunk.
+///
+/// Vanilla updates these two while it builds terrain and never again: blocks
+/// placed by features, in this chunk or by a neighbour, do not change them.
+/// Capture them after carving, before any decoration touches the chunk.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct WorldgenHeights {
+    world_surface: [i16; 256],
+    ocean_floor: [i16; 256],
+}
+impl WorldgenHeights {
+    /// `None` if the chunk holds an unknown block state.
+    #[must_use]
+    pub fn capture(chunk: &DecodedChunk) -> Option<Self> {
+        Some(Self {
+            world_surface: first_free(chunk, HeightmapKind::WorldSurface)?,
+            ocean_floor: first_free(chunk, HeightmapKind::OceanFloor)?,
+        })
+    }
+    /// First free Y above the chunk-local column, `MIN_Y` if it has no match.
+    #[must_use]
+    pub fn world_surface(&self, x: usize, z: usize) -> i32 {
+        i32::from(self.world_surface[(z << 4) | x])
+    }
+    #[must_use]
+    pub fn ocean_floor(&self, x: usize, z: usize) -> i32 {
+        i32::from(self.ocean_floor[(z << 4) | x])
+    }
+}
+fn first_free(chunk: &DecodedChunk, kind: HeightmapKind) -> Option<[i16; 256]> {
+    let mut out = [MIN_Y as i16; 256];
+    let mut open: Vec<usize> = (0..256).collect();
+    for s in (0..SECTION_COUNT).rev() {
+        let section = &chunk.sections[s];
+        if section.is_all_air() {
+            continue;
+        }
+        for y in (0..16).rev() {
+            let mut rest = Vec::with_capacity(open.len());
+            for column in open {
+                if kind.matches_state(section.get_block_by_index((y << 8) | column))? {
+                    out[column] = (MIN_Y + (s * 16 + y) as i32 + 1) as i16;
+                } else {
+                    rest.push(column);
+                }
+            }
+            if rest.is_empty() {
+                return Some(out);
+            }
+            open = rest;
+        }
+    }
+    Some(out)
+}
+
 /// First-available Y offsets from MIN_Y for all four types. OCEAN_FLOOR
 /// remains a local non-client result; the existing wire/archive layout is
 /// deliberately unchanged.

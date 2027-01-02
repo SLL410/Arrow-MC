@@ -51,6 +51,7 @@ pub use worldgen_large_structures::{
 pub mod worldgen_features;
 pub mod worldgen_features_ext;
 pub mod worldgen_p1;
+pub use heightmap::WorldgenHeights;
 pub use worldgen::{
     AquiferSample, BiomeClimateCursor, BiomeClimateTree, BlendedTerrainNoise, CompiledDensityGraph,
     DensityCursor, DimensionMaterialPoint, DimensionMaterialProgram, GeneratedOverworldChunk,
@@ -87,10 +88,11 @@ pub use worldgen_features::{
     OfficialFeatureData, Pos, decorate_region, decorate_sorted_region, execute_configured_feature,
 };
 pub use worldgen_features_ext::{
-    AttemptOutcome, BaseNoiseColumn, ChestLootIntent, ChildLocator, ExtBlockWrite,
-    ExtFeatureAttempt, ExtFeatureError, ExtFeatureRandom, ExtFeatureWritePlan, ExtRegion, ExtStamp,
-    FeatureContinuation, FluidWitness, GatewayIntent, NetherFossilContext, SpawnerIntent,
-    StateFacts, TemplateIntent, TickIntent, plan_feature_attempt, plan_nether_fossil,
+    AttemptOutcome, BaseNoiseColumn, ChestLootIntent, ChildLocator, DecorationEffect,
+    ExtBlockWrite, ExtFeatureAttempt, ExtFeatureError, ExtFeatureRandom, ExtFeatureWritePlan,
+    ExtRegion, ExtStamp, FeatureContinuation, FluidWitness, GatewayIntent, NetherFossilContext,
+    SpawnerIntent, StateFacts, TemplateIntent, TickIntent, plan_feature_attempt,
+    plan_nether_fossil,
 };
 pub use worldgen_p1::{
     BeardJunction, BeardPiece, BeardifierDensity, CarverSourceInput, CarvingSegment,

@@ -794,7 +794,7 @@ fn wg3b2_atomic_double_plant_placement_and_rollback() {
     assert_eq!(upper.name, "minecraft:sunflower");
     assert_eq!(upper.properties["half"], "upper");
 
-    // 2. Blocked upper cell: fails closed and leaves lower cell untouched (atomic!).
+    // 2. Blocked upper cell: skips with 0 changes and leaves lower cell untouched (atomic!).
     let p_blocked = Pos::new(8, 64, 8);
     let p_above = Pos::new(8, 65, 8);
     let stone = data.default("minecraft:stone").unwrap();
@@ -803,10 +803,11 @@ fn wg3b2_atomic_double_plant_placement_and_rollback() {
         tx.write(p_above, stone).unwrap();
         tx.commit().unwrap();
     }
-    assert!(matches!(
-        execute_configured_feature(data, &mut region, "minecraft:tall_grass", p_blocked, 56),
-        Err(FeatureError::DeferredFeatureRule(_))
-    ));
+    assert_eq!(
+        execute_configured_feature(data, &mut region, "minecraft:tall_grass", p_blocked, 56)
+            .expect("a blocked upper half skips the plant"),
+        (0, 0)
+    );
     assert_eq!(
         data.state(region.state_at(p_blocked).unwrap())
             .unwrap()
@@ -1940,7 +1941,7 @@ fn wg3b4_stage_feature_be_tick_and_apply_extended_preimage_guards() {
         match err {
             FeatureError::DeferredFeatureRule(msg) => {
                 assert!(
-                    msg.contains("native BE/tick/template ownership"),
+                    msg.contains("native BE/template ownership"),
                     "expected BE ownership guard for {gateway_id}, got: {msg}"
                 );
             }
@@ -1955,23 +1956,23 @@ fn wg3b4_stage_feature_be_tick_and_apply_extended_preimage_guards() {
         );
     }
 
-    // 2. Official monster_room must fail closed in stage_feature with 0 writes.
+    // 2. Official monster_room has no opening inside solid stone: 0 writes.
     let mut dungeon_region =
         make_3x3_region(data, "minecraft:plains", &[(60..=70, "minecraft:stone")]);
     let stone = data.default("minecraft:stone").unwrap();
     let air = data.default("minecraft:air").unwrap();
-    let dungeon_err = execute_configured_feature(
+    let dungeon = execute_configured_feature(
         data,
         &mut dungeon_region,
         "minecraft:monster_room",
         Pos::new(8, 64, 8),
         9002,
     )
-    .expect_err("monster_room must fail closed in Decoration mode");
-    assert!(matches!(dungeon_err, FeatureError::DeferredFeatureRule(_)));
+    .expect("monster_room without an opening is skipped");
+    assert_eq!(dungeon, (0, 0));
     assert_eq!(dungeon_region.state_at(Pos::new(8, 64, 8)).unwrap(), stone);
 
-    // 3. Official spring_water in a valid 4-rock / 1-hole stone enclosure emits TickIntent -> fail closed with 0 writes.
+    // 3. Official spring_water in a valid 4-rock / 1-hole stone enclosure places water and reports its fluid tick.
     let mut spring_region =
         make_3x3_region(data, "minecraft:plains", &[(48..=52, "minecraft:stone")]);
     {
@@ -1979,28 +1980,21 @@ fn wg3b4_stage_feature_be_tick_and_apply_extended_preimage_guards() {
         tx.write(Pos::new(9, 50, 8), air).unwrap();
         tx.commit().unwrap();
     }
-    let spring_err = execute_configured_feature(
+    let spring = execute_configured_feature(
         data,
         &mut spring_region,
         "minecraft:spring_water",
         Pos::new(8, 50, 8),
         9003,
     )
-    .expect_err("spring_water with TickIntent must fail closed in stage_feature");
-    match spring_err {
-        FeatureError::DeferredFeatureRule(msg) => {
-            assert!(
-                msg.contains("native BE/tick/template ownership"),
-                "expected tick ownership guard for spring_water, got: {msg}"
-            );
-        }
-        other => panic!("expected DeferredFeatureRule for spring_water, got {other:?}"),
-    }
-    assert_eq!(
-        spring_region.state_at(Pos::new(8, 50, 8)).unwrap(),
-        stone,
-        "rejected spring_water must leave stone untouched"
-    );
+    .expect("spring_water must place");
+    assert_eq!(spring.0, 1);
+    let spring_state = spring_region.state_at(Pos::new(8, 50, 8)).unwrap();
+    assert_eq!(data.state(spring_state).unwrap().name, "minecraft:water");
+    assert!(matches!(
+        spring_region.take_effects().as_slice(),
+        [crate::DecorationEffect::Tick(t)] if t.pos == [8, 50, 8] && t.fluid
+    ));
 
     // 4. apply_extended stale preimage guard -> rejects with FeatureError::Invalid and stages 0 writes.
     let mut stale_region =
@@ -2015,6 +2009,7 @@ fn wg3b4_stage_feature_be_tick_and_apply_extended_preimage_guards() {
             flags: 2,
         }],
         postprocess: BTreeSet::new(),
+        effects: Vec::new(),
     };
     {
         let mut tx = FeatureTxn::new(&mut stale_region, data);
@@ -2055,6 +2050,7 @@ fn wg3b4_stage_feature_be_tick_and_apply_extended_preimage_guards() {
             flags: 2,
         }],
         postprocess: BTreeSet::new(),
+        effects: Vec::new(),
     };
     {
         let mut tx = FeatureTxn::new(&mut be_region, data);

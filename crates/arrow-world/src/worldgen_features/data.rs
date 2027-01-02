@@ -658,11 +658,34 @@ impl<'a> OfficialFeatureData<'a> {
 #[derive(Clone, Debug)]
 pub struct FeatureRandom {
     pub(super) source: WorldgenRandom,
+    /// Second value of the last Gaussian pair. Vanilla keeps it when a chunk's
+    /// decoration random is re-seeded for the next feature.
+    gaussian_spare: Option<f64>,
 }
 impl FeatureRandom {
     pub fn from_seed(seed: i64) -> Self {
         Self {
             source: WorldgenRandom::from_seed(seed),
+            gaussian_spare: None,
+        }
+    }
+    /// `WorldgenRandom.setSeed`: new bits, same pending Gaussian value.
+    pub(super) fn reseed(&mut self, seed: i64) {
+        self.source = WorldgenRandom::from_seed(seed);
+    }
+    pub(super) fn next_gaussian(&mut self) -> f64 {
+        if let Some(v) = self.gaussian_spare.take() {
+            return v;
+        }
+        loop {
+            let a = 2.0 * self.next_double() - 1.0;
+            let b = 2.0 * self.next_double() - 1.0;
+            let s = a * a + b * b;
+            if s < 1.0 && s != 0.0 {
+                let m = (-2.0 * s.ln() / s).sqrt();
+                self.gaussian_spare = Some(b * m);
+                return a * m;
+            }
         }
     }
     pub(super) fn bits(&mut self, n: u32) -> i32 {

@@ -27,6 +27,11 @@ const OFFICIAL_PHYSICS_26_3: &[u8; 179254] = include_bytes!(concat!(
     "/generated_block_physics_26_3.bin"
 ));
 const PHYSICS_STATE_COUNT: usize = 35723;
+/// `BlockState.isSolid()` per state id, one bit each, low bit first.
+const OFFICIAL_SOLID_26_3: &[u8; PHYSICS_STATE_COUNT.div_ceil(8)] = include_bytes!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/data/block_solid_26_3.bin"
+));
 const PHYSICS_MATERIAL_COUNT: usize = 71;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -178,6 +183,13 @@ impl OfficialBlockPhysics263 {
     pub fn requires_correct_tool(self) -> bool {
         OFFICIAL_PHYSICS_26_3[self.material_offset() + 8] == 1
     }
+}
+/// Vanilla's `BlockState.isSolid()`. It is neither the heightmap tag nor the
+/// sturdy-face answer. `None` for an unknown state id.
+#[inline]
+pub fn is_solid(state_id: u32) -> Option<bool> {
+    let i = state_id as usize;
+    (i < PHYSICS_STATE_COUNT).then(|| OFFICIAL_SOLID_26_3[i >> 3] & (1 << (i & 7)) != 0)
 }
 /// No unknown ID defaults to air or solid. World-independent flags and
 /// material tuples are exact for the 35,723 pinned vanilla states.

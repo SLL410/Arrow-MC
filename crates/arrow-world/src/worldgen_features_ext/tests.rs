@@ -554,27 +554,14 @@ fn wg3b3_plan_feature_attempt_ore_gateway_monster_room_and_negative_guards() {
     let gw_delayed_cfg = &assets.registries["feature"]["minecraft:end_gateway_delayed"];
     assert!(matches!(
         stage_feature(assets, &stage_chunks, &staged, &mut rng, gw_delayed_cfg, [8, 64, 8]),
-        Err(ExtFeatureError::MissingContext(msg)) if msg.contains("native BE/tick/template ownership")
+        Err(ExtFeatureError::MissingContext(msg)) if msg.contains("native BE/template ownership")
     ));
     let gw_return_cfg = &assets.registries["feature"]["minecraft:end_gateway_return"];
     assert!(matches!(
         stage_feature(assets, &stage_chunks, &staged, &mut rng, gw_return_cfg, [8, 64, 8]),
-        Err(ExtFeatureError::MissingContext(msg)) if msg.contains("native BE/tick/template ownership")
+        Err(ExtFeatureError::MissingContext(msg)) if msg.contains("native BE/template ownership")
     ));
-    let monster_cfg = &assets.registries["feature"]["minecraft:monster_room"];
-    assert!(matches!(
-        stage_feature(
-            assets,
-            &stage_chunks,
-            &staged,
-            &mut rng,
-            monster_cfg,
-            [8, 64, 8]
-        ),
-        Err(ExtFeatureError::MissingContext(_))
-    ));
-
-    // stage_aquatic with schedule_tick=true -> TickIntent rejected by finish_staged!
+    // stage_aquatic with schedule_tick=true -> reported as a tick effect.
     let sand = block_id("minecraft:sand");
     let water = block_id("minecraft:water");
     let seagrass = block_id("minecraft:seagrass");
@@ -588,10 +575,17 @@ fn wg3b3_plan_feature_attempt_ore_gateway_monster_room_and_negative_guards() {
         "to_place": {"id": "minecraft:seagrass"},
         "schedule_tick": true
     });
-    assert!(matches!(
-        stage_aquatic(assets, &stage_chunks, &staged, &mut rng, &tick_aquatic_cfg, [8, 51, 8], seagrass),
-        Err(ExtFeatureError::MissingContext(msg)) if msg.contains("native BE/tick/template ownership")
-    ));
+    let plan = stage_aquatic(
+        assets,
+        &stage_chunks,
+        &staged,
+        &mut rng,
+        &tick_aquatic_cfg,
+        [8, 51, 8],
+        seagrass,
+    )
+    .expect("seagrass with a scheduled tick must stage");
+    assert!(matches!(plan.effects.as_slice(), [DecorationEffect::Tick(t)] if t.pos == [8, 51, 8]));
     // stage_aquatic on non-aquatic block -> UnverifiedFeature!
     assert!(matches!(
         stage_aquatic(

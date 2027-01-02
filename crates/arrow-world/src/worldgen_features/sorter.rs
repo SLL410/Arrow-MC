@@ -104,6 +104,7 @@ pub(super) fn apply_extended(
     for [x, y, z] in plan.postprocess {
         tx.mark_postprocess(Pos::new(x, y, z))?;
     }
+    tx.effects.extend(plan.effects);
     Ok(true)
 }
 pub(super) fn extended_feature(
@@ -372,8 +373,9 @@ pub fn decorate_region(
     }
     let seed = FeatureRandom::decoration_seed(world_seed, x, z);
     let mut report = FeatureDecorationReport::default();
+    let mut r = FeatureRandom::from_seed(seed);
     for inv in invocations {
-        let mut r = FeatureRandom::from_seed(FeatureRandom::feature_seed(
+        r.reseed(FeatureRandom::feature_seed(
             seed,
             inv.feature_index,
             i32::from(inv.step_index),

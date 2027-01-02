@@ -2,8 +2,9 @@
 
 use super::super::*;
 use crate::anvil::DecodedChunk;
-use crate::heightmap::HeightmapKind;
+use crate::heightmap::{HeightmapKind, WorldgenHeights};
 use crate::types::{MAX_Y_EXCLUSIVE, MIN_SECTION_Y, MIN_Y};
+use crate::worldgen_features_ext::DecorationEffect;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Actual caller-owned generated chunks. Missing neighbors are errors,
@@ -13,12 +14,17 @@ use std::collections::{BTreeMap, BTreeSet};
 #[derive(Debug)]
 pub struct DecorationRegion {
     pub(in crate::worldgen_features) chunks: BTreeMap<(i32, i32), DecodedChunk>,
+    pub(super) worldgen_heights: BTreeMap<(i32, i32), WorldgenHeights>,
     pub(super) sea_level: i32,
     pub(super) postprocess: BTreeSet<Pos>,
+    pub(super) effects: Vec<DecorationEffect>,
     pub(in crate::worldgen_features) build_height: std::ops::Range<i32>,
     pub(super) generation_height: std::ops::Range<i32>,
 }
 impl DecorationRegion {
+    /// Uses the heights the chunks have now as their worldgen heights. Correct
+    /// only while no chunk of the region is decorated; see
+    /// [`Self::with_worldgen_heights`].
     pub fn new(chunks: BTreeMap<(i32, i32), DecodedChunk>, sea_level: i32) -> FeatureResult<Self> {
         Self::with_height_context(
             chunks,
@@ -54,13 +60,35 @@ impl DecorationRegion {
         {
             return Err(invalid("generated height context"));
         }
+        let worldgen_heights = chunks
+            .iter()
+            .map(|(&at, c)| WorldgenHeights::capture(c).map(|h| (at, h)))
+            .collect::<Option<_>>()
+            .ok_or_else(|| invalid("heightmap state"))?;
         Ok(Self {
             chunks,
+            worldgen_heights,
             sea_level,
             postprocess: BTreeSet::new(),
+            effects: Vec::new(),
             build_height,
             generation_height,
         })
+    }
+    /// Replaces the heights with the ones captured before decoration. Needed as
+    /// soon as a neighbour has already been decorated.
+    pub fn with_worldgen_heights(
+        mut self,
+        heights: BTreeMap<(i32, i32), WorldgenHeights>,
+    ) -> FeatureResult<Self> {
+        if !heights.keys().eq(self.chunks.keys()) {
+            return Err(invalid("worldgen heights do not cover the region"));
+        }
+        self.worldgen_heights = heights;
+        Ok(self)
+    }
+    pub(crate) fn worldgen_heights(&self) -> &BTreeMap<(i32, i32), WorldgenHeights> {
+        &self.worldgen_heights
     }
     pub(crate) fn build_bounds(&self) -> std::ops::Range<i32> {
         self.build_height.clone()
@@ -73,6 +101,11 @@ impl DecorationRegion {
     }
     pub fn postprocessing(&self) -> &BTreeSet<Pos> {
         &self.postprocess
+    }
+    /// Block entities and scheduled ticks of the features placed so far, in
+    /// placement order.
+    pub fn take_effects(&mut self) -> Vec<DecorationEffect> {
+        std::mem::take(&mut self.effects)
     }
     pub fn into_parts(self) -> (BTreeMap<(i32, i32), DecodedChunk>, BTreeSet<Pos>) {
         (self.chunks, self.postprocess)
@@ -119,6 +152,7 @@ pub(in crate::worldgen_features) struct FeatureTxn<'r, 'a> {
     pub(in crate::worldgen_features) data: &'r OfficialFeatureData<'a>,
     pub(in crate::worldgen_features) writes: BTreeMap<Pos, u32>,
     pub(in crate::worldgen_features) postprocess: BTreeSet<Pos>,
+    pub(in crate::worldgen_features) effects: Vec<DecorationEffect>,
     pub(super) write_undo: Vec<(Pos, Option<u32>)>,
     pub(super) post_undo: Vec<Pos>,
 }
@@ -132,16 +166,22 @@ impl<'r, 'a> FeatureTxn<'r, 'a> {
             data,
             writes: BTreeMap::new(),
             postprocess: BTreeSet::new(),
+            effects: Vec::new(),
             write_undo: Vec::new(),
             post_undo: Vec::new(),
         }
     }
     #[inline]
-    pub(in crate::worldgen_features) fn checkpoint(&self) -> (usize, usize) {
-        (self.write_undo.len(), self.post_undo.len())
+    pub(in crate::worldgen_features) fn checkpoint(&self) -> (usize, usize, usize) {
+        (
+            self.write_undo.len(),
+            self.post_undo.len(),
+            self.effects.len(),
+        )
     }
     #[inline]
-    pub(in crate::worldgen_features) fn rollback(&mut self, mark: (usize, usize)) {
+    pub(in crate::worldgen_features) fn rollback(&mut self, mark: (usize, usize, usize)) {
+        self.effects.truncate(mark.2);
         while self.write_undo.len() > mark.0 {
             if let Some((p, prev)) = self.write_undo.pop() {
                 match prev {
@@ -203,6 +243,7 @@ impl<'r, 'a> FeatureTxn<'r, 'a> {
     pub(in crate::worldgen_features) fn discard(&mut self) {
         self.writes.clear();
         self.postprocess.clear();
+        self.effects.clear();
         self.write_undo.clear();
         self.post_undo.clear();
     }
@@ -230,6 +271,7 @@ impl<'r, 'a> FeatureTxn<'r, 'a> {
             c.set_block(x, p.y, z, id);
         }
         self.region.postprocess.append(&mut self.postprocess);
+        self.region.effects.append(&mut self.effects);
         self.write_undo.clear();
         self.post_undo.clear();
         Ok((count, effects))
@@ -241,6 +283,20 @@ pub(in crate::worldgen_features) fn height_at(
     p: Pos,
     kind: &str,
 ) -> FeatureResult<i32> {
+    if let "WORLD_SURFACE_WG" | "OCEAN_FLOOR_WG" = kind {
+        let heights = tx
+            .region
+            .worldgen_heights
+            .get(&p.chunk())
+            .ok_or(FeatureError::MissingChunk(p.chunk()))?;
+        let (x, z) = p.local();
+        let y = if kind == "OCEAN_FLOOR_WG" {
+            heights.ocean_floor(x, z)
+        } else {
+            heights.world_surface(x, z)
+        };
+        return Ok(y.max(tx.region.build_height.start));
+    }
     // The integrated pinned 35,723-state LUT supplies these exact vanilla
     // heightmap predicates. Scan the same staged postimage as the feature.
     let kind =

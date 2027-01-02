@@ -1,0 +1,205 @@
+CARVED area (-4,-4) chunks 32 exact 0 blocks 3145728 differ 194522 (6.1837%) other-block 194522 biome-cells 0 placed 25459
+CARVED area (-22,16) chunks 52 exact 0 blocks 5111808 differ 303739 (5.9419%) other-block 303739 biome-cells 0 placed 20706
+CARVED area (-1004,773) chunks 96 exact 0 blocks 9437184 differ 575050 (6.0934%) other-block 575050 biome-cells 0 placed 17390
+CARVED area (29996,-30004) chunks 142 exact 0 blocks 13959168 differ 578849 (4.1467%) other-block 578849 biome-cells 0 placed 20784
+CARVED area (246,246) chunks 63 exact 0 blocks 6193152 differ 261969 (4.2300%) other-block 261969 biome-cells 0 placed 22124
+CARVED top vanilla<-ours:
+   416566 tuff <- deepslate
+   281420 andesite <- stone
+   270786 diorite <- stone
+   264538 granite <- stone
+    95585 gravel <- deepslate
+    80476 dirt <- stone
+    63317 gravel <- stone
+    45983 clay <- stone
+    44614 clay <- deepslate
+    43079 granite <- deepslate
+    40060 andesite <- deepslate
+    34044 diorite <- deepslate
+    24769 coal_ore <- stone
+    21518 copper_ore <- stone
+    19816 kelp_plant <- water
+    16801 iron_ore <- stone
+    13273 deepslate_redstone_ore <- deepslate
+    12804 tall_seagrass <- water
+    11083 dirt <- deepslate
+     9357 deepslate_diamond_ore <- deepslate
+     9214 deepslate_iron_ore <- deepslate
+     8208 deepslate_gold_ore <- deepslate
+     7574 moss_block <- stone
+     6875 moss_block <- deepslate
+     5313 deepslate_lapis_ore <- deepslate
+     4446 kelp <- water
+     4093 oak_leaves <- air
+     3538 gold_ore <- stone
+     3333 short_grass <- air
+     3251 lapis_ore <- stone
+     2717 seagrass <- water
+     2591 air <- stone
+     2336 sand <- dirt
+     2270 smooth_basalt <- deepslate
+     2267 air <- deepslate
+     2197 deepslate_copper_ore <- deepslate
+     2090 smooth_basalt <- stone
+     2083 cave_vines_plant <- air
+     1789 calcite <- stone
+     1774 leaf_litter <- air
+     1769 calcite <- deepslate
+     1461 amethyst_block <- stone
+     1264 amethyst_block <- deepslate
+     1080 moss_carpet <- air
+     1027 cave_vines <- air
+DECORATED area (-4,-4) chunks 32 exact 0 blocks 3145728 differ 30525 (0.9704%) other-block 30513 biome-cells 0 placed 25459
+DECORATED area (-22,16) chunks 52 exact 12 blocks 5111808 differ 3810 (0.0745%) other-block 3810 biome-cells 0 placed 20706
+DECORATED area (-1004,773) chunks 96 exact 0 blocks 9437184 differ 30660 (0.3249%) other-block 30660 biome-cells 0 placed 17390
+DECORATED area (29996,-30004) chunks 142 exact 33 blocks 13959168 differ 9730 (0.0697%) other-block 9727 biome-cells 0 placed 20784
+DECORATED area (246,246) chunks 63 exact 15 blocks 6193152 differ 4630 (0.0748%) other-block 4630 biome-cells 0 placed 22124
+DECORATED top vanilla<-ours:
+     8222 clay <- deepslate
+     6093 clay <- stone
+     6081 moss_block <- deepslate
+     5406 moss_block <- stone
+     4089 oak_leaves <- air
+     2716 stone <- clay
+     2179 short_grass <- air
+     2126 air <- deepslate
+     2067 smooth_basalt <- deepslate
+     2065 air <- stone
+     1648 leaf_litter <- air
+     1643 calcite <- deepslate
+     1512 cave_vines_plant <- air
+     1482 smooth_basalt <- stone
+     1309 calcite <- stone
+     1219 deepslate <- clay
+     1191 amethyst_block <- deepslate
+     1114 amethyst_block <- stone
+     1109 clay <- tuff
+     1080 moss_carpet <- air
+      825 cave_vines <- air
+      813 tall_grass <- air
+      800 bubble_column <- water
+      768 clay <- andesite
+      738 glow_lichen <- air
+      721 moss_block <- diorite
+      704 moss_block <- andesite
+      656 water <- deepslate
+      613 clay <- granite
+      604 cave_air <- stone
+      520 moss_block <- granite
+      445 water <- kelp_plant
+      418 clay <- diorite
+      403 kelp_plant <- water
+      382 diorite <- granite
+      377 oak_log <- air
+      369 moss_block <- tuff
+      332 andesite <- clay
+      332 lava <- stone
+      313 diorite <- clay
+      311 azalea <- air
+      296 sculk <- deepslate
+      293 diorite <- andesite
+      286 granite <- clay
+      281 moss_block <- clay
+DECORATED same block, other properties:
+        5 cave_vines_plant v{"berries":"true"} o{"berries":"false"}
+        4 cave_vines_plant v{"berries":"false"} o{"berries":"true"}
+        2 tall_seagrass v{"half":"lower"} o{"half":"upper"}
+        1 cave_vines v{"age":"23","berries":"false"} o{"age":"24","berries":"false"}
+        1 cave_vines v{"age":"24","berries":"false"} o{"age":"25","berries":"false"}
+        1 cave_vines v{"age":"25","berries":"false"} o{"age":"23","berries":"false"}
+        1 kelp v{"age":"21"} o{"age":"23"}
+STABLE chunks 385 exact 64 differ 61939 (vanilla differs from itself in 64856)
+STABLE top vanilla<-ours:
+     5244 clay <- stone
+     4769 clay <- deepslate
+     4615 moss_block <- deepslate
+     4264 moss_block <- stone
+     3080 oak_leaves <- air
+     2713 stone <- clay
+     2126 air <- deepslate
+     2067 smooth_basalt <- deepslate
+     2065 air <- stone
+     1643 calcite <- deepslate
+     1482 smooth_basalt <- stone
+     1309 calcite <- stone
+     1218 deepslate <- clay
+     1194 short_grass <- air
+     1191 amethyst_block <- deepslate
+     1123 leaf_litter <- air
+     1114 amethyst_block <- stone
+      871 clay <- tuff
+      800 bubble_column <- water
+      709 clay <- andesite
+      700 glow_lichen <- air
+      604 cave_air <- stone
+      601 moss_block <- andesite
+      537 moss_block <- diorite
+      500 moss_carpet <- air
+      443 clay <- granite
+      421 moss_block <- granite
+      375 diorite <- granite
+      367 water <- deepslate
+      332 lava <- stone
+      328 andesite <- clay
+      313 clay <- diorite
+      312 diorite <- clay
+      300 tall_grass <- air
+      292 water <- kelp_plant
+      289 moss_block <- tuff
+      278 smooth_basalt <- air
+      269 cave_vines_plant <- air
+      269 oak_log <- air
+      249 granite <- clay
+      245 kelp_plant <- water
+      216 cave_air <- deepslate
+      211 smooth_basalt <- diorite
+      203 clay <- dirt
+      193 air <- water
+CHANGED vs other build: fixed 938 broken 29 still wrong 4
+  ok    402 broke      0 wrong      2  (deepslate removed)
+  ok    274 broke      0 wrong      0  cobblestone
+  ok    128 broke      0 wrong      0  mossy_cobblestone
+  ok     46 broke      0 wrong      1  lava
+  ok     23 broke      0 wrong      0  coal_ore
+  ok     21 broke      0 wrong      0  deepslate_coal_ore
+  ok     13 broke      0 wrong      0  andesite
+  ok      3 broke      8 wrong      0  stone
+  ok      8 broke      0 wrong      0  (air removed)
+  ok      0 broke      8 wrong      0  deepslate
+  ok      0 broke      7 wrong      0  deepslate_gold_ore
+  ok      7 broke      0 wrong      0  granite
+  ok      5 broke      0 wrong      1  (stone removed)
+  ok      0 broke      6 wrong      0  gold_ore
+  ok      2 broke      0 wrong      0  (andesite removed)
+  ok      2 broke      0 wrong      0  chest
+  ok      2 broke      0 wrong      0  spawner
+  ok      1 broke      0 wrong      0  (deepslate_iron_ore removed)
+  ok      1 broke      0 wrong      0  (granite removed)
+errors by feature:
+   43173 minecraft:glow_lichen | deferred MC 26.3 feature rule: configured feature minecraft:multiface_growth
+   19045 minecraft:classic_vines_cave_feature | deferred MC 26.3 feature rule: configured feature minecraft:vines
+   17656 minecraft:underwater_magma | deferred MC 26.3 feature rule: configured feature minecraft:underwater_magma
+    2942 minecraft:sculk_patch_deep_dark | deferred MC 26.3 feature rule: configured feature minecraft:sculk_patch
+    2584 minecraft:sculk_vein | deferred MC 26.3 feature rule: configured feature minecraft:multiface_growth
+     980 minecraft:freeze_top_layer | deferred MC 26.3 feature rule: configured feature minecraft:freeze_top_layer
+     521 minecraft:lush_caves_vegetation | deferred MC 26.3 feature rule: configured feature minecraft:vegetation_patch
+     463 minecraft:lush_caves_ceiling_vegetation | deferred MC 26.3 feature rule: configured feature minecraft:vegetation_patch
+     388 minecraft:trees_birch_and_oak_leaf_litter | deferred MC 26.3 feature rule: tree decorator minecraft:beehive (native block entity/other
+     320 minecraft:dark_forest_vegetation | deferred MC 26.3 feature rule: tree decorator minecraft:place_on_ground (native block enti
+     142 minecraft:trees_badlands | deferred MC 26.3 feature rule: tree decorator minecraft:place_on_ground (native block enti
+     127 minecraft:lush_caves_clay | deferred MC 26.3 feature rule: configured feature minecraft:waterlogged_vegetation_patch
+     107 minecraft:lush_caves_clay | deferred MC 26.3 feature rule: configured feature minecraft:vegetation_patch
+      58 minecraft:sulfur_spike | deferred MC 26.3 feature rule: configured feature minecraft:speleothem
+      35 minecraft:amethyst_geode | deferred MC 26.3 feature rule: configured feature minecraft:geode
+      29 minecraft:sulfur_spike_cluster | deferred MC 26.3 feature rule: configured feature minecraft:speleothem_cluster
+      26 minecraft:lake_lava_underground | deferred MC 26.3 feature rule: configured feature minecraft:lake
+       8 minecraft:rooted_azalea_tree | deferred MC 26.3 feature rule: configured feature minecraft:root_system
+       7 minecraft:sulfur_pool | deferred MC 26.3 feature rule: configured feature minecraft:lake
+       6 minecraft:lake_lava_surface | deferred MC 26.3 feature rule: configured feature minecraft:lake
+       6 minecraft:trees_birch_and_oak_leaf_litter | deferred MC 26.3 feature rule: configured feature minecraft:fallen_tree
+       2 minecraft:fossil_upper | deferred MC 26.3 feature rule: configured feature minecraft:fossil
+       2 minecraft:trees_plains | deferred MC 26.3 feature rule: tree decorator minecraft:beehive (native block entity/other
+       1 minecraft:dark_forest_vegetation | deferred MC 26.3 feature rule: configured feature minecraft:fallen_tree
+       1 minecraft:dripstone_cluster | deferred MC 26.3 feature rule: configured feature minecraft:speleothem_cluster
+       1 minecraft:fossil_lower | deferred MC 26.3 feature rule: configured feature minecraft:fossil
+       1 minecraft:large_dripstone | deferred MC 26.3 feature rule: configured feature minecraft:large_dripstone

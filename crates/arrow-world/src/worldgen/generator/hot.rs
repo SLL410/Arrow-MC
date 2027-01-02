@@ -121,8 +121,241 @@ impl<'a> OverworldGenerator<'a> {
                 let g10 = ((cx + 1) * 5 + cz) * 49;
                 let g01 = (cx * 5 + (cz + 1)) * 49;
                 let g11 = ((cx + 1) * 5 + (cz + 1)) * 49;
+                let aq_air_above = aquifer.skip_above.max(aquifer.sea - 1);
+                let no_beard = beardifier.is_none();
                 for cy in 0..48usize {
                     let cell_y = -64 + (cy * 8) as i32;
+                    if no_beard {
+                        match fast_top {
+                            FinalDensityFastTop::Interp(_)
+                            | FinalDensityFastTop::SqueezeInterp(_)
+                            | FinalDensityFastTop::SqueezeAddBeardifier(_) => {
+                                let c0 = corner_grid[g00 + cy];
+                                let c1 = corner_grid[g10 + cy];
+                                let c2 = corner_grid[g00 + cy + 1];
+                                let c3 = corner_grid[g10 + cy + 1];
+                                let c4 = corner_grid[g01 + cy];
+                                let c5 = corner_grid[g11 + cy];
+                                let c6 = corner_grid[g01 + cy + 1];
+                                let c7 = corner_grid[g11 + cy + 1];
+                                let all_fin = c0.is_finite()
+                                    && c1.is_finite()
+                                    && c2.is_finite()
+                                    && c3.is_finite()
+                                    && c4.is_finite()
+                                    && c5.is_finite()
+                                    && c6.is_finite()
+                                    && c7.is_finite();
+                                if all_fin
+                                    && cell_y > aq_air_above
+                                    && c0 <= 0.0
+                                    && c1 <= 0.0
+                                    && c2 <= 0.0
+                                    && c3 <= 0.0
+                                    && c4 <= 0.0
+                                    && c5 <= 0.0
+                                    && c6 <= 0.0
+                                    && c7 <= 0.0
+                                {
+                                    let y0 = (cell_y + 64) as usize;
+                                    for lx in 0..4usize {
+                                        let x = cx * 4 + lx;
+                                        for lz in 0..4usize {
+                                            let z = cz * 4 + lz;
+                                            let base = ((x << 4) | z) * 384 + y0;
+                                            scratch.blocks[base..base + 8]
+                                                .fill(self.aquifer_config.air);
+                                        }
+                                    }
+                                    continue;
+                                }
+                                if all_fin
+                                    && c0 > 0.0
+                                    && c1 > 0.0
+                                    && c2 > 0.0
+                                    && c3 > 0.0
+                                    && c4 > 0.0
+                                    && c5 > 0.0
+                                    && c6 > 0.0
+                                    && c7 > 0.0
+                                {
+                                    let y0 = (cell_y + 64) as usize;
+                                    let y_top = cell_y + 7;
+                                    for lx in 0..4usize {
+                                        let x = cx * 4 + lx;
+                                        for lz in 0..4usize {
+                                            let z = cz * 4 + lz;
+                                            let col = (x << 4) | z;
+                                            let base = col * 384 + y0;
+                                            scratch.blocks[base..base + 8].fill(self.stone);
+                                            if y_top > scratch.top_y[col] {
+                                                scratch.top_y[col] = y_top;
+                                            }
+                                        }
+                                    }
+                                    continue;
+                                }
+                            }
+                            FinalDensityFastTop::OverworldNoodleBeardifier {
+                                noodle_thickness,
+                                noodle_ridge_a,
+                                noodle_ridge_b,
+                                noodle_min,
+                                noodle_max,
+                                noodle_in_range,
+                                noodle_mul,
+                                ..
+                            } => {
+                                let c0 = corner_grid[g00 + cy];
+                                let c1 = corner_grid[g10 + cy];
+                                let c2 = corner_grid[g00 + cy + 1];
+                                let c3 = corner_grid[g10 + cy + 1];
+                                let c4 = corner_grid[g01 + cy];
+                                let c5 = corner_grid[g11 + cy];
+                                let c6 = corner_grid[g01 + cy + 1];
+                                let c7 = corner_grid[g11 + cy + 1];
+                                let all_fin = c0.is_finite()
+                                    && c1.is_finite()
+                                    && c2.is_finite()
+                                    && c3.is_finite()
+                                    && c4.is_finite()
+                                    && c5.is_finite()
+                                    && c6.is_finite()
+                                    && c7.is_finite();
+                                if all_fin
+                                    && cell_y > aq_air_above
+                                    && c0 <= 0.0
+                                    && c1 <= 0.0
+                                    && c2 <= 0.0
+                                    && c3 <= 0.0
+                                    && c4 <= 0.0
+                                    && c5 <= 0.0
+                                    && c6 <= 0.0
+                                    && c7 <= 0.0
+                                {
+                                    let y0 = (cell_y + 64) as usize;
+                                    for lx in 0..4usize {
+                                        let x = cx * 4 + lx;
+                                        for lz in 0..4usize {
+                                            let z = cz * 4 + lz;
+                                            let base = ((x << 4) | z) * 384 + y0;
+                                            scratch.blocks[base..base + 8]
+                                                .fill(self.aquifer_config.air);
+                                        }
+                                    }
+                                    continue;
+                                }
+                                if all_fin
+                                    && c0 > 0.0
+                                    && c1 > 0.0
+                                    && c2 > 0.0
+                                    && c3 > 0.0
+                                    && c4 > 0.0
+                                    && c5 > 0.0
+                                    && c6 > 0.0
+                                    && c7 > 0.0
+                                {
+                                    let n0 = noodle_grid[g00 + cy];
+                                    let n1 = noodle_grid[g10 + cy];
+                                    let n2 = noodle_grid[g00 + cy + 1];
+                                    let n3 = noodle_grid[g10 + cy + 1];
+                                    let n4 = noodle_grid[g01 + cy];
+                                    let n5 = noodle_grid[g11 + cy];
+                                    let n6 = noodle_grid[g01 + cy + 1];
+                                    let n7 = noodle_grid[g11 + cy + 1];
+                                    let n_lo =
+                                        n0.min(n1).min(n2).min(n3).min(n4).min(n5).min(n6).min(n7);
+                                    let n_hi =
+                                        n0.max(n1).max(n2).max(n3).max(n4).max(n5).max(n6).max(n7);
+                                    let mut all_solid =
+                                        n_lo >= noodle_min + 1.0e-4 && n_hi <= noodle_max - 1.0e-4;
+                                    if !all_solid && noodle_mul >= 0.0 && noodle_in_range > 0.0 {
+                                        let thc = d.cell_corners_4x8x4(
+                                            noodle_thickness,
+                                            cell_x,
+                                            cell_y,
+                                            cell_z,
+                                        );
+                                        let th_lo =
+                                            thc.iter().copied().fold(f32::INFINITY, f32::min);
+                                        if th_lo.is_finite() {
+                                            if th_lo > 1.0e-4 {
+                                                all_solid = true;
+                                            } else {
+                                                let rac = d.cell_corners_4x8x4(
+                                                    noodle_ridge_a,
+                                                    cell_x,
+                                                    cell_y,
+                                                    cell_z,
+                                                );
+                                                let ra_lo = rac
+                                                    .iter()
+                                                    .copied()
+                                                    .fold(f32::INFINITY, f32::min);
+                                                let ra_hi = rac
+                                                    .iter()
+                                                    .copied()
+                                                    .fold(f32::NEG_INFINITY, f32::max);
+                                                let min_abs_a = if ra_lo > 0.0 {
+                                                    ra_lo
+                                                } else if ra_hi < 0.0 {
+                                                    -ra_hi
+                                                } else {
+                                                    0.0
+                                                };
+                                                if th_lo + min_abs_a * noodle_mul > 1.0e-4 {
+                                                    all_solid = true;
+                                                } else {
+                                                    let rbc = d.cell_corners_4x8x4(
+                                                        noodle_ridge_b,
+                                                        cell_x,
+                                                        cell_y,
+                                                        cell_z,
+                                                    );
+                                                    let rb_lo = rbc
+                                                        .iter()
+                                                        .copied()
+                                                        .fold(f32::INFINITY, f32::min);
+                                                    let rb_hi = rbc
+                                                        .iter()
+                                                        .copied()
+                                                        .fold(f32::NEG_INFINITY, f32::max);
+                                                    let min_abs_b = if rb_lo > 0.0 {
+                                                        rb_lo
+                                                    } else if rb_hi < 0.0 {
+                                                        -rb_hi
+                                                    } else {
+                                                        0.0
+                                                    };
+                                                    if th_lo + min_abs_b * noodle_mul > 1.0e-4 {
+                                                        all_solid = true;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if all_solid {
+                                        let y0 = (cell_y + 64) as usize;
+                                        let y_top = cell_y + 7;
+                                        for lx in 0..4usize {
+                                            let x = cx * 4 + lx;
+                                            for lz in 0..4usize {
+                                                let z = cz * 4 + lz;
+                                                let col = (x << 4) | z;
+                                                let base = col * 384 + y0;
+                                                scratch.blocks[base..base + 8].fill(self.stone);
+                                                if y_top > scratch.top_y[col] {
+                                                    scratch.top_y[col] = y_top;
+                                                }
+                                            }
+                                        }
+                                        continue;
+                                    }
+                                }
+                            }
+                            FinalDensityFastTop::Generic => {}
+                        }
+                    }
                     match fast_top {
                         FinalDensityFastTop::Interp(_)
                         | FinalDensityFastTop::SqueezeInterp(_)

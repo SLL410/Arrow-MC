@@ -1,19 +1,6 @@
 use super::eval::{Col49Entry, LastCellEntry};
 use super::*;
 
-/// Interpolated toggle, thickness, both ridges, then the range minimum,
-/// range maximum, in-range value and ridge multiplier.
-type NoodleMatch = (
-    DensityNodeId,
-    DensityNodeId,
-    DensityNodeId,
-    DensityNodeId,
-    f32,
-    f32,
-    f32,
-    f32,
-);
-
 pub(in crate::worldgen) struct DensityCompiler<'a> {
     assets: &'a WorldgenAssets,
     random: DimensionRandomFactory,
@@ -500,6 +487,8 @@ impl CompiledDensityGraph {
                 noises: Vec::new(),
                 blended: Vec::new(),
                 end: EndIslandNoise::new(seed),
+                noise_col49_slot: Vec::new(),
+                noise_col49_count: 0,
             },
             visiting: BTreeSet::new(),
             noise_names: BTreeMap::new(),
@@ -573,6 +562,20 @@ impl CompiledDensityGraph {
         }
         let root_id = c.graph.router_ids.final_density;
         c.graph.final_fast_top = Self::detect_final_fast_top(&c.graph.nodes, root_id);
+        let mut slots = vec![u16::MAX; c.graph.nodes.len()];
+        let mut count = 0usize;
+        for (idx, node) in c.graph.nodes.iter().enumerate() {
+            if let CompiledDensityOp::Noise { y, shift, .. } = node.op
+                && y != 0.0
+                && shift.iter().all(|s| s.is_none())
+                && count < (u16::MAX as usize)
+            {
+                slots[idx] = count as u16;
+                count += 1;
+            }
+        }
+        c.graph.noise_col49_slot = slots;
+        c.graph.noise_col49_count = count;
         Ok(c.graph)
     }
     fn detect_final_fast_top(
@@ -588,7 +591,17 @@ impl CompiledDensityGraph {
                 _ => None,
             }
         };
-        let match_noodle = |noodle_id: DensityNodeId| -> Option<NoodleMatch> {
+        type NoodleParts = (
+            DensityNodeId,
+            DensityNodeId,
+            DensityNodeId,
+            DensityNodeId,
+            f32,
+            f32,
+            f32,
+            f32,
+        );
+        let match_noodle = |noodle_id: DensityNodeId| -> Option<NoodleParts> {
             let CompiledDensityOp::Range {
                 input: toggle_interp,
                 min,
@@ -750,39 +763,110 @@ impl CompiledDensityGraph {
         }
         let y_min = min.ceil() as i32;
         let y_max = max.ceil() as i32;
+        let strip_cache = |mut id: DensityNodeId| {
+            while let CompiledDensityOp::Cache(inner) = self.nodes[id].op {
+                id = inner;
+            }
+            id
+        };
+        let interp484 = |id: DensityNodeId| -> Option<DensityNodeId> {
+            match self.nodes[strip_cache(id)].op {
+                CompiledDensityOp::Interpolate {
+                    input,
+                    cell: [4, 8, 4],
+                } => Some(input),
+                _ => None,
+            }
+        };
         let mut toggle_interp = None;
+        let mut toggle_sign = 0i8;
+        let mut ridge_interps = None;
         if let CompiledDensityOp::Range {
             input: mask_id,
             min: m_min,
+            inside: m_in,
             outside: m_out,
             ..
         } = &self.nodes[*inside].op
             && *m_min >= 0.0
             && matches!(self.nodes[*m_out].op, CompiledDensityOp::Constant(c) if c <= 0.0)
-        {
-            let mut cur = *mask_id;
-            while let CompiledDensityOp::Cache(inner) = self.nodes[cur].op {
-                cur = inner;
-            }
-            if let CompiledDensityOp::Range {
+            && let CompiledDensityOp::Range {
                 input: toggle_id,
                 min: t_min,
                 max: t_max,
                 inside: t_in,
-                ..
-            } = &self.nodes[cur].op
-                && matches!(self.nodes[*t_in].op, CompiledDensityOp::Constant(c) if c <= 0.0)
+                outside: t_out,
+            } = &self.nodes[strip_cache(*mask_id)].op
+            && matches!(self.nodes[*t_in].op, CompiledDensityOp::Constant(c) if c <= 0.0)
+            && let Some(toggle_src) = interp484(*toggle_id)
+        {
+            toggle_interp = Some((toggle_src, *t_min, *t_max));
+            // Detect ridge bound: `limit - max(abs(interp(a)), abs(interp(b))) >= m_min`.
+            if let CompiledDensityOp::Binary(DensityBinary::Sub, lim_id, max_id) =
+                self.nodes[strip_cache(*t_out)].op
+                && let CompiledDensityOp::Constant(lim) = self.nodes[lim_id].op
+                && let CompiledDensityOp::Binary(DensityBinary::Max, abs_a, abs_b) =
+                    self.nodes[strip_cache(max_id)].op
+                && let (
+                    CompiledDensityOp::Unary(DensityUnary::Abs, ia),
+                    CompiledDensityOp::Unary(DensityUnary::Abs, ib),
+                ) = (
+                    &self.nodes[strip_cache(abs_a)].op,
+                    &self.nodes[strip_cache(abs_b)].op,
+                )
+                && let (Some(ra), Some(rb)) = (interp484(*ia), interp484(*ib))
             {
-                let mut tcur = *toggle_id;
-                while let CompiledDensityOp::Cache(inner) = self.nodes[tcur].op {
-                    tcur = inner;
+                let bound = lim - *m_min;
+                if bound.is_finite() && bound >= 0.0 {
+                    ridge_interps = Some((ra, rb, bound));
                 }
-                if let CompiledDensityOp::Interpolate {
-                    input: toggle_src,
-                    cell: [4, 8, 4],
-                } = self.nodes[tcur].op
+            }
+            // Detect copper (`toggle - c + non_pos >= 0`) vs iron (`(-toggle) - c + non_pos >= 0`).
+            if let CompiledDensityOp::Range {
+                input: sign_expr,
+                min: s_min,
+                outside: s_out,
+                ..
+            } = self.nodes[strip_cache(*m_in)].op
+                && s_min >= 0.0
+                && matches!(self.nodes[s_out].op, CompiledDensityOp::Constant(c) if c <= 0.0)
+                && let CompiledDensityOp::Binary(DensityBinary::Add, lhs, rhs) =
+                    self.nodes[strip_cache(sign_expr)].op
+            {
+                let rhs_non_pos = match self.nodes[strip_cache(rhs)].op {
+                    CompiledDensityOp::Binary(DensityBinary::Add, mul_id, off_id) => {
+                        match (&self.nodes[strip_cache(mul_id)].op, &self.nodes[off_id].op) {
+                            (
+                                CompiledDensityOp::Binary(DensityBinary::Mul, cl_id, k_id),
+                                CompiledDensityOp::Constant(off),
+                            ) => match (&self.nodes[strip_cache(*cl_id)].op, &self.nodes[*k_id].op)
+                            {
+                                (
+                                    CompiledDensityOp::Clamp { max: cmax, .. },
+                                    CompiledDensityOp::Constant(k),
+                                ) if *k >= 0.0 => *cmax * *k + *off <= 1.0e-6,
+                                _ => false,
+                            },
+                            _ => false,
+                        }
+                    }
+                    _ => false,
+                };
+                if rhs_non_pos
+                    && let CompiledDensityOp::Binary(DensityBinary::Sub, t_ref, sub_c) =
+                        self.nodes[strip_cache(lhs)].op
+                    && let CompiledDensityOp::Constant(sc) = self.nodes[sub_c].op
                 {
-                    toggle_interp = Some((toggle_src, *t_min, *t_max));
+                    let tref_clean = strip_cache(t_ref);
+                    if tref_clean == strip_cache(*toggle_id) && sc >= *t_max - 1.0e-5 {
+                        toggle_sign = 1;
+                    } else if let CompiledDensityOp::Unary(DensityUnary::Negate, neg_in) =
+                        self.nodes[tref_clean].op
+                        && strip_cache(neg_in) == strip_cache(*toggle_id)
+                        && sc >= -(*t_min) - 1.0e-5
+                    {
+                        toggle_sign = -1;
+                    }
                 }
             }
         }
@@ -790,6 +874,8 @@ impl CompiledDensityGraph {
             y_min,
             y_max,
             toggle_interp,
+            toggle_sign,
+            ridge_interps,
         })
     }
     pub fn cursor(&self) -> DensityCursor<'_> {
@@ -807,6 +893,7 @@ impl CompiledDensityGraph {
             cache: NodeCoordCache::with_capacity(4096),
             corners: NodeCoordCache::with_capacity(4096),
             blended_cols: vec![Col49Entry::default(); self.blended.len()],
+            noise_cols: vec![Col49Entry::default(); self.noise_col49_count],
             col_49_mode: false,
         }
     }

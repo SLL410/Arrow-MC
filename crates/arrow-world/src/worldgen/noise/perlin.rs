@@ -43,30 +43,25 @@ impl GradientLayer {
     fn perm(&self, i: i32) -> i32 {
         i32::from(self.permutation[(i & 255) as usize])
     }
+    const GX: [f32; 16] = [
+        1.0, -1.0, 1.0, -1.0, 1.0, -1.0, 1.0, -1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, -1.0, 0.0,
+    ];
+    const GY: [f32; 16] = [
+        1.0, 1.0, -1.0, -1.0, 0.0, 0.0, 0.0, 0.0, 1.0, -1.0, 1.0, -1.0, 1.0, -1.0, 1.0, -1.0,
+    ];
+    const GZ: [f32; 16] = [
+        0.0, 0.0, 0.0, 0.0, 1.0, 1.0, -1.0, -1.0, 1.0, 1.0, -1.0, -1.0, 0.0, 1.0, 0.0, -1.0,
+    ];
     #[inline(always)]
     fn grad_dot(hash: i32, x: f32, y: f32, z: f32) -> f32 {
-        match hash & 15 {
-            0 | 12 => x + y,
-            1 | 14 => -x + y,
-            2 => x - y,
-            3 => -x - y,
-            4 => x + z,
-            5 => -x + z,
-            6 => x - z,
-            7 => -x - z,
-            8 => y + z,
-            9 | 13 => -y + z,
-            10 => y - z,
-            _ => -y - z,
-        }
+        let h = (hash & 15) as usize;
+        Self::GX[h] * x + Self::GY[h] * y + Self::GZ[h] * z
     }
     #[inline(always)]
-    fn eval_lattice(
-        &self,
-        [bx, by, bz]: [i32; 3],
-        [dx0, dy0, dz0]: [f32; 3],
-        [tx, ty, tz]: [f32; 3],
-    ) -> f32 {
+    fn eval_lattice(&self, b: [i32; 3], d0: [f32; 3], t: [f32; 3]) -> f32 {
+        let [bx, by, bz] = b;
+        let [dx0, dy0, dz0] = d0;
+        let [tx, ty, tz] = t;
         let dx1 = dx0 - 1.0;
         let dy1 = dy0 - 1.0;
         let dz1 = dz0 - 1.0;
@@ -154,6 +149,10 @@ impl GradientLayer {
         let p1 = self.perm(bx.wrapping_add(1));
         let bz1 = bz.wrapping_add(1);
         let off_y = self.offsets[1];
+        let no_wrap = (320.0 * y_scale.abs() * freq.abs()) < 16_000_000.0;
+        let eps = f64::from(1.0e-7_f32);
+        let mut prev_by = i32::MIN;
+        let (mut xd, mut gy, mut zd) = ([0.0f32; 8], [0.0f32; 8], [0.0f32; 8]);
         for iy in 0..49usize {
             if let Some(m) = mask
                 && !m[iy]
@@ -161,30 +160,176 @@ impl GradientLayer {
                 continue;
             }
             let py = (f64::from(-64 + (iy as i32) * 8) * y_scale) * freq;
-            let sy = noise_wrap(py) + off_y;
+            let sy = if no_wrap {
+                py + off_y
+            } else {
+                noise_wrap(py) + off_y
+            };
             let by = sy.floor() as i32;
             let fy = sy - f64::from(by);
             let chosen = if py >= 0.0 && py < fy { py } else { fy };
-            let offset = (chosen / smear + f64::from(1.0e-7_f32)).floor() * smear;
+            let offset = (chosen / smear + eps).floor() * smear;
             let dy0 = (fy - offset) as f32;
             let dy1 = dy0 - 1.0;
             let ty = quintic_f32(fy as f32);
-            let by1 = by.wrapping_add(1);
-            let p00 = self.perm(p0.wrapping_add(by));
-            let p01 = self.perm(p0.wrapping_add(by1));
-            let p10 = self.perm(p1.wrapping_add(by));
-            let p11 = self.perm(p1.wrapping_add(by1));
-            let c000 = Self::grad_dot(self.perm(p00.wrapping_add(bz)), dx0, dy0, dz0);
-            let c100 = Self::grad_dot(self.perm(p10.wrapping_add(bz)), dx1, dy0, dz0);
-            let c010 = Self::grad_dot(self.perm(p01.wrapping_add(bz)), dx0, dy1, dz0);
-            let c110 = Self::grad_dot(self.perm(p11.wrapping_add(bz)), dx1, dy1, dz0);
-            let c001 = Self::grad_dot(self.perm(p00.wrapping_add(bz1)), dx0, dy0, dz1);
-            let c101 = Self::grad_dot(self.perm(p10.wrapping_add(bz1)), dx1, dy0, dz1);
-            let c011 = Self::grad_dot(self.perm(p01.wrapping_add(bz1)), dx0, dy1, dz1);
-            let c111 = Self::grad_dot(self.perm(p11.wrapping_add(bz1)), dx1, dy1, dz1);
+            if by != prev_by {
+                prev_by = by;
+                let by1 = by.wrapping_add(1);
+                let p00 = self.perm(p0.wrapping_add(by));
+                let p01 = self.perm(p0.wrapping_add(by1));
+                let p10 = self.perm(p1.wrapping_add(by));
+                let p11 = self.perm(p1.wrapping_add(by1));
+                let hs = [
+                    (self.perm(p00.wrapping_add(bz)) & 15) as usize,
+                    (self.perm(p10.wrapping_add(bz)) & 15) as usize,
+                    (self.perm(p01.wrapping_add(bz)) & 15) as usize,
+                    (self.perm(p11.wrapping_add(bz)) & 15) as usize,
+                    (self.perm(p00.wrapping_add(bz1)) & 15) as usize,
+                    (self.perm(p10.wrapping_add(bz1)) & 15) as usize,
+                    (self.perm(p01.wrapping_add(bz1)) & 15) as usize,
+                    (self.perm(p11.wrapping_add(bz1)) & 15) as usize,
+                ];
+                xd = [
+                    Self::GX[hs[0]] * dx0,
+                    Self::GX[hs[1]] * dx1,
+                    Self::GX[hs[2]] * dx0,
+                    Self::GX[hs[3]] * dx1,
+                    Self::GX[hs[4]] * dx0,
+                    Self::GX[hs[5]] * dx1,
+                    Self::GX[hs[6]] * dx0,
+                    Self::GX[hs[7]] * dx1,
+                ];
+                gy = [
+                    Self::GY[hs[0]],
+                    Self::GY[hs[1]],
+                    Self::GY[hs[2]],
+                    Self::GY[hs[3]],
+                    Self::GY[hs[4]],
+                    Self::GY[hs[5]],
+                    Self::GY[hs[6]],
+                    Self::GY[hs[7]],
+                ];
+                zd = [
+                    Self::GZ[hs[0]] * dz0,
+                    Self::GZ[hs[1]] * dz0,
+                    Self::GZ[hs[2]] * dz0,
+                    Self::GZ[hs[3]] * dz0,
+                    Self::GZ[hs[4]] * dz1,
+                    Self::GZ[hs[5]] * dz1,
+                    Self::GZ[hs[6]] * dz1,
+                    Self::GZ[hs[7]] * dz1,
+                ];
+            }
+            let c000 = (xd[0] + gy[0] * dy0) + zd[0];
+            let c100 = (xd[1] + gy[1] * dy0) + zd[1];
+            let c010 = (xd[2] + gy[2] * dy1) + zd[2];
+            let c110 = (xd[3] + gy[3] * dy1) + zd[3];
+            let c001 = (xd[4] + gy[4] * dy0) + zd[4];
+            let c101 = (xd[5] + gy[5] * dy0) + zd[5];
+            let c011 = (xd[6] + gy[6] * dy1) + zd[6];
+            let c111 = (xd[7] + gy[7] * dy1) + zd[7];
             let plane0 = lerp_f32(ty, lerp_f32(tx, c000, c100), lerp_f32(tx, c010, c110));
             let plane1 = lerp_f32(ty, lerp_f32(tx, c001, c101), lerp_f32(tx, c011, c111));
             acc[iy] += amp * lerp_f32(tz, plane0, plane1);
+        }
+    }
+    #[inline]
+    fn add_col49_no_smear(
+        &self,
+        px: f64,
+        pz: f64,
+        y_scale: f64,
+        freq: f64,
+        amp: f32,
+        acc: &mut [f32; 49],
+    ) {
+        let sx = noise_wrap(px) + self.offsets[0];
+        let sz = noise_wrap(pz) + self.offsets[2];
+        let bx = sx.floor() as i32;
+        let bz = sz.floor() as i32;
+        let dx0 = (sx - f64::from(bx)) as f32;
+        let dz0 = (sz - f64::from(bz)) as f32;
+        let dx1 = dx0 - 1.0;
+        let dz1 = dz0 - 1.0;
+        let tx = quintic_f32(dx0);
+        let tz = quintic_f32(dz0);
+        let p0 = self.perm(bx);
+        let p1 = self.perm(bx.wrapping_add(1));
+        let bz1 = bz.wrapping_add(1);
+        let off_y = self.offsets[1];
+        let no_wrap = (320.0 * y_scale.abs() * freq.abs()) < 16_000_000.0;
+        let mut prev_by = i32::MIN;
+        let (mut xd, mut gy, mut zd) = ([0.0f32; 8], [0.0f32; 8], [0.0f32; 8]);
+        for (iy, out) in acc.iter_mut().enumerate() {
+            let py = (f64::from(-64 + (iy as i32) * 8) * y_scale) * freq;
+            let sy = if no_wrap {
+                py + off_y
+            } else {
+                noise_wrap(py) + off_y
+            };
+            let by = sy.floor() as i32;
+            let dy0 = (sy - f64::from(by)) as f32;
+            let dy1 = dy0 - 1.0;
+            let ty = quintic_f32(dy0);
+            if by != prev_by {
+                prev_by = by;
+                let by1 = by.wrapping_add(1);
+                let p00 = self.perm(p0.wrapping_add(by));
+                let p01 = self.perm(p0.wrapping_add(by1));
+                let p10 = self.perm(p1.wrapping_add(by));
+                let p11 = self.perm(p1.wrapping_add(by1));
+                let hs = [
+                    (self.perm(p00.wrapping_add(bz)) & 15) as usize,
+                    (self.perm(p10.wrapping_add(bz)) & 15) as usize,
+                    (self.perm(p01.wrapping_add(bz)) & 15) as usize,
+                    (self.perm(p11.wrapping_add(bz)) & 15) as usize,
+                    (self.perm(p00.wrapping_add(bz1)) & 15) as usize,
+                    (self.perm(p10.wrapping_add(bz1)) & 15) as usize,
+                    (self.perm(p01.wrapping_add(bz1)) & 15) as usize,
+                    (self.perm(p11.wrapping_add(bz1)) & 15) as usize,
+                ];
+                xd = [
+                    Self::GX[hs[0]] * dx0,
+                    Self::GX[hs[1]] * dx1,
+                    Self::GX[hs[2]] * dx0,
+                    Self::GX[hs[3]] * dx1,
+                    Self::GX[hs[4]] * dx0,
+                    Self::GX[hs[5]] * dx1,
+                    Self::GX[hs[6]] * dx0,
+                    Self::GX[hs[7]] * dx1,
+                ];
+                gy = [
+                    Self::GY[hs[0]],
+                    Self::GY[hs[1]],
+                    Self::GY[hs[2]],
+                    Self::GY[hs[3]],
+                    Self::GY[hs[4]],
+                    Self::GY[hs[5]],
+                    Self::GY[hs[6]],
+                    Self::GY[hs[7]],
+                ];
+                zd = [
+                    Self::GZ[hs[0]] * dz0,
+                    Self::GZ[hs[1]] * dz0,
+                    Self::GZ[hs[2]] * dz0,
+                    Self::GZ[hs[3]] * dz0,
+                    Self::GZ[hs[4]] * dz1,
+                    Self::GZ[hs[5]] * dz1,
+                    Self::GZ[hs[6]] * dz1,
+                    Self::GZ[hs[7]] * dz1,
+                ];
+            }
+            let c000 = (xd[0] + gy[0] * dy0) + zd[0];
+            let c100 = (xd[1] + gy[1] * dy0) + zd[1];
+            let c010 = (xd[2] + gy[2] * dy1) + zd[2];
+            let c110 = (xd[3] + gy[3] * dy1) + zd[3];
+            let c001 = (xd[4] + gy[4] * dy0) + zd[4];
+            let c101 = (xd[5] + gy[5] * dy0) + zd[5];
+            let c011 = (xd[6] + gy[6] * dy1) + zd[6];
+            let c111 = (xd[7] + gy[7] * dy1) + zd[7];
+            let plane0 = lerp_f32(ty, lerp_f32(tx, c000, c100), lerp_f32(tx, c010, c110));
+            let plane1 = lerp_f32(ty, lerp_f32(tx, c001, c101), lerp_f32(tx, c011, c111));
+            *out += amp * lerp_f32(tz, plane0, plane1);
         }
     }
 }
@@ -371,8 +516,24 @@ impl NamedWorldgenNoise {
         }
         Ok(Self { layers })
     }
+    #[inline]
     pub fn sample(&self, x: f64, y: f64, z: f64) -> f32 {
         sample_stack(&self.layers, [x, y, z])
+    }
+    #[inline]
+    pub(in crate::worldgen) fn sample_y_grid_49(
+        &self,
+        x: f64,
+        z: f64,
+        y_scale: f64,
+        out: &mut [f32; 49],
+    ) {
+        out.fill(0.0);
+        for l in &self.layers {
+            let f = l.frequency;
+            l.gradient
+                .add_col49_no_smear(x * f, z * f, y_scale, f, l.amplitude, out);
+        }
     }
 }
 /// Official 26.3 old_blended_noise terrain sampler, including smeared

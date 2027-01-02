@@ -101,6 +101,8 @@ pub(super) struct ChunkBiomeCache {
     mat_quarts: Vec<u16>,
     pub(super) interior_mask: u128,
     pub(super) interior_has_extra: bool,
+    pub(super) halo_mask: u128,
+    pub(super) halo_has_extra: bool,
 }
 impl ChunkBiomeCache {
     pub(super) fn new() -> Self {
@@ -111,6 +113,8 @@ impl ChunkBiomeCache {
             mat_quarts: vec![BIOME_CACHE_UNSET; 6 * 6 * 96],
             interior_mask: 0,
             interior_has_extra: false,
+            halo_mask: 0,
+            halo_has_extra: false,
         }
     }
     #[inline]
@@ -121,6 +125,8 @@ impl ChunkBiomeCache {
         self.mat_quarts.fill(BIOME_CACHE_UNSET);
         self.interior_mask = 0;
         self.interior_has_extra = false;
+        self.halo_mask = 0;
+        self.halo_has_extra = false;
     }
     #[inline(always)]
     pub(super) fn slot(&self, qx: i32, qy: i32, qz: i32) -> Option<usize> {
@@ -147,9 +153,37 @@ impl ChunkBiomeCache {
         self.mat_quarts[idx] = mat as u16;
         if mat < 128 {
             self.interior_mask |= 1u128 << mat;
+            self.halo_mask |= 1u128 << mat;
         } else {
             self.interior_has_extra = true;
+            self.halo_has_extra = true;
         }
+    }
+    #[inline(always)]
+    pub(super) fn set_halo(&mut self, hx: usize, ly: usize, hz: usize, leaf: usize, mat: usize) {
+        let idx = ((hx * 6 + hz) * 96) + ly;
+        self.leaf_quarts[idx] = leaf as u16;
+        self.mat_quarts[idx] = mat as u16;
+        if mat < 128 {
+            self.halo_mask |= 1u128 << mat;
+        } else {
+            self.halo_has_extra = true;
+        }
+    }
+    /// Forget every halo column, leaving the lazy per-block lookup to fill them.
+    pub(super) fn clear_halo(&mut self) {
+        for hx in 0..6usize {
+            for hz in 0..6usize {
+                if (1..5).contains(&hx) && (1..5).contains(&hz) {
+                    continue;
+                }
+                let start = (hx * 6 + hz) * 96;
+                self.leaf_quarts[start..start + 96].fill(BIOME_CACHE_UNSET);
+                self.mat_quarts[start..start + 96].fill(BIOME_CACHE_UNSET);
+            }
+        }
+        self.halo_mask = self.interior_mask;
+        self.halo_has_extra = self.interior_has_extra;
     }
     /// If all 8 Voronoi corners of `p` are already cached and map to the same material biome,
     /// returns that material biome index without running `biome_zoom_corner`.
@@ -191,8 +225,8 @@ impl ChunkBiomeCache {
 }
 
 /// Reusable per-worker scratch workspace for zero-allocation chunk generation.
-/// Create one per worker thread to avoid per-chunk
-/// heap allocations.
+/// Create one per worker thread
+/// to avoid per-chunk heap allocations across multi-core batches.
 pub struct ChunkGenWorkspace {
     pub(super) density: Option<DensityScratch>,
     pub(super) biome_cache: ChunkBiomeCache,

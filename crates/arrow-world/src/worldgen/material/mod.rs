@@ -28,6 +28,23 @@ pub struct DimensionMaterialProgram {
     pub(in crate::worldgen) sea: i32,
     pub(in crate::worldgen) ice: u32,
     pub(in crate::worldgen) snow: u32,
+    pub(in crate::worldgen) overworld_fast: Option<OverworldFastUnderground>,
+}
+
+#[derive(Debug, Clone)]
+pub(in crate::worldgen) struct OverworldFastUnderground {
+    pub(in crate::worldgen) bedrock_true_y: i32,
+    pub(in crate::worldgen) bedrock_false_y: i32,
+    pub(in crate::worldgen) bedrock_rng: DimensionRandomFactory,
+    pub(in crate::worldgen) bedrock_block: u32,
+    pub(in crate::worldgen) deepslate_true_y: i32,
+    pub(in crate::worldgen) deepslate_false_y: i32,
+    pub(in crate::worldgen) deepslate_rng: DimensionRandomFactory,
+    pub(in crate::worldgen) deepslate_block: u32,
+    pub(in crate::worldgen) sulfur_mask: u128,
+    pub(in crate::worldgen) sulfur_has_extra: bool,
+    pub(in crate::worldgen) ore_y_min: i32,
+    pub(in crate::worldgen) ore_y_max: i32,
 }
 
 /// Actual MaterialRuleContext column and point quantities. Use the sampled

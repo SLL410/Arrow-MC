@@ -213,8 +213,8 @@ impl<'a> OverworldGenerator<'a> {
         carve: bool,
     ) -> Result<GeneratedOverworldChunk, WorldgenError> {
         TLS_CHUNK_WORKSPACE.with(|cell| {
-            let mut slot = cell.borrow_mut();
-            let ws = slot.get_or_insert_with(|| self.new_workspace());
+            let mut opt = cell.borrow_mut();
+            let ws = opt.get_or_insert_with(|| self.new_workspace());
             self.gen_stages_ws(chunk_x, chunk_z, beardifier, carve, ws)
         })
     }

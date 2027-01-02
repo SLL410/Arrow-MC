@@ -276,6 +276,10 @@ pub(super) struct OreDensityFastGuard {
     pub(super) y_min: i32,
     pub(super) y_max: i32,
     pub(super) toggle_interp: Option<(DensityNodeId, f32, f32)>,
+    /// 1 = active only when toggle >= t_max (copper), -1 = active only when toggle <= t_min (iron), 0 = both.
+    pub(super) toggle_sign: i8,
+    /// Optional (ridge_a_src, ridge_b_src, ridge_limit) for `limit - max(|interp(a)|, |interp(b)|) >= 0`.
+    pub(super) ridge_interps: Option<(DensityNodeId, DensityNodeId, f32)>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -319,4 +323,6 @@ pub struct CompiledDensityGraph {
     noises: Vec<NamedWorldgenNoise>,
     blended: Vec<BlendedTerrainNoise>,
     end: EndIslandNoise,
+    noise_col49_slot: Vec<u16>,
+    noise_col49_count: usize,
 }

@@ -68,13 +68,13 @@ impl AquiferConfig {
 #[derive(Debug)]
 pub struct NoiseBasedAquifer {
     random: WorldgenRandomFactory,
-    sea: i32,
+    pub(super) sea: i32,
     air: u32,
     water: u32,
     lava: u32,
     start: [i32; 2],
     size: [i32; 2],
-    skip_above: i32,
+    pub(super) skip_above: i32,
     grid_min: [i32; 3],
     grid_size: [usize; 3],
     positions: Vec<Option<[i32; 3]>>,
@@ -470,35 +470,58 @@ impl NoiseBasedAquifer {
         if y > self.skip_above || global == self.lava {
             return Ok(AquiferSample::fluid(global, false));
         }
-        let base = [
-            (x - 5).div_euclid(16),
-            (y + 1).div_euclid(12),
-            (z - 5).div_euclid(16),
-        ];
-        let mut best = [(i32::MAX, [0i32; 3]); 4];
+        let base_x = (x - 5) >> 4;
+        let base_y = (y + 1).div_euclid(12);
+        let base_z = (z - 5) >> 4;
+        let (mut d0, mut d1, mut d2, mut d3) = (i32::MAX, i32::MAX, i32::MAX, i32::MAX);
+        let (mut g0, mut g1, mut g2, mut g3) = ([0i32; 3], [0i32; 3], [0i32; 3], [0i32; 3]);
         for dx in 0..=1 {
+            let gx = base_x + dx;
             for dy in -1..=1 {
+                let gy = base_y + dy;
                 for dz in 0..=1 {
-                    let grid = [base[0] + dx, base[1] + dy, base[2] + dz];
+                    let grid = [gx, gy, base_z + dz];
                     let pos = self.position(grid);
-                    let [a, b, c] = [pos[0] - x, pos[1] - y, pos[2] - z];
+                    let a = pos[0] - x;
+                    let b = pos[1] - y;
+                    let c = pos[2] - z;
                     let d = a * a + b * b + c * c;
-                    // Equality chooses the later reference traversal cell.
-                    if let Some(i) = best.iter().position(|q| d <= q.0) {
-                        for j in (i + 1..4).rev() {
-                            best[j] = best[j - 1];
+                    if d <= d3 {
+                        if d <= d0 {
+                            d3 = d2;
+                            g3 = g2;
+                            d2 = d1;
+                            g2 = g1;
+                            d1 = d0;
+                            g1 = g0;
+                            d0 = d;
+                            g0 = grid;
+                        } else if d <= d1 {
+                            d3 = d2;
+                            g3 = g2;
+                            d2 = d1;
+                            g2 = g1;
+                            d1 = d;
+                            g1 = grid;
+                        } else if d <= d2 {
+                            d3 = d2;
+                            g3 = g2;
+                            d2 = d;
+                            g2 = grid;
+                        } else {
+                            d3 = d;
+                            g3 = grid;
                         }
-                        best[i] = (d, grid);
                     }
                 }
             }
         }
-        let a = self.status(density, best[0].1)?;
-        let sim12 = aq_similarity(best[0].0, best[1].0);
+        let a = self.status(density, g0)?;
+        let sim12 = aq_similarity(d0, d1);
         let state = a.at(y, self.air);
         let flow_threshold = aq_similarity(10 * 10, 12 * 12);
         if sim12 <= 0.0 {
-            let schedule = sim12 >= flow_threshold && a != self.status(density, best[1].1)?;
+            let schedule = sim12 >= flow_threshold && a != self.status(density, g1)?;
             return Ok(AquiferSample::fluid(state, schedule));
         }
         if state == self.water && self.global(y - 1).at(y - 1, self.air) == self.lava {
@@ -507,18 +530,18 @@ impl NoiseBasedAquifer {
         let mut barrier = None;
         let p = [x, y, z];
         let value = f64::from(value);
-        let b = self.status(density, best[1].1)?;
+        let b = self.status(density, g1)?;
         if value + sim12 * self.pressure(density, p, &mut barrier, a, b)? > 0.0 {
             return Ok(AquiferSample::solid());
         }
-        let c = self.status(density, best[2].1)?;
-        let sim13 = aq_similarity(best[0].0, best[2].0);
+        let c = self.status(density, g2)?;
+        let sim13 = aq_similarity(d0, d2);
         if sim13 > 0.0
             && value + sim12 * sim13 * self.pressure(density, p, &mut barrier, a, c)? > 0.0
         {
             return Ok(AquiferSample::solid());
         }
-        let sim23 = aq_similarity(best[1].0, best[2].0);
+        let sim23 = aq_similarity(d1, d2);
         if sim23 > 0.0
             && value + sim12 * sim23 * self.pressure(density, p, &mut barrier, b, c)? > 0.0
         {
@@ -526,11 +549,8 @@ impl NoiseBasedAquifer {
         }
         let mut schedule =
             a != b || (sim23 >= flow_threshold && b != c) || (sim13 >= flow_threshold && a != c);
-        if !schedule
-            && sim13 >= flow_threshold
-            && aq_similarity(best[0].0, best[3].0) >= flow_threshold
-        {
-            schedule = a != self.status(density, best[3].1)?;
+        if !schedule && sim13 >= flow_threshold && aq_similarity(d0, d3) >= flow_threshold {
+            schedule = a != self.status(density, g3)?;
         }
         Ok(AquiferSample::fluid(state, schedule))
     }

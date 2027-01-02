@@ -162,6 +162,22 @@ impl ClimateNode {
             }
         }
     }
+    fn any_within(
+        &self,
+        target: &[i64; 7],
+        distance: i64,
+        matches: &mut impl FnMut(usize) -> bool,
+    ) -> bool {
+        if Self::distance_fast(&self.bounds, target) > distance {
+            return false;
+        }
+        match &self.branch {
+            ClimateBranch::Leaf(i) => matches(*i),
+            ClimateBranch::Children(children) => children
+                .iter()
+                .any(|child| child.any_within(target, distance, matches)),
+        }
+    }
     fn nearest(&self, target: &[i64; 7], best: &mut Option<(usize, i64)>) -> AssetResult<()> {
         let bound = climate_distance(&self.bounds, target)?;
         if best.is_some_and(|(_, d)| bound >= d) {
@@ -294,6 +310,37 @@ impl<'a> BiomeClimateCursor<'a> {
         };
         self.last = Some(idx);
         Ok(idx)
+    }
+    /// Like [`Self::find_index`], but `None` when a different biome is equally
+    /// close: that result depends on the query order, so the caller must keep it.
+    pub(super) fn find_index_untied(
+        &mut self,
+        coordinates: [f32; 6],
+    ) -> AssetResult<Option<usize>> {
+        let idx = self.find_index(coordinates)?;
+        let mut target = [0i64; 7];
+        for (out, v) in target.iter_mut().zip(coordinates) {
+            *out = quantize_climate_coordinate(v);
+        }
+        if !target
+            .iter()
+            .all(|&v| (-100_000_000..=100_000_000).contains(&v))
+        {
+            return Ok(None);
+        }
+        let leaves = &self.tree.leaves;
+        let distance = ClimateNode::distance_fast(&leaves[idx].bounds, &target);
+        let tied = self.tree.root.any_within(&target, distance, &mut |i| {
+            leaves[i].biome != leaves[idx].biome
+        });
+        Ok((!tied).then_some(idx))
+    }
+    /// The leaf that wins the next tie.
+    pub(super) fn tie_leaf(&self) -> Option<usize> {
+        self.last
+    }
+    pub(super) fn set_tie_leaf(&mut self, leaf: Option<usize>) {
+        self.last = leaf;
     }
     pub fn find(&mut self, coordinates: [f32; 6]) -> AssetResult<&'a str> {
         let idx = self.find_index(coordinates)?;

@@ -50,6 +50,7 @@ pub(in crate::worldgen) struct DensityScratch {
     pub(super) cache: NodeCoordCache,
     pub(super) corners: NodeCoordCache,
     pub(super) blended_cols: Vec<Col49Entry>,
+    pub(super) noise_cols: Vec<Col49Entry>,
 }
 impl DensityScratch {
     pub(in crate::worldgen) fn new(node_count: usize) -> Self {
@@ -59,9 +60,15 @@ impl DensityScratch {
             cache: NodeCoordCache::with_capacity(4096),
             corners: NodeCoordCache::with_capacity(4096),
             blended_cols: Vec::new(),
+            noise_cols: Vec::new(),
         }
     }
-    pub(in crate::worldgen) fn prepare(&mut self, node_count: usize, blended_count: usize) {
+    pub(in crate::worldgen) fn prepare(
+        &mut self,
+        node_count: usize,
+        blended_count: usize,
+        noise_col_count: usize,
+    ) {
         if self.last_cache.len() != node_count {
             self.last_cache.resize(node_count, LastNodeEntry::default());
         }
@@ -81,6 +88,13 @@ impl DensityScratch {
         for e in &mut self.blended_cols {
             e.valid = false;
         }
+        if self.noise_cols.len() != noise_col_count {
+            self.noise_cols
+                .resize(noise_col_count, Col49Entry::default());
+        }
+        for e in &mut self.noise_cols {
+            e.valid = false;
+        }
         self.cache.clear();
         self.corners.clear();
     }
@@ -94,6 +108,7 @@ pub struct DensityCursor<'a> {
     pub(super) cache: NodeCoordCache,
     pub(super) corners: NodeCoordCache,
     pub(super) blended_cols: Vec<Col49Entry>,
+    pub(super) noise_cols: Vec<Col49Entry>,
     pub(super) col_49_mode: bool,
 }
 impl<'a> DensityCursor<'a> {
@@ -102,7 +117,11 @@ impl<'a> DensityCursor<'a> {
         beardifier: Option<&'a crate::worldgen_p1::BeardifierDensity>,
         mut scratch: DensityScratch,
     ) -> Self {
-        scratch.prepare(graph.nodes.len(), graph.blended.len());
+        scratch.prepare(
+            graph.nodes.len(),
+            graph.blended.len(),
+            graph.noise_col49_count,
+        );
         Self {
             graph,
             beardifier,
@@ -111,6 +130,7 @@ impl<'a> DensityCursor<'a> {
             cache: scratch.cache,
             corners: scratch.corners,
             blended_cols: scratch.blended_cols,
+            noise_cols: scratch.noise_cols,
             col_49_mode: false,
         }
     }
@@ -121,6 +141,7 @@ impl<'a> DensityCursor<'a> {
             cache: self.cache,
             corners: self.corners,
             blended_cols: self.blended_cols,
+            noise_cols: self.noise_cols,
         }
     }
 }
@@ -615,6 +636,24 @@ impl DensityCursor<'_> {
                 y,
                 shift,
             } => {
+                if self.col_49_mode && p[1] >= -64 && p[1] <= 320 && ((p[1] + 64) & 7) == 0 {
+                    let slot = self.graph.noise_col49_slot[id];
+                    if slot != u16::MAX {
+                        let entry = &mut self.noise_cols[slot as usize];
+                        if !entry.valid || entry.x != p[0] || entry.z != p[2] {
+                            self.graph.noises[*noise].sample_y_grid_49(
+                                f64::from(p[0]) * *xz,
+                                f64::from(p[2]) * *xz,
+                                *y,
+                                &mut entry.vals,
+                            );
+                            entry.x = p[0];
+                            entry.z = p[2];
+                            entry.valid = true;
+                        }
+                        return entry.vals[((p[1] + 64) >> 3) as usize];
+                    }
+                }
                 let mut q = [
                     f64::from(p[0]) * *xz,
                     f64::from(p[1]) * *y,

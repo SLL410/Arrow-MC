@@ -476,6 +476,7 @@ impl DimensionMaterialProgram {
             sea: settings.sea_level,
             ice: block("packed_ice")?,
             snow: block("snow_block")?,
+            overworld_fast: None,
         })
     }
     pub(in crate::worldgen) fn bind_density_graph(
@@ -519,6 +520,99 @@ impl DimensionMaterialProgram {
                 }
             }
         }
-        bind_node(&mut self.root, graph)
+        bind_node(&mut self.root, graph)?;
+        self.overworld_fast = detect_overworld_fast(&self.root);
+        Ok(())
     }
+}
+
+fn detect_overworld_fast(root: &MaterialRuleNode) -> Option<OverworldFastUnderground> {
+    let MaterialRuleNode::Sequence(top) = root else {
+        return None;
+    };
+    if top.len() != 5 {
+        return None;
+    }
+    // [0]: bedrock_floor
+    let MaterialRuleNode::Conditional {
+        condition:
+            MaterialConditionNode::Vertical {
+                true_y: b_ty,
+                false_y: b_fy,
+                random: b_rng,
+            },
+        rule: b_rule,
+    } = &top[0]
+    else {
+        return None;
+    };
+    let MaterialRuleNode::Block(bedrock_block) = b_rule.as_ref() else {
+        return None;
+    };
+    // [1], [2]: ore veins
+    let MaterialRuleNode::Ore {
+        fast_guard: Some(g1),
+        ..
+    } = &top[1]
+    else {
+        return None;
+    };
+    let MaterialRuleNode::Ore {
+        fast_guard: Some(g2),
+        ..
+    } = &top[2]
+    else {
+        return None;
+    };
+    // [3]: If AboveSurface -> surface
+    let MaterialRuleNode::Conditional {
+        condition: MaterialConditionNode::AboveSurface,
+        ..
+    } = &top[3]
+    else {
+        return None;
+    };
+    // [4]: underground Seq([If Biome(sulfur) -> ..., If Vertical(deepslate) -> Block(deepslate)])
+    let MaterialRuleNode::Sequence(ug) = &top[4] else {
+        return None;
+    };
+    if ug.len() != 2 {
+        return None;
+    }
+    let MaterialRuleNode::Conditional {
+        condition: MaterialConditionNode::Biome(sulfur_set),
+        ..
+    } = &ug[0]
+    else {
+        return None;
+    };
+    let MaterialRuleNode::Conditional {
+        condition:
+            MaterialConditionNode::Vertical {
+                true_y: d_ty,
+                false_y: d_fy,
+                random: d_rng,
+            },
+        rule: d_rule,
+    } = &ug[1]
+    else {
+        return None;
+    };
+    let MaterialRuleNode::Block(deepslate_block) = d_rule.as_ref() else {
+        return None;
+    };
+    Some(OverworldFastUnderground {
+        bedrock_true_y: *b_ty,
+        bedrock_false_y: *b_fy,
+        bedrock_rng: *b_rng,
+        bedrock_block: *bedrock_block,
+        deepslate_true_y: *d_ty,
+        deepslate_false_y: *d_fy,
+        deepslate_rng: *d_rng,
+        deepslate_block: *deepslate_block,
+        sulfur_mask: sulfur_set.mask,
+        sulfur_has_extra: !sulfur_set.extra.is_empty(),
+        ore_y_min: g1.y_min.min(g2.y_min),
+        ore_y_max: g1.y_max.max(g2.y_max),
+    })
 }

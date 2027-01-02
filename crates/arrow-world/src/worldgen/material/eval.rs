@@ -130,6 +130,38 @@ impl DimensionMaterialProgram {
             }
         })
     }
+    #[inline]
+    pub(in crate::worldgen) fn eval_overworld_ores(
+        &self,
+        pos: [i32; 3],
+        d: &mut DensityCursor<'_>,
+        mat_scratch: &mut MaterialEvalScratch,
+    ) -> AssetResult<Option<u32>> {
+        let MaterialRuleNode::Sequence(top) = &self.root else {
+            return Ok(None);
+        };
+        let mut dummy = FastMaterialPoint {
+            pos,
+            above: 0,
+            below: 0,
+            water_height: i32::MIN,
+            surface_depth: 0,
+            secondary: 0.0,
+            min_surface: 0,
+            gradient_x: 0,
+            gradient_z: 0,
+            biome_idx: None,
+            interior_biome_mask: 0,
+            interior_has_extra: false,
+            in_interior: false,
+        };
+        if let Some(s) =
+            self.eval_scratch(&top[1], &mut dummy, d, Some(mat_scratch), &mut |_| Ok(0))?
+        {
+            return Ok(Some(s));
+        }
+        self.eval_scratch(&top[2], &mut dummy, d, Some(mat_scratch), &mut |_| Ok(0))
+    }
     pub(in crate::worldgen) fn eval_lazy<F>(
         &self,
         rule: &MaterialRuleNode,
@@ -210,10 +242,15 @@ impl DimensionMaterialProgram {
                         return Ok(None);
                     }
                     if let (Some((toggle_src, t_min, t_max)), Some(sc)) =
-                        (guard.toggle_interp, scratch)
-                        && !sc
-                            .ore_toggle
-                            .cell_active(d, toggle_src, [t_min, t_max], [x, y, z])
+                        (guard.toggle_interp, scratch.as_mut())
+                        && !sc.ore_toggle.cell_active(
+                            d,
+                            toggle_src,
+                            [t_min, t_max],
+                            guard.toggle_sign,
+                            guard.ridge_interps,
+                            [x, y, z],
+                        )
                     {
                         return Ok(None);
                     }

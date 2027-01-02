@@ -58,6 +58,48 @@ impl<'a> OverworldGenerator<'a> {
             self.block_biome_material_idx(d, climate, cache, pos)
         })
     }
+    /// Look up the 20 quart columns around the chunk once, up to its highest
+    /// solid block, so border columns get the same biome shortcuts as inner ones.
+    /// Returns the highest covered block. `None` means a lookup was tied between
+    /// biomes: only the lazy per-block query order reproduces that result, so the
+    /// halo is left empty and the tie state is put back.
+    fn fill_halo(
+        &self,
+        d: &mut DensityCursor<'_>,
+        climate: &mut BiomeClimateCursor<'_>,
+        cache: &mut ChunkBiomeCache,
+        scratch: &ChunkScratch,
+        [bx, bz]: [i32; 2],
+    ) -> AssetResult<Option<i32>> {
+        let tie_leaf = climate.tie_leaf();
+        let halo_top = scratch.top_y.iter().copied().max().unwrap_or(-64) + 1;
+        let top_quart = (((halo_top + 2).div_euclid(4)).clamp(-16, 79) + 16) as usize;
+        let flat_climate = d.is_climate_2d();
+        for hx in 0..6usize {
+            for hz in 0..6usize {
+                if (1..5).contains(&hx) && (1..5).contains(&hz) {
+                    continue;
+                }
+                let x = (bx.div_euclid(4) - 1 + hx as i32).wrapping_mul(4);
+                let z = (bz.div_euclid(4) - 1 + hz as i32).wrapping_mul(4);
+                let flat = flat_climate.then(|| d.climate_sample_2d(x, z));
+                for ly in 0..=top_quart {
+                    let y = (ly as i32 - 16) * 4;
+                    let values = match flat {
+                        Some([t, v, c, e, r]) => [t, v, c, e, d.climate_depth(x, y, z), r],
+                        None => d.climate_sample(x, y, z),
+                    };
+                    let Some(leaf) = climate.find_index_untied(values)? else {
+                        climate.set_tie_leaf(tie_leaf);
+                        cache.clear_halo();
+                        return Ok(None);
+                    };
+                    cache.set_halo(hx, ly, hz, leaf, self.climate_to_material_biome[leaf]);
+                }
+            }
+        }
+        Ok(Some(halo_top))
+    }
     #[allow(clippy::too_many_arguments)]
     pub(super) fn apply_carving_mask(
         &self,
@@ -270,10 +312,14 @@ impl<'a> OverworldGenerator<'a> {
         let [bx, bz] = aq_coords(chunk_x, chunk_z)?;
         let m = &self.materials;
         mat_scratch.ore_toggle.reset_chunk(bx, bz);
+        let halo_top = self.fill_halo(d, climate, cache, scratch, [bx, bz])?;
+        let ow_fast = m.overworld_fast.as_ref().filter(|f| {
+            !cache.halo_has_extra && !f.sulfur_has_extra && (f.sulfur_mask & cache.halo_mask) == 0
+        });
         for x in 0..16usize {
             for z in 0..16usize {
                 mat_scratch.col_2d_noise.clear();
-                let in_interior = (2..14).contains(&x) && (2..14).contains(&z);
+                let inner_column = (2..14).contains(&x) && (2..14).contains(&z);
                 let gx = bx + x as i32;
                 let gz = bz + z as i32;
                 let original_top = scratch.column_top(x, z) + 1;
@@ -322,6 +368,39 @@ impl<'a> OverworldGenerator<'a> {
                     }
                     depth_above += 1;
                     let pos = [gx, y, gz];
+                    let halo_covers = halo_top.is_some_and(|top| y <= top);
+                    if halo_covers
+                        && y < min_surface
+                        && let Some(f) = ow_fast
+                    {
+                        let state = if y <= f.bedrock_true_y
+                            || (y < f.bedrock_false_y
+                                && (f.bedrock_rng.at(gx, y, gz).next_float() as f64)
+                                    < (f64::from(f.bedrock_false_y - y)
+                                        / f64::from(f.bedrock_false_y - f.bedrock_true_y)))
+                        {
+                            Some(f.bedrock_block)
+                        } else if let Some(ore) = if y >= f.ore_y_min && y < f.ore_y_max {
+                            m.eval_overworld_ores(pos, d, mat_scratch)?
+                        } else {
+                            None
+                        } {
+                            Some(ore)
+                        } else if y <= f.deepslate_true_y
+                            || (y < f.deepslate_false_y
+                                && (f.deepslate_rng.at(gx, y, gz).next_float() as f64)
+                                    < (f64::from(f.deepslate_false_y - y)
+                                        / f64::from(f.deepslate_false_y - f.deepslate_true_y)))
+                        {
+                            Some(f.deepslate_block)
+                        } else {
+                            None
+                        };
+                        if let Some(state) = state {
+                            scratch.set(x, y, z, state, self.is_air_fast(state));
+                        }
+                        continue;
+                    }
                     let mut point = FastMaterialPoint {
                         pos,
                         above: depth_above,
@@ -333,9 +412,9 @@ impl<'a> OverworldGenerator<'a> {
                         gradient_x,
                         gradient_z,
                         biome_idx: None,
-                        interior_biome_mask: cache.interior_mask,
-                        interior_has_extra: cache.interior_has_extra,
-                        in_interior,
+                        interior_biome_mask: cache.halo_mask,
+                        interior_has_extra: cache.halo_has_extra,
+                        in_interior: inner_column || halo_covers,
                     };
                     if let Some(state) =
                         m.eval_scratch(&m.root, &mut point, d, Some(mat_scratch), &mut |d| {

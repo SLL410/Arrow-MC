@@ -51,7 +51,7 @@ pub enum WorldError {
     InvalidFlatLayers,
     InvalidBiomeRegistryId,
     UnknownOfficialBlockState(BlockStateId),
-    UnsupportedBaseBlockEntity,
+    ChunkSourceFailed,
     Spatial(SpatialError),
 }
 

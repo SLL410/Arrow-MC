@@ -18,6 +18,7 @@
 pub mod anvil;
 pub mod arw;
 pub mod block_props;
+pub mod chunk_source;
 pub mod collision;
 pub mod heightmap;
 pub mod light;

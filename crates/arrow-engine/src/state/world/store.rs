@@ -7,6 +7,8 @@ use std::{mem::size_of, num::NonZeroU64};
 use arrow_game::types::{
     BlockPos, BlockRead, BlockStateId, ChunkPos, ChunkRev, ItemRead, LocalPos, WorldRev,
 };
+use arrow_world::arw::v2::CompactSection;
+use arrow_world::chunk_source::{ChunkBiomes, ChunkImage, ChunkSource, CourtyardSource};
 
 use super::{
     BackgroundKind, BlockEntityData, Chunk, ChunkMetrics, ChunkSection, ChunkTickStager,
@@ -14,6 +16,8 @@ use super::{
     background::InFlight,
     metrics::{SectionLedger, SectionUse, section_address, section_payload},
 };
+
+type SharedSection = (Arc<CompactSection>, Arc<ChunkSection>);
 
 /// Single startup/lifecycle owner supplies a fresh nonzero starting
 /// incarnation for its session. No process-global mutable state is used.
@@ -505,61 +509,45 @@ impl WorldState {
         self.ensure_courtyard_chunks_with_radius(official, biome_registry_id, 1)
     }
 
-    /// Startup-only fixed catalog. The original three-by-three demo is
-    /// unchanged. Additional chunks reuse immutable compact sections with
-    /// the same official foundation and checkerboard floor at y=64.
+    /// Seed the square of `radius` chunks around the origin at startup.
     pub fn ensure_courtyard_chunks_with_radius(
         &mut self,
         official: &crate::official::OfficialData,
         biome_registry_id: u32,
         radius: u8,
     ) -> Result<usize, WorldError> {
-        if !self.restore_open {
-            return Err(WorldError::StartupRestoreClosed);
-        }
         if !(1..=16).contains(&radius) {
             return Err(WorldError::InvalidChunkPosition);
         }
-        let wire_biome =
-            i32::try_from(biome_registry_id).map_err(|_| WorldError::InvalidBiomeRegistryId)?;
-        let loaded =
-            arrow_world::map::build_demo_courtyard_with_biome("minecraft:plains", wire_biome, None);
-        let base = loaded.collision.chunks();
-        let mut positions: Vec<_> = base.keys().copied().collect();
-        positions.sort_unstable();
+        let source =
+            CourtyardSource::new(biome_registry_id).map_err(|_| WorldError::ChunkSourceFailed)?;
+        let r = i32::from(radius);
+        let positions = (-r..=r).flat_map(|x| (-r..=r).map(move |z| ChunkPos::new(x, z)));
+        self.seed_from_source(official, &source, positions)
+    }
+
+    /// Install the chunks that are not loaded yet, all or none, at startup only.
+    fn seed_from_source(
+        &mut self,
+        official: &crate::official::OfficialData,
+        source: &dyn ChunkSource,
+        positions: impl Iterator<Item = ChunkPos>,
+    ) -> Result<usize, WorldError> {
+        if !self.restore_open {
+            return Err(WorldError::StartupRestoreClosed);
+        }
+        let mut shared = BTreeMap::new();
         let mut pending = Vec::new();
-        let mut validated = BTreeSet::new();
-        // Validate and allocate every needed chunk before installing any.
-        for (x, z) in positions {
-            let pos = ChunkPos { x, z };
+        for pos in positions {
             if self.chunks.contains_key(&pos) {
                 continue;
             }
             Self::validate_chunk_position(pos)?;
-            if !loaded.chunk_block_entities(x, z).is_empty() {
-                // No lossy NBT/type conversion in this base world seeder.
-                return Err(WorldError::UnsupportedBaseBlockEntity);
-            }
-            let data = &base[&(x, z)];
-            let mut sections = Vec::with_capacity(SECTION_COUNT);
-            for section in &data.sections {
-                let mut blocks = Box::new([BlockStateId::AIR; SECTION_VOLUME]);
-                for (index, block) in blocks.iter_mut().enumerate() {
-                    let state = BlockStateId(section.get(index));
-                    if validated.insert(state) && official.block_id(state).is_none() {
-                        return Err(WorldError::UnknownOfficialBlockState(state));
-                    }
-                    *block = state;
-                }
-                sections.push(self.compact_section(blocks));
-            }
-            let mut chunk = Chunk::new(sections.into_boxed_slice(), BTreeMap::new())?;
-            chunk.uniform_biome_registry_id = Some(biome_registry_id);
+            let image = source
+                .chunk(pos.x, pos.z)
+                .map_err(|_| WorldError::ChunkSourceFailed)?;
+            let chunk = self.chunk_from_image(official, &image, &mut shared)?;
             pending.push((pos, chunk));
-        }
-        if radius > 1 {
-            self.stage_courtyard_extension(official, biome_registry_id, radius, &mut pending)?;
-            pending.sort_unstable_by_key(|(pos, _)| *pos);
         }
         let count = pending.len();
         let increments = u64::try_from(count).map_err(|_| WorldError::RevisionExhausted)?;
@@ -577,72 +565,59 @@ impl WorldState {
         Ok(count)
     }
 
-    fn stage_courtyard_extension(
+    /// `shared` keeps every section converted so far together with its source,
+    /// so chunks that share a source section also share the loaded one.
+    fn chunk_from_image(
         &self,
         official: &crate::official::OfficialData,
-        biome_registry_id: u32,
-        radius: u8,
-        pending: &mut Vec<(ChunkPos, Chunk)>,
-    ) -> Result<(), WorldError> {
-        let sections = self.courtyard_extension_sections(official)?;
-        let r = i32::from(radius);
-        for x in -r..=r {
-            for z in -r..=r {
-                if (-1..=1).contains(&x) && (-1..=1).contains(&z) {
-                    continue;
-                }
-                let pos = ChunkPos::new(x, z);
-                if self.chunks.contains_key(&pos) {
-                    continue;
-                }
-                Self::validate_chunk_position(pos)?;
-                let mut chunk = Chunk::new(sections.clone(), BTreeMap::new())?;
-                chunk.uniform_biome_registry_id = Some(biome_registry_id);
-                pending.push((pos, chunk));
+        image: &ChunkImage,
+        shared: &mut BTreeMap<*const CompactSection, SharedSection>,
+    ) -> Result<Chunk, WorldError> {
+        let ChunkBiomes::Uniform(biome) = image.biomes else {
+            return Err(WorldError::InvalidBiomeRegistryId);
+        };
+        let mut sections = Vec::with_capacity(SECTION_COUNT);
+        for source in &image.sections {
+            let key = Arc::as_ptr(source);
+            if let Some((_, section)) = shared.get(&key) {
+                sections.push(Arc::clone(section));
+                continue;
             }
+            let section = self.section_from_source(official, source)?;
+            shared.insert(key, (Arc::clone(source), Arc::clone(&section)));
+            sections.push(section);
         }
-        Ok(())
+        let mut chunk = Chunk::new(sections.into_boxed_slice(), BTreeMap::new())?;
+        chunk.uniform_biome_registry_id = Some(biome);
+        Ok(chunk)
     }
 
-    fn courtyard_extension_sections(
+    fn section_from_source(
         &self,
         official: &crate::official::OfficialData,
-    ) -> Result<Box<[Arc<ChunkSection>]>, WorldError> {
-        // Same materials, heights and alternating global (x+z) parity as
-        // the unchanged demo foundation in arrow-world/map.rs. Chunk width
-        // is even, so all extension chunks share these exact two sections.
-        let resolve = |name| {
-            official
-                .block_state_by_name(name)
-                .ok_or(WorldError::InvalidFlatLayers)
+        source: &CompactSection,
+    ) -> Result<Arc<ChunkSection>, WorldError> {
+        let mut known = BTreeSet::new();
+        let mut official_state = |id| {
+            let state = BlockStateId(id);
+            if known.insert(state) && official.block_id(state).is_none() {
+                return Err(WorldError::UnknownOfficialBlockState(state));
+            }
+            Ok(state)
         };
-        let deepslate = resolve("minecraft:deepslate_bricks")?;
-        let stone = resolve("minecraft:stone")?;
-        let even = resolve("minecraft:stone_bricks")?;
-        let odd = resolve("minecraft:polished_andesite")?;
-        let layer_index = |x, y, z| {
-            LocalPos::new(x, y, z)
-                .and_then(LocalPos::section_block_index)
-                .ok_or(WorldError::InvalidBlockPosition)
-        };
-        let section_index = |y| {
-            LocalPos::new(0, y, 0)
-                .and_then(LocalPos::section_index)
-                .ok_or(WorldError::InvalidBlockPosition)
-        };
-        let mut foundation = Box::new([BlockStateId::AIR; SECTION_VOLUME]);
-        let mut floor = Box::new([BlockStateId::AIR; SECTION_VOLUME]);
-        for z in 0u8..16 {
-            for x in 0u8..16 {
-                foundation[layer_index(x, 62, z)?] = deepslate;
-                foundation[layer_index(x, 63, z)?] = stone;
-                floor[layer_index(x, 64, z)?] = if (x + z).is_multiple_of(2) { even } else { odd };
+        match source {
+            CompactSection::Uniform(id) => match official_state(*id)? {
+                BlockStateId::AIR => Ok(Arc::clone(&self.shared_air_section)),
+                state => Ok(Arc::new(ChunkSection::filled(state))),
+            },
+            CompactSection::Dense(cells) => {
+                let mut blocks = Box::new([BlockStateId::AIR; SECTION_VOLUME]);
+                for (block, &id) in blocks.iter_mut().zip(cells.iter()) {
+                    *block = official_state(id)?;
+                }
+                Ok(self.compact_section(blocks))
             }
         }
-        let mut sections = vec![Arc::clone(&self.shared_air_section); SECTION_COUNT];
-        sections[section_index(62)?] = self.compact_section(foundation);
-        sections[section_index(64)?] = self.compact_section(floor);
-        Ok(sections.into_boxed_slice())
     }
 
     fn validate_chunk_position(pos: ChunkPos) -> Result<(), WorldError> {
